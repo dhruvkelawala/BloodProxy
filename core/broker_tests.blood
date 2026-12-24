@@ -1,0 +1,79 @@
+/// The broker itself, with agents as fibers and a clock that only moves when everyone sleeps.
+namespace quota.broker_tests
+
+priv fn small() -> quota.Config {
+    let c = quota.Config.standard(3600)
+    for i in 0..4u64 { c.limits[i].slots = 2; c.limits[i].slots_kept = 1 }
+    c
+}
+
+priv fn raise(most: std.sync.Mutex<u64>, n: u64) { most.with { mut m => m = std.num.max(m, n) } }
+
+/// Agents in every lane share the broker for a virtual day. Answers (served, most leases at once).
+priv fn day(b: std.sync.Mutex<quota.Ledger>, agents: u64, seed: u64) -> (u64, u64) needs { std.tasks.Tasks, std.sys.Clock, quota.Mind, quota.Journal } {
+    let served = std.sync.Atomic.new<u64>(0)
+    let busiest = std.sync.Mutex.new<u64>(0)
+    std.tasks.for_n_unordered(agents, agents) { i =>
+        let t = std.tape.fresh(seed * 1_000 + i)
+        for k in 0..4u64 {
+            let _: Option<()> = try std.tasks.sleep(std.time.seconds(t.pick(300).to_i64()))
+            let q = quota.Request { lane: quota.LANES[t.pick(3)], model: if t.bool() { .Opus } else { .Astra }, cost: 1 + t.pick(20).to_u32() }
+            let got: Option<quota.broker.Lease> = try quota.broker.lease(b, i * 100 + k, q, std.time.seconds(30), 86_400)
+            match move got {
+                .Some(l) => {
+                    let up = quota.broker.peek(b).fleet
+                    let n: u64 = 0
+                    for a in 0..4u64 { n = std.num.max(n, up.accounts[a].leases.to_u64()) }
+                    raise(busiest, n)
+                    let _: Option<()> = try std.tasks.sleep(std.time.seconds(1 + t.pick(600).to_i64()))
+                    let luck = t.pick(10)
+                    quota.broker.close(b, move l, if luck == 0 { .RateLimited { retry_after: 5 } } else { .Done { units: q.cost } })
+                    if luck != 0 { let _ = served.fetch_add(1, .SeqCst) }
+                },
+                .None => {},
+            }
+        }
+    }
+    (served.load(.SeqCst), std.sync.Mutex.into_inner(move busiest))
+}
+
+test "a virtual day of competing agents, on fibers, ends with balanced books" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, quota.Mind.BuiltIn, quota.Journal.Silent } {
+        let b = quota.broker.open(small())
+        let (served, busiest) = day(b, 5, seed)
+        let end = std.sync.Mutex.into_inner(move b)
+        assert served > 10 && busiest == 2
+        assert quota.standing(end.cfg, end.fleet, [0, 0, 0, 0]) is .None && end.vetoes == 0
+    }
+}
+
+/// A policy that sends everything to Antigravity, as a bad reload would.
+layer Rogue: quota.Mind {
+    fn decide(_id: u64, _cfg: quota.Config, _f: quota.Fleet, q: quota.Request) -> Option<quota.Decision> { .Some(.Route { pool: .Antigravity, model: q.model, refused_pin: false }) }
+    fn settle(_id: u64, _cfg: quota.Config, _f: quota.Fleet, _g: quota.Grant, _o: quota.Outcome) -> Option<quota.Fleet> { .None }
+    fn advance(_id: u64, _f: quota.Fleet, _dt: u32) -> Option<quota.Fleet> { .None }
+}
+
+test "a rogue policy is overruled before anyone acts on it" {
+    provide { std.sys.Clock.Fixed, Rogue, quota.Journal.Silent } {
+        let b = quota.broker.open(quota.Config.standard(3600))
+        let .Ok(l) = try quota.broker.try_lease(b, 1, quota.Request { lane: .Interactive, model: .Opus }) else { let _ = std.sync.Mutex.into_inner(move b); assert false; return }
+        assert l.grant().pool == .Claude1
+        quota.broker.close(b, move l, .Done { units: 1 })
+        let end = std.sync.Mutex.into_inner(move b)
+        assert end.vetoes == 1 && end.fleet.at(.Claude1).week.used == 1 && end.fleet.at(.Claude1).leases == 0
+    }
+}
+
+test "a non-Google model that insists on Antigravity is forbidden, and a hint is only refused" {
+    provide { std.sys.Clock.Fixed, quota.Mind.BuiltIn, quota.Journal.Silent } {
+        let b = quota.broker.open(quota.Config.standard(3600))
+        let insist = try quota.broker.try_lease(b, 1, quota.Request { lane: .Interactive, model: .Opus, pin: .Only(.Antigravity) })
+        match move insist { .Ok(l) => { quota.broker.close(b, move l, .Outage); assert false }, .Err(e) => { assert e.forbidden == .Some(.GoogleOnly) } }
+        let .Ok(l) = try quota.broker.try_lease(b, 2, quota.Request { lane: .Interactive, model: .Opus, pin: .Prefer(.Antigravity) }) else { let _ = std.sync.Mutex.into_inner(move b); assert false; return }
+        assert l.grant().pool == .Claude1 && l.grant().refused_pin
+        quota.broker.close(b, move l, .Done { units: 1 })
+        let _ = std.sync.Mutex.into_inner(move b)
+    }
+}

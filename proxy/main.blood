@@ -1,0 +1,164 @@
+namespace proxy
+
+priv const USAGE: str = """
+blood-proxy serve CONFIG.json                    run the proxy
+blood-proxy replay FLIGHT.db [--policy DYLIB]    replay a recording, exactly or under another policy
+blood-proxy fetch URL [--ca FILE]                one GET through the libcurl bridge, to check TLS
+"""
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+priv fn flag(args: Vec<str>, name: str) -> str {
+    for i in 0..args.len() { if args[i] == name && i + 1 < args.len() { return args[i + 1].clone() } }
+    ""
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Bridge } {
+        let args = std.os.args()
+        if args.len() < 2 { say(USAGE); return 2 }
+        let arg = args[1].clone()
+        match args[0].clone() {
+            "serve" => {
+                let conf = read_conf(arg) catch { BadConf { why } => { std.sys.Stdio.eprintln("blood-proxy: $why"); return 2 } }
+                Bridge.threads((conf.workers + 2).to_u32())
+                provide { std.tasks.PoolTasks } { serve(conf) }
+            },
+            "replay" => replay(arg, flag(args, "--policy")),
+            "fetch" => fetch(arg, flag(args, "--ca")),
+            _ => { say(USAGE); 2 },
+        }
+    }
+}
+
+priv fn read_conf(path: str) -> Conf needs { std.sys.Fs } fails { BadConf } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail BadConf { why: "can't read $path" } }
+    let c = std.json.decode<Conf>(text) catch { std.json.Bad { .. } => fail BadConf { why: "$path isn't a proxy config" } }
+    c.vet()?
+    c
+}
+
+/// The first id nothing in `db` has used, so a recording can span restarts.
+priv fn first_id(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT max(coalesce((SELECT max(id) FROM flights), 0), coalesce((SELECT max(id) FROM policies), 0), coalesce((SELECT max(flight) FROM ops), 0))")?
+    match rows.cell(0, 0) { .Some(v) => (v.as_i64() ?? 0).to_u64(), .None => 0 }
+}
+
+/// `for_n_unordered` runs at most 64 at once, whatever it's asked for, so workers come in crews.
+const CREW: u64 = 60
+
+priv fn crew(n: u64, site: Site, books: std.sync.Mutex<quota.Ledger>, listener: std.os.Fd)
+    needs { Bridge, Board, Minds, quota.Mind, quota.Journal, std.sys.Net, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    std.tasks.for_n_unordered(n, n) { _i => worker(site, books, listener) }
+}
+
+priv fn serve(conf: Conf) -> u8 needs { std.sys.Host, Bridge, std.sys.Signals, std.tasks.Tasks } {
+    let site = Site.of(conf)
+    let db = flight.create(conf.db) catch { e => { std.sys.Stdio.eprintln("blood-proxy: can't open ${conf.db}: $e"); return 2 } }
+    let start = first_id(mut db) ?? 0
+    // Starting from an empty fleet would forget what was spent and reopen a suspended account.
+    let fleet = flight.restore(mut db, wall_us()) catch { e => {
+        std.sys.Stdio.eprintln("blood-proxy: can't read the books in ${conf.db}: $e")
+        bsqlite.Database.close(move db)
+        return 2
+    } }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(conf.port.to_u16()), std.sys.ListenOptions { backlog: 512 }) catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("blood-proxy: port ${conf.port}: $kind"); bsqlite.Database.close(move db); return 2 }
+    }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    provide { Minds.Live, Board.Live, quota.Mind.Switch, quota.Journal.Recorded } {
+        Board.start_ids(start)
+        let books = quota.broker.open(quota.Config.standard(conf.hour.to_u32()), fleet)
+        Board.put(.Op(flight.open_row(quota.broker.peek(books))))
+        Board.put(.Event(flight.EventRow { at_us: wall_us(), flight: 0, kind: "started" }))
+        // The host may allow fewer threads than asked for. One is the recorder's, one waits for the crew.
+        let workers = std.num.max(std.num.min(conf.workers, std.num.min(std.tasks.Tasks.width(), std.tasks.Tasks.carrier_limit()).saturating_sub(2)), 1)
+        let v: [u8; 200] = [0; 200]
+        let tls = std.text.from_utf8_lossy(v[0..Bridge.curl_version(mut v).to_u64()])
+        std.sys.Stdio.eprintln("blood-proxy: http://127.0.0.1:${conf.port}, recording to ${conf.db}, $workers workers, $tls")
+        // The recorder stays on this thread: a database handle belongs to one.
+        let done = std.sync.Atomic.new<u64>(0)
+        scope {
+            let crew = fork {
+                let crews = (workers + CREW - 1) / CREW
+                std.tasks.for_n_unordered(crews, crews) { i => crew(std.num.min(CREW, workers - i * CREW), site, books, listener) }
+                done.store(1, .SeqCst)
+            }
+            record(mut db, done)
+            crew.join_ok()
+        }
+        let _ = std.sync.Mutex.into_inner(move books)
+    }
+    std.sys.Net.close_quiet(move listener)
+    let _ = try db.exec("PRAGMA wal_checkpoint(TRUNCATE)")
+    bsqlite.Database.close(move db)
+    std.sys.Stdio.eprintln("blood-proxy: stopped")
+    0
+}
+
+/// Writes what the workers put on the board, 20 times a second, until they have all gone home. An
+/// interrupt asks them to stop; streams already open run to their end.
+priv fn record(mut db: bsqlite.Database, done: std.sync.Atomic<u64>) needs { Board, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals } {
+    let watcher: Option<std.sys.SignalWatcher> = try std.sys.Signals.open([.Int, .Term])
+    loop {
+        let last = done.load(.SeqCst) == 1
+        let rows = Board.drain()
+        if rows.len() > 0 {
+            if (try flight.write(mut db, rows)) is .Err(_) { std.sys.Stdio.eprintln("blood-proxy: ${rows.len()} rows not recorded") }
+        }
+        if last { break }
+        if watcher is .Some(w) { if (std.sys.Signals.try_recv(w) ?? Option<std.sys.Signal>.None) is .Some(_) { Board.stop() } }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    if move watcher is .Some(w) { let _ = try std.sys.Signals.close(move w) }
+}
+
+priv fn fetch(url: str, ca: str) -> u8 needs { Bridge, std.sys.Stdio } {
+    let .Some(up) = Upstream.open(url, "User-Agent: blood-proxy\n", [], ca) else { say("couldn't start"); return 1 }
+    defer up.close()
+    let status: u32 = 0
+    for _i in 0..60u64 {
+        match up.head(-1, 250) {
+            .Status(s) => { status = s; break },
+            .Failed(code) => { say("failed: curl $code ${up.error()}"); return 1 },
+            .Waiting | .ClientGone => {},
+        }
+    }
+    let buf: [u8; 65_536] = [0; 65_536]
+    let total: u64 = 0
+    for _i in 0..4_000u64 {
+        match up.pull(-1, 250, mut buf) { .Bytes(n) => total += n, .End => break, .Failed(_) | .ClientGone => { say("cut after $total bytes"); return 1 }, .Waiting => {} }
+    }
+    say("status $status, $total bytes, ${up.security()}, ${up.content_type()}")
+    0
+}
+
+priv fn replay(path: str, policy: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, Bridge } {
+    let db = bsqlite.Database.open(path) catch { e => { say("can't open $path: $e"); return 2 } }
+    defer bsqlite.Database.close(move db)
+    let rows = flight.read_ops(mut db, 0) ?? []
+    let policies = flight.read_policies(mut db) ?? []
+    provide { Minds.Live, quota.Mind.Switch, quota.Journal.Silent } {
+        for p in policies {
+            let handle = vet(if p.path.starts_with("/") { p.path.clone() } else { "./${p.path}" }) catch { Unfit { why } => { say("policy ${p.id} (${p.name}): $why"); return 1 } }
+            Minds.add(p.id, handle.0)
+        }
+        let t0 = std.perf.now_ns()
+        let v = if policy == "" { flight.same(rows) } else {
+            let (handle, name, cfg, _asked) = vet(policy) catch { Unfit { why } => { say("$policy: $why"); return 1 } }
+            Minds.add(1_000_000_000, handle)
+            say("replaying under $name")
+            flight.under(rows, 1_000_000_000, cfg)
+        }
+        let us = (std.perf.now_ns() - t0) / 1_000
+        let span = if rows.len() > 1 { rows[rows.len() - 1].1.at - rows[0].1.at } else { 0 }
+        for i in 0..std.num.min(v.diffs.len(), 20) {
+            let d = v.diffs[i]
+            say("  op ${d.seq}, request ${d.flight}: ${flight.describe(d.was)}  ->  ${flight.describe(d.now)}")
+        }
+        if v.drifted is .Some(seq) { say("  the books first differ after op $seq") }
+        say("${v.ops} ops, ${v.takes} decisions, $span s of traffic replayed in $us us: ${v.diffs.len()} diff(s), ${v.vetoes} veto(es), ${v.unread} unread")
+        if policy == "" { return if v.exact() { 0 } else { 1 } }
+        0
+    }
+}

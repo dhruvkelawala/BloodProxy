@@ -1,0 +1,251 @@
+/// The finite machine `pkg/verify` explores: three jobs, one per lane, on the real router with tiny
+/// limits. Every transition calls `quota.decide`, `grant`, `settle` or `advance`; this file only adds
+/// the jobs, the provider's possible answers, and the questions to ask.
+namespace quota.spec
+
+@derive(Copy, Eq, Hash)
+pub enum Job { Idle, Waiting, Running { grant: quota.Grant } }
+
+@derive(Copy, Eq, Hash)
+pub struct State {
+    pub fleet: quota.Fleet
+    pub jobs: [Job; 3]
+    /// The law the last lease broke, judged against the fleet it was granted on.
+    pub breach: Option<quota.Law>
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Act { Arrive(quota.Lane), Lease(quota.Lane), Done(quota.Lane), Limited(quota.Lane), Banned(quota.Lane), Reinstate(quota.Pool), Tick }
+
+/// What each lane asks for, and which misfortunes the provider may inflict.
+@derive(Copy)
+pub struct Scope {
+    pub cfg: quota.Config
+    pub asks: [quota.Request; 3]
+    pub start: quota.Fleet = quota.Fleet {}
+    pub bans: bool = false
+    /// Ask the whole sweep in every state. It finds the shortest path to a bad answer, for a mutant;
+    /// `unlawful` covers the same ground far sooner when there is none to find.
+    pub sweep: bool = false
+}
+
+@derive(Copy)
+pub struct Machine<R> { pub rules: R, pub scope: Scope }
+
+priv fn job(s: State, lane: quota.Lane) -> Job { s.jobs[lane.index()] }
+
+priv fn finish<R: quota.Rules>(m: Machine<R>, s: State, lane: quota.Lane, out: quota.Outcome, next: Job) -> Option<State> {
+    let .Running { grant } = job(s, lane) else { return .None }
+    let n = s
+    quota.settle(m.rules, m.scope.cfg, mut n.fleet, grant, out)
+    n.jobs[lane.index()] = next
+    .Some(n)
+}
+
+priv fn counting_down(f: quota.Fleet) -> bool {
+    for i in 0..4u64 {
+        let a = f.accounts[i]
+        if a.cooldown > 0 || a.five.left > 0 || a.week.left > 0 { return true }
+    }
+    false
+}
+
+pub fn step<R: quota.Rules>(m: Machine<R>, s: State, a: Act) -> Option<State> {
+    let n = s
+    match a {
+        .Arrive(lane) => { if !(job(s, lane) is .Idle) { return .None }; n.jobs[lane.index()] = .Waiting },
+        .Lease(lane) => {
+            if !(job(s, lane) is .Waiting) { return .None }
+            let q = m.scope.asks[lane.index()]
+            let d = quota.decide(m.rules, m.scope.cfg, s.fleet, q)
+            let .Route { pool, model, .. } = d else { return .None }
+            n.breach = quota.audit(m.scope.cfg, s.fleet, q, d)
+            n.jobs[lane.index()] = .Running { grant: quota.grant(mut n.fleet, pool, model, q.cost) }
+        },
+        .Done(lane) => return finish(m, s, lane, .Done { units: m.scope.asks[lane.index()].cost }, .Idle),
+        .Limited(lane) => return finish(m, s, lane, .RateLimited { retry_after: 0 }, .Waiting),
+        .Banned(lane) => return if m.scope.bans { finish(m, s, lane, .AccountSuspended, .Waiting) } else { .None },
+        .Reinstate(p) => {
+            if !m.scope.bans || s.fleet.at(p).health is .Active { return .None }
+            quota.reinstate(mut n.fleet, p)
+        },
+        // Time is a step only while it changes something, so a machine that is stuck looks stuck.
+        .Tick => { if !counting_down(s.fleet) { return .None }; quota.advance(m.rules, mut n.fleet, 1) },
+    }
+    .Some(n)
+}
+
+pub fn in_flight(s: State) -> [u32; 4] {
+    let n: [u32; 4] = [0, 0, 0, 0]
+    for i in 0..3u64 { if s.jobs[i] is .Running { grant } { n[grant.pool.index()] += 1 } }
+    n
+}
+
+/// Asks the router every kind of question in this state: each family, pin, lane, dialect,
+/// strictness and authorship. Whether or not a job asks it, the answer must be lawful.
+pub fn sweep<R: quota.Rules>(r: R, cfg: quota.Config, f: quota.Fleet) -> Option<quota.Law> {
+    for n in 0..QUESTIONS {
+        let q = question(n)
+        if quota.audit(cfg, f, q, quota.decide(r, cfg, f, q)) is .Some(law) { return .Some(law) }
+    }
+    .None
+}
+
+pub const QUESTIONS: u64 = 504
+
+/// Question `n` of the sweep: 3 models, 3 dialects, 4 jobs (each lane, and review of Google's work),
+/// and 14 pins (none or a preference, strict or not; or an `Only`, which is strict already).
+pub fn question(n: u64) -> quota.Request requires n < QUESTIONS {
+    let models: [quota.Model; 3] = [.Opus, .Astra, .Neon]
+    let lanes: [quota.Lane; 4] = [.Interactive, .Review, .Unattended, .Review]
+    let pin = n / 36
+    let who = pin % 5
+    quota.Request {
+        model: models[n % 3], dialect: quota.DIALECTS[(n / 3) % 3], lane: lanes[(n / 9) % 4], google_authored: (n / 9) % 4 == 3
+        pin: if pin >= 10 { .Only(quota.POOLS[pin - 10]) } else if who == 0 { .None } else { .Prefer(quota.POOLS[who - 1]) }
+        strict: pin >= 5 && pin < 10
+    }
+}
+
+pub fn broke(op: str, law: quota.Law) -> verify.FailureId { verify.FailureId.invariant(op, .Custom("$law")) }
+
+impl<R: quota.Rules> verify.Model<State, Act> for Machine<R> {
+    fn init(m: Self, mut out: Vec<State>) {
+        out.push(State { fleet: m.scope.start, jobs: [.Idle, .Idle, .Idle], breach: .None })
+    }
+    fn actions(m: Self, s: State, mut out: Vec<Act>) {
+        for i in 0..3u64 {
+            let lane = quota.LANES[i]
+            match s.jobs[i] {
+                .Idle => out.push(.Arrive(lane)),
+                .Waiting => if step(m, s, .Lease(lane)) is .Some(_) { out.push(.Lease(lane)) },
+                .Running { .. } => {
+                    out.push(.Done(lane))
+                    out.push(.Limited(lane))
+                    if m.scope.bans { out.push(.Banned(lane)) }
+                },
+            }
+        }
+        for i in 0..4u64 { if step(m, s, .Reinstate(quota.POOLS[i])) is .Some(_) { out.push(.Reinstate(quota.POOLS[i])) } }
+        if counting_down(s.fleet) { out.push(.Tick) }
+    }
+    fn step(m: Self, s: State, a: Act) -> Option<State> { step(m, s, a) }
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if s.breach is .Some(law) { broken.push(broke("lease", law)); return }
+        if quota.standing(m.scope.cfg, s.fleet, in_flight(s)) is .Some(law) { broken.push(broke("books", law)); return }
+        if m.scope.sweep { if sweep(m.rules, m.scope.cfg, s.fleet) is .Some(law) { broken.push(broke("answer", law)) } }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Fact { InteractiveWaits, InteractiveServedOrAllBanned }
+
+@derive(Copy, Eq, Hash)
+pub enum Fair { Time, Retry, Finish(quota.Lane) }
+
+/// `Waits ~> Served`, assuming only that time passes, that a waiting interactive caller who could
+/// lease again and again eventually does, and that a provider doesn't answer 429 forever.
+impl<R: quota.Rules> verify.Temporal<State, Act, Fact, Fair> for Machine<R> {
+    fn holds(_m: Self, p: Fact, s: State) -> bool {
+        match p {
+            .InteractiveWaits => s.jobs[0] is .Waiting,
+            .InteractiveServedOrAllBanned => {
+                let banned = true
+                for i in 0..4u64 { banned = banned && s.fleet.accounts[i].health is .Suspended }
+                s.jobs[0] is .Idle || banned
+            },
+        }
+    }
+    fn law(_m: Self, a: Act) -> Option<Fair> {
+        match a {
+            .Tick => .Some(.Time),
+            .Lease(lane) => if lane is .Interactive { .Some(.Retry) } else { .None },
+            .Done(lane) => .Some(.Finish(lane)),
+            .Arrive(_) | .Limited(_) | .Banned(_) | .Reinstate(_) => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: Fair) -> u8 {
+        match law { .Time => 0, .Retry => 1, .Finish(lane) => 2 + lane.index().to_u8() }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Fact>>, mut fair: Vec<verify.Fairness<Fair>>) {
+        props.push(.LeadsTo { trigger: .InteractiveWaits, response: .InteractiveServedOrAllBanned })
+        fair.push(.Weak { law: .Time })
+        fair.push(.Strong { law: .Retry })
+        for i in 0..3u64 { fair.push(.Strong { law: .Finish(quota.LANES[i]) }) }
+    }
+}
+
+/// A pool with room for `cap` units per window: enough for a lane to be refused while a higher one
+/// isn't, and no more, since the state space grows with every unit.
+pub fn tiny(cap: u32, five: bool, slots: u32) -> quota.Limits {
+    let window = quota.WindowLimit { cap, span: 1, keep_from_unattended: 1 }
+    quota.Limits { five: if five { window } else { quota.WindowLimit {} }, week: quota.WindowLimit { span: 2, ..window }, slots, slots_kept: slots - 1 }
+}
+
+priv fn tiny_config(l: [quota.Limits; 4]) -> quota.Config { quota.Config { limits: l, cooldown: 1, max_strikes: 1, outage: 1 } }
+
+priv fn without(gone: [quota.Pool]) -> quota.Fleet {
+    let f = quota.Fleet {}
+    for p in gone { quota.suspend(mut f, p) }
+    f
+}
+
+/// Three labs, one account each, and Chat, which all of them speak: failover changes model and pool.
+pub fn fleet_scope() -> Scope {
+    let pool = tiny(2, false, 2)
+    Scope {
+        cfg: tiny_config([pool, pool, pool, pool]), start: without([.Claude2])
+        asks: [
+            quota.Request { lane: .Interactive, model: .Opus },
+            quota.Request { lane: .Review, model: .Neon, google_authored: true },
+            quota.Request { lane: .Unattended, model: .Opus, pin: .Prefer(.Antigravity) },
+        ]
+    }
+}
+
+/// Both Claude accounts with both of their windows; Messages can go nowhere else.
+pub fn claude_scope() -> Scope {
+    let pool = tiny(2, true, 2)
+    Scope {
+        cfg: tiny_config([pool, pool, pool, pool]), start: without([.Codex, .Antigravity])
+        asks: [
+            quota.Request { lane: .Interactive, model: .Opus, dialect: .Messages },
+            quota.Request { lane: .Review, model: .Sonnet, dialect: .Messages, pin: .Prefer(.Claude2) },
+            quota.Request { lane: .Unattended, model: .Haiku, dialect: .Messages, strict: true },
+        ]
+    }
+}
+
+/// The whole fleet, with any account suspended or reinstated at any time.
+pub fn ban_scope() -> Scope {
+    let pool = tiny(1, false, 1)
+    Scope {
+        cfg: tiny_config([quota.Limits { week: quota.WindowLimit { cap: 2, span: 1, keep_from_unattended: 1 }, ..pool }, pool, pool, pool]), bans: true
+        asks: [
+            quota.Request { lane: .Interactive, model: .Opus },
+            quota.Request { lane: .Review, model: .Astra },
+            quota.Request { lane: .Unattended, model: .Neon },
+        ]
+    }
+}
+
+pub fn explore<R: quota.Rules>(move rules: R, scope: Scope, name: str, most: u64) -> verify.Explored<State, Act, verify.Exact<Machine<R>, State>> {
+    verify.spec<Machine<R>, State, Act>(Machine { rules, scope }).try_explore(.{ name: name.clone(), deadlock: true, max_states: .Some(most) })
+}
+
+/// The sweep over every fleet a finished walk reached: how many it asked, and the first law an answer
+/// broke. Many states share a fleet and differ only in who is waiting, which the router can't see, so
+/// each fleet is asked once. `part` of `parts` takes every `parts`-th fleet, to share out a long sweep.
+pub fn unlawful<R: quota.Rules, C>(r: R, cfg: quota.Config, space: verify.Space<State, Act, C>, part: u64, parts: u64) -> (u64, Option<quota.Law>)
+    requires part < parts {
+    let seen: Set<quota.Fleet> = Set.new()
+    let asked: u64 = 0
+    for i in 0..space.states_len() {
+        let .Some(s) = space.get_cloned(i) else { continue }
+        if seen.insert(s.fleet) && seen.len() % parts == part {
+            asked += 1
+            if sweep(r, cfg, s.fleet) is .Some(law) { return (asked, .Some(law)) }
+        }
+    }
+    (asked, .None)
+}

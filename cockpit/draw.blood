@@ -1,0 +1,238 @@
+/// The window, from the state alone.
+namespace cockpit
+
+const BG: u32 = 0x0d0f12
+const PANEL: u32 = 0x15181d
+const LINE: u32 = 0x262b33
+const TEXT: u32 = 0xe8eaed
+const MUTED: u32 = 0x9aa3ad
+const FAINT: u32 = 0x5d6671
+const BLUE: u32 = 0x5b9dff
+const GREEN: u32 = 0x3fb68b
+const AMBER: u32 = 0xe0a33a
+const RED: u32 = 0xe5534b
+
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+priv fn txt(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: u32) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(rgb(color)) })
+    v.text(key, text, st)
+}
+
+priv fn right(mut v: ui.View<Msg>, key: str, text: str, size: f32, color: u32) {
+    v.row(key, ui.Box { justify: .End }) { mut v => txt(mut v, "t", text, size, ui.FACE_REGULAR, color) }
+}
+
+priv fn panel(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(PANEL)), border: .Some(rgb(LINE)), border_w: 1.0, radius: 10.0, pad: ui.Insets.all(14.0) })
+}
+
+priv fn block(mut v: ui.View<Msg>, key: str, w: ui.Sizing, h: f32, color: ui.Color, radius: f32) {
+    let st = v.style(ui.Style { bg: .Some(color), radius })
+    v.rect(key, ui.Box { w, h: .Fixed { pt: h }, style: st })
+}
+
+/// 3665 as "1h 01m". Storm time is in minutes, live time in seconds.
+pub fn span(ticks: u64, storm: bool) -> str {
+    let secs = if storm { ticks * 60 } else { ticks }
+    if secs >= 86_400 { "${secs / 86_400}d ${(secs / 3_600) % 24}h" }
+    else if secs >= 3_600 { "${secs / 3_600}h ${(secs / 60) % 60}m" }
+    else if secs >= 60 { "${secs / 60}m ${secs % 60}s" } else { "${secs}s" }
+}
+
+priv fn clock(s: State, at: u64) -> str {
+    if s.source is .Storm { let m = at % 60; "day ${at / 1_440 + 1} ${(at / 60) % 24}:${if m < 10 { "0" } else { "" }}$m" }
+    else { "+${span(at - (if s.line.moments.len() > 0 { s.line.moments[0].at } else { at }), false)}" }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(rgb(BG)), pad: ui.Insets.all(18.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
+        header(s, mut v)
+        v.row("pools", ui.Box { gap: 12.0 }) { mut v => for i in 0..4u64 { pool_card(s, i, mut v) } }
+        strips(s, mut v)
+        v.row("below", ui.Box { h: .Fill, gap: 12.0 }) { mut v => laws(s, mut v); events(s, mut v); controls(s, mut v) }
+    }
+    v.key(ui.KeyIn.Space, ui.Mods {}, .Play)
+    v.key(ui.KeyIn.Left, ui.Mods {}, .Step(-1))
+    v.key(ui.KeyIn.Right, ui.Mods {}, .Step(1))
+}
+
+priv fn header(s: State, mut v: ui.View<Msg>) {
+    v.row("header", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        v.col("name", ui.Box { w: .Hug }) { mut v => txt(mut v, "t", "BloodProxy", 20.0, ui.FACE_SEMIBOLD, TEXT) }
+        let (label, color): (str, u32) = match s.source {
+            .Storm => ("simulated week, seed ${s.seed}", BLUE),
+            .Live { port } => if s.online { ("live on :$port", GREEN) } else { ("offline, showing the recording", AMBER) },
+        }
+        block(mut v, "dot", .Fixed { pt: 8.0 }, 8.0, rgb(color), 4.0)
+        v.col("source", ui.Box { w: .Fill }) { mut v => txt(mut v, "t", label, 13.0, ui.FACE_REGULAR, color) }
+        v.col("when", ui.Box { w: .Fixed { pt: 460.0 } }) { mut v =>
+            let policy: str = if s.source is .Storm { if s.broken { "a rule is broken on purpose" } else { "verified policy" } } else if s.line.policy == 0 { "built-in policy" } else { "policy #${s.line.policy}" }
+            right(mut v, "t", "${clock(s, s.now().at)}   $policy${if s.active > 0 { "   ${s.active} open" } else { "" }}", 13.0, MUTED)
+        }
+    }
+}
+
+priv fn meter(mut v: ui.View<Msg>, key: str, label: str, w: quota.Window, lim: quota.WindowLimit, held: u32, storm: bool) {
+    v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+        let used = w.used + held
+        let share = if lim.cap == 0 { 0.0 } else { std.num.min(used.to_f32() / lim.cap.to_f32(), 1.0) }
+        v.row("text", ui.Box { gap: 6.0 }) { mut v =>
+            v.col("l", ui.Box { w: .Fixed { pt: 42.0 } }) { mut v => txt(mut v, "t", label, 11.0, ui.FACE_MEDIUM, MUTED) }
+            right(mut v, "r", if lim.cap == 0 { "no such window" } else if w.left == 0 { "${(share * 100.0).to_u32()}%" } else { "${(share * 100.0).to_u32()}%, resets in ${span(w.left.to_u64(), storm)}" }, 11.0, if lim.cap == 0 { FAINT } else { MUTED })
+        }
+        let tone = if share >= 0.95 { RED } else if share >= 0.7 { AMBER } else { BLUE }
+        let shown = v.spring("share", share, ui.motion.SETTLE)
+        let track = v.style(ui.Style { bg: .Some(rgb(LINE)), radius: 3.0, clip_children: true })
+        v.row("track", ui.Box { h: .Fixed { pt: 6.0 }, style: track }) { mut v =>
+            if share > 0.0 { block(mut v, "fill", .Fixed { pt: std.num.max(shown * METER_W, 2.0) }, 6.0, rgb(tone), 3.0) }
+        }
+    }
+}
+
+/// Four cards share the window's width, less the gaps, borders and padding.
+const METER_W: f32 = (1180.0 - 36.0 - 36.0) / 4.0 - 28.0
+
+priv fn pool_card(s: State, i: u64, mut v: ui.View<Msg>) {
+    let p = quota.POOLS[i]
+    let a = s.now().fleet.accounts[i]
+    let lim = s.line.config().limits[i]
+    let storm = s.source is .Storm
+    let (say, color): (str, u32) = if a.health is .Suspended { ("suspended", RED) } else if a.cooldown > 0 { ("cooling ${span(a.cooldown.to_u64(), storm)}", AMBER) } else { ("ready", GREEN) }
+    let edge = if i == s.picked { BLUE } else { LINE }
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), border: .Some(rgb(edge)), border_w: 1.0, radius: 10.0, pad: ui.Insets.all(14.0), hover_bg: .Some(rgb(0x1a1e24)) })
+    v.col_ix(i, ui.Box { gap: 10.0, style: st }) { mut v =>
+        v.on_click(.Pick(i))
+        v.row("top", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.col("n", ui.Box { w: .Fill }) { mut v => txt(mut v, "t", p.label(), 14.0, ui.FACE_SEMIBOLD, TEXT) }
+            block(mut v, "dot", .Fixed { pt: 7.0 }, 7.0, rgb(color), 3.5)
+            v.col("s", ui.Box { w: .Hug }) { mut v => txt(mut v, "t", say, 12.0, ui.FACE_MEDIUM, color) }
+        }
+        meter(mut v, "five", "5 hour", a.five, lim.five, a.held, storm)
+        meter(mut v, "week", "7 day", a.week, lim.week, a.held, storm)
+        v.row("slots", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            let shown = std.num.min(lim.slots, 16).to_u64()
+            for k in 0..shown { v.col_ix(k, ui.Box { w: .Hug }) { mut v => block(mut v, "b", .Fixed { pt: 12.0 }, 8.0, rgb(if k < a.leases.to_u64() { BLUE } else { LINE }), 2.0) } }
+            right(mut v, "n", "${a.leases}/${lim.slots} leases", 11.0, MUTED)
+        }
+    }
+}
+
+priv fn shade(m: Mood) -> ui.Color {
+    match m {
+        .Unknown => rgb(PANEL), .Idle => rgb(0x1e232a), .Cooling => rgb(AMBER), .Suspended => rgb(RED),
+        .Busy(n) => ui.Color.mix_srgb(rgb(0x1e2a3d), rgb(BLUE), 0.25 + 0.25 * n.to_f32()),
+    }
+}
+
+priv const CELL: f32 = 5.0
+
+/// One row per pool, one cell per slice of the recording. Drag anywhere on them to travel.
+priv fn strips(s: State, mut v: ui.View<Msg>) {
+    let st = panel(mut v)
+    v.col("strips", ui.Box { gap: 6.0, style: st }) { mut v =>
+        v.row("body", ui.Box { gap: 12.0 }) { mut v =>
+            v.col("names", ui.Box { w: .Fixed { pt: 84.0 }, gap: 4.0 }) { mut v =>
+                block(mut v, "pad", .Fill, 5.0, ui.Color.clear(), 0.0)
+                for i in 0..4u64 { v.col_ix(i, ui.Box { h: .Fixed { pt: 18.0 }, justify: .Center }) { mut v => txt(mut v, "t", quota.POOLS[i].label(), 12.0, ui.FACE_MEDIUM, MUTED) } }
+            }
+            v.col("time", ui.Box { w: .Fixed { pt: COLS.to_f32() * CELL }, gap: 4.0 }) { mut v =>
+                v.on_drag { e => if e.rect.w > 0.0 { .Some(.Scrub((e.x - e.rect.x) / e.rect.w)) } else { .None } }
+                let at = s.column()
+                v.row("head", ui.Box { h: .Fixed { pt: 5.0 } }) { mut v =>
+                    block(mut v, "before", .Fixed { pt: at.to_f32() * CELL }, 5.0, rgb(LINE), 0.0)
+                    block(mut v, "here", .Fixed { pt: CELL }, 5.0, rgb(TEXT), 0.0)
+                }
+                for p in 0..4u64 {
+                    v.row_ix(p, ui.Box { h: .Fixed { pt: 18.0 } }) { mut v =>
+                        // Runs of one shade are one rectangle.
+                        let c: u64 = 0
+                        while c < COLS && s.strips.len() == COLS * 4 {
+                            let m = s.strips[p * COLS + c]
+                            let end = c + 1
+                            while end < COLS && s.strips[p * COLS + end] == m { end += 1 }
+                            v.col_ix(c, ui.Box { w: .Hug }) { mut v => block(mut v, "r", .Fixed { pt: (end - c).to_f32() * CELL }, 18.0, shade(m), 0.0) }
+                            c = end
+                        }
+                    }
+                }
+            }
+            v.col("key", ui.Box { gap: 5.0 }) { mut v =>
+                for i in 0..4u64 {
+                    let (name, m): (str, Mood) = match i { 0 => ("idle", .Idle), 1 => ("in use", .Busy(2)), 2 => ("cooling", .Cooling), _ => ("suspended", .Suspended) }
+                    v.row_ix(i, ui.Box { gap: 6.0, align: .Center }) { mut v => block(mut v, "c", .Fixed { pt: 10.0 }, 10.0, shade(m), 2.0); txt(mut v, "t", name, 11.0, ui.FACE_REGULAR, MUTED) }
+                }
+            }
+        }
+    }
+}
+
+priv fn laws(s: State, mut v: ui.View<Msg>) {
+    let st = panel(mut v)
+    v.col("laws", ui.Box { w: .Fixed { pt: 356.0 }, h: .Fill, gap: 6.0, style: st }) { mut v =>
+        txt(mut v, "title", "Laws, judged on ${s.line.judged} answers", 13.0, ui.FACE_SEMIBOLD, TEXT)
+        for law in quota.LAWS {
+            let n = s.line.breaches[law.index()]
+            v.row_ix(law.index(), ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                block(mut v, "dot", .Fixed { pt: 8.0 }, 8.0, rgb(if n > 0 { RED } else if s.line.judged == 0 { FAINT } else { GREEN }), 4.0)
+                txt(mut v, "t", "${law.label()}${if n > 0 { "  broken $n times" } else { "" }}", 12.0, if n > 0 { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if n > 0 { RED } else { MUTED })
+            }
+        }
+    }
+}
+
+const SHOWN: u64 = 11
+
+priv fn events(s: State, mut v: ui.View<Msg>) {
+    let st = panel(mut v)
+    v.col("events", ui.Box { h: .Fill, gap: 5.0, style: st }) { mut v =>
+        txt(mut v, "title", "Up to this moment", 13.0, ui.FACE_SEMIBOLD, TEXT)
+        let now = s.now().at
+        let end = s.line.lines.len()
+        while end > 0 && s.line.lines[end - 1].at > now { end -= 1 }
+        for k in 0..std.num.min(SHOWN, end) {
+            let e = s.line.lines.get_view(end - 1 - k)
+            if e is .Some(l) {
+                v.row_ix(k, ui.Box { gap: 10.0 }) { mut v =>
+                    v.col("at", ui.Box { w: .Fixed { pt: 74.0 } }) { mut v => txt(mut v, "t", clock(s, l.at), 11.0, ui.FACE_TABULAR_MONO, FAINT) }
+                    txt(mut v, "t", l.text, 12.0, ui.FACE_REGULAR, match l.tone { .Plain => MUTED, .Good => GREEN, .Warn => AMBER, .Bad => RED })
+                }
+            }
+        }
+        if end == 0 { txt(mut v, "none", if s.source is .Storm { "Nothing yet." } else { "Nothing recorded yet. Send a request to the proxy." }, 12.0, ui.FACE_REGULAR, FAINT) }
+    }
+}
+
+priv fn press(mut v: ui.View<Msg>, key: str, label: str, kind: ui.kit.ButtonKind, msg: Msg) {
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind, size: .Sm }, .Dark, msg)
+}
+
+priv fn controls(s: State, mut v: ui.View<Msg>) {
+    let st = panel(mut v)
+    let storm = s.source is .Storm
+    v.col("controls", ui.Box { w: .Fixed { pt: 330.0 }, h: .Fill, gap: 10.0, style: st }) { mut v =>
+        txt(mut v, "travel", "Travel", 13.0, ui.FACE_SEMIBOLD, TEXT)
+        v.row("transport", ui.Box { gap: 6.0 }) { mut v =>
+            press(mut v, "back", "Back", .Secondary, .Step(-1))
+            press(mut v, "play", if s.playing { "Pause" } else { "Play" }, .Secondary, .Play)
+            press(mut v, "next", "Forward", .Secondary, .Step(1))
+            press(mut v, "end", if storm { "End" } else if s.follow { "Following" } else { "Now" }, .Secondary, .Follow)
+        }
+        txt(mut v, "inject", "Inject on ${quota.POOLS[s.picked].label()}", 13.0, ui.FACE_SEMIBOLD, TEXT)
+        v.row("faults", ui.Box { gap: 6.0 }) { mut v =>
+            press(mut v, "429", "429", .Secondary, .Limit)
+            if !storm { press(mut v, "outage", "Outage", .Secondary, .Outage) }
+            press(mut v, "ban", "Suspend", .Secondary, .Suspend)
+            press(mut v, "back", "Reinstate", .Secondary, .Reinstate)
+        }
+        press(mut v, "forbidden", "Send Opus to Antigravity", .Danger, .Forbidden)
+        if storm {
+            v.row("storm", ui.Box { gap: 6.0 }) { mut v =>
+                press(mut v, "break", if s.broken { "Mend the rule" } else { "Break the rule" }, .Secondary, .BreakRule)
+                press(mut v, "seed", "Next week", .Secondary, .NextSeed)
+            }
+        }
+        if s.note != "" { txt(mut v, "note", s.note, 11.0, ui.FACE_REGULAR, MUTED) }
+    }
+}

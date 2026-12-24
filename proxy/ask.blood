@@ -1,0 +1,162 @@
+/// Reading a client's request: which model, which lane, how big, and what it insists on.
+namespace proxy
+
+/// Where one pool's requests go. The key is read from the environment, never from the file.
+@derive(std.Json)
+pub struct PoolConf {
+    pub pool: str
+    pub base: str
+    pub key_env: str = ""
+    /// `x-api-key` or `bearer`.
+    pub auth: str = "bearer"
+    /// Where this provider answers OpenAI's chat format. Gemini has it under /v1beta/openai.
+    pub chat_path: str = "/v1/chat/completions"
+    /// A CA bundle to trust instead of the system's, for a test server.
+    pub ca: str = ""
+}
+
+@derive(std.Json)
+pub struct Conf {
+    pub port: u64 = 18317
+    pub db: str = "flight.db"
+    /// Seconds to an hour of quota. Tests run the clock faster.
+    pub hour: u64 = 3600
+    pub workers: u64 = 128
+    pub pools: Vec<PoolConf>
+}
+
+@derive(Show) pub struct BadConf { pub why: str }
+
+/// Refuses a config that would send traffic to a proxy this one must leave alone, or a key in the
+/// clear to another machine.
+pub fn Conf.vet(c: Conf) fails { BadConf } {
+    if c.port == 0 || c.port > 65_535 || c.port == 8317 || c.port == 8318 { fail BadConf { why: "port ${c.port} isn't available to this proxy" } }
+    if c.hour < 10 || c.hour > 3600 { fail BadConf { why: "hour must be 10 to 3600 seconds" } }
+    if c.workers < 2 || c.workers > 200 { fail BadConf { why: "workers must be 2 to 200" } }
+    for p in c.pools {
+        if pool_named(p.pool) is .None { fail BadConf { why: "no pool is called ${p.pool}" } }
+        if p.auth != "bearer" && p.auth != "x-api-key" { fail BadConf { why: "${p.pool}: auth must be bearer or x-api-key" } }
+        if p.base.contains(":8317") || p.base.contains(":8318") { fail BadConf { why: "${p.pool}: ${p.base} is the live CLIProxyAPI, which this proxy must not touch" } }
+        let local = p.base.starts_with("http://127.0.0.1:") || p.base.starts_with("http://localhost:")
+        if !local && !p.base.starts_with("https://") { fail BadConf { why: "${p.pool}: ${p.base} must be https, or http on this machine" } }
+    }
+}
+
+pub fn pool_named(name: str) -> Option<quota.Pool> {
+    for p in quota.POOLS { if p.label() == name { return .Some(p) } }
+    .None
+}
+
+/// A pool's address with its key read in, which never goes in a log, an event or a reply.
+pub struct Target { pub pool: quota.Pool, pub base: str, pub chat_path: str, pub ca: str, priv auth_line: str }
+
+/// What the workers need of the config.
+pub struct Site { pub db: str, pub targets: Vec<Target> }
+
+pub fn Site.of(c: Conf) -> Site needs { std.sys.Env } {
+    let targets: Vec<Target> = []
+    for p in c.pools {
+        let .Some(pool) = pool_named(p.pool) else { continue }
+        let key: str = if p.key_env == "" { "" } else { std.sys.Env.var(p.key_env) ?? "" }
+        let auth_line: str = if key == "" { "" } else if p.auth == "x-api-key" { "x-api-key: ${key.trim()}\n" } else { "Authorization: Bearer ${key.trim()}\n" }
+        targets.push(Target { pool, base: p.base.clone(), chat_path: p.chat_path.clone(), ca: p.ca.clone(), auth_line })
+    }
+    Site { db: c.db.clone(), targets }
+}
+
+pub fn Site.target(s: Site, p: quota.Pool) -> Option<view Target> from { s } {
+    for i in 0..s.targets.len() { if s.targets[i].pool == p { return s.targets.get_view(i) } }
+    .None
+}
+
+/// The model a name means, by family. An unknown name in a known family keeps its name upstream and
+/// is routed like that family's default; a name in no known family is refused.
+pub fn model_named(name: str) -> Option<quota.Model> {
+    if name.starts_with("claude-") {
+        return .Some(if name.contains("fable") { .Fable } else if name.contains("sonnet") { .Sonnet } else if name.contains("haiku") { .Haiku } else { .Opus })
+    }
+    if name.starts_with("gpt-") { return .Some(if name.contains("sol") { .Sol } else { .Astra }) }
+    if name.starts_with("gemini-") { return .Some(if name.contains("helium") { .Helium } else { .Neon }) }
+    .None
+}
+
+/// The name to send when failover changes the model.
+pub fn model_id(m: quota.Model) -> str {
+    match m {
+        .Opus => "claude-opus-5-6", .Fable => "claude-fable-5-2", .Sonnet => "claude-sonnet-5-6", .Haiku => "claude-haiku-5-5",
+        .Sol => "gpt-6.1-sol", .Astra => "gpt-6.3-astra", .Neon => "gemini-4-neon", .Helium => "gemini-helium",
+    }
+}
+
+pub const MODELS: [quota.Model; 8] = [.Opus, .Fable, .Sonnet, .Haiku, .Sol, .Astra, .Neon, .Helium]
+
+pub struct Ask {
+    pub q: quota.Request
+    pub model: str
+    pub stream: bool
+}
+
+@derive(Show) pub struct BadAsk { pub why: str }
+
+priv fn field(doc: std.json.Value, key: str) -> std.json.Value { doc.get(key) ?? std.json.Value.Null }
+
+/// Reads the few fields routing needs. Everything else in `body` goes upstream untouched.
+pub fn read_ask(dialect: quota.Dialect, body: [u8], req: http.Request) -> Ask fails { BadAsk } {
+    let doc = std.json.decode_value_bytes(body, 128) catch { std.json.Bad { .. } => fail BadAsk { why: "the body isn't JSON" } }
+    let name: str = match field(doc, "model") { .Str { value } => value, _ => fail BadAsk { why: "model is missing" } }
+    let .Some(model) = model_named(name) else { fail BadAsk { why: "no pool runs a model called $name" } }
+    let stream = match field(doc, "stream") { .Bool { value } => value, _ => false }
+    let most: u64 = 0
+    for key in ["max_tokens", "max_output_tokens", "max_completion_tokens"] {
+        if field(doc, key) is .Number { value } { most = std.num.max(most, std.num.parse_u64(value.text) ?? 0) }
+    }
+    let lane: quota.Lane = match req.header("x-blood-lane") ?? "interactive" {
+        "interactive" => .Interactive, "review" => .Review, "unattended" => .Unattended,
+        other => fail BadAsk { why: "no lane is called $other" },
+    }
+    let pin: quota.Pin = .None
+    if req.header("x-blood-prefer") is .Some(p) { pin = .Prefer(pool_named(p) ?? fail BadAsk { why: "no pool is called $p" }) }
+    if req.header("x-blood-only") is .Some(p) { pin = .Only(pool_named(p) ?? fail BadAsk { why: "no pool is called $p" }) }
+    Ask {
+        q: quota.Request {
+            lane, model, dialect, pin
+            cost: std.num.min(1 + body.len / 4_000 + most / 1_000, 60).to_u32()
+            strict: req.header("x-blood-strict") is .Some(_)
+            google_authored: (req.header("x-blood-author") ?? "") == "google"
+        }
+        model: name, stream
+    }
+}
+
+/// `body` with its top-level model changed.
+pub fn with_model(body: [u8], name: str) -> Vec<u8> {
+    let doc = std.json.decode_value_bytes(body, 128) catch { std.json.Bad { .. } => return std.bytes.of_str(std.text.from_utf8_lossy(body)) }
+    match move doc {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { if keys[i] == "model" { values[i] = .Str { value: name.clone() } } }
+            std.bytes.of_str(std.json.encode(std.json.Value.Object { keys, values }))
+        },
+        other => std.bytes.of_str(std.json.encode(other)),
+    }
+}
+
+/// Units a finished response used: one per thousand tokens, from the last counts it reported. `.None`
+/// if it reported none.
+pub fn units_used(tail: str) -> Option<u32> {
+    let tokens: u64 = 0
+    for key in ["\"input_tokens\":", "\"output_tokens\":", "\"prompt_tokens\":", "\"completion_tokens\":"] {
+        let at: u64 = 0
+        let last: Option<u64> = .None
+        loop {
+            let hit = tail.find_from(key, at) ?? break
+            let end = hit + key.len()
+            let n: u64 = 0
+            while end < tail.len() && tail.byte(end) == ' ' { end += 1 }
+            while end < tail.len() && tail.byte(end) >= '0' && tail.byte(end) <= '9' && n < 100_000_000 { n = n * 10 + (tail.byte(end) - '0').to_u64(); end += 1 }
+            last = .Some(n)
+            at = end
+        }
+        tokens += last ?? 0
+    }
+    if tokens == 0 { .None } else { .Some(std.num.min((tokens + 999) / 1_000, 1_000).to_u32()) }
+}

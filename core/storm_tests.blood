@@ -1,0 +1,118 @@
+namespace quota.storm_tests
+
+priv fn cfg() -> quota.Config { quota.Config.standard(quota.storm.HOUR) }
+
+test "a week of storms breaks no law, whatever the seed" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let r = quota.storm.run(quota.Strict {}, cfg(), quota.storm.Plan {}, mut t)
+    assert r.lawful()
+    assert r.arrived > 3_000 && r.limited > 0 && r.fell_back > 0
+}
+
+test "the same seed is the same week" {
+    let a = std.tape.fresh(7); let b = std.tape.fresh(7)
+    let plan = quota.storm.Plan { frame_every: 60 }
+    let x = quota.storm.run(quota.Strict {}, cfg(), plan, mut a)
+    let y = quota.storm.run(quota.Strict {}, cfg(), plan, mut b)
+    assert x.frames.len() == 168 && y.frames.len() == 168
+    for i in 0..168u64 { assert quota.abi.digest(x.frames[i].fleet) == quota.abi.digest(y.frames[i].fleet) }
+}
+
+/// A broken week shrinks to a token that replays it, and the token still fails strictly.
+test "a leaky router's week shrinks to a bt1_ token that replays the breach" {
+    let short = quota.storm.Plan { minutes: 90 }
+    let found = verify.check(.{ name: "leaky-week", seed: 3, trials: 20, shrink_replays: 200 }) { mut t =>
+        quota.storm.run(quota.mutants.LeakyAntigravity {}, cfg(), short, mut t).lawful()
+    }
+    let .Violated { witness: .Tape { witness }, .. } = found else { assert false; return }
+    let .Some(token) = witness.token() else { assert false; return }
+    assert token.starts_with("bt1_")
+    let again = verify.check(.{ name: "leaky-week", replay: token.clone() }) { mut t =>
+        quota.storm.run(quota.mutants.LeakyAntigravity {}, cfg(), short, mut t).lawful()
+    }
+    assert again is .Violated { .. }
+    let fixed = verify.check(.{ name: "leaky-week", replay: token }) { mut t =>
+        quota.storm.run(quota.Strict {}, cfg(), short, mut t).lawful()
+    }
+    assert !(fixed is .Violated { .. })
+}
+
+priv fn any_question(mut t: std.Tape) -> quota.Request {
+    quota.Request { cost: 1 + t.pick(200).to_u32(), ..quota.spec.question(t.pick(quota.spec.QUESTIONS)) }
+}
+
+test "every answer is lawful on fleets of real size, reachable or not" {
+    verify.property(.{ name: "real-size", seed: 11, trials: 3_000 }) { mut t =>
+        let f = quota.vetting.fleet(mut t, cfg()); let q = any_question(mut t)
+        quota.audit(cfg(), f, q, quota.decide(quota.Strict {}, cfg(), f, q)) is .None
+    }
+}
+
+/// The model checker steps one tick at a time, and the live broker many at once.
+test "waiting all at once is the same as waiting in parts" {
+    verify.property(.{ name: "time-adds-up", seed: 12, trials: 2_000 }) { mut t =>
+        let f = quota.vetting.fleet(mut t, cfg())
+        let (a, b) = (t.pick(400).to_u32(), t.pick(400).to_u32())
+        let whole = f; let parts = f
+        quota.advance(quota.Strict {}, mut whole, a + b)
+        quota.advance(quota.Strict {}, mut parts, a)
+        quota.advance(quota.Strict {}, mut parts, b)
+        whole == parts
+    }
+}
+
+/// A caller sleeps for `retry_in`, so promising too long a wait would starve it.
+test "retry_in is never later than the first moment time alone opens a pool" {
+    verify.property(.{ name: "retry-in", seed: 13, trials: 1_500 }) { mut t =>
+        let f = quota.vetting.fleet(mut t, cfg()); let q = any_question(mut t)
+        let .Deny { retry_in, .. } = quota.decide(quota.Strict {}, cfg(), f, q) else { return true }
+        let horizon = std.num.min(retry_in ?? 600, 600)
+        let ok = true
+        for _k in 1..horizon {
+            quota.advance(quota.Strict {}, mut f, 1)
+            ok = ok && !(quota.decide(quota.Strict {}, cfg(), f, q) is .Route { .. })
+        }
+        ok
+    }
+}
+
+test "everything that crosses the C ABI comes back unchanged" {
+    verify.property(.{ name: "abi", seed: 14, trials: 1_500 }) { mut t =>
+        let f = quota.vetting.fleet(mut t, cfg()); let q = any_question(mut t)
+        let fw: [u32; 40] = [0; 40]; let qw: [u32; 8] = [0; 8]; let cw: [u32; 43] = [0; 43]
+        quota.abi.put_fleet(f, mut fw); quota.abi.put_request(q, mut qw); quota.abi.put_config(cfg(), mut cw)
+        let d = quota.decide(quota.Strict {}, cfg(), f, q)
+        quota.abi.get_fleet(fw) == f && quota.abi.get_request(qw) == .Some(q)
+            && quota.abi.get_config(cw) == .Some(cfg()) && quota.abi.get_decision(quota.abi.put_decision(d)) == .Some(d)
+    }
+    assert quota.abi.get_decision(0) is .None
+}
+
+/// The hot path: deciding, booking, settling and auditing allocate nothing at all.
+@budget(max_heap_allocs: 0)
+priv fn hot_path(c: quota.Config, mut f: quota.Fleet, rounds: u64) -> u64 {
+    let routed: u64 = 0
+    for n in 0..rounds {
+        let q = quota.spec.question(n % quota.spec.QUESTIONS)
+        let d = quota.decide(quota.Strict {}, c, f, q)
+        if quota.audit(c, f, q, d) is .Some(_) { return 0 }
+        if d is .Route { pool, model, .. } {
+            let g = quota.grant(mut f, pool, model, q.cost)
+            quota.settle(quota.Strict {}, c, mut f, g, if n % 50 == 0 { .RateLimited { retry_after: 0 } } else { .Done { units: 1 } })
+            routed += 1
+        }
+        quota.advance(quota.Strict {}, mut f, 1)
+    }
+    routed
+}
+
+test "@budget: routing a request allocates nothing" {
+    let f = quota.Fleet {}
+    assert hot_path(cfg(), mut f, 20_000) > 5_000
+}
+
+test "@budget really traps: the counter sees an allocation when there is one" {
+    let before = std.perf.heap_allocs()
+    let v: Vec<u64> = [1, 2, 3]
+    assert v.len() == 3 && std.perf.heap_allocs() > before
+}

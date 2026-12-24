@@ -1,0 +1,138 @@
+/// Requests racing for one account, one step at a time, for `verify.explore_dpor`.
+///
+/// Three callers each read the clock, take the lock to ask, and take it again to settle; the first
+/// is told 429. A fourth actor moves the clock. The lock-held steps are the broker's own `take`,
+/// `give` and `catch_up`, so what is explored is the code that ships, not a sketch of it.
+namespace quota.race
+
+/// `Split` is the classic mistake: decide under the lock, let go, then book what was decided.
+/// `Rewind` trusts a clock reading that is older than the books.
+@derive(Copy, Eq) pub enum Bug { None, Split, Rewind }
+
+const CALLERS: u16 = 3
+const CLOCK: u64 = 1
+const BOOKS: u64 = 2
+
+priv struct Caller { at: u8, now: u64, decided: Option<quota.Grant>, held: Option<quota.Grant> }
+
+priv struct World {
+    bug: Bug
+    ledger: quota.Ledger
+    clock: u64
+    ticks: u8
+    callers: Vec<Caller>
+    /// The first tick at which claude-1 may be leased again, kept apart from the router's books.
+    closed_until: u64
+    broken: Option<quota.Law>
+}
+
+/// Claude-1 with one slot and nothing else open, so everyone wants the same thing.
+priv fn world(bug: Bug) -> World {
+    let limits = quota.Limits { five: quota.WindowLimit {}, week: quota.WindowLimit { cap: 4, span: 100 }, slots: 1, slots_kept: 0 }
+    let fleet = quota.Fleet {}
+    for p in [quota.Pool.Claude2, quota.Pool.Codex, quota.Pool.Antigravity] { quota.suspend(mut fleet, p) }
+    let cfg = quota.Config { limits: [limits, limits, limits, limits], cooldown: 2, max_strikes: 1, outage: 1 }
+    World {
+        bug, ledger: quota.Ledger { cfg, fleet }, clock: 0, ticks: 0, closed_until: 0, broken: .None
+        callers: [Caller { at: 0, now: 0, decided: .None, held: .None } for _i in 0..CALLERS]
+    }
+}
+
+priv fn ask(actor: u16) -> quota.Request {
+    quota.Request { lane: quota.LANES[actor.to_u64()], model: .Opus, dialect: .Messages, strict: true }
+}
+
+priv fn touch(actor: u16, obj: u64, access: verify.ConcAccess, value: u64) -> verify.ConcEvent {
+    verify.ConcEvent { actor, obj, access, site: 0, value, progress: 0 }
+}
+
+/// Judges a lease against the books it was booked on and against the independent cooldown.
+priv fn judge(mut w: World, before: quota.Fleet, q: quota.Request, g: quota.Grant) {
+    if w.broken is .Some(_) { return }
+    w.broken = quota.audit(w.ledger.cfg, before, q, .Route { pool: g.pool, model: g.model, refused_pin: false })
+    if w.broken is .None && w.clock < w.closed_until { w.broken = .Some(.NoBlockedLease) }
+}
+
+priv fn catch_up(mut w: World, now: u64) needs { quota.Mind } {
+    // The mutant forgets the guard, so a late caller drags `at` back and the ticks count twice.
+    if w.bug is .Rewind && now < w.ledger.at { w.ledger.at = now }
+    quota.catch_up(mut w.ledger, now)
+}
+
+priv fn caller_step(mut w: World, actor: u16) -> verify.ConcEvent needs { quota.Mind, quota.Journal } {
+    let i = actor.to_u64()
+    let q = ask(actor)
+    let c = std.mem.replace(mut w.callers[i], Caller { at: 0, now: 0, decided: .None, held: .None })
+    let event = match c.at {
+        0 | 3 => { c.now = w.clock; c.at += 1; touch(actor, CLOCK, .Read, w.clock) },
+        1 => {
+            catch_up(mut w, c.now)
+            let before = w.ledger.fleet
+            if w.bug is .Split {
+                if quota.decide(quota.Strict {}, w.ledger.cfg, before, q) is .Route { pool, model, .. } {
+                    c.decided = .Some(quota.Grant { pool, model, cost: q.cost }); c.at = 2
+                } else { c.at = 9 }
+            } else {
+                match quota.take(mut w.ledger, c.now, i, q) {
+                    .Ok(g) => { judge(mut w, before, q, g); c.held = .Some(g); c.at = 3 },
+                    .Err(_) => c.at = 9,
+                }
+            }
+            touch(actor, BOOKS, .Rmw, i)
+        },
+        2 => {
+            let before = w.ledger.fleet
+            if c.decided is .Some(g) {
+                judge(mut w, before, q, g)
+                c.held = .Some(quota.grant(mut w.ledger.fleet, g.pool, g.model, g.cost))
+            }
+            c.at = 3
+            touch(actor, BOOKS, .Rmw, i)
+        },
+        _ => {
+            catch_up(mut w, c.now)
+            if c.held is .Some(g) {
+                let out: quota.Outcome = if actor == 0 { .RateLimited { retry_after: 0 } } else { .Done { units: 1 } }
+                quota.give(mut w.ledger, c.now, i, g, out)
+                if actor == 0 { w.closed_until = w.ledger.at + w.ledger.cfg.cooldown.to_u64() }
+            }
+            c.at = 9
+            touch(actor, BOOKS, .Rmw, i)
+        },
+    }
+    w.callers[i] = c
+    event
+}
+
+pub fn run(bug: Bug, prefix: Vec<u16>) -> verify.ConcRunResult {
+    provide { quota.Mind.BuiltIn, quota.Journal.Silent } {
+        let w = world(bug)
+        let events: Vec<verify.ConcEvent> = []
+        let choices: Vec<u16> = []
+        let enabled_at: Vec<Vec<u16>> = []
+        loop {
+            let enabled = [a for a in 0..CALLERS if w.callers[a.to_u64()].at < 9]
+            if w.ticks < 2 { enabled.push(CALLERS) }
+            if w.broken is .Some(law) {
+                return verify.ConcRunResult { events, choices, enabled_at, end: .Failed { tag: "$law", message: law.label() } }
+            }
+            if enabled.len() == 0 {
+                let end: verify.ConcRunEnd = if w.ledger.fleet.at(.Claude1).leases == 0 { .Ok } else {
+                    .Failed { tag: "LeasesBalance", message: "a lease outlived its caller" }
+                }
+                return verify.ConcRunResult { events, choices, enabled_at, end }
+            }
+            let at = choices.len()
+            let c: u16 = if at < prefix.len() && enabled.contains(prefix[at]) { prefix[at] }
+                else if at > 0 && enabled.contains(choices[at - 1]) { choices[at - 1] }
+                else { enabled[0] }
+            if c == CALLERS { w.clock += 1; w.ticks += 1; events.push(touch(c, CLOCK, .Write, w.clock)) }
+            else { events.push(caller_step(mut w, c)) }
+            choices.push(c)
+            enabled_at.push(enabled)
+        }
+    }
+}
+
+/// No preemption bound: a `Proved` here covers every interleaving.
+pub fn bounds() -> verify.ConcConfig { verify.ConcConfig { max_actors: 4, max_preemptions: 64, max_schedules: 400_000 } }

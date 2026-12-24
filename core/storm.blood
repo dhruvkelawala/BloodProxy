@@ -1,0 +1,189 @@
+/// Seven days of traffic against the real router, one minute at a time.
+///
+/// Agents arrive in bursts, providers throw 429 storms and outages, and windows roll over. Every
+/// answer the router gives is audited. The whole week is a function of its tape, so a failure
+/// shrinks to a short replay token and a seed always replays the same week.
+namespace quota.storm
+
+pub const HOUR: u32 = 60
+pub const WEEK: u32 = 7 * 24 * 60
+
+/// Something done to the fleet at a chosen minute, by the cockpit or a test.
+@derive(Copy, Eq)
+pub enum Shock { Limit(quota.Pool), Ban(quota.Pool), Reinstate(quota.Pool), Forbidden }
+
+@derive(Copy, Eq)
+pub struct Injection { pub minute: u32, pub shock: Shock }
+
+pub struct Plan {
+    pub minutes: u32 = WEEK
+    /// Mean requests per hour at the busiest time of day.
+    pub rush: u64 = 50
+    /// Chance in a thousand, per pool and hour, that a 429 storm starts.
+    pub storms: u64 = 25
+    pub injections: Vec<Injection> = []
+    /// Minutes between frames; 0 keeps none.
+    pub frame_every: u32 = 0
+}
+
+/// The fleet at one moment, for drawing.
+@derive(Copy)
+pub struct Frame {
+    pub minute: u32
+    pub fleet: quota.Fleet
+}
+
+pub struct Report {
+    pub arrived: u64 = 0
+    pub served: [u64; 3] = [0, 0, 0]
+    pub gave_up: [u64; 3] = [0, 0, 0]
+    pub limited: u64 = 0
+    pub outages: u64 = 0
+    pub fell_back: u64 = 0
+    pub refused_pins: u64 = 0
+    pub forbidden: u64 = 0
+    pub answers: u64 = 0
+    /// How long the unluckiest served interactive request waited, in minutes.
+    pub longest_wait: u32 = 0
+    /// Times each law was broken, by `Law.index`.
+    pub breaches: [u64; 9] = [0; 9]
+    pub first_breach: Option<(u32, quota.Law)> = .None
+    pub frames: Vec<Frame> = []
+}
+
+pub fn Report.lawful(r: Report) -> bool { r.first_breach is .None }
+
+pub fn Report.total_served(r: Report) -> u64 { r.served[0] + r.served[1] + r.served[2] }
+
+@derive(Copy) priv struct Waiting { q: quota.Request, since: u32 }
+@derive(Copy) priv struct Flight { grant: quota.Grant, ends: u32, out: quota.Outcome, ask: Waiting }
+
+/// How long each lane waits before giving up, in minutes.
+const PATIENCE: [u32; 3] = [6 * 60, 12 * 60, 24 * 60]
+
+priv fn blame(mut r: Report, minute: u32, law: Option<quota.Law>) {
+    if law is .Some(l) {
+        r.breaches[l.index()] += 1
+        if r.first_breach is .None { r.first_breach = .Some((minute, l)) }
+    }
+}
+
+priv fn someone(mut t: std.Tape) -> quota.Request {
+    let models: [quota.Model; 8] = [.Opus, .Fable, .Sonnet, .Haiku, .Sol, .Astra, .Neon, .Helium]
+    let model = models[t.pick(8)]
+    let native: quota.Dialect = match model.family() { .Anthropic => .Messages, .OpenAI => .Responses, .Google => .Chat }
+    let who = t.pick(10)
+    let traits = t.pick(16)
+    quota.Request {
+        lane: if who < 4 { .Interactive } else if who < 6 { .Review } else { .Unattended }
+        model, cost: 1 + t.pick(8).to_u32()
+        dialect: if traits < 8 { .Chat } else { native }
+        pin: if traits == 0 { .Prefer(.Antigravity) } else if traits == 1 { .Only(.Antigravity) } else if traits == 2 { .Prefer(.Claude2) } else { .None }
+        strict: traits >= 13, google_authored: traits % 5 == 4
+    }
+}
+
+/// Requests arriving in this minute: a working-day hump, and now and then a burst of agents.
+priv fn arrivals(mut t: std.Tape, plan: Plan, minute: u32) -> u64 {
+    let hour = (minute / HOUR) % 24
+    let busy: u64 = if hour >= 9 && hour < 19 { plan.rush } else if hour >= 7 && hour < 23 { plan.rush / 3 } else { plan.rush / 10 }
+    let n = busy / 60 + (if t.pick(60) < busy % 60 { 1u64 } else { 0u64 })
+    if t.pick(720) == 1 { n + 20 + t.pick(40) } else { n }
+}
+
+/// Runs `plan` with the rules `r`, drawing all chance from `t`.
+pub fn run<R: quota.Rules>(r: R, cfg: quota.Config, plan: Plan, mut t: std.Tape) -> Report {
+    let out = Report {}
+    let fleet = quota.Fleet {}
+    let queue: Vec<Waiting> = []
+    let flights: Vec<Flight> = []
+    let stormy: [u32; 4] = [0, 0, 0, 0]
+    for minute in 0..plan.minutes {
+        quota.advance(r, mut fleet, 1)
+        if minute % HOUR == 0 {
+            for i in 0..4u64 { if t.pick(1000) >= 1000 - plan.storms { stormy[i] = minute + 20 + t.pick(100).to_u32() } }
+        }
+        for inj in plan.injections { if inj.minute == minute { strike(r, cfg, mut fleet, mut out, minute, inj.shock) } }
+
+        // Finished work first, so this minute's requests see the slots it frees.
+        let at: u64 = 0
+        while at < flights.len() {
+            let f = flights[at]
+            if f.ends > minute { at += 1; continue }
+            quota.settle(r, cfg, mut fleet, f.grant, f.out)
+            match f.out {
+                .Done { .. } => out.served[f.ask.q.lane.index()] += 1,
+                .RateLimited { .. } => { out.limited += 1; queue.push(f.ask) },
+                .Outage | .AccountSuspended => { out.outages += 1; queue.push(f.ask) },
+            }
+            let _ = try flights.swap_remove(at)
+        }
+
+        for _n in 0..arrivals(mut t, plan, minute) { out.arrived += 1; queue.push(Waiting { q: someone(mut t), since: minute }) }
+
+        for lane in quota.LANES {
+            let kept: u64 = 0
+            for i in 0..queue.len() {
+                let w = queue[i]
+                let gone = false
+                if w.q.lane == lane {
+                    let d = quota.decide(r, cfg, fleet, w.q)
+                    out.answers += 1
+                    blame(mut out, minute, quota.audit(cfg, fleet, w.q, d))
+                    match d {
+                        .Route { pool, model, refused_pin } => {
+                            if refused_pin { out.refused_pins += 1 }
+                            if model.family() != w.q.model.family() { out.fell_back += 1 }
+                            if lane is .Interactive { out.longest_wait = std.num.max(out.longest_wait, minute - w.since) }
+                            let g = quota.grant(mut fleet, pool, model, w.q.cost, refused_pin)
+                            flights.push(fly(mut t, g, w, minute, stormy[pool.index()] > minute))
+                            gone = true
+                        },
+                        .Forbid { .. } => { out.forbidden += 1; gone = true },
+                        .Deny { .. } => if minute - w.since > PATIENCE[lane.index()] { out.gave_up[lane.index()] += 1; gone = true },
+                    }
+                }
+                if !gone { queue[kept] = w; kept += 1 }
+            }
+            queue.truncate(kept)
+        }
+
+        let up: [u32; 4] = [0, 0, 0, 0]
+        for f in flights { up[f.grant.pool.index()] += 1 }
+        blame(mut out, minute, quota.standing(cfg, fleet, up))
+        if plan.frame_every > 0 && minute % plan.frame_every == 0 { out.frames.push(Frame { minute, fleet }) }
+    }
+    out
+}
+
+/// What will become of a lease: a 429 or an outage within a minute, or an answer some minutes later
+/// that used no more than it reserved.
+priv fn fly(mut t: std.Tape, g: quota.Grant, w: Waiting, minute: u32, storm: bool) -> Flight {
+    let luck = t.pick(200)
+    let out: quota.Outcome = if storm && luck >= 80 { .RateLimited { retry_after: luck.to_u32() % 5 } }
+        else if luck == 1 { .RateLimited { retry_after: 0 } }
+        else if luck == 2 { .Outage }
+        else { .Done { units: 1 + t.pick(g.cost.to_u64()).to_u32() } }
+    let ends = minute + (if out is .Done { .. } { 1 + t.pick(9).to_u32() } else { 1 })
+    Flight { grant: g, ends, out, ask: w }
+}
+
+priv fn strike<R: quota.Rules>(r: R, cfg: quota.Config, mut fleet: quota.Fleet, mut out: Report, minute: u32, shock: Shock) {
+    match shock {
+        .Limit(p) => {
+            // A 429 for a request made outside the router: the account closes all the same.
+            let i = p.index()
+            fleet.accounts[i].cooldown = std.num.max(fleet.accounts[i].cooldown, cfg.cooldown << fleet.accounts[i].strikes)
+            fleet.accounts[i].strikes = std.num.min(fleet.accounts[i].strikes + 1, cfg.max_strikes)
+            out.limited += 1
+        },
+        .Ban(p) => quota.suspend(mut fleet, p),
+        .Reinstate(p) => quota.reinstate(mut fleet, p),
+        .Forbidden => {
+            let q = quota.Request { lane: .Interactive, model: .Opus, pin: .Only(.Antigravity) }
+            let d = quota.decide(r, cfg, fleet, q)
+            blame(mut out, minute, quota.audit(cfg, fleet, q, d))
+            if d is .Forbid { .. } { out.forbidden += 1 }
+        },
+    }
+}

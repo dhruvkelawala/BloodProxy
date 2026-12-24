@@ -1,0 +1,156 @@
+/// What the cockpit knows, and how it changes. No drawing here, and no window needed to test it.
+namespace cockpit
+
+/// Where the picture comes from: a running proxy's recording, or a simulated week.
+@derive(Copy, Eq) pub enum Source { Live { port: u16 }, Storm }
+
+@derive(Copy) pub enum Msg {
+    Tick, Scrub(f32), Step(i64), Play, Follow, Pick(u64)
+    Limit, Outage, Suspend, Reinstate, Forbidden, BreakRule, NextSeed
+}
+
+pub const COLS: u64 = 168
+
+/// One cell of a pool's strip: what the pool was doing in that slice of time.
+@derive(Copy, Eq) pub enum Mood { Unknown, Idle, Busy(u8), Cooling, Suspended }
+
+pub struct State {
+    pub source: Source
+    pub db: str = ""
+    pub line: flight.Timeline
+    pub cursor: u64 = 0
+    /// Stick to the newest moment as it arrives.
+    pub follow: bool = true
+    pub playing: bool = false
+    pub picked: u64 = 0
+    pub strips: Vec<Mood> = []
+    pub note: str = ""
+    pub online: bool = false
+    /// The proxy's own tick when it last answered.
+    pub live_at: u64 = 0
+    pub active: u64 = 0
+    pub seed: u64 = 1
+    pub broken: bool = false
+    pub injections: Vec<quota.storm.Injection> = []
+    pub sim_us: u64 = 0
+}
+
+pub fn State.live(db: str, port: u16) -> State { State { source: .Live { port }, db: db.clone(), line: flight.Timeline.new() } }
+
+pub fn State.storm(seed: u64) -> State {
+    let s = State { source: .Storm, line: flight.Timeline.new(), seed, follow: false }
+    simulate(mut s)
+    s.cursor = s.line.moments.len() / 3
+    s
+}
+
+pub fn State.now(s: State) -> flight.Moment {
+    if s.line.moments.len() == 0 { return flight.Moment { at: 0, fleet: quota.Fleet {} } }
+    let m = s.line.moments[std.num.min(s.cursor, s.line.moments.len() - 1)]
+    // Nothing is recorded while nothing happens, but cooldowns still run down.
+    if s.follow && s.online && s.live_at > m.at { later(m, s.live_at) } else { m }
+}
+
+priv fn later(m: flight.Moment, at: u64) -> flight.Moment {
+    let f = m.fleet
+    quota.advance(quota.Strict {}, mut f, (at - m.at).to_u32())
+    flight.Moment { at, fleet: f }
+}
+
+/// Runs the whole week again with everything injected so far. It's quick enough to do on a click.
+pub fn simulate(mut s: State) {
+    let cfg = quota.Config.standard(quota.storm.HOUR)
+    let plan = quota.storm.Plan { injections: s.injections.clone(), frame_every: 10 }
+    let t = std.tape.fresh(s.seed)
+    let t0 = std.perf.now_ns()
+    let r = if s.broken { quota.storm.run(quota.mutants.LeakyAntigravity {}, cfg, plan, mut t) } else { quota.storm.run(quota.Strict {}, cfg, plan, mut t) }
+    s.sim_us = (std.perf.now_ns() - t0) / 1_000
+    s.line = flight.Timeline.of_storm(r, cfg)
+    s.note = "${r.arrived} requests, ${r.answers} answers audited in ${s.sim_us / 1_000} ms"
+    paint_strips(mut s)
+}
+
+priv fn mood(a: quota.Account, slots: u32) -> Mood {
+    if a.health is .Suspended { .Suspended } else if a.cooldown > 0 { .Cooling }
+    else if a.leases > 0 { .Busy(std.num.min(a.leases * 4 / std.num.max(slots, 1), 3).to_u8()) } else { .Idle }
+}
+
+priv fn rank(m: Mood) -> u32 { match m { .Unknown => 0, .Idle => 1, .Busy(n) => 2 + n.to_u32(), .Cooling => 10, .Suspended => 11 } }
+
+/// Boils the timeline down to `COLS` cells per pool, each showing the worst thing in its slice, so a
+/// one-second cooldown in a long recording still shows.
+pub fn paint_strips(mut s: State) {
+    s.strips.clear()
+    let n = s.line.moments.len()
+    for _i in 0..COLS * 4 { s.strips.push(.Unknown) }
+    if n == 0 { return }
+    let slots: [u32; 4] = [0, 0, 0, 0]
+    for p in 0..4u64 { slots[p] = s.line.config().limits[p].slots }
+    let start = s.line.moments[0].at
+    let span = std.num.max(s.line.moments[n - 1].at - start, 1)
+    let col: u64 = 0
+    for i in 0..n {
+        let m = s.line.moments[i]
+        let to = std.num.min((m.at - start) * COLS / span, COLS - 1)
+        for p in 0..4u64 {
+            // Nothing is recorded in a quiet stretch, but time still passes for the pool.
+            for c in col + 1..to { let then = later(s.line.moments[i - 1], std.num.max(start + c * span / COLS, s.line.moments[i - 1].at)); s.strips[p * COLS + c] = mood(then.fleet.accounts[p], slots[p]) }
+            let now = mood(m.fleet.accounts[p], slots[p])
+            if rank(now) > rank(s.strips[p * COLS + to]) { s.strips[p * COLS + to] = now }
+        }
+        col = to
+    }
+}
+
+/// The strip column the cursor is in.
+pub fn State.column(s: State) -> u64 {
+    let n = s.line.moments.len()
+    if n < 2 { return 0 }
+    let start = s.line.moments[0].at
+    std.num.min((s.now().at - start) * COLS / std.num.max(s.line.moments[n - 1].at - start, 1), COLS - 1)
+}
+
+/// Changes that need nothing from outside. Answers what the message still needs done, if anything.
+pub fn update(mut s: State, msg: Msg) -> Option<str> {
+    let n = s.line.moments.len()
+    match msg {
+        .Scrub(x) => if n > 0 {
+            let start = s.line.moments[0].at
+            let span = s.line.moments[n - 1].at - start
+            s.cursor = s.line.index_at(start + (std.num.clamp(x, 0.0, 1.0).to_f64() * span.to_f64()).to_u64())
+            s.follow = false; s.playing = false
+        },
+        .Step(d) => {
+            s.follow = false
+            let to = s.cursor.to_i64() + d
+            s.cursor = std.num.clamp(to, 0, std.num.max(n.to_i64() - 1, 0)).to_u64()
+        },
+        .Play => { s.playing = !s.playing; s.follow = false; if s.playing && s.cursor + 1 >= n { s.cursor = 0 } },
+        .Follow => { s.follow = true; s.playing = false; s.cursor = if n > 0 { n - 1 } else { 0 } },
+        .Pick(p) => s.picked = std.num.min(p, 3),
+        .Tick => if s.playing { if s.cursor + 1 < n { s.cursor += 1 } else { s.playing = false } },
+        .NextSeed => if s.source is .Storm { s.seed += 1; s.injections = []; simulate(mut s) },
+        .BreakRule => if s.source is .Storm { s.broken = !s.broken; simulate(mut s) },
+        .Limit | .Outage | .Suspend | .Reinstate | .Forbidden => return shock(mut s, msg),
+    }
+    .None
+}
+
+/// Injects a fault at the cursor of a storm, or names the request a live proxy should get.
+priv fn shock(mut s: State, msg: Msg) -> Option<str> {
+    let pool = quota.POOLS[s.picked]
+    if s.source is .Live { .. } {
+        return .Some(match msg {
+            .Limit => "429", .Outage => "outage", .Suspend => "suspend", .Reinstate => "reinstate", _ => "forbidden",
+        })
+    }
+    let kind: quota.storm.Shock = match msg {
+        .Limit | .Outage => .Limit(pool), .Suspend => .Ban(pool), .Reinstate => .Reinstate(pool), _ => .Forbidden,
+    }
+    // Frames are ten minutes apart, so strike just before the one the cursor is on.
+    let minute = std.num.max(s.now().at, 1).to_u32()
+    s.injections.push(quota.storm.Injection { minute, shock: kind })
+    simulate(mut s)
+    if msg is .Forbidden { s.note = if s.broken { "Opus was sent to Antigravity, and the broken router let it through" } else { "Opus was sent to Antigravity: refused, ${quota.Law.GoogleOnly.label()}" } }
+    .None
+}

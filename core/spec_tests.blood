@@ -1,0 +1,93 @@
+namespace quota.spec_tests
+
+priv fn size(name: str, proof: verify.Proof<quota.spec.Act>) needs { std.sys.Stdio } {
+    if proof is .Proved { stats: .Graph { states, edges, depth, .. } } { std.sys.Stdio.eprintln("  $name: proved over $states states, $edges edges, depth $depth") }
+}
+
+/// Every lease lawful, the books balanced, no deadlock and no starvation in any reachable state. The sizes are printed because a
+/// proof over ten states would pass the same assertions.
+priv fn prove(name: str, scope: quota.spec.Scope) needs { std.test.Asserts, std.sys.Stdio } {
+    let found = quota.spec.explore(quota.Strict {}, scope, name, 400_000)
+    found.verdict.assert_proved()
+    size(name, found.verdict)
+    let spec = verify.spec<quota.spec.Machine<quota.Strict>, quota.spec.State, quota.spec.Act>(quota.spec.Machine { rules: quota.Strict {}, scope })
+    let live = spec.try_liveness(found.space, .{ name: name.clone() })
+    live.assert_proved()
+    size("$name, interactive ~> served", live)
+}
+
+/// Every question answered lawfully on a share of the fleets those states hold. The shares are
+/// separate tests, because one test has 30 seconds and an unoptimised build needs more for them all.
+priv fn answers(name: str, scope: quota.spec.Scope, part: u64, parts: u64) needs { std.test.Asserts, std.sys.Stdio } {
+    let found = quota.spec.explore(quota.Strict {}, scope, name, 400_000)
+    assert found.verdict is .Proved { .. }
+    let (fleets, broken) = quota.spec.unlawful(quota.Strict {}, scope.cfg, found.space, part, parts)
+    std.sys.Stdio.eprintln("  $name ${part + 1}/$parts: ${fleets * quota.spec.QUESTIONS} answers lawful, on $fleets distinct fleets")
+    assert broken is .None && fleets > 100
+}
+
+test "fleet: every reachable state is lawful and no interactive request starves" { provide { std.sys.Host } { prove("fleet", quota.spec.fleet_scope()) } }
+test "claude: two accounts, Messages only, windows and 429s" { provide { std.sys.Host } { prove("claude", quota.spec.claude_scope()) } }
+test "bans: accounts suspended and reinstated at any moment" { provide { std.sys.Host } { prove("bans", quota.spec.ban_scope()) } }
+
+test "claude: every answer is lawful" { provide { std.sys.Host } { answers("claude", quota.spec.claude_scope(), 0, 1) } }
+test "fleet: every answer is lawful, share 1 of 4" { provide { std.sys.Host } { answers("fleet", quota.spec.fleet_scope(), 0, 4) } }
+test "fleet: every answer is lawful, share 2 of 4" { provide { std.sys.Host } { answers("fleet", quota.spec.fleet_scope(), 1, 4) } }
+test "fleet: every answer is lawful, share 3 of 4" { provide { std.sys.Host } { answers("fleet", quota.spec.fleet_scope(), 2, 4) } }
+test "fleet: every answer is lawful, share 4 of 4" { provide { std.sys.Host } { answers("fleet", quota.spec.fleet_scope(), 3, 4) } }
+test "bans: every answer is lawful, share 1 of 4" { provide { std.sys.Host } { answers("bans", quota.spec.ban_scope(), 0, 4) } }
+test "bans: every answer is lawful, share 2 of 4" { provide { std.sys.Host } { answers("bans", quota.spec.ban_scope(), 1, 4) } }
+test "bans: every answer is lawful, share 3 of 4" { provide { std.sys.Host } { answers("bans", quota.spec.ban_scope(), 2, 4) } }
+test "bans: every answer is lawful, share 4 of 4" { provide { std.sys.Host } { answers("bans", quota.spec.ban_scope(), 3, 4) } }
+
+priv fn caught<R: quota.Rules>(name: str, move rules: R, scope: quota.spec.Scope, op: str, law: quota.Law) -> verify.BreakVerdict {
+    verify.breaks(name, quota.spec.explore(move rules, scope, name, 400_000).verdict, op: .Some(op.clone()), kind: .Some(.Custom("$law")))
+}
+
+test "every broken rule is caught, and as the law it breaks" {
+    let fleet = quota.spec.Scope { sweep: true, ..quota.spec.fleet_scope() }
+    let bans = quota.spec.Scope { sweep: true, ..quota.spec.ban_scope() }
+    verify.assert_all_break([
+        caught("leaky antigravity", quota.mutants.LeakyAntigravity {}, fleet, "answer", .GoogleOnly),
+        caught("ignores cooldown", quota.mutants.IgnoresCooldown {}, fleet, "answer", .NoBlockedLease),
+        caught("ignores suspension", quota.mutants.IgnoresSuspension {}, bans, "answer", .NoBlockedLease),
+        caught("no reserve", quota.mutants.NoReserve {}, fleet, "answer", .ReserveKept),
+        caught("codex reviews google", quota.mutants.CodexReviewsGoogle {}, fleet, "answer", .ReviewSplit),
+        caught("talks anywhere", quota.mutants.TalksAnywhere {}, fleet, "answer", .OwnDialect),
+        caught("leaks a lease", quota.mutants.LeaksLease {}, fleet, "books", .LeasesBalance),
+    ])
+}
+
+test "the sweep over fleets sees a broken rule too" {
+    let scope = quota.spec.fleet_scope()
+    let found = quota.spec.explore(quota.Strict {}, scope, "fleet", 400_000)
+    assert quota.spec.unlawful(quota.mutants.LeakyAntigravity {}, scope.cfg, found.space, 0, 1).1 == .Some(.GoogleOnly)
+    assert quota.spec.unlawful(quota.mutants.NoReserve {}, scope.cfg, found.space, 0, 1).1 == .Some(.ReserveKept)
+}
+
+/// Each step this mutant takes is legal, so safety can't see it. Only the liveness check, or the
+/// deadlock check once every pool has frozen, can.
+test "a cooldown that never thaws strands the interactive lane" {
+    let frozen = quota.spec.Machine { rules: quota.mutants.FrozenCooldown {}, scope: quota.spec.claude_scope() }
+    let spec = verify.spec<quota.spec.Machine<quota.mutants.FrozenCooldown>, quota.spec.State, quota.spec.Act>(frozen)
+    let found = spec.try_explore(.{ name: "frozen", deadlock: false })
+    found.verdict.assert_proved()
+    verify.breaks("frozen cooldown", spec.try_liveness(found.space, .{ name: "frozen" }), kind: .Some(.Liveness)).assert_caught()
+}
+
+test "racing callers never share a slot, in any interleaving" {
+    let run = verify.explore_dpor(quota.race.bounds(), { p => quota.race.run(.None, p) })
+    assert run is .Proved { .. }
+    let .Proved { schedules, steps } = run else { return }
+    provide { std.sys.Host } { std.sys.Stdio.eprintln("  race: proved over $schedules schedules, $steps steps (DPOR)") }
+}
+
+priv fn race_breaks(bug: quota.race.Bug, law: quota.Law) -> bool needs { std.sys.Stdio } {
+    let .Failed { failure } = verify.explore_dpor(quota.race.bounds(), { p => quota.race.run(bug, p) }) else { return false }
+    let small = verify.shrink_choices(failure, { p => quota.race.run(bug, p) })
+    std.sys.Stdio.eprintln("  race mutant: ${small.tag} after ${small.choices.len()} steps, ${small.preemptions} preemption(s)")
+    small.tag == "$law"
+}
+
+test "deciding outside the lock double-leases, and the explorer finds it" { provide { std.sys.Host } { assert race_breaks(.Split, .NoOverdraw) } }
+test "trusting a stale clock thaws a cooldown early, and the explorer finds it" { provide { std.sys.Host } { assert race_breaks(.Rewind, .NoBlockedLease) } }

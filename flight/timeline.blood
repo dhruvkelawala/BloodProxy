@@ -1,0 +1,145 @@
+/// A recording as something to scrub: the fleet after every op, and a line for whatever changed.
+///
+/// It doesn't ask the policy anything. It books the answers that were recorded and judges each one
+/// against the laws itself, so what it shows is what happened, whichever policy was thinking.
+namespace flight
+
+@derive(Copy, Eq) pub enum Tone { Plain, Good, Warn, Bad }
+
+pub struct Line { pub at: u64, pub text: str, pub tone: Tone }
+
+@derive(Copy) pub struct Moment { pub at: u64, pub fleet: quota.Fleet }
+
+pub struct Timeline {
+    pub moments: Vec<Moment> = []
+    pub lines: Vec<Line> = []
+    /// Answers judged, and how often each law was broken.
+    pub judged: u64 = 0
+    pub breaches: [u64; 9] = [0; 9]
+    pub vetoes: u64 = 0
+    pub last_seq: i64 = 0
+    pub policy: u64 = 0
+    /// Ops after which these books and the recorded digest disagree.
+    pub drifted: u64 = 0
+    priv cfg: quota.Config
+    priv opened: bool = false
+}
+
+pub fn Timeline.new() -> Timeline { Timeline { cfg: quota.Config.standard(3600) } }
+pub fn Timeline.config(t: Timeline) -> quota.Config { t.cfg }
+
+priv fn say(mut t: Timeline, at: u64, tone: Tone, text: str) { t.lines.push(Line { at, tone, text: text.clone() }) }
+
+/// Books one recorded op.
+pub fn Timeline.feed(mut t: Timeline, seq: i64, row: OpRow) {
+    t.last_seq = seq
+    if row.kind == OPEN {
+        let .Some(l) = opening(row) else { return }
+        t.cfg = l.cfg; t.policy = l.mind; t.opened = true
+        t.moments.push(Moment { at: row.at, fleet: l.fleet })
+        say(mut t, row.at, .Plain, "proxy started")
+        return
+    }
+    if !t.opened { return }
+    let .Some(op) = op_of(row) else { return }
+    let last = t.moments[t.moments.len() - 1]
+    let at = std.num.max(row.at, last.at)
+    let f = last.fleet
+    quota.advance(quota.Strict {}, mut f, (at - last.at).to_u32())
+    match op {
+        .Take { q, answer, vetoed } => {
+            t.judged += 1
+            if quota.audit(t.cfg, f, q, answer) is .Some(law) {
+                t.breaches[law.index()] += 1
+                say(mut t, at, .Bad, "#${row.flight} broke a law: ${law.label()}")
+            }
+            if vetoed is .Some(law) { t.vetoes += 1; say(mut t, at, .Bad, "#${row.flight} policy overruled: ${law.label()}") }
+            match answer {
+                .Route { pool, model, refused_pin } => {
+                    let _ = quota.grant(mut f, pool, model, q.cost)
+                    if refused_pin { say(mut t, at, .Warn, "#${row.flight} may not run where it was sent; using ${pool.label()}") }
+                    else if model != q.model { say(mut t, at, .Warn, "#${row.flight} fell back from ${name_of(q.model)} to ${name_of(model)} on ${pool.label()}") }
+                    else { say(mut t, at, .Plain, "#${row.flight} ${name_of(model)} on ${pool.label()}") }
+                },
+                .Forbid { law } => say(mut t, at, .Bad, "#${row.flight} refused: ${law.label()}"),
+                .Deny { .. } => {},
+            }
+        },
+        .Settle { grant, out } => {
+            quota.settle(quota.Strict {}, t.cfg, mut f, grant, out)
+            match out {
+                .Done { .. } => {},
+                .RateLimited { .. } => say(mut t, at, .Warn, "${grant.pool.label()} answered 429; cooling ${f.at(grant.pool).cooldown}s"),
+                .Outage => say(mut t, at, .Warn, "${grant.pool.label()} failed; cooling ${f.at(grant.pool).cooldown}s"),
+                .AccountSuspended => say(mut t, at, .Bad, "${grant.pool.label()} suspended"),
+            }
+        },
+        .Cool { pool, ticks } => {
+            let i = pool.index()
+            f.accounts[i].cooldown = std.num.max(f.accounts[i].cooldown, ticks)
+            say(mut t, at, .Warn, "${pool.label()} cooled by hand for ${ticks}s")
+        },
+        .Suspend { pool } => { quota.suspend(mut f, pool); say(mut t, at, .Bad, "${pool.label()} suspended by hand") },
+        .Reinstate { pool } => { quota.reinstate(mut f, pool); say(mut t, at, .Good, "${pool.label()} reinstated") },
+        .Adopt { mind, cfg } => { t.cfg = cfg; t.policy = mind; say(mut t, at, .Good, "policy #$mind took over") },
+    }
+    if quota.abi.digest(f) != row.digest { t.drifted += 1 }
+    t.moments.push(Moment { at, fleet: f })
+}
+
+pub fn name_of(m: quota.Model) -> str {
+    match m {
+        .Opus => "opus", .Fable => "fable", .Sonnet => "sonnet", .Haiku => "haiku",
+        .Sol => "sol", .Astra => "astra", .Neon => "neon", .Helium => "helium",
+    }
+}
+
+/// A simulated week as a timeline, with a line wherever an account's condition changed.
+pub fn Timeline.of_storm(r: quota.storm.Report, cfg: quota.Config) -> Timeline {
+    let t = Timeline { cfg, opened: true, judged: r.answers, breaches: r.breaches }
+    let was = quota.Fleet {}
+    for f in r.frames {
+        for p in quota.POOLS {
+            let (a, b) = (was.at(p), f.fleet.at(p))
+            if a.cooldown == 0 && b.cooldown > 0 { say(mut t, f.minute.to_u64(), .Warn, "${p.label()} answered 429; cooling ${b.cooldown} min") }
+            if a.health is .Active && b.health is .Suspended { say(mut t, f.minute.to_u64(), .Bad, "${p.label()} suspended") }
+            if a.health is .Suspended && b.health is .Active { say(mut t, f.minute.to_u64(), .Good, "${p.label()} reinstated") }
+            if a.five.used > 0 && b.five.used < a.five.used / 4 { say(mut t, f.minute.to_u64(), .Plain, "${p.label()} 5h window reset") }
+            if a.week.used > 0 && b.week.used < a.week.used / 4 { say(mut t, f.minute.to_u64(), .Good, "${p.label()} week reset") }
+        }
+        t.moments.push(Moment { at: f.minute.to_u64(), fleet: f.fleet })
+        was = f.fleet
+    }
+    if r.first_breach is .Some((minute, law)) { say(mut t, minute.to_u64(), .Bad, "law broken: ${law.label()}"); t.lines.sort_by({ a, b => a.at.cmp(b.at) }) }
+    t
+}
+
+/// The last moment at or before `at`.
+pub fn Timeline.index_at(t: Timeline, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = t.moments.len()
+    while lo + 1 < hi { let mid = (lo + hi) / 2; if t.moments[mid].at <= at { lo = mid } else { hi = mid } }
+    lo
+}
+
+/// The books to start from after a restart: the last ones recorded in `db`, `now_us` later by the
+/// wall clock, less the leases that died with the old process. A suspension survives; so does every
+/// unit used. An empty recording gives an empty fleet.
+pub fn restore(mut db: bsqlite.Database, now_us: u64) -> quota.Fleet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let t = Timeline.new()
+    let from = int(db.query("SELECT coalesce(max(seq), 1) - 1 FROM ops WHERE kind = 7")?, 0, 0)
+    loop {
+        let rows = read_ops(mut db, from)?
+        if rows.len() == 0 { break }
+        for r in rows { t.feed(r.0, r.1); from = r.0 }
+        // Only the last moment matters, and a long recording holds millions.
+        if t.moments.len() > 1 { let last = t.moments[t.moments.len() - 1]; t.moments.clear(); t.moments.push(last) }
+        t.lines.clear()
+    }
+    if t.moments.len() == 0 { return quota.Fleet {} }
+    let f = t.moments[t.moments.len() - 1].fleet
+    let seen = int(db.query("SELECT coalesce(max(at_us), 0) FROM events")?, 0, 0).to_u64()
+    if now_us > seen { quota.advance(quota.Strict {}, mut f, std.num.min((now_us - seen) / 1_000_000, std.u32.MAX.to_u64()).to_u32()) }
+    for i in 0..4u64 { f.accounts[i].leases = 0; f.accounts[i].held = 0 }
+    f
+}

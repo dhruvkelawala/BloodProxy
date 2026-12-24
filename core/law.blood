@@ -1,0 +1,134 @@
+/// The laws, judged from outside. `audit` re-derives what was legal from raw account fields and
+/// calls nothing in the router, so a wrong rule in `policy.blood` can't also excuse itself here.
+namespace quota
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Law {
+    /// Antigravity runs Google's models and nothing else.
+    GoogleOnly,
+    /// Every other pool runs its own family's models.
+    HomeFamily,
+    /// No lease on an account that is cooling down or suspended.
+    NoBlockedLease,
+    /// Used plus held never passes a window's cap, nor leases the slots.
+    NoOverdraw,
+    /// Lower lanes leave the interactive reserve alone.
+    ReserveKept,
+    /// Codex never reviews work Antigravity wrote.
+    ReviewSplit,
+    /// A pool only gets requests in a dialect its provider speaks.
+    OwnDialect,
+    /// No request is turned away while a legal pool has room for it.
+    NoStarvation,
+    /// Leases on the books equal leases in flight.
+    LeasesBalance,
+}
+
+pub const LAWS: [Law; 9] = [
+    .GoogleOnly, .HomeFamily, .NoBlockedLease, .NoOverdraw, .ReserveKept, .ReviewSplit, .OwnDialect, .NoStarvation, .LeasesBalance,
+]
+
+pub fn Law.index(l: Law) -> u64 {
+    match l {
+        .GoogleOnly => 0, .HomeFamily => 1, .NoBlockedLease => 2, .NoOverdraw => 3,
+        .ReserveKept => 4, .ReviewSplit => 5, .OwnDialect => 6, .NoStarvation => 7, .LeasesBalance => 8,
+    }
+}
+
+pub fn Law.label(l: Law) -> str {
+    match l {
+        .GoogleOnly => "antigravity runs only Google models",
+        .HomeFamily => "every model runs on its own family's pool",
+        .NoBlockedLease => "no lease on a cooling or suspended pool",
+        .NoOverdraw => "no window or slot overdrawn",
+        .ReserveKept => "lower lanes keep off the interactive reserve",
+        .ReviewSplit => "codex never reviews antigravity's work",
+        .OwnDialect => "requests stay in the provider's own dialect",
+        .NoStarvation => "nobody waits while a legal pool has room",
+        .LeasesBalance => "every lease is accounted for",
+    }
+}
+
+priv fn left_after(lim: WindowLimit, w: Window, a: Account, cost: u32) -> i64 {
+    lim.cap.to_i64() - w.used.to_i64() - a.held.to_i64() - cost.to_i64()
+}
+
+/// The first law broken by leasing `pool` to `model` for `q`, given the fleet just before.
+priv fn lease_breach(cfg: Config, f: Fleet, q: Request, pool: Pool, model: Model) -> Option<Law> {
+    let i = pool.index()
+    let a = f.accounts[i]
+    let lim = cfg.limits[i]
+    let google = model is .Neon | .Helium
+    let openai = model is .Sol | .Astra
+    if pool is .Antigravity && !google { return .Some(.GoogleOnly) }
+    if pool is .Codex && !openai { return .Some(.HomeFamily) }
+    if (pool is .Claude1 | .Claude2) && (google || openai) { return .Some(.HomeFamily) }
+    if q.google_authored && q.lane is .Review && pool is .Codex { return .Some(.ReviewSplit) }
+    let deaf = match pool { .Claude1 | .Claude2 => q.dialect is .Responses, .Codex => q.dialect is .Messages, .Antigravity => !(q.dialect is .Chat) }
+    if deaf { return .Some(.OwnDialect) }
+    if a.cooldown > 0 || a.health is .Suspended { return .Some(.NoBlockedLease) }
+    let five: i64 = if lim.five.cap == 0 { 1_000_000_000 } else { left_after(lim.five, a.five, a, q.cost) }
+    let week: i64 = if lim.week.cap == 0 { 1_000_000_000 } else { left_after(lim.week, a.week, a, q.cost) }
+    if five < 0 || week < 0 || a.leases >= lim.slots { return .Some(.NoOverdraw) }
+    let short = match q.lane {
+        .Interactive => false,
+        .Review => five < lim.five.keep_from_review.to_i64() || week < lim.week.keep_from_review.to_i64(),
+        .Unattended => five < lim.five.keep_from_unattended.to_i64() || week < lim.week.keep_from_unattended.to_i64()
+            || a.leases + 1 + lim.slots_kept > lim.slots,
+    }
+    if short { return .Some(.ReserveKept) }
+    .None
+}
+
+/// Whether leasing `pool` to `q` breaks no law, using the model `q` named or, across labs, that
+/// lab's fallback.
+priv fn could_lease(cfg: Config, f: Fleet, q: Request, pool: Pool) -> bool {
+    let (lab, stand_in): (u32, Model) = match pool { .Claude1 | .Claude2 => (0, .Opus), .Codex => (1, .Astra), .Antigravity => (2, .Neon) }
+    may_use(q, lab) && lease_breach(cfg, f, q, pool, stand_in) is .None
+}
+
+/// The first law `d` breaks as an answer to `q` in `f`, if any.
+pub fn audit(cfg: Config, f: Fleet, q: Request, d: Decision) -> Option<Law> {
+    match d {
+        .Route { pool, model, .. } => {
+            if (q.strict || q.pin is .Only(_)) && model != q.model { return .Some(.HomeFamily) }
+            if q.pin is .Only(p) { if p != pool { return .Some(.HomeFamily) } }
+            lease_breach(cfg, f, q, pool, model)
+        },
+        // Turning a request away is wrong if any pool it accepts could have taken it.
+        .Deny { .. } | .Forbid { .. } => {
+            for i in 0..4u64 {
+                let wanted = match q.pin { .Only(p) => p == POOLS[i], .None | .Prefer(_) => true }
+                if wanted && could_lease(cfg, f, q, POOLS[i]) { return .Some(.NoStarvation) }
+            }
+            // `Forbid` tells the caller never to retry, so it must be true of an empty fleet too.
+            if d is .Forbid { .. } {
+                let .Only(p) = q.pin else { return .Some(.NoStarvation) }
+                let roomy = Request { cost: 0, ..q }
+                if could_lease(cfg, Fleet {}, roomy, p) { return .Some(.NoStarvation) }
+            }
+            .None
+        },
+    }
+}
+
+/// Whether `q` accepts a model of lab `lab` (0 Anthropic, 1 OpenAI, 2 Google).
+priv fn may_use(q: Request, lab: u32) -> bool {
+    let named: u32 = match q.model { .Opus | .Fable | .Sonnet | .Haiku => 0, .Sol | .Astra => 1, .Neon | .Helium => 2 }
+    let fixed = q.strict || q.pin is .Only(_)
+    !fixed || named == lab
+}
+
+/// The first law the books themselves break: true of every state, whatever led there.
+pub fn standing(cfg: Config, f: Fleet, in_flight: [u32; 4]) -> Option<Law> {
+    for i in 0..4u64 {
+        let a = f.accounts[i]
+        let lim = cfg.limits[i]
+        if a.foreign > 0 { return if i == 3 { .Some(.GoogleOnly) } else { .Some(.HomeFamily) } }
+        if a.leases != in_flight[i] { return .Some(.LeasesBalance) }
+        if a.leases > lim.slots { return .Some(.NoOverdraw) }
+        if lim.five.cap > 0 && a.five.used + a.held > lim.five.cap { return .Some(.NoOverdraw) }
+        if lim.week.cap > 0 && a.week.used + a.held > lim.week.cap { return .Some(.NoOverdraw) }
+    }
+    .None
+}

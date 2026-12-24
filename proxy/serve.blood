@@ -1,0 +1,345 @@
+/// The server: a fixed set of blocking workers, each carrying one connection at a time.
+///
+/// A worker thread may block, so a slow stream costs a thread and nothing else. The policy only runs
+/// inside the broker's lock, never while bytes flow, which is why swapping it can't touch a stream.
+namespace proxy
+
+/// A request in progress, for `/admin/state`.
+@derive(std.Json)
+pub struct Active { pub id: u64, pub lane: str, pub model: str, pub pool: str = "", pub since_us: u64, pub bytes: u64 = 0, pub phase: str = "waiting", pub mind: u64 = 0 }
+
+/// What the workers share besides the books.
+pub shareable service Board {
+    /// Ids after this one are free.
+    fn start_ids(last: u64)
+    fn next_id() -> u64
+    fn put(row: flight.Row)
+    /// Everything put since the last drain, in order.
+    fn drain() -> Vec<flight.Row>
+    fn begin(a: Active)
+    fn update(id: u64, pool: str, phase: str, bytes: u64, mind: u64)
+    fn end(id: u64)
+    fn active() -> Vec<Active>
+    fn stop()
+    fn stopping() -> bool
+}
+
+pub layer Board.Live: Board {
+    let ids: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let rows: std.sync.Shared<std.sync.Mutex<Vec<flight.Row>>> = std.sync.Shared.new_mutex<Vec<flight.Row>>([])
+    let live: std.sync.Shared<std.sync.Mutex<Vec<Active>>> = std.sync.Shared.new_mutex<Vec<Active>>([])
+    let over: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+
+    fn start_ids(last: u64) { std.sync.Shared.with_mutex(ids, { mut n => n = last }) }
+    fn next_id() -> u64 { std.sync.Shared.with_mutex(ids, { mut n => n += 1; n }) }
+    fn put(row: flight.Row) { let r = row.clone(); std.sync.Shared.with_mutex(rows, { mut v => v.push(r.clone()) }) }
+    fn drain() -> Vec<flight.Row> { std.sync.Shared.with_mutex(rows, { mut v => std.mem.replace(mut v, []) }) }
+    fn begin(a: Active) { let r = a.clone(); std.sync.Shared.with_mutex(live, { mut v => v.push(r.clone()) }) }
+    fn update(id: u64, pool: str, phase: str, bytes: u64, mind: u64) { std.sync.Shared.with_mutex(live, { mut v => note_active(mut v, id, pool, phase, bytes, mind) }) }
+    fn end(id: u64) { std.sync.Shared.with_mutex(live, { mut v => v.retain({ a => a.id != id }) }) }
+    fn active() -> Vec<Active> { std.sync.Shared.with_mutex(live, { v => v.clone() }) }
+    fn stop() { std.sync.Shared.with_mutex(over, { mut b => b = true }) }
+    fn stopping() -> bool { std.sync.Shared.with_mutex(over, { b => b }) }
+}
+
+priv fn note_active(mut v: Vec<Active>, id: u64, pool: str, phase: str, bytes: u64, mind: u64) {
+    for a in mut v { if a.id == id { a.pool = pool.clone(); a.phase = phase.clone(); a.bytes = bytes; a.mind = mind } }
+}
+
+/// Writes the broker's ops to the board, inside its lock, so their order is the order they happened.
+pub layer quota.Journal.Recorded: quota.Journal needs { Board } {
+    fn note(now: u64, id: u64, op: quota.Op, after: quota.Fleet) { Board.put(.Op(flight.op_row(now, id, op, after))) }
+}
+
+pub fn wall_us() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000).to_u64() }
+
+/// Records that `kind` happened to request `id`. `pool` is -1 when no pool is involved yet.
+priv fn event(id: u64, kind: str, pool: i64, n: i64, note: str) needs { Board, std.sys.Clock } {
+    Board.put(.Event(flight.EventRow { at_us: wall_us(), flight: id, kind: kind.clone(), pool, n, note: note.clone() }))
+}
+
+const LIMITS: http.ConnLimits = http.ConnLimits { max_head: 32_768, max_body: 33_554_432 }
+
+/// Accepts connections until told to stop, then returns once its current one has finished.
+pub fn worker(site: Site, books: std.sync.Mutex<quota.Ledger>, listener: std.os.Fd)
+    needs { Bridge, Board, Minds, quota.Mind, quota.Journal, std.sys.Net, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    while !Board.stopping() {
+        if Bridge.wait_readable(listener.borrow().raw_fd(), 200) == 0 { continue }
+        let got: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(listener)
+        if move got is .Some(fd) {
+            // macOS hands accepted sockets the listener's non-blocking flag.
+            if (try std.sys.Net.set_nonblocking(fd, false)) is .Ok(_) { connection(site, books, fd) }
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+}
+
+priv fn connection(site: Site, books: std.sync.Mutex<quota.Ledger>, fd: std.os.Fd)
+    needs { Bridge, Board, Minds, quota.Mind, quota.Journal, std.sys.Net, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let scan: u64 = 0
+        let quiet: u64 = 0
+        let wire = loop {
+            match http.next_request_with_limits(rx.view_of(), mut scan, LIMITS) {
+                .Whole { req } => break req,
+                .Refused { status, .. } => { reply(fd, status, "invalid_request", "this request isn't one the proxy can read", false); return },
+                .More => {
+                    if Bridge.wait_readable(fd.borrow().raw_fd(), 500) == 0 {
+                        quiet += 1
+                        if quiet > (if rx.is_empty() { 10 } else { 60 }) || (Board.stopping() && rx.is_empty()) { return }
+                        continue
+                    }
+                    let n = std.sys.Net.recv_upto(fd, mut rx, 65_536) ?? 0
+                    if n == 0 { return }
+                    quiet = 0
+                },
+            }
+        }
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(rx.view_of()[wire.wire_len()..rx.len()])
+        let close = !wire.head.keep_alive
+        let keep = answer(site, books, fd, http.Request.from_wire(wire, move rx))
+        if !keep || close || Board.stopping() { return }
+        rx = move rest
+    }
+}
+
+/// Handles one request. Answers whether the connection can carry another.
+priv fn answer(site: Site, books: std.sync.Mutex<quota.Ledger>, fd: std.os.Fd, req: http.Request) -> bool
+    needs { Bridge, Board, Minds, quota.Mind, quota.Journal, std.sys.Net, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    // This proxy spends real quota for whoever reaches it, so no web page may: a page can't send a
+    // request without an Origin, nor name this host after rebinding its own.
+    let host = req.header("host") ?? ""
+    let ours = host.starts_with("127.0.0.1") || host.starts_with("localhost")
+    if !ours || req.header("origin") is .Some(_) { return reply(fd, 403, "forbidden", "this proxy only answers programs on this machine", true) }
+    let path = std.text.from_utf8_lossy(req.path())
+    let post = req.head().method is .Post
+    match path {
+        "/health" => send_json(fd, 200, "{\"status\":\"ok\"}"),
+        "/v1/models" => send_json(fd, 200, models_json()),
+        "/admin/state" => send_json(fd, 200, state_json(books)),
+        "/v1/messages" if post => forward(site, books, fd, .Messages, req),
+        "/v1/responses" if post => forward(site, books, fd, .Responses, req),
+        "/v1/chat/completions" if post => forward(site, books, fd, .Chat, req),
+        "/admin/inject" | "/admin/reload" | "/admin/stop" if post => {
+            if req.header("x-blood-admin") is .None { return reply(fd, 403, "forbidden", "send x-blood-admin: 1", true) }
+            admin(site, books, fd, path, req)
+        },
+        _ => reply(fd, 404, "not_found", "no route for $path", true),
+    }
+}
+
+priv fn send(fd: std.os.Fd, tx: std.bytes.Bytes) -> bool needs { std.sys.Net } { (try std.sys.Net.send(fd, tx)) is .Ok(_) }
+
+pub fn send_json(fd: std.os.Fd, status: u16, body: str, headers: str = "") -> bool needs { std.sys.Net } {
+    let tx = std.bytes.Bytes.with_capacity(body.len() + 256)
+    tx.push_str("HTTP/1.1 $status ${http.reason(status)}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n$headers\r\n")
+    tx.push_str(body)
+    send(fd, tx)
+}
+
+@derive(std.Json) priv struct ErrorBody { kind: str, message: str }
+@derive(std.Json) priv struct ErrorDoc { error: ErrorBody }
+
+pub fn reply(fd: std.os.Fd, status: u16, kind: str, message: str, keep: bool, headers: str = "") -> bool needs { std.sys.Net } {
+    send_json(fd, status, std.json.encode(ErrorDoc { error: ErrorBody { kind: kind.clone(), message: message.clone() } }), headers) && keep
+}
+
+/// How long each lane waits for a pool before it's told 429, in seconds of real time.
+priv fn patience(lane: quota.Lane) -> u64 { match lane { .Interactive => 60, .Review => 300, .Unattended => 900 } }
+
+const MAX_TRIES: u32 = 6
+/// Give up on a stream that has said nothing for this long.
+const SILENCE_US: u64 = 300_000_000
+
+/// How one try ended: the client has its answer, or another pool should be asked.
+@derive(Copy, Eq) priv enum Try { Finished, Again }
+
+/// Finds a pool for the request and carries the answer back, trying the next pool while the client
+/// has seen nothing. Once a byte has gone out, a failure is passed on as it is: a cut connection,
+/// never a clean ending the provider didn't send.
+priv fn forward(site: Site, books: std.sync.Mutex<quota.Ledger>, fd: std.os.Fd, dialect: quota.Dialect, req: http.Request) -> bool
+    needs { Bridge, Board, quota.Mind, quota.Journal, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let ask = read_ask(dialect, req.body_bytes(), req) catch { BadAsk { why } => return reply(fd, 400, "invalid_request", why, true) }
+    let id = Board.next_id()
+    let t0 = wall_us()
+    let log = flight.FlightRow { id, started_us: t0, lane: ask.q.lane.index().to_u32(), dialect: quota.abi.dialect_word(dialect), model: ask.model.clone(), stream: ask.stream }
+    Board.begin(Active { id, lane: "${ask.q.lane}", model: ask.model.clone(), since_us: t0 })
+    event(id, "asked", -1, 0, ask.model)
+    let wait: u64 = match req.header("x-blood-wait") { .Some(s) => std.num.min(std.num.parse_u64(s) ?? 0, 900), .None => patience(ask.q.lane) }
+    let give_up = std.sys.Clock.now() / quota.TICK_NS + wait
+    let keep = false
+    loop {
+        log.tries += 1
+        let now = std.sys.Clock.now() / quota.TICK_NS
+        let left: u64 = if now < give_up { give_up - now } else { 0 }
+        match try quota.broker.try_lease(books, id, ask.q) {
+            .Ok(lease) => {
+                let ended = carry(site, books, fd, id, ask, req, mut log, move lease)
+                if ended is .Finished { keep = log.ending == "done"; break }
+                if log.tries >= MAX_TRIES {
+                    log.status = 502; log.ending = "every try failed"
+                    keep = reply(fd, 502, "upstream_failed", "every pool this request may use failed", true)
+                    break
+                }
+            },
+            .Err(e) => {
+                log.tries -= 1
+                if e.forbidden is .Some(law) {
+                    event(id, "forbidden", -1, 0, law.label())
+                    log.status = 403; log.ending = "forbidden"
+                    keep = reply(fd, 403, "policy_violation", "refused: ${law.label()}", true)
+                    break
+                }
+                let ticks = (e.retry_in ?? 0).to_u64()
+                if e.retry_in is .None || ticks > left {
+                    log.status = 429; log.ending = "no pool"
+                    event(id, "turned away", -1, ticks.to_i64(), "")
+                    let hint: str = if e.retry_in is .Some(t) { "Retry-After: $t\r\n" } else { "" }
+                    keep = reply(fd, 429, "no_pool", if e.retry_in is .None { "every pool this request may use needs someone to step in" } else { "every pool this request may use is busy or cooling down" }, true, hint)
+                    break
+                }
+                // Another lease ending can open a pool before time does, so look again soon.
+                let nap: Option<()> = try std.tasks.sleep(std.time.millis(100))
+                if nap is .None { log.ending = "stopped"; break }
+            },
+        }
+    }
+    log.total_us = wall_us() - t0
+    Board.end(id)
+    Board.put(.Flight(log))
+    keep
+}
+
+priv fn upstream_headers(to: Target, dialect: quota.Dialect, req: http.Request) -> str {
+    let h: str = "Content-Type: application/json\nAccept: ${req.header("accept") ?? "*/*"}\nExpect:\nUser-Agent: blood-proxy\n${to.auth_line}"
+    if dialect is .Messages {
+        h.push("anthropic-version: ${req.header("anthropic-version") ?? "2023-06-01"}\n")
+        if req.header("anthropic-beta") is .Some(b) { h.push("anthropic-beta: $b\n") }
+    }
+    h
+}
+
+/// One try on one pool, from lease to settlement. The lease is closed on every path: it's linear, so
+/// a path that forgot wouldn't compile.
+priv fn carry(site: Site, books: std.sync.Mutex<quota.Ledger>, fd: std.os.Fd, id: u64, ask: Ask, req: http.Request, mut log: flight.FlightRow, move lease: quota.broker.Lease) -> Try
+    needs { Bridge, Board, quota.Mind, quota.Journal, std.sys.Net, std.sys.Clock } {
+    let g = lease.grant()
+    let p = g.pool.index().to_i64()
+    log.pool = p
+    log.ran = if g.model == ask.q.model { ask.model.clone() } else { model_id(g.model) }
+    let mind = books.with { l => l.mind }
+    Board.update(id, g.pool.label(), "connecting", 0, mind)
+    event(id, "leased", p, mind.to_i64(), log.ran)
+
+    // The last gate before the wire. The broker's audit already ruled this out for every policy.
+    if g.pool is .Antigravity && !(g.model.family() is .Google) {
+        quota.broker.close(books, move lease, .Outage)
+        event(id, "blocked at the wire", p, 0, "")
+        log.status = 500; log.ending = "blocked"
+        let _ = reply(fd, 500, "policy_violation", "refused at the wire", false)
+        return .Finished
+    }
+    let .Some(target) = site.target(g.pool) else {
+        quota.broker.close(books, move lease, .AccountSuspended)
+        event(id, "not configured", p, 0, "")
+        return .Again
+    }
+    let path: str = match ask.q.dialect { .Messages => "/v1/messages", .Responses => "/v1/responses", .Chat => target.chat_path.clone() }
+    let body: Vec<u8> = if g.model == ask.q.model { [b for b in req.body_bytes()] } else { with_model(req.body_bytes(), log.ran) }
+    let .Some(up) = Upstream.open("${target.base}$path", upstream_headers(target, ask.q.dialect, req), body, target.ca) else {
+        quota.broker.close(books, move lease, .Outage)
+        event(id, "couldn't start", p, 0, "")
+        return .Again
+    }
+    let client = fd.borrow().raw_fd()
+    let asked = wall_us()
+    let status: u32 = 0
+    let failed: Option<quota.Outcome> = .None
+    loop {
+        match up.head(client, 250) {
+            .Status(s) => { status = s; break },
+            .Waiting => if wall_us() - asked > SILENCE_US { failed = .Some(.Outage); event(id, "silent", p, 0, ""); break },
+            .ClientGone => { failed = .Some(.Done { units: g.cost }); log.ending = "client left"; break },
+            .Failed(code) => { failed = .Some(.Outage); event(id, "failed", p, code.to_i64(), up.error()); break },
+        }
+    }
+    if status == 429 {
+        let secs = std.num.min(std.num.parse_u64(up.retry_after().trim()) ?? 0, 86_400).to_u32()
+        failed = .Some(.RateLimited { retry_after: secs }); event(id, "429", p, secs.to_i64(), "")
+    } else if status == 401 || status == 403 {
+        failed = .Some(.AccountSuspended); event(id, "suspended", p, status.to_i64(), "")
+    } else if status >= 500 {
+        failed = .Some(.Outage); event(id, "outage", p, status.to_i64(), "")
+    }
+    if failed is .Some(out) {
+        up.close()
+        quota.broker.close(books, move lease, out)
+        return if log.ending == "client left" { .Finished } else { .Again }
+    }
+
+    log.status = status
+    log.first_byte_us = wall_us() - log.started_us
+    event(id, "answering", p, status.to_i64(), up.security())
+    let head = std.bytes.Bytes.new()
+    head.push_str("HTTP/1.1 $status ${http.reason(status.to_u16())}\r\nContent-Type: ${up.content_type()}\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n")
+    head.push_str("x-blood-flight: $id\r\nx-blood-pool: ${g.pool.label()}\r\nx-blood-model: ${log.ran}\r\nx-blood-tries: ${log.tries}\r\nx-blood-policy: $mind\r\n")
+    if g.refused_pin { head.push_str("x-blood-refused-pin: this model may not run where it was sent\r\n") }
+    head.push_str("\r\n")
+    let tail = ""
+    log.ending = if send(fd, head) { stream(fd, up, client, id, g.pool, mind, mut log, mut tail) } else { "client left" }
+    up.close()
+    // A stream cut short still used the account, so charge what was reserved. A provider that dropped
+    // it mid-answer is having an outage.
+    let used = units_used(tail) ?? g.cost
+    quota.broker.close(books, move lease, if log.ending == "cut" { .Outage } else { .Done { units: used } })
+    event(id, log.ending, p, log.bytes.to_i64(), "")
+    .Finished
+}
+
+/// A chunk's size line, in hex.
+priv fn push_size(mut tx: std.bytes.Bytes, n: u64) {
+    let shift: u64 = 60
+    while shift > 0 && (n >> shift) == 0 { shift -= 4 }
+    loop {
+        tx.push_byte("0123456789abcdef".byte((n >> shift) & 15))
+        if shift == 0 { break }
+        shift -= 4
+    }
+}
+
+/// Copies the body to the client as it comes, unchanged. Answers "done", "cut" or "client left".
+priv fn stream(fd: std.os.Fd, up: Upstream, client: i32, id: u64, pool: quota.Pool, mind: u64, mut log: flight.FlightRow, mut tail: str) -> str
+    needs { Bridge, Board, std.sys.Net, std.sys.Clock } {
+    let buf: [u8; 65_536] = [0; 65_536]
+    let tx = std.bytes.Bytes.with_capacity(65_600)
+    let recent = std.bytes.Bytes.new()
+    let heard = wall_us()
+    let ending = loop {
+        match up.pull(client, 250, mut buf) {
+            .Bytes(n) => {
+                heard = wall_us()
+                let chunk = buf[0..n]
+                tx.clear()
+                push_size(mut tx, n)
+                tx.push_str("\r\n"); tx.push_bytes(chunk); tx.push_str("\r\n")
+                if !send(fd, tx) { break "client left" }
+                log.bytes += n
+                if recent.len() > 16_384 { recent.clear() }
+                recent.push_bytes(chunk)
+                Board.update(id, pool.label(), "streaming", log.bytes, mind)
+                event(id, "chunk", pool.index().to_i64(), n.to_i64(), "")
+            },
+            .Waiting => if wall_us() - heard > SILENCE_US { break "cut" },
+            .ClientGone => break "client left",
+            .End => {
+                tx.clear(); tx.push_str("0\r\n\r\n")
+                break if send(fd, tx) { "done" } else { "client left" }
+            },
+            .Failed(_) => break "cut",
+        }
+    }
+    tail = std.text.from_utf8_lossy(recent.view_of())
+    ending
+}

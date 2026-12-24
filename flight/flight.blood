@@ -1,0 +1,159 @@
+/// `flight.db`: every op on the books and every thing that happened to a request.
+///
+/// `ops` is the exact history of the router. Each row is one locked step with the tick it ran at and
+/// a digest of the books after it, so replaying the rows in order either reproduces every digest or
+/// shows the first one that differs. `flights` and `events` describe the traffic around it.
+namespace flight
+
+pub const SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS ops(seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, flight INTEGER NOT NULL, kind INTEGER NOT NULL, words BLOB NOT NULL, answer INTEGER NOT NULL, vetoed INTEGER NOT NULL, digest INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS flights(id INTEGER PRIMARY KEY, started_us INTEGER NOT NULL, lane INTEGER NOT NULL, dialect INTEGER NOT NULL, model TEXT NOT NULL, ran TEXT NOT NULL, pool INTEGER NOT NULL, status INTEGER NOT NULL, tries INTEGER NOT NULL, first_byte_us INTEGER NOT NULL, total_us INTEGER NOT NULL, bytes INTEGER NOT NULL, stream INTEGER NOT NULL, ending TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, at_us INTEGER NOT NULL, flight INTEGER NOT NULL, kind TEXT NOT NULL, pool INTEGER NOT NULL, n INTEGER NOT NULL, note TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS policies(id INTEGER PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL);
+"""
+
+/// One op as it's stored. `answer` is the packed decision for a take, else 0.
+pub struct OpRow { pub at: u64, pub flight: u64, pub kind: u32, pub words: Vec<u32>, pub answer: u64, pub vetoed: u32, pub digest: u64 }
+
+pub struct FlightRow {
+    pub id: u64, pub started_us: u64, pub lane: u32, pub dialect: u32, pub model: str, pub ran: str = "", pub pool: i64 = -1
+    pub status: u32 = 0, pub tries: u32 = 0, pub first_byte_us: u64 = 0, pub total_us: u64 = 0, pub bytes: u64 = 0, pub stream: bool = false
+    pub ending: str = ""
+}
+
+pub struct EventRow { pub at_us: u64, pub flight: u64, pub kind: str, pub pool: i64 = -1, pub n: i64 = 0, pub note: str = "" }
+
+pub struct PolicyRow { pub id: u64, pub name: str, pub path: str }
+
+pub enum Row { Op(OpRow), Flight(FlightRow), Event(EventRow), Policy(PolicyRow) }
+
+pub const TAKE: u32 = 1
+pub const SETTLE: u32 = 2
+pub const COOL: u32 = 3
+pub const SUSPEND: u32 = 4
+pub const REINSTATE: u32 = 5
+pub const ADOPT: u32 = 6
+/// The books when the proxy opened them: the fleet, then the config.
+pub const OPEN: u32 = 7
+
+priv fn words_of(w: [u32]) -> Vec<u32> { [x for x in w] }
+
+pub fn op_row(now: u64, flight: u64, op: quota.Op, after: quota.Fleet) -> OpRow {
+    let row = OpRow { at: now, flight, kind: 0, words: [], answer: 0, vetoed: 0, digest: quota.abi.digest(after) }
+    match op {
+        .Take { q, answer, vetoed } => {
+            let w: [u32; 8] = [0; 8]
+            quota.abi.put_request(q, mut w)
+            row.kind = TAKE; row.words = words_of(w); row.answer = quota.abi.put_decision(answer)
+            row.vetoed = match vetoed { .Some(law) => law.index().to_u32() + 1, .None => 0 }
+        },
+        .Settle { grant, out } => {
+            let (tag, n) = quota.abi.put_outcome(out)
+            row.kind = SETTLE
+            row.words = [grant.pool.index().to_u32(), quota.abi.model_word(grant.model), grant.cost, tag, n]
+        },
+        .Cool { pool, ticks } => { row.kind = COOL; row.words = [pool.index().to_u32(), ticks] },
+        .Suspend { pool } => { row.kind = SUSPEND; row.words = [pool.index().to_u32()] },
+        .Reinstate { pool } => { row.kind = REINSTATE; row.words = [pool.index().to_u32()] },
+        .Adopt { mind, cfg } => {
+            let w: [u32; 43] = [0; 43]
+            quota.abi.put_config(cfg, mut w)
+            row.kind = ADOPT; row.words = words_of(w); row.answer = mind
+        },
+    }
+    row
+}
+
+pub fn open_row(l: quota.Ledger) -> OpRow {
+    let f: [u32; 40] = [0; 40]; let c: [u32; 43] = [0; 43]
+    quota.abi.put_fleet(l.fleet, mut f); quota.abi.put_config(l.cfg, mut c)
+    let words = words_of(f)
+    for x in c { words.push(x) }
+    OpRow { at: l.at, flight: 0, kind: OPEN, words, answer: l.mind, vetoed: 0, digest: quota.abi.digest(l.fleet) }
+}
+
+priv fn blob(words: Vec<u32>) -> bsqlite.OwnedVal {
+    let b = std.bytes.Bytes.with_capacity(words.len() * 4)
+    for w in words { b.push_u32_le(w) }
+    .Blob(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn unblob(v: bsqlite.OwnedVal) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if v.as_blob() is .Some(b) {
+        for i in 0..b.len / 4 {
+            out.push(b[i * 4].to_u32() | (b[i * 4 + 1].to_u32() << 8) | (b[i * 4 + 2].to_u32() << 16) | (b[i * 4 + 3].to_u32() << 24))
+        }
+    }
+    out
+}
+
+/// Opens `path` for writing, creating it and its tables if they aren't there.
+pub fn create(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    errdefer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA journal_mode=WAL")?
+    let _ = db.exec("PRAGMA synchronous=NORMAL")?
+    let _ = db.exec(SCHEMA)?
+    db
+}
+
+/// Writes `rows` in one transaction.
+pub fn write(mut db: bsqlite.Database, rows: Vec<Row>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction() { mut db =>
+        for row in rows {
+            let _ = match row {
+                .Op(o) => db.exec_params("INSERT INTO ops(at,flight,kind,words,answer,vetoed,digest) VALUES(?,?,?,?,?,?,?)", [
+                    .Int(o.at.to_i64()), .Int(o.flight.to_i64()), .Int(o.kind.to_i64()), blob(o.words),
+                    .Int(o.answer.to_i64()), .Int(o.vetoed.to_i64()), .Int(o.digest.to_i64()),
+                ])?,
+                .Flight(f) => db.exec_params("INSERT INTO flights VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
+                    .Int(f.id.to_i64()), .Int(f.started_us.to_i64()), .Int(f.lane.to_i64()), .Int(f.dialect.to_i64()),
+                    bsqlite.OwnedVal.text(f.model), bsqlite.OwnedVal.text(f.ran), .Int(f.pool), .Int(f.status.to_i64()), .Int(f.tries.to_i64()),
+                    .Int(f.first_byte_us.to_i64()), .Int(f.total_us.to_i64()), .Int(f.bytes.to_i64()), bsqlite.OwnedVal.bool(f.stream),
+                    bsqlite.OwnedVal.text(f.ending),
+                ])?,
+                .Event(e) => db.exec_params("INSERT INTO events(at_us,flight,kind,pool,n,note) VALUES(?,?,?,?,?,?)", [
+                    .Int(e.at_us.to_i64()), .Int(e.flight.to_i64()), bsqlite.OwnedVal.text(e.kind), .Int(e.pool), .Int(e.n), bsqlite.OwnedVal.text(e.note),
+                ])?,
+                .Policy(p) => db.exec_params("INSERT INTO policies VALUES(?,?,?)", [
+                    .Int(p.id.to_i64()), bsqlite.OwnedVal.text(p.name), bsqlite.OwnedVal.text(p.path),
+                ])?,
+            }
+        }
+    }?
+}
+
+priv fn int(rows: bsqlite.RowSet, r: u64, c: u64) -> i64 { match rows.cell(r, c) { .Some(v) => v.as_i64() ?? 0, .None => 0 } }
+priv fn text(rows: bsqlite.RowSet, r: u64, c: u64) -> str {
+    match rows.cell(r, c) { .Some(v) => match v.as_str() { .Some(s) => s.clone(), .None => "" }, .None => "" }
+}
+
+/// Reads ops after `after`, at most `most` of them, with their sequence numbers.
+pub fn read_ops(mut db: bsqlite.Database, after: i64, most: i64 = 100_000) -> Vec<(i64, OpRow)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT seq,at,flight,kind,words,answer,vetoed,digest FROM ops WHERE seq > ? ORDER BY seq LIMIT ?", [.Int(after), .Int(most)])?
+    let out: Vec<(i64, OpRow)> = []
+    for r in 0..rows.len() {
+        out.push((int(rows, r, 0), OpRow {
+            at: int(rows, r, 1).to_u64(), flight: int(rows, r, 2).to_u64(), kind: int(rows, r, 3).to_u32()
+            words: match rows.cell(r, 4) { .Some(v) => unblob(v), .None => [] }
+            answer: int(rows, r, 5).to_u64(), vetoed: int(rows, r, 6).to_u32(), digest: int(rows, r, 7).to_u64()
+        }))
+    }
+    out
+}
+
+pub fn read_flights(mut db: bsqlite.Database, after: i64, most: i64 = 10_000) -> Vec<FlightRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT id,started_us,lane,dialect,model,ran,pool,status,tries,first_byte_us,total_us,bytes,stream,ending FROM flights WHERE id > ? ORDER BY id LIMIT ?", [.Int(after), .Int(most)])?
+    [FlightRow {
+        id: int(rows, r, 0).to_u64(), started_us: int(rows, r, 1).to_u64(), lane: int(rows, r, 2).to_u32(), dialect: int(rows, r, 3).to_u32()
+        model: text(rows, r, 4), ran: text(rows, r, 5), pool: int(rows, r, 6), status: int(rows, r, 7).to_u32(), tries: int(rows, r, 8).to_u32()
+        first_byte_us: int(rows, r, 9).to_u64(), total_us: int(rows, r, 10).to_u64(), bytes: int(rows, r, 11).to_u64(), stream: int(rows, r, 12) != 0
+        ending: text(rows, r, 13)
+    } for r in 0..rows.len()]
+}
+
+pub fn read_policies(mut db: bsqlite.Database) -> Vec<PolicyRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT id,name,path FROM policies ORDER BY id")?
+    [PolicyRow { id: int(rows, r, 0).to_u64(), name: text(rows, r, 1), path: text(rows, r, 2) } for r in 0..rows.len()]
+}

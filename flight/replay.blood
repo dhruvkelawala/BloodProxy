@@ -1,0 +1,156 @@
+/// Time travel over a recording.
+///
+/// `same` runs the recorded ops through the broker's own `take`, `give` and `operate` and compares
+/// every answer and every digest. `under` asks what a different policy would have answered: requests
+/// arrive when they did and providers behave as they did, but the new policy books its own fleet.
+namespace flight
+
+pub struct Diff { pub seq: i64, pub at: u64, pub flight: u64, pub was: quota.Decision, pub now: quota.Decision }
+
+pub struct Verdict {
+    pub ops: u64 = 0
+    pub takes: u64 = 0
+    pub diffs: Vec<Diff> = []
+    /// The first op after which the books differ from the recorded digest.
+    pub drifted: Option<i64> = .None
+    pub vetoes: u64 = 0
+    /// Rows the replayer couldn't read. Anything but 0 means the verdict isn't one.
+    pub unread: u64 = 0
+    /// The books after each op, when asked for.
+    pub fleets: Vec<(u64, quota.Fleet)> = []
+}
+
+pub fn Verdict.exact(v: Verdict) -> bool { v.ops > 0 && v.unread == 0 && v.diffs.len() == 0 && v.drifted is .None }
+
+/// Turns a stored row back into the op it recorded.
+pub fn op_of(row: OpRow) -> Option<quota.Op> {
+    let w = row.words.view_of()
+    match row.kind {
+        1 => {
+            if w.len != 8 { return .None }
+            let vetoed: Option<quota.Law> = if row.vetoed == 0 { .None } else { .Some(quota.abi.law(row.vetoed - 1)?) }
+            .Some(.Take { q: quota.abi.get_request(w)?, answer: quota.abi.get_decision(row.answer)?, vetoed })
+        },
+        2 => {
+            if w.len != 5 { return .None }
+            .Some(.Settle { grant: quota.Grant { pool: quota.abi.pool(w[0])?, model: quota.abi.model(w[1])?, cost: w[2] }, out: quota.abi.get_outcome(w[3], w[4])? })
+        },
+        3 => { if w.len != 2 { return .None }; .Some(.Cool { pool: quota.abi.pool(w[0])?, ticks: w[1] }) },
+        4 => { if w.len != 1 { return .None }; .Some(.Suspend { pool: quota.abi.pool(w[0])? }) },
+        5 => { if w.len != 1 { return .None }; .Some(.Reinstate { pool: quota.abi.pool(w[0])? }) },
+        6 => { if w.len != 43 { return .None }; .Some(.Adopt { mind: row.answer, cfg: quota.abi.get_config(w)? }) },
+        _ => .None,
+    }
+}
+
+/// The books an `OPEN` row starts from.
+pub fn opening(row: OpRow) -> Option<quota.Ledger> {
+    let w = row.words.view_of()
+    if row.kind != OPEN || w.len != 83 { return .None }
+    .Some(quota.Ledger { fleet: quota.abi.get_fleet(w[0..40]), cfg: quota.abi.get_config(w[40..83])?, at: row.at, mind: row.answer })
+}
+
+priv fn settled(mut l: quota.Ledger, row: OpRow, g: quota.Grant, out: quota.Outcome) needs { quota.Mind, quota.Journal } {
+    quota.give(mut l, row.at, row.flight, g, out)
+}
+
+/// Replays a recording as it ran, with whichever policies `Mind` still knows by id.
+pub fn same(rows: Vec<(i64, OpRow)>, keep_fleets: bool = false) -> Verdict needs { quota.Mind, quota.Journal } {
+    let (ops, takes, unread): (u64, u64, u64) = (0, 0, 0)
+    let diffs: Vec<Diff> = []
+    let fleets: Vec<(u64, quota.Fleet)> = []
+    let drifted: Option<i64> = .None
+    let l = quota.Ledger { cfg: quota.Config.standard(3600) }
+    let opened = false
+    for i in 0..rows.len() {
+        let seq = rows[i].0
+        let row = rows[i].1
+        ops += 1
+        if row.kind == OPEN {
+            if opening(row) is .Some(start) { l = start; opened = true } else { unread += 1 }
+            continue
+        }
+        if !opened { unread += 1; continue }
+        let .Some(op) = op_of(row) else { unread += 1; continue }
+        match op {
+            .Take { q, answer, .. } => {
+                takes += 1
+                let now = replay_take(mut l, row, q)
+                if now != answer { diffs.push(Diff { seq, at: row.at, flight: row.flight, was: answer, now }) }
+            },
+            .Settle { grant, out } => settled(mut l, row, grant, out),
+            _ => quota.operate(mut l, row.at, op),
+        }
+        if drifted is .None && quota.abi.digest(l.fleet) != row.digest { drifted = .Some(seq) }
+        if keep_fleets { fleets.push((row.at, l.fleet)) }
+    }
+    Verdict { ops, takes, diffs, drifted, vetoes: l.vetoes, unread, fleets }
+}
+
+/// The answer the broker gives now, and its effect on the books.
+priv fn replay_take(mut l: quota.Ledger, row: OpRow, q: quota.Request) -> quota.Decision needs { quota.Mind, quota.Journal } {
+    match quota.take(mut l, row.at, row.flight, q) {
+        .Ok(g) => .Route { pool: g.pool, model: g.model, refused_pin: g.refused_pin },
+        .Err(e) => match e.forbidden { .Some(law) => .Forbid { law }, .None => .Deny { retry_in: e.retry_in, refused_pin: e.refused_pin } },
+    }
+}
+
+/// Replays the traffic under policy `mind` with `cfg` from the first op, ignoring recorded reloads.
+///
+/// This is a counterfactual, not a proof. A lease the new policy granted elsewhere ends when the
+/// recorded one did, and an account-level refusal (429, outage, suspension) is only charged to the
+/// pool that really gave it: anywhere else the request is taken to have succeeded. A lease the
+/// recording never granted has no recorded end, so it closes when its request's next op arrives.
+pub fn under(rows: Vec<(i64, OpRow)>, mind: u64, cfg: quota.Config) -> Verdict needs { quota.Mind, quota.Journal } {
+    let (ops, takes, unread): (u64, u64, u64) = (0, 0, 0)
+    let diffs: Vec<Diff> = []
+    let l = quota.Ledger { cfg: quota.Config.standard(3600) }
+    let opened = false
+    let held: Map<u64, quota.Grant> = Map.new()
+    for i in 0..rows.len() {
+        let seq = rows[i].0
+        let row = rows[i].1
+        ops += 1
+        if row.kind == OPEN {
+            held = Map.new()
+            if opening(row) is .Some(start) { l = quota.Ledger { mind, cfg, ..start }; opened = true } else { unread += 1 }
+            continue
+        }
+        if !opened { unread += 1; continue }
+        let .Some(op) = op_of(row) else { unread += 1; continue }
+        match op {
+            .Take { q, answer, .. } => {
+                takes += 1
+                if held.remove(row.flight) is .Some(g) { settled(mut l, row, g, .Done { units: g.cost }) }
+                let now = replay_take(mut l, row, q)
+                if now is .Route { pool, model, .. } { held.insert(row.flight, quota.Grant { pool, model, cost: q.cost }) }
+                if !alike(now, answer) { diffs.push(Diff { seq, at: row.at, flight: row.flight, was: answer, now }) }
+            },
+            .Settle { grant, out } => if held.remove(row.flight) is .Some(g) {
+                let theirs = g.pool == grant.pool
+                settled(mut l, row, g, if theirs || out is .Done { .. } { out } else { .Done { units: g.cost } })
+            },
+            .Adopt { .. } => {},
+            .Cool { .. } | .Suspend { .. } | .Reinstate { .. } => quota.operate(mut l, row.at, op),
+        }
+    }
+    Verdict { ops, takes, diffs, vetoes: l.vetoes, unread }
+}
+
+/// Whether two answers send the caller the same way. How long a refusal says to wait isn't a change
+/// of route, so it doesn't count as one here; `same` compares it exactly.
+priv fn alike(a: quota.Decision, b: quota.Decision) -> bool {
+    match a {
+        .Deny { .. } => b is .Deny { .. },
+        .Route { .. } | .Forbid { .. } => a == b,
+    }
+}
+
+pub fn describe(d: quota.Decision) -> str {
+    match d {
+        .Route { pool, model, refused_pin } => "${pool.label()} ($model)${if refused_pin { ", pin refused" } else { "" }}",
+        .Deny { retry_in: .Some(t), .. } => "wait ${t}s",
+        .Deny { .. } => "refused until someone steps in",
+        .Forbid { law } => "forbidden: ${law.label()}",
+    }
+}

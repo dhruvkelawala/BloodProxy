@@ -1,0 +1,339 @@
+/// The router itself: who may serve what, who has room, and how a lease changes the books.
+///
+/// Everything here is a pure function over `Fleet`, which stores time only as countdowns. With the
+/// real limits it routes requests; with tiny ones (`Limits` of one or two units) the same code has a
+/// finite state space, so `pkg/verify` explores this file and not a model of it.
+namespace quota
+
+@derive(Copy, Eq, Hash, Show) pub enum Family { Anthropic, OpenAI, Google }
+@derive(Copy, Eq, Hash, Show) pub enum Model { Opus, Fable, Sonnet, Haiku, Sol, Astra, Neon, Helium }
+@derive(Copy, Eq, Hash, Show) pub enum Pool { Claude1, Claude2, Codex, Antigravity }
+@derive(Copy, Eq, Hash, Show) pub enum Lane { Interactive, Review, Unattended }
+/// The wire format a client speaks. The proxy never translates one into another.
+@derive(Copy, Eq, Hash, Show) pub enum Dialect { Messages, Responses, Chat }
+/// `Suspended` never clears by itself: only `reinstate` reopens the account.
+@derive(Copy, Eq, Hash, Show) pub enum Health { Active, Suspended }
+
+pub const POOLS: [Pool; 4] = [.Claude1, .Claude2, .Codex, .Antigravity]
+pub const FAMILIES: [Family; 3] = [.Anthropic, .OpenAI, .Google]
+pub const LANES: [Lane; 3] = [.Interactive, .Review, .Unattended]
+pub const DIALECTS: [Dialect; 3] = [.Messages, .Responses, .Chat]
+
+pub fn Model.family(m: Model) -> Family {
+    match m {
+        .Opus | .Fable | .Sonnet | .Haiku => .Anthropic,
+        .Sol | .Astra => .OpenAI,
+        .Neon | .Helium => .Google,
+    }
+}
+
+/// The model a family runs when a request falls back to it.
+pub fn Family.fallback_model(f: Family) -> Model {
+    match f { .Anthropic => .Opus, .OpenAI => .Astra, .Google => .Neon }
+}
+
+pub fn Pool.index(p: Pool) -> u64 {
+    match p { .Claude1 => 0, .Claude2 => 1, .Codex => 2, .Antigravity => 3 }
+}
+
+pub fn Pool.label(p: Pool) -> str {
+    match p { .Claude1 => "claude-1", .Claude2 => "claude-2", .Codex => "codex", .Antigravity => "antigravity" }
+}
+
+pub fn Lane.index(l: Lane) -> u64 { match l { .Interactive => 0, .Review => 1, .Unattended => 2 } }
+
+/// One rolling window: `cap` units per `span` ticks, of which some are held back from the lower
+/// lanes. `cap: 0` means the provider has no such window (Codex has no 5h one).
+@derive(Copy, Eq, Hash)
+pub struct WindowLimit {
+    pub cap: u32 = 0
+    pub span: u32 = 0
+    pub keep_from_review: u32 = 0
+    pub keep_from_unattended: u32 = 0
+}
+
+@derive(Copy, Eq, Hash)
+pub struct Limits {
+    pub five: WindowLimit
+    pub week: WindowLimit
+    /// Concurrent leases, and how many of them unattended work must leave free.
+    pub slots: u32
+    pub slots_kept: u32
+}
+
+@derive(Copy, Eq)
+pub struct Config {
+    pub limits: [Limits; 4]
+    /// The first cooldown after a 429. It doubles per strike, `max_strikes` times at most.
+    pub cooldown: u32
+    pub max_strikes: u32
+    pub outage: u32
+}
+
+/// A window opens on its first charge and empties when `left` runs out.
+@derive(Copy, Eq, Hash)
+pub struct Window { pub used: u32 = 0, pub left: u32 = 0 }
+
+@derive(Copy, Eq, Hash)
+pub struct Account {
+    pub health: Health = .Active
+    pub five: Window = Window {}
+    pub week: Window = Window {}
+    pub cooldown: u32 = 0
+    pub strikes: u32 = 0
+    /// Leases in flight and the units they hold. A held unit counts in every window until it
+    /// settles, so a lease that outlives a reset can't be lost or refunded into the wrong window.
+    pub leases: u32 = 0
+    pub held: u32 = 0
+    /// Leases ever granted here for another family's model: the `third_party` meter. Must stay 0.
+    pub foreign: u32 = 0
+}
+
+@derive(Copy, Eq, Hash)
+pub struct Fleet { pub accounts: [Account; 4] = [Account {}, Account {}, Account {}, Account {}] }
+
+pub fn Fleet.at(f: Fleet, p: Pool) -> Account { f.accounts[p.index()] }
+
+/// A pool some brief or agent asked for. Neither form lifts a rule: a `Prefer` the rules refuse is
+/// ignored and reported, an `Only` they refuse is answered `Forbid`.
+@derive(Copy, Eq, Hash)
+pub enum Pin { None, Prefer(Pool), Only(Pool) }
+
+@derive(Copy, Eq, Hash)
+pub struct Request {
+    pub lane: Lane
+    pub model: Model
+    pub cost: u32 = 1
+    pub dialect: Dialect = .Chat
+    pub pin: Pin = .None
+    /// The user named this model: wait for it, don't change family.
+    pub strict: bool = false
+    /// Review of work Antigravity wrote, which Codex may not do.
+    pub google_authored: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Decision {
+    Route { pool: Pool, model: Model, refused_pin: bool },
+    /// `retry_in` is the soonest a legal pool can open by time alone. `.None`: only a human can help.
+    Deny { retry_in: Option<u32>, refused_pin: bool },
+    /// The request insists on something `law` rules out. Waiting won't help.
+    Forbid { law: Law },
+}
+
+@derive(Copy, Eq, Hash)
+pub struct Grant { pub pool: Pool, pub model: Model, pub cost: u32, pub refused_pin: bool = false }
+
+@derive(Copy, Eq, Hash)
+pub enum Outcome { Done { units: u32 }, RateLimited { retry_after: u32 }, Outage, AccountSuspended }
+
+/// The rules a mutant may break. The defaults are the policy; `Strict` overrides none of them.
+/// Dispatch is static, so the router carries no switch that could turn a rule off at run time.
+pub trait Rules {
+    /// Whether `p` may run a model of family `f`: each family on its own accounts only.
+    fn serves(_r: Self, p: Pool, f: Family) -> bool {
+        match p { .Claude1 | .Claude2 => f is .Anthropic, .Codex => f is .OpenAI, .Antigravity => f is .Google }
+    }
+    fn open(_r: Self, a: Account) -> bool { a.health is .Active && a.cooldown == 0 }
+    /// Units of window `w` that `lane` must leave for the lanes above it.
+    fn kept(_r: Self, w: WindowLimit, lane: Lane) -> u32 {
+        match lane { .Interactive => 0, .Review => w.keep_from_review, .Unattended => w.keep_from_unattended }
+    }
+    fn may_review(_r: Self, p: Pool, q: Request) -> bool {
+        !(q.lane is .Review && q.google_authored && p is .Codex)
+    }
+    /// The dialects each provider's own API answers.
+    fn speaks(_r: Self, p: Pool, d: Dialect) -> bool {
+        match p { .Claude1 | .Claude2 => !(d is .Responses), .Codex => !(d is .Messages), .Antigravity => d is .Chat }
+    }
+    fn thaw(_r: Self, left: u32, dt: u32) -> u32 { if dt >= left { 0 } else { left - dt } }
+    /// Leases still counted after one that ended in a 429.
+    fn after_429(_r: Self, leases: u32) -> u32 { leases - 1 }
+}
+
+@derive(Copy) pub struct Strict {}
+impl Rules for Strict {}
+
+priv fn fits(w: Window, lim: WindowLimit, held: u32, cost: u32, kept: u32) -> bool {
+    lim.cap == 0 || w.used.to_u64() + held.to_u64() + cost.to_u64() + kept.to_u64() <= lim.cap.to_u64()
+}
+
+priv fn slot_free(a: Account, lim: Limits, lane: Lane) -> bool {
+    a.leases + (if lane is .Unattended { lim.slots_kept } else { 0 }) < lim.slots
+}
+
+/// Whether the rules let `p` do this job at all, room or not, for a model of family `f`.
+priv fn legal<R: Rules>(r: R, p: Pool, f: Family, q: Request) -> bool {
+    Rules.serves(r, p, f) && Rules.may_review(r, p, q) && Rules.speaks(r, p, q.dialect)
+}
+
+priv fn admits<R: Rules>(r: R, a: Account, lim: Limits, q: Request) -> bool {
+    Rules.open(r, a) && slot_free(a, lim, q.lane)
+        && fits(a.five, lim.five, a.held, q.cost, Rules.kept(r, lim.five, q.lane))
+        && fits(a.week, lim.week, a.held, q.cost, Rules.kept(r, lim.week, q.lane))
+}
+
+/// Ticks until window `w` has room by time alone; `.None` if it never will.
+priv fn window_wait(w: Window, lim: WindowLimit, held: u32, cost: u32, kept: u32) -> Option<u32> {
+    if fits(w, lim, held, cost, kept) { return .Some(0) }
+    if cost.to_u64() + kept.to_u64() > lim.cap.to_u64() { return .None }
+    .Some(std.num.max(w.left, 1))
+}
+
+priv fn wait_for<R: Rules>(r: R, a: Account, lim: Limits, q: Request) -> Option<u32> {
+    if a.health is .Suspended { return .None }
+    let five = window_wait(a.five, lim.five, a.held, q.cost, Rules.kept(r, lim.five, q.lane))?
+    let week = window_wait(a.week, lim.week, a.held, q.cost, Rules.kept(r, lim.week, q.lane))?
+    .Some(std.num.max(std.num.max(a.cooldown, 1), std.num.max(five, week)))
+}
+
+/// The open account of `family` with the least of its week used; ties go to the first.
+priv fn best_in<R: Rules>(r: R, cfg: Config, f: Fleet, q: Request, family: Family) -> Option<Pool> {
+    let best: Option<Pool> = .None
+    let used: u64 = 0
+    let cap: u64 = 1
+    for i in 0..4u64 {
+        let p = POOLS[i]
+        let a = f.accounts[i]
+        if legal(r, p, family, q) && admits(r, a, cfg.limits[i], q) {
+            let u = a.week.used.to_u64() + a.held.to_u64()
+            let c = std.num.max(cfg.limits[i].week.cap.to_u64(), 1)
+            if best is .None || u * cap < used * c { best = .Some(p); used = u; cap = c }
+        }
+    }
+    best
+}
+
+priv fn why_illegal<R: Rules>(r: R, p: Pool, home: Family, q: Request) -> Law {
+    if !Rules.serves(r, p, home) { return if p is .Antigravity { .GoogleOnly } else { .HomeFamily } }
+    if !Rules.may_review(r, p, q) { .ReviewSplit } else { .OwnDialect }
+}
+
+priv fn soonest(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match a { .None => b, .Some(x) => .Some(std.num.min(x, b ?? x)) }
+}
+
+/// Picks a pool for `q`. Pure and allocation-free: this is the hot path.
+///
+/// A pin the rules allow goes first. Then the model's own family, then, unless `strict`, the other
+/// families in order. Falling back changes the model; it never moves a model to a foreign pool.
+pub fn decide<R: Rules>(r: R, cfg: Config, f: Fleet, q: Request) -> Decision {
+    let home = q.model.family()
+    let refused_pin = false
+    match q.pin {
+        .None => {},
+        .Only(p) => {
+            let i = p.index()
+            if !legal(r, p, home, q) { return .Forbid { law: why_illegal(r, p, home, q) } }
+            if admits(r, f.accounts[i], cfg.limits[i], q) { return .Route { pool: p, model: q.model, refused_pin: false } }
+            return .Deny { retry_in: wait_for(r, f.accounts[i], cfg.limits[i], q), refused_pin: false }
+        },
+        .Prefer(p) => {
+            let i = p.index()
+            if !legal(r, p, home, q) {
+                refused_pin = true
+            } else if admits(r, f.accounts[i], cfg.limits[i], q) {
+                return .Route { pool: p, model: q.model, refused_pin: false }
+            }
+        },
+    }
+    if best_in(r, cfg, f, q, home) is .Some(p) { return .Route { pool: p, model: q.model, refused_pin } }
+    let retry_in: Option<u32> = .None
+    for i in 0..3u64 {
+        let family = FAMILIES[i]
+        if family == home || !q.strict {
+            if family != home {
+                if best_in(r, cfg, f, q, family) is .Some(p) {
+                    return .Route { pool: p, model: family.fallback_model(), refused_pin }
+                }
+            }
+            for k in 0..4u64 {
+                if legal(r, POOLS[k], family, q) { retry_in = soonest(retry_in, wait_for(r, f.accounts[k], cfg.limits[k], q)) }
+            }
+        }
+    }
+    .Deny { retry_in, refused_pin }
+}
+
+/// Books a lease for a routed request.
+pub fn grant(mut f: Fleet, pool: Pool, model: Model, cost: u32, refused_pin: bool = false) -> Grant {
+    let i = pool.index()
+    let home: Family = match pool { .Claude1 | .Claude2 => .Anthropic, .Codex => .OpenAI, .Antigravity => .Google }
+    f.accounts[i].leases += 1
+    f.accounts[i].held += cost
+    if model.family() != home { f.accounts[i].foreign += 1 }
+    Grant { pool, model, cost, refused_pin }
+}
+
+priv fn charge(mut w: Window, lim: WindowLimit, units: u32) {
+    if lim.cap == 0 || units == 0 { return }
+    if w.left == 0 { w.left = lim.span }
+    w.used += units
+}
+
+priv fn cool(mut a: Account, ticks: u32) { a.cooldown = std.num.max(a.cooldown, ticks) }
+
+/// Closes a lease with what the provider said.
+pub fn settle<R: Rules>(r: R, cfg: Config, mut f: Fleet, g: Grant, out: Outcome) {
+    let i = g.pool.index()
+    let a = f.accounts[i]
+    a.held -= g.cost
+    match out {
+        .Done { units } => {
+            a.leases -= 1
+            a.strikes = 0
+            charge(mut a.five, cfg.limits[i].five, units)
+            charge(mut a.week, cfg.limits[i].week, units)
+        },
+        .RateLimited { retry_after } => {
+            a.leases = Rules.after_429(r, a.leases)
+            // A burst of 429s from one storm is one strike, not one per lease in flight.
+            if a.cooldown == 0 {
+                cool(mut a, std.num.max(retry_after, cfg.cooldown << a.strikes))
+                a.strikes = std.num.min(a.strikes + 1, cfg.max_strikes)
+            } else {
+                cool(mut a, retry_after)
+            }
+        },
+        .Outage => { a.leases -= 1; cool(mut a, cfg.outage) },
+        .AccountSuspended => { a.leases -= 1; a.health = .Suspended },
+    }
+    f.accounts[i] = a
+}
+
+pub fn suspend(mut f: Fleet, p: Pool) { f.accounts[p.index()].health = .Suspended }
+pub fn reinstate(mut f: Fleet, p: Pool) { f.accounts[p.index()].health = .Active }
+
+priv fn Window.after(w: Window, dt: u32) -> Window {
+    if dt >= w.left { Window {} } else { Window { used: w.used, left: w.left - dt } }
+}
+
+/// Lets `dt` ticks pass: cooldowns thaw and windows that ran out start empty.
+pub fn advance<R: Rules>(r: R, mut f: Fleet, dt: u32) {
+    for i in 0..4u64 {
+        let a = f.accounts[i]
+        a.cooldown = Rules.thaw(r, a.cooldown, dt)
+        a.five = a.five.after(dt)
+        a.week = a.week.after(dt)
+        f.accounts[i] = a
+    }
+}
+
+/// Limits shaped like Dhruv's accounts, with `hour` ticks to the hour. The windows and who has them
+/// are real; the unit counts are made up, because providers publish percentages only.
+pub fn Config.standard(hour: u32) -> Config {
+    let five = WindowLimit { cap: 600, span: 5 * hour, keep_from_review: 60, keep_from_unattended: 180 }
+    let week = WindowLimit { cap: 6000, span: 168 * hour, keep_from_review: 300, keep_from_unattended: 1200 }
+    let claude = Limits { five, week, slots: 6, slots_kept: 2 }
+    Config {
+        limits: [
+            claude,
+            claude,
+            Limits { five: WindowLimit {}, week: WindowLimit { cap: 7000, ..week }, slots: 6, slots_kept: 2 },
+            Limits { five: WindowLimit { cap: 400, ..five }, week: WindowLimit { cap: 4000, ..week }, slots: 4, slots_kept: 1 },
+        ]
+        cooldown: std.num.max(hour / 60, 1)
+        max_strikes: 5
+        outage: std.num.max(hour / 4, 1)
+    }
+}

@@ -1,0 +1,70 @@
+/// The policy a running proxy can swap in. Edit `rules` or `config`, then run `tools/policy.sh`: it
+/// proves the rules, builds this file as a dylib and asks the proxy to adopt it.
+///
+/// The exports hold no state. The proxy keeps the books and passes them in as words, so a swap can't
+/// lose a lease, and it audits every answer, so a bad policy can't break a law.
+namespace live
+
+pub const NAME: str = "standard"
+
+/// `tools/policy.sh` replaces this line to build a deliberately broken policy for the tests.
+pub fn rules() -> quota.Strict { quota.Strict {} }
+
+/// How many seconds an hour of quota lasts. The end-to-end test runs the clock faster.
+pub const HOUR: u32 = 3600
+
+pub fn config() -> quota.Config { quota.Config { ..quota.Config.standard(HOUR) } }
+
+/// The standard limits with more slots, for the test that opens many streams at once.
+priv fn wide() -> [quota.Limits; 4] {
+    let l = quota.Config.standard(HOUR).limits
+    for i in 0..4u64 { l[i].slots = 40; l[i].slots_kept = 4 }
+    l
+}
+
+@export("policy_abi")
+pub fn abi() -> u32 { quota.abi.VERSION }
+
+@export("policy_name")
+pub fn name(mut out: [u8]) -> u32 {
+    let n = std.num.min(NAME.len(), out.len)
+    for i in 0..n { out[i] = NAME.byte(i) }
+    n.to_u32()
+}
+
+@export("policy_config")
+pub fn write_config(mut out: [u32]) -> i32 {
+    if out.len != quota.abi.CONFIG_WORDS { return 0 }
+    quota.abi.put_config(config(), mut out)
+    1
+}
+
+/// `quota.abi.put_decision`, or 0 for a request this build doesn't understand.
+@export("policy_decide")
+pub fn decide(fleet: [u32], request: [u32]) -> u64 {
+    if fleet.len != quota.abi.FLEET_WORDS || request.len != quota.abi.REQUEST_WORDS { return 0 }
+    let .Some(q) = quota.abi.get_request(request) else { return 0 }
+    quota.abi.put_decision(quota.decide(rules(), config(), quota.abi.get_fleet(fleet), q))
+}
+
+/// `args`: pool, model, cost, outcome tag, outcome number.
+@export("policy_settle")
+pub fn settle(mut fleet: [u32], args: [u32]) -> i32 {
+    if fleet.len != quota.abi.FLEET_WORDS || args.len != 5 { return 0 }
+    let .Some(pool) = quota.abi.pool(args[0]) else { return 0 }
+    let .Some(model) = quota.abi.model(args[1]) else { return 0 }
+    let .Some(out) = quota.abi.get_outcome(args[3], args[4]) else { return 0 }
+    let f = quota.abi.get_fleet(fleet)
+    quota.settle(rules(), config(), mut f, quota.Grant { pool, model, cost: args[2] }, out)
+    quota.abi.put_fleet(f, mut fleet)
+    1
+}
+
+@export("policy_advance")
+pub fn advance(mut fleet: [u32], dt: u32) -> i32 {
+    if fleet.len != quota.abi.FLEET_WORDS { return 0 }
+    let f = quota.abi.get_fleet(fleet)
+    quota.advance(rules(), mut f, dt)
+    quota.abi.put_fleet(f, mut fleet)
+    1
+}

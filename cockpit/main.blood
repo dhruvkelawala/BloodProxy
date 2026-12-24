@@ -1,0 +1,96 @@
+/// `cockpit storm [SEED]` or `cockpit live FLIGHT.db [PORT]`. Add `--headless-render OUT.png` to draw
+/// one frame to a file instead of opening a window.
+namespace cockpit
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        let first: str = if args.len() > 0 { args[0].clone() } else { "storm" }
+        let s = if first == "live" && args.len() > 1 {
+            let port = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 18_317 } else { 18_317 }
+            State.live(args[1], port.to_u16())
+        } else if first == "storm" || first.starts_with("--") {
+            State.storm(if args.len() > 1 { std.num.parse_u64(args[1]) ?? 1 } else { 1 })
+        } else {
+            std.sys.Stdio.eprintln("cockpit storm [SEED]\ncockpit live FLIGHT.db [PORT]")
+            return 2
+        }
+        poll(mut s)
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        while r.next(mut s, shell, { _id: ui.app.Main, s: State, mut v: ui.View<Msg> => draw(s, mut v) }, { mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg> =>
+            if update(mut s, msg) is .Some(kind) { send(mut s, kind); poll(mut s) }
+            if msg is .Tick { poll(mut s) }
+        }) {}
+        0
+    }
+}
+
+priv fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window(ui.app.MAIN, "BloodProxy", 1180.0, 620.0)
+    if s.playing { sh.every("play", std.time.millis(60), .Tick) }
+    else if s.source is .Live { .. } { sh.every("poll", std.time.millis(500), .Tick) }
+}
+
+/// Reads what the recording gained since last time, and asks the proxy how it's doing.
+pub fn poll(mut s: State) needs { std.sys.Fs, std.sys.Net } {
+    let .Live { port } = s.source else { return }
+    let opened: Option<bsqlite.Database> = try bsqlite.Database.open(s.db)
+    if move opened is .Some(db) {
+        let rows = flight.read_ops(mut db, s.line.last_seq) ?? []
+        bsqlite.Database.close(move db)
+        for r in rows { s.line.feed(r.0, r.1) }
+        if rows.len() > 0 { paint_strips(mut s) }
+    }
+    if s.follow && s.line.moments.len() > 0 { s.cursor = s.line.moments.len() - 1 }
+    match ask(port, "GET", "/admin/state", "") {
+        .Some(body) => { s.online = true; s.active = count(body, "\"since_us\""); s.live_at = number_after(body, "\"at\":") },
+        .None => { s.online = false; s.active = 0 },
+    }
+}
+
+priv fn number_after(text: str, key: str) -> u64 {
+    let at = (text.find(key) ?? return 0) + key.len()
+    let end = at
+    while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+    std.num.parse_u64(text[at..end]) ?? 0
+}
+
+priv fn count(text: str, what: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    loop { let hit = text.find_from(what, at) ?? break; n += 1; at = hit + what.len() }
+    n
+}
+
+/// Asks the live proxy for the thing `kind` names, and says how it answered.
+priv fn send(mut s: State, kind: str) needs { std.sys.Net } {
+    let .Live { port } = s.source else { return }
+    let answer = if kind == "forbidden" {
+        ask(port, "POST", "/v1/chat/completions", "{\"model\": \"claude-opus-5-6\", \"messages\": []}")
+    } else {
+        ask(port, "POST", "/admin/inject", "{\"pool\": \"${quota.POOLS[s.picked].label()}\", \"kind\": \"$kind\", \"seconds\": 30}")
+    }
+    s.note = match answer {
+        .None => "the proxy didn't answer",
+        .Some(body) => if kind != "forbidden" { "$kind on ${quota.POOLS[s.picked].label()}" }
+            else if body.contains("policy_violation") { "Opus was sent to Antigravity: refused, 403" } else { "Opus was sent to Antigravity, and it was NOT refused" },
+    }
+    s.follow = true
+}
+
+/// One request to the proxy on this machine. `.None` if nothing answered.
+priv fn ask(port: u16, method: str, path: str, body: str) -> Option<str> needs { std.sys.Net } {
+    let fd: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+    if move fd is .Some(fd) {
+        let rx = std.bytes.Bytes.new()
+        let req = "$method $path HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nx-blood-admin: 1\r\nx-blood-only: antigravity\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+        if (try std.sys.Net.send(fd, req)) is .Ok(_) {
+            while (std.sys.Net.recv_upto(fd, mut rx, 65_536) ?? 0) > 0 && rx.len() < 4_000_000 {}
+        }
+        std.sys.Net.close_quiet(move fd)
+        if rx.is_empty() { return .None }
+        return .Some(std.text.from_utf8_lossy(rx.view_of()))
+    }
+    .None
+}

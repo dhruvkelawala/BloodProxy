@@ -1,0 +1,144 @@
+/// Requests, fleets and answers as plain `u32` words: what crosses the C ABI to a policy dylib and
+/// what the flight recorder stores. Every decoder refuses a word it doesn't know.
+namespace quota.abi
+
+pub const VERSION: u32 = 1
+pub const FLEET_WORDS: u64 = 40
+pub const CONFIG_WORDS: u64 = 43
+pub const REQUEST_WORDS: u64 = 8
+
+pub fn lane(w: u32) -> Option<quota.Lane> { if w < 3 { .Some(quota.LANES[w.to_u64()]) } else { .None } }
+pub fn pool(w: u32) -> Option<quota.Pool> { if w < 4 { .Some(quota.POOLS[w.to_u64()]) } else { .None } }
+pub fn dialect(w: u32) -> Option<quota.Dialect> { if w < 3 { .Some(quota.DIALECTS[w.to_u64()]) } else { .None } }
+pub fn law(w: u32) -> Option<quota.Law> { if w < 9 { .Some(quota.LAWS[w.to_u64()]) } else { .None } }
+
+const MODELS: [quota.Model; 8] = [.Opus, .Fable, .Sonnet, .Haiku, .Sol, .Astra, .Neon, .Helium]
+pub fn model(w: u32) -> Option<quota.Model> { if w < 8 { .Some(MODELS[w.to_u64()]) } else { .None } }
+pub fn model_word(m: quota.Model) -> u32 {
+    match m { .Opus => 0, .Fable => 1, .Sonnet => 2, .Haiku => 3, .Sol => 4, .Astra => 5, .Neon => 6, .Helium => 7 }
+}
+pub fn dialect_word(d: quota.Dialect) -> u32 { match d { .Messages => 0, .Responses => 1, .Chat => 2 } }
+
+pub fn put_fleet(f: quota.Fleet, mut w: [u32]) requires w.len == FLEET_WORDS {
+    for i in 0..4u64 {
+        let a = f.accounts[i]
+        let at = i * 10
+        w[at] = if a.health is .Active { 0 } else { 1 }
+        w[at + 1] = a.five.used; w[at + 2] = a.five.left
+        w[at + 3] = a.week.used; w[at + 4] = a.week.left
+        w[at + 5] = a.cooldown; w[at + 6] = a.strikes
+        w[at + 7] = a.leases; w[at + 8] = a.held; w[at + 9] = a.foreign
+    }
+}
+
+pub fn get_fleet(w: [u32]) -> quota.Fleet requires w.len == FLEET_WORDS {
+    let f = quota.Fleet {}
+    for i in 0..4u64 {
+        let at = i * 10
+        f.accounts[i] = quota.Account {
+            health: if w[at] == 0 { .Active } else { .Suspended }
+            five: quota.Window { used: w[at + 1], left: w[at + 2] }, week: quota.Window { used: w[at + 3], left: w[at + 4] }
+            cooldown: w[at + 5], strikes: w[at + 6], leases: w[at + 7], held: w[at + 8], foreign: w[at + 9]
+        }
+    }
+    f
+}
+
+priv fn put_window(l: quota.WindowLimit, mut w: [u32], at: u64) {
+    w[at] = l.cap; w[at + 1] = l.span; w[at + 2] = l.keep_from_review; w[at + 3] = l.keep_from_unattended
+}
+priv fn get_window(w: [u32], at: u64) -> quota.WindowLimit {
+    quota.WindowLimit { cap: w[at], span: w[at + 1], keep_from_review: w[at + 2], keep_from_unattended: w[at + 3] }
+}
+
+pub fn put_config(c: quota.Config, mut w: [u32]) requires w.len == CONFIG_WORDS {
+    for i in 0..4u64 {
+        let l = c.limits[i]
+        put_window(l.five, mut w, i * 10)
+        put_window(l.week, mut w, i * 10 + 4)
+        w[i * 10 + 8] = l.slots; w[i * 10 + 9] = l.slots_kept
+    }
+    w[40] = c.cooldown; w[41] = c.max_strikes; w[42] = c.outage
+}
+
+/// Reads a config and refuses one no fleet could run on: an account with no slots, a window that
+/// never resets, a reserve bigger than its window, or a cooldown that is zero or overflows.
+pub fn get_config(w: [u32]) -> Option<quota.Config> requires w.len == CONFIG_WORDS {
+    let none = quota.Limits { five: quota.WindowLimit {}, week: quota.WindowLimit {}, slots: 0, slots_kept: 0 }
+    let c = quota.Config { limits: [none, none, none, none], cooldown: w[40], max_strikes: w[41], outage: w[42] }
+    if c.cooldown == 0 || c.cooldown > 86_400 || c.max_strikes > 12 || c.outage > 604_800 { return .None }
+    for i in 0..4u64 {
+        let l = quota.Limits { five: get_window(w, i * 10), week: get_window(w, i * 10 + 4), slots: w[i * 10 + 8], slots_kept: w[i * 10 + 9] }
+        if l.slots == 0 || l.slots > 64 || l.slots_kept >= l.slots { return .None }
+        for win in [l.five, l.week] {
+            if win.cap > 100_000_000 || (win.cap > 0 && win.span == 0) { return .None }
+            if win.keep_from_review > win.cap || win.keep_from_unattended > win.cap { return .None }
+        }
+        c.limits[i] = l
+    }
+    .Some(c)
+}
+
+pub fn put_request(q: quota.Request, mut w: [u32]) requires w.len == REQUEST_WORDS {
+    w[0] = q.lane.index().to_u32()
+    w[1] = model_word(q.model)
+    w[2] = q.cost
+    w[3] = dialect_word(q.dialect)
+    w[4] = match q.pin { .None => 0, .Prefer(_) => 1, .Only(_) => 2 }
+    w[5] = match q.pin { .None => 0, .Prefer(p) | .Only(p) => p.index().to_u32() }
+    w[6] = if q.strict { 1 } else { 0 }
+    w[7] = if q.google_authored { 1 } else { 0 }
+}
+
+pub fn get_request(w: [u32]) -> Option<quota.Request> requires w.len == REQUEST_WORDS {
+    let pinned = pool(w[5])?
+    if w[4] > 2 || w[6] > 1 || w[7] > 1 { return .None }
+    .Some(quota.Request {
+        lane: lane(w[0])?, model: model(w[1])?, cost: w[2], dialect: dialect(w[3])?
+        pin: if w[4] == 0 { .None } else if w[4] == 1 { .Prefer(pinned) } else { .Only(pinned) }
+        strict: w[6] == 1, google_authored: w[7] == 1
+    })
+}
+
+/// A decision in one word: a tag of 1 to 3 in the low byte, so 0 always means "no answer", which is
+/// what a trapped dylib returns.
+pub fn put_decision(d: quota.Decision) -> u64 {
+    match d {
+        .Route { pool, model, refused_pin } =>
+            1u64 | (pool.index() << 8) | (model_word(model).to_u64() << 16) | (if refused_pin { 1u64 << 24 } else { 0 }),
+        .Deny { retry_in, refused_pin } => {
+            let wait: u64 = match retry_in { .Some(t) => (1u64 << 8) | (t.to_u64() << 32), .None => 0 }
+            2u64 | wait | (if refused_pin { 1u64 << 24 } else { 0 })
+        },
+        .Forbid { law } => 3u64 | (law.index() << 8),
+    }
+}
+
+pub fn get_decision(w: u64) -> Option<quota.Decision> {
+    let arg = ((w >> 8) & 255).to_u32()
+    let refused_pin = (w >> 24) & 1 == 1
+    match w & 255 {
+        1 => .Some(.Route { pool: pool(arg)?, model: model(((w >> 16) & 255).to_u32())?, refused_pin }),
+        2 => .Some(.Deny { retry_in: if arg == 1 { .Some((w >> 32).to_u32()) } else { .None }, refused_pin }),
+        3 => .Some(.Forbid { law: law(arg)? }),
+        _ => .None,
+    }
+}
+
+/// An outcome as a tag and one number.
+pub fn put_outcome(o: quota.Outcome) -> (u32, u32) {
+    match o { .Done { units } => (0, units), .RateLimited { retry_after } => (1, retry_after), .Outage => (2, 0), .AccountSuspended => (3, 0) }
+}
+
+pub fn get_outcome(tag: u32, n: u32) -> Option<quota.Outcome> {
+    match tag { 0 => .Some(.Done { units: n }), 1 => .Some(.RateLimited { retry_after: n }), 2 => .Some(.Outage), 3 => .Some(.AccountSuspended), _ => .None }
+}
+
+/// A fingerprint of the books, for comparing a replay with what was recorded.
+pub fn digest(f: quota.Fleet) -> u64 {
+    let w: [u32; 40] = [0; 40]
+    put_fleet(f, mut w)
+    let h: u64 = 14695981039346656037
+    for i in 0..FLEET_WORDS { h = (h ^ w[i].to_u64()).wrapping_mul(1099511628211) }
+    h >> 1
+}

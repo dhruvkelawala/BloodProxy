@@ -1,0 +1,93 @@
+/// What the operator sees and does: the state of the fleet, injected faults, and policy reloads.
+namespace proxy
+
+@derive(std.Json) pub struct WindowView { pub used: u32, pub cap: u32, pub resets_in: u32 }
+@derive(std.Json) pub struct PoolView {
+    pub pool: str, pub health: str, pub cooldown: u32, pub strikes: u32, pub leases: u32, pub slots: u32, pub held: u32, pub foreign: u32
+    pub five: WindowView, pub week: WindowView
+}
+@derive(std.Json) pub struct StateView { pub at: u64, pub policy: u64, pub vetoes: u64, pub pools: Vec<PoolView>, pub active: Vec<Active> }
+
+priv fn window_view(w: quota.Window, l: quota.WindowLimit) -> WindowView { WindowView { used: w.used, cap: l.cap, resets_in: w.left } }
+
+pub fn state_json(books: std.sync.Mutex<quota.Ledger>) -> str needs { quota.Mind, std.sys.Clock, Board } {
+    let l = quota.broker.peek(books)
+    let pools: Vec<PoolView> = []
+    for p in quota.POOLS {
+        let a = l.fleet.at(p)
+        let lim = l.cfg.limits[p.index()]
+        pools.push(PoolView {
+            pool: p.label(), health: if a.health is .Active { "active" } else { "suspended" }, cooldown: a.cooldown, strikes: a.strikes
+            leases: a.leases, slots: lim.slots, held: a.held, foreign: a.foreign, five: window_view(a.five, lim.five), week: window_view(a.week, lim.week)
+        })
+    }
+    std.json.encode(StateView { at: l.at, policy: l.mind, vetoes: l.vetoes, pools, active: Board.active() })
+}
+
+@derive(std.Json) priv struct ModelView { id: str, object: str, owned_by: str }
+@derive(std.Json) priv struct ModelList { object: str, data: Vec<ModelView> }
+
+pub fn models_json() -> str {
+    let data: Vec<ModelView> = []
+    for m in MODELS {
+        let owner: str = match m.family() { .Anthropic => "anthropic", .OpenAI => "openai", .Google => "google" }
+        data.push(ModelView { id: model_id(m), object: "model", owned_by: owner })
+    }
+    std.json.encode(ModelList { object: "list", data })
+}
+
+@derive(std.Json) priv struct Inject { pool: str, kind: str, seconds: u64 = 60 }
+@derive(std.Json) priv struct Reload { path: str }
+@derive(std.Json) priv struct Reloaded { policy: u64, name: str, questions: u64, vet_ms: u64, streams_open: u64 }
+
+pub fn admin(site: Site, books: std.sync.Mutex<quota.Ledger>, fd: std.os.Fd, path: str, req: http.Request) -> bool
+    needs { Bridge, Board, Minds, quota.Mind, quota.Journal, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let body = std.text.from_utf8_lossy(req.body_bytes())
+    match path {
+        "/admin/stop" => { Board.stop(); let _ = send_json(fd, 200, "{\"stopping\":true}"); false },
+        "/admin/inject" => {
+            let Option.Some(i) = decode_inject(body) else { return reply(fd, 400, "invalid_request", "send {\"pool\": ..., \"kind\": ...}", true) }
+            let .Some(pool) = pool_named(i.pool) else { return reply(fd, 400, "invalid_request", "no pool is called ${i.pool}", true) }
+            let ticks = std.num.clamp(i.seconds, 1, 604_800).to_u32()
+            let op: quota.Op = match i.kind {
+                "429" | "outage" => .Cool { pool, ticks }, "suspend" => .Suspend { pool }, "reinstate" => .Reinstate { pool },
+                _ => return reply(fd, 400, "invalid_request", "kind is 429, outage, suspend or reinstate", true),
+            }
+            quota.broker.operate(books, op)
+            Board.put(.Event(flight.EventRow { at_us: wall_us(), flight: 0, kind: "injected ${i.kind}", pool: pool.index().to_i64(), n: ticks.to_i64() }))
+            send_json(fd, 200, state_json(books))
+        },
+        _ => {
+            let Option.Some(r) = decode_reload(body) else { return reply(fd, 400, "invalid_request", "send {\"path\": ...}", true) }
+            let done = reload(site, books, r.path) catch { Unfit { why } => {
+                Board.put(.Event(flight.EventRow { at_us: wall_us(), flight: 0, kind: "policy refused", note: why.clone() }))
+                return reply(fd, 422, "policy_refused", why, true)
+            } }
+            send_json(fd, 200, std.json.encode(done))
+        },
+    }
+}
+
+priv fn decode_inject(body: str) -> Option<Inject> { let x: Option<Inject> = try std.json.decode<Inject>(body); x }
+priv fn decode_reload(body: str) -> Option<Reload> { let x: Option<Reload> = try std.json.decode<Reload>(body); x }
+
+/// Copies the dylib beside the recording, so the recording can be replayed after the original is
+/// rebuilt; vets the copy; then swaps it in with one locked write. Requests in flight keep their
+/// leases and their bytes.
+priv fn reload(site: Site, books: std.sync.Mutex<quota.Ledger>, path: str) -> Reloaded
+    needs { Bridge, Board, Minds, quota.Mind, quota.Journal, std.sys.Clock, std.sys.Fs } fails { Unfit } {
+    let id = Board.next_id()
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Unfit { why: "can't read $path" } }
+    let dir = "${site.db}.policies"
+    let kept = "$dir/$id.dylib"
+    try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write(kept, bytes)? } catch { std.sys.IoError { .. } => fail Unfit { why: "can't keep a copy in $dir" } }
+    let t0 = std.sys.Clock.now()
+    // dyld looks for a name without a slash on its own search path, so always give it one.
+    let (handle, name, cfg, questions) = vet(if kept.starts_with("/") { kept.clone() } else { "./$kept" })?
+    let vet_ms = (std.sys.Clock.now() - t0) / 1_000_000
+    Minds.add(id, handle)
+    Board.put(.Policy(flight.PolicyRow { id, name: name.clone(), path: kept }))
+    quota.broker.operate(books, .Adopt { mind: id, cfg })
+    Board.put(.Event(flight.EventRow { at_us: wall_us(), flight: 0, kind: "policy adopted", n: id.to_i64(), note: name.clone() }))
+    Reloaded { policy: id, name, questions, vet_ms, streams_open: Board.active().len() }
+}

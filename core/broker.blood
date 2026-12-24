@@ -1,0 +1,168 @@
+/// The router with its effects: a clock, someone to think, somewhere to write, and a lock around
+/// the books. The live proxy, the simulator and the replayer all run this file; they differ only in
+/// the layers they provide.
+namespace quota
+
+pub const TICK_NS: u64 = 1_000_000_000
+
+/// Decisions, by whichever policy the ledger names (`0` is the one compiled in). `.None` means that policy trapped or answered
+/// nonsense; the broker then asks the built-in one.
+pub shareable service Mind {
+    fn decide(id: u64, cfg: Config, f: Fleet, q: Request) -> Option<Decision>
+    fn settle(id: u64, cfg: Config, f: Fleet, g: Grant, out: Outcome) -> Option<Fleet>
+    fn advance(id: u64, f: Fleet, dt: u32) -> Option<Fleet>
+}
+
+/// The verified policy, compiled in.
+pub layer Mind.BuiltIn: Mind {
+    fn decide(_id: u64, cfg: Config, f: Fleet, q: Request) -> Option<Decision> { .Some(quota.decide(Strict {}, cfg, f, q)) }
+    fn settle(_id: u64, cfg: Config, f: Fleet, g: Grant, out: Outcome) -> Option<Fleet> { let n = f; quota.settle(Strict {}, cfg, mut n, g, out); .Some(n) }
+    fn advance(_id: u64, f: Fleet, dt: u32) -> Option<Fleet> { let n = f; quota.advance(Strict {}, mut n, dt); .Some(n) }
+}
+
+/// Everything that ever changes the books. Replaying these in order rebuilds them exactly.
+@derive(Copy, Eq)
+pub enum Op {
+    Take { q: Request, answer: Decision, vetoed: Option<Law> },
+    Settle { grant: Grant, out: Outcome },
+    Cool { pool: Pool, ticks: u32 },
+    Suspend { pool: Pool },
+    Reinstate { pool: Pool },
+    Adopt { mind: u64, cfg: Config },
+}
+
+/// Told of every op, in order, while the books are locked. `flight` is the request it belongs to.
+pub shareable service Journal {
+    fn note(now: u64, flight: u64, op: Op, after: Fleet)
+}
+pub layer Journal.Silent: Journal { fn note(_now: u64, _flight: u64, _op: Op, _after: Fleet) {} }
+
+@derive(Copy)
+pub struct Ledger { pub fleet: Fleet = Fleet {}, pub at: u64 = 0, pub cfg: Config, pub mind: u64 = 0, pub vetoes: u64 = 0 }
+
+@derive(Copy, Eq)
+pub struct Denied { pub retry_in: Option<u32>, pub forbidden: Option<Law>, pub refused_pin: bool = false }
+
+/// Lets the time since the last call pass. Callers read the clock before they take the lock, so
+/// `now` may be behind `at`; time never runs backwards here, and no tick is counted twice.
+pub fn catch_up(mut l: Ledger, now: u64) needs { Mind } {
+    if now <= l.at { return }
+    let dt = std.num.min(now - l.at, std.u32.MAX.to_u64()).to_u32()
+    l.fleet = match Mind.advance(l.mind, l.fleet, dt) {
+        .Some(f) => f,
+        .None => { let f = l.fleet; advance(Strict {}, mut f, dt); f },
+    }
+    l.at = now
+}
+
+/// Decides and books in one step, which is what makes the answer still true when it's used.
+///
+/// The laws judge every answer before anyone acts on it. A policy that breaks one is overruled by
+/// the built-in policy for that request, and the veto goes in the journal.
+pub fn take(mut l: Ledger, now: u64, flight: u64, q: Request) -> Result<Grant, Denied> needs { Mind, Journal } {
+    catch_up(mut l, now)
+    let vetoed: Option<Law> = .None
+    let answer = match Mind.decide(l.mind, l.cfg, l.fleet, q) {
+        .Some(d) => { vetoed = audit(l.cfg, l.fleet, q, d); d },
+        .None => { vetoed = .Some(.NoStarvation); Decision.Deny { retry_in: .None, refused_pin: false } },
+    }
+    if vetoed is .Some(_) {
+        l.vetoes += 1
+        answer = decide(Strict {}, l.cfg, l.fleet, q)
+    }
+    let result: Result<Grant, Denied> = match answer {
+        .Route { pool, model, refused_pin } => .Ok(grant(mut l.fleet, pool, model, q.cost, refused_pin)),
+        .Deny { retry_in, refused_pin } => .Err(Denied { retry_in, forbidden: .None, refused_pin }),
+        .Forbid { law } => .Err(Denied { retry_in: .None, forbidden: .Some(law) }),
+    }
+    Journal.note(now, flight, .Take { q, answer, vetoed }, l.fleet)
+    result
+}
+
+/// Books an outcome.
+pub fn give(mut l: Ledger, now: u64, flight: u64, g: Grant, out: Outcome) needs { Mind, Journal } {
+    catch_up(mut l, now)
+    l.fleet = match Mind.settle(l.mind, l.cfg, l.fleet, g, out) {
+        .Some(f) => f,
+        .None => { let f = l.fleet; settle(Strict {}, l.cfg, mut f, g, out); f },
+    }
+    Journal.note(now, flight, .Settle { grant: g, out }, l.fleet)
+}
+
+/// Applies an operator's op: an injected fault, a reinstated account or a new policy.
+pub fn operate(mut l: Ledger, now: u64, op: Op) needs { Mind, Journal } {
+    catch_up(mut l, now)
+    match op {
+        .Cool { pool, ticks } => { let i = pool.index(); l.fleet.accounts[i].cooldown = std.num.max(l.fleet.accounts[i].cooldown, ticks) },
+        .Suspend { pool } => suspend(mut l.fleet, pool),
+        .Reinstate { pool } => reinstate(mut l.fleet, pool),
+        .Adopt { mind, cfg } => { l.mind = mind; l.cfg = cfg },
+        .Take { .. } | .Settle { .. } => return,
+    }
+    Journal.note(now, 0, op, l.fleet)
+}
+
+/// The operations on shared books. They take the `Mutex` itself, because Blood lends a lock to a
+/// forked task but not a struct around one.
+namespace quota.broker
+
+/// The right to use one pool once. It's linear: the compiler refuses a program that drops it, so a
+/// caller can't forget to give the slot back.
+pub linear struct Lease { priv grant: quota.Grant, priv flight: u64 }
+
+pub fn Lease.grant(l: Lease) -> quota.Grant { l.grant }
+
+priv fn tick_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / quota.TICK_NS }
+
+/// Opens the books at the current tick, on the built-in policy, with `cfg`.
+pub fn open(cfg: quota.Config, start: quota.Fleet = quota.Fleet {}) -> std.sync.Mutex<quota.Ledger> needs { std.sys.Clock } {
+    std.sync.Mutex.new(quota.Ledger { cfg, fleet: start, at: tick_now() })
+}
+
+/// A copy of the books as of now. It leaves the real ones alone: moving their clock without telling
+/// the journal would let a caller holding an older reading act on books no replay could rebuild.
+pub fn peek(books: std.sync.Mutex<quota.Ledger>) -> quota.Ledger needs { std.sys.Clock, quota.Mind } {
+    let l = books.with { l => l }
+    quota.catch_up(mut l, tick_now())
+    l
+}
+
+/// Leases a pool for `q` now, or says when to come back.
+pub fn try_lease(books: std.sync.Mutex<quota.Ledger>, flight: u64, q: quota.Request) -> Lease
+    needs { std.sys.Clock, quota.Mind, quota.Journal } fails { quota.Denied } {
+    let now = tick_now()
+    let answer = books.with { mut l => quota.take(mut l, now, flight, q) }
+    match answer { .Ok(grant) => Lease { grant, flight }, .Err(e) => fail e }
+}
+
+/// Waits up to `patience` ticks for a lease. It sleeps until time alone could open a pool, but never
+/// longer than `poll`, since another lease ending can open one sooner. It gives up at once when only
+/// a human can help, or when no pool can open in time.
+pub fn lease(books: std.sync.Mutex<quota.Ledger>, flight: u64, q: quota.Request, poll: std.time.Duration, patience: u64) -> Lease
+    needs { std.sys.Clock, std.tasks.Tasks, quota.Mind, quota.Journal } fails { quota.Denied, std.tasks.Cancelled } {
+    let give_up = tick_now() + patience
+    loop {
+        match try try_lease(books, flight, q) {
+            .Ok(l) => return move l,
+            .Err(e) => {
+                let .Some(ticks) = e.retry_in else { fail e }
+                let now = tick_now()
+                if now >= give_up || now + ticks.to_u64() > give_up { fail e }
+                let wait = std.time.seconds(ticks.to_i64())
+                std.tasks.sleep(if wait < poll { wait } else { poll })?
+            },
+        }
+    }
+}
+
+/// Ends a lease with what the provider said.
+pub fn close(books: std.sync.Mutex<quota.Ledger>, move l: Lease, out: quota.Outcome) needs { std.sys.Clock, quota.Mind, quota.Journal } {
+    let Lease { grant, flight } = move l
+    let now = tick_now()
+    books.with { mut led => quota.give(mut led, now, flight, grant, out) }
+}
+
+pub fn operate(books: std.sync.Mutex<quota.Ledger>, op: quota.Op) needs { std.sys.Clock, quota.Mind, quota.Journal } {
+    let now = tick_now()
+    books.with { mut l => quota.operate(mut l, now, op) }
+}

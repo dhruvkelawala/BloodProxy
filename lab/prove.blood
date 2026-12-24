@@ -1,0 +1,61 @@
+/// `lab prove`: the proofs the tests make, with their sizes and times.
+namespace lab
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+/// The three scopes the tests prove, by name.
+pub fn scope_named(name: str) -> Option<quota.spec.Scope> {
+    match name {
+        "fleet" => .Some(quota.spec.fleet_scope()),
+        "claude" => .Some(quota.spec.claude_scope()),
+        "bans" => .Some(quota.spec.ban_scope()),
+        _ => .None,
+    }
+}
+
+priv fn verdict(p: verify.Proof<quota.spec.Act>) -> str {
+    match p {
+        .Proved { stats: .Graph { states, edges, depth, .. } } => "PROVED   $states states, $edges edges, depth $depth",
+        .Proved { .. } => "PROVED",
+        .Bounded { states, edges, .. } => "BOUNDED  stopped at $states states, $edges edges",
+        .Violated { id, .. } => "VIOLATED ${id.text()}",
+        .Sampled { .. } => "SAMPLED",
+        .Unknown { detail, .. } => "UNKNOWN  $detail",
+    }
+}
+
+/// Proves safety and liveness over one scope. Answers whether both held.
+pub fn prove_scope(name: str, s: quota.spec.Scope) -> bool needs { std.sys.Stdio } {
+    let t0 = std.perf.now_ns()
+    let found = quota.spec.explore(quota.Strict {}, s, name, 400_000)
+    let t1 = std.perf.now_ns()
+    say("$name: safety    ${verdict(found.verdict)}, in ${(t1 - t0) / 1_000_000} ms")
+    if !(found.verdict is .Proved { .. }) { return false }
+    let machine = quota.spec.Machine { rules: quota.Strict {}, scope: s }
+    let live = verify.spec<quota.spec.Machine<quota.Strict>, quota.spec.State, quota.spec.Act>(machine).try_liveness(found.space, .{ name: name.clone() })
+    say("$name: liveness  ${verdict(live)}; interactive waits ~> served, in ${(std.perf.now_ns() - t1) / 1_000_000} ms")
+    let t2 = std.perf.now_ns()
+    let (fleets, broken) = quota.spec.unlawful(quota.Strict {}, s.cfg, found.space, 0, 1)
+    say("$name: answers   ${if broken is .Some(law) { "BROKEN: ${law.label()}" } else { "LAWFUL" }}   ${fleets * quota.spec.QUESTIONS} of them, on every one of $fleets fleets, in ${(std.perf.now_ns() - t2) / 1_000_000} ms")
+    live is .Proved { .. } && broken is .None
+}
+
+priv fn race() -> bool needs { std.sys.Stdio } {
+    let t0 = std.perf.now_ns()
+    match verify.explore_dpor(quota.race.bounds(), { p => quota.race.run(.None, p) }) {
+        .Proved { schedules, steps } => { say("race: PROVED   $schedules schedules, $steps steps (DPOR) in ${(std.perf.now_ns() - t0) / 1_000_000} ms"); true },
+        .Bounded { schedules, .. } => { say("race: BOUNDED  after $schedules schedules"); false },
+        .Failed { failure } => { say("race: FAILED   ${failure.tag}"); false },
+    }
+}
+
+/// Runs the proofs named, or all of them. Answers whether every one held.
+pub fn prove(names: [str]) -> bool needs { std.sys.Stdio } {
+    let ok = true
+    for name in names {
+        if name == "race" { ok = race() && ok }
+        else if scope_named(name) is .Some(s) { ok = prove_scope(name, s) && ok }
+        else { say("no scope called $name; try fleet, claude, bans or race"); ok = false }
+    }
+    ok
+}
