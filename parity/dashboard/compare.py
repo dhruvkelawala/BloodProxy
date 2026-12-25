@@ -307,7 +307,7 @@ def compare(name, steps):
     a, b = Run(True, steps), Run(False, steps)
     bad = 0
     for (n, x), (n2, y) in zip(a.log, b.log):
-        same = x == y or alike(x, y)
+        same = x == y or alike(x, y) or meant(x, y)
         TALLY[0] += 1; TALLY[1] += same
         if not same:
             bad += 1
@@ -323,6 +323,16 @@ def compare(name, steps):
             else: print(f"      go    {x[:1800]}\n      blood {y[:1800]}")
     if len(a.log) != len(b.log): print(f"\n* {name}: {len(a.log)} answers from Go, {len(b.log)} from Blood"); bad += 1
     return bad
+
+
+def meant(x, y):
+    """Where Dhruv decided on 25 December 2026 to differ from Go: "answers from the management API that hold tokens,
+    keys or config carry `Cache-Control: no-store`", and only wrong keys count towards the lockout, not missing ones."""
+    try: p, q = json.loads(x), json.loads(y)
+    except ValueError: return False
+    if not (isinstance(p, dict) and isinstance(q, dict) and "headers" in p and "headers" in q): return False
+    if "cache-control" not in p["headers"] and q["headers"].get("cache-control") == "no-store": del q["headers"]["cache-control"]
+    return p == q or alike(json.dumps(p), json.dumps(q))
 
 
 def alike(x, y):

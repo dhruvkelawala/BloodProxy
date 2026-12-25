@@ -34,9 +34,13 @@ def old_config(r):
 
 
 def keys_and_bans(r):
-    r.do("GET", "credentials", key=None); r.do("GET", "credentials", key="wrong"); r.do("GET", "nope", key=None); r.do("GET", "nope", key=None, v0=True)
+    # Go counts a missing key as a wrong one towards the lockout. Here only wrong ones count, by Dhruv's decision,
+    # so a right key wipes the count before it matters.
+    good = lambda: r.do("GET", "server/server-id")
+    r.do("GET", "credentials", key=None); r.do("GET", "credentials", key="wrong"); r.do("GET", "nope", key=None); r.do("GET", "nope", key=None, v0=True); good()
     r.do("POST", "requests/api-call", {"method": "GET", "url": UP}, key=None); r.do("POST", "api-call", {"method": "GET", "url": UP}, key="wrong", v0=True)
     r.do("GET", "server/server-id", key=None, h={"X-Management-Key": "admin-key"}); r.do("GET", "server/server-id", key=None, h={"Authorization": "admin-key"}); r.do("GET", "server/server-id", key=None, h={"Authorization": "bearer admin-key"})
+    good()
     for _ in range(5): r.do("GET", "credentials", key="wrong")
     st, h, b = r.do("GET", "credentials"); r.log[-1] = (r.log[-1][0], re.sub(r"\d+m\d+s|30m0s", "<time>", r.log[-1][1]))
     r.upstream("no key")

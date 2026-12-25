@@ -74,6 +74,7 @@ def whole(blood, compared, own_code):
         for name in ("package", "hush"):
             (root / f"hush/{name}.blood").touch()
         shutil.copytree(HERE, root / "parity/upstream")
+        shutil.copy(HERE.parent / "ended.py", root / "parity/ended.py")
         (root / "real").mkdir()
         (root / "build/go").mkdir(parents=True)
         (root / "build/go/src").symlink_to(root / "real")
@@ -91,6 +92,7 @@ def whole(blood, compared, own_code):
 
 names = {n for f in (HERE / "go").glob("*.go.txt") for n in re.findall(r"^func (Test(?:JSON|Blood)\w*)\(t ", f.read_text(), re.M)}
 fine = "".join(f"--- PASS: {n} (0.00s)\n" for n in names)
+fine += "".join(f"=== RUN   TestOne\nok  \tgithub.com/router-for-me/CLIProxyAPI/v8/{p}\t0.1s\n" for p in ("internal/buildinfo", "internal/runtime/executor/helps", "internal/runtime/executor", "sdk/api/handlers/claude", "sdk/api/handlers/openai"))
 code, said, real = whole(0, fine, 0)
 expect("run.sh passes when every step passed", code == 0)
 expect("run.sh gives Go real paths, not the symlink's", real)

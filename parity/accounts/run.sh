@@ -27,7 +27,8 @@ if [ "${1:-tests}" = tests ]; then
     python3 $here/overlay.py tests $src $work
     rm -f $work/calls.*(N)
     packages=(${=TESTS:-$(<$here/packages.txt) ./internal/auth ./internal/misc ./internal/runtime/executor})
-    BLOOD_CALLS=$work/calls gotest -json -overlay $work/tests.json $packages > $work/tests.out || bad=1
+    # Go's exit status counts a test that is meant to differ. report.py knows those, and ended.py whether all ran.
+    BLOOD_CALLS=$work/calls gotest -json -overlay $work/tests.json $packages > $work/tests.out || true
     python3 $here/report.py $work/tests.out $work || bad=1
     python3 $here/../ended.py $work/tests.out $packages || bad=1
 fi
