@@ -7,11 +7,14 @@ priv const BAN: i64 = 1800000000000
 priv const IDLE: i64 = 7200000000000
 /// How often addresses that have been quiet for `IDLE` are forgotten, as in Go.
 priv const PURGE: i64 = 3600000000000
+/// While an address is locked out, how often it may try a key that hasn't been refused yet.
+priv const TRY_EVERY: i64 = 2000000000
+priv const TRIES_KEPT: u64 = 64
 priv const REMEMBER: i64 = 3600000000000
 priv const REMEMBER_MOST: u64 = 64
 
-@derive(Copy)
-priv struct Attempts { count: u64 = 0, blocked_until: Option<i64> = .None, last: i64 = 0 }
+/// `refused` are digests of keys tried during a ban, and `next` is when another one may be tried.
+priv struct Attempts { count: u64 = 0, blocked_until: Option<i64> = .None, last: i64 = 0, refused: Vec<Vec<u8>> = [], next: i64 = 0 }
 
 /// A key that bcrypt accepted, known only by a keyed digest, and when to forget it.
 priv struct Remembered { digest: Vec<u8>, until: i64 }
@@ -87,12 +90,32 @@ priv fn cleared(mut g: Gate, ip: str) {
 
 priv fn same_text(a: str, b: str) -> bool { std.crypto.ct_eq(std.bytes.of_str(a), std.bytes.of_str(b)) }
 
-/// Lets a caller in or says why not. Five wrong keys from an address ban it for half an hour, and a ban
-/// holds even for the right key. Checking a hashed secret takes tens of milliseconds the first time.
+/// Whether a banned address may have this key looked at. Some other program may have earned the ban with a key that's
+/// out of date, and go on with it. That one isn't looked at again, so it doesn't use up the owner's turn.
+priv fn may_try(mut g: Gate, rules: GateRules, ip: str, key: str, now: i64) -> bool {
+    // With the secret, because a key that was wrong can be the right one once the owner has changed that.
+    let mac = std.crypto.hmac_sha256(g.salt, std.bytes.of_str("${rules.secret.len()} ${rules.secret}${rules.env_secret.len()} ${rules.env_secret}$key"))
+    let digest: Vec<u8> = mac.to_vec()
+    let a = g.attempts.remove(ip) ?? return false
+    let fine = now >= a.next && !a.refused.any({ d => d == digest })
+    if fine {
+        a.next = now + TRY_EVERY
+        if a.refused.len() >= TRIES_KEPT { let _ = try a.refused.remove(0) }
+        a.refused.push(digest)
+    }
+    g.attempts.insert(ip.clone(), move a)
+    fine
+}
+priv fn is_right(mut g: Gate, rules: GateRules, key: str, now: i64) -> bool { rules.env_secret != "" && same_text(key, rules.env_secret) || rules.secret != "" && secret_matches(mut g, rules.secret, key, now) }
+
+/// Lets a caller in or says why not. Five wrong keys from an address ban it for half an hour. The right key ends a
+/// ban, which it doesn't in Go, but only one key in two seconds is looked at meanwhile. Checking a hashed secret
+/// takes tens of milliseconds the first time.
 pub fn Gate.check(mut g: Gate, rules: GateRules, ip: str, key: str, now: i64) fails { Denied } {
     if now - g.purged > PURGE { g.purge(now) }
     let blocked: Option<i64> = match g.attempts.get_view(ip) { .Some(a) => a.blocked_until, .None => .None }
     if blocked is .Some(until) {
+        if now < until && (is_local(ip) || rules.allow_remote || rules.env_secret != "") && key != "" && may_try(mut g, rules, ip, key, now) && is_right(mut g, rules, key, now) { let _ = g.attempts.remove(ip); return }
         if now < until { fail refuse_gate(403, "IP banned due to too many failed attempts. Try again in ${whole_seconds(until - now)}") }
         cleared(mut g, ip)
     }
@@ -100,8 +123,7 @@ pub fn Gate.check(mut g: Gate, rules: GateRules, ip: str, key: str, now: i64) fa
     if rules.secret == "" && rules.env_secret == "" { fail refuse_gate(403, "remote management key not set") }
     // Go counts this too, and a page that was opened without a key then locks its owner out.
     if key == "" { fail refuse_gate(401, "missing management key") }
-    let good = rules.env_secret != "" && same_text(key, rules.env_secret) || rules.secret != "" && secret_matches(mut g, rules.secret, key, now)
-    if !good {
+    if !is_right(mut g, rules, key, now) {
         failed(mut g, ip, now)
         fail refuse_gate(401, "invalid management key")
     }

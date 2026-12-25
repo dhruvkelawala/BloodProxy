@@ -27,12 +27,36 @@ priv fn knock(mut g: Gate, rules: GateRules, ip: str, key: str, now: i64) -> str
 
 priv fn rules() -> GateRules { GateRules { secret: "right" } }
 
-test "five failures lock an address for half an hour, even from the right key" {
+test "five failures lock an address for half an hour, and the right key ends it" {
     let g = Gate.new([9; 32])
     for i in 0..5 { assert knock(mut g, rules(), LOCAL, "wrong", i.to_i64() * SECOND) == "401 invalid management key" }
-    assert knock(mut g, rules(), LOCAL, "right", 5 * SECOND) == "403 IP banned due to too many failed attempts. Try again in 29m59s"
+    assert knock(mut g, rules(), LOCAL, "other", 5 * SECOND) == "403 IP banned due to too many failed attempts. Try again in 29m59s"
     assert knock(mut g, rules(), "::1", "right", 5 * SECOND) == "in"
-    assert knock(mut g, rules(), LOCAL, "right", 4 * SECOND + BAN) == "in"
+    // Another key was looked at just now, so the right one has to wait, and that costs it nothing.
+    assert knock(mut g, rules(), LOCAL, "right", 6 * SECOND).starts_with("403")
+    assert knock(mut g, rules(), LOCAL, "right", 7 * SECOND) == "in"
+    for _i in 0..4 { assert knock(mut g, rules(), LOCAL, "wrong", 8 * SECOND).starts_with("401") }
+    assert knock(mut g, rules(), LOCAL, "right", 8 * SECOND) == "in"
+}
+
+test "a program that goes on with an old key doesn't keep the owner out of a lockout" {
+    let g = Gate.new([9; 32])
+    for i in 0..500i64 { assert knock(mut g, rules(), LOCAL, "old", i * SECOND / 10) != "in" }
+    assert knock(mut g, rules(), LOCAL, "right", 50 * SECOND) == "in"
+}
+
+test "in a lockout one new key in two seconds is looked at, and none from where nobody may ask" {
+    let g = Gate.new([9; 32])
+    let far = GateRules { allow_remote: true, secret: "right" }
+    for _i in 0..5 { let _ = knock(mut g, far, "10.0.0.9", "wrong", 0) }
+    // Guesses come ten times a second. Only one in twenty is looked at, so the right one gets by unnoticed.
+    let looked: u64 = 0
+    for i in 1..200i64 { if i % 20 != 1 { assert knock(mut g, far, "10.0.0.9", if i % 20 == 5 { "right" } else { "guess$i" }, i * SECOND / 10).starts_with("403") } else { looked += 1; let _ = knock(mut g, far, "10.0.0.9", "guess$i", i * SECOND / 10) } }
+    assert looked == 10
+    assert knock(mut g, rules(), "10.0.0.9", "right", 100 * SECOND).starts_with("403 IP banned")
+    // A key that was wrong is looked at again once the owner has made it the right one.
+    assert knock(mut g, far, "10.0.0.9", "new", 102 * SECOND).starts_with("403")
+    assert knock(mut g, GateRules { allow_remote: true, secret: "new" }, "10.0.0.9", "new", 104 * SECOND) == "in"
 }
 
 test "a success clears earlier failures" {
@@ -49,7 +73,7 @@ test "a caller without a key is told so and never locked out" {
     assert g.attempts.len() == 0 && knock(mut g, rules(), LOCAL, "right", 100) == "in"
     // It doesn't help anybody who guesses either: only a right key clears the count.
     for i in 0..4 { let _ = i; assert knock(mut g, rules(), LOCAL, "wrong", 200).starts_with("401"); assert knock(mut g, rules(), LOCAL, "", 200).starts_with("401 missing") }
-    assert knock(mut g, rules(), LOCAL, "wrong", 200).starts_with("401") && knock(mut g, rules(), LOCAL, "right", 200).starts_with("403")
+    assert knock(mut g, rules(), LOCAL, "wrong", 200).starts_with("401") && knock(mut g, rules(), LOCAL, "wrong", 200).starts_with("403")
 }
 
 test "addresses that went quiet are forgotten without anybody's asking" {
@@ -109,6 +133,9 @@ test "the gate follows its rules whatever happens" {
         let fails: [u64; 2] = [0, 0]
         let until: [i64; 2] = [0, 0]
         let last: [i64; 2] = [0, 0]
+        // During a ban: when a key may be looked at again, and whether the wrong one has been.
+        let turn: [i64; 2] = [0, 0]
+        let known: [bool; 2] = [false, false]
         let swept: i64 = 0
         let good = true
         for i in 0..t.pick(40) {
@@ -127,14 +154,18 @@ test "the gate follows its rules whatever happens" {
             }
             let right = t.pick(3) == 0
             let said = knock(mut g, rules(), if who == 0 { LOCAL } else { "::1" }, if right { "right" } else { "wrong" }, now)
-            if until[who] > now { good = good && said.starts_with("403 IP banned") } else if right {
+            if until[who] > now {
+                let looks = now >= turn[who] && (right || !known[who])
+                good = good && (if looks && right { said == "in" } else { said.starts_with("403 IP banned") })
+                if looks && right { until[who] = 0; fails[who] = 0 } else if looks { turn[who] = now + 2 * SECOND; known[who] = true }
+            } else if right {
                 good = good && said == "in"
                 fails[who] = 0
             } else {
                 good = good && said.starts_with("401")
                 fails[who] += 1
                 last[who] = now
-                if fails[who] == 5 { fails[who] = 0; until[who] = now + BAN }
+                if fails[who] == 5 { fails[who] = 0; until[who] = now + BAN; turn[who] = 0; known[who] = false }
             }
         }
         good

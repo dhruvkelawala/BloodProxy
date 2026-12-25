@@ -48,6 +48,13 @@ assert not list(lost_words(moved, {"provider": {"0": {"body": {"system": [text("
 assert list(lost_words(moved, {"provider": {"0": {"body": {"messages": [hello]}}}}))
 own = lambda *system: {"provider": {"0": {"headers": {"user-agent": "claude-cli/2.1.354"}, "body": {"system": list(system), "messages": [hello]}}}}
 assert not list(lost_words(own(*forged), own(text(line("cch=00000;")), text(IDENTITY)))) and list(lost_words(own(*forged), own()))
+# Half an event, and right beside it what isn't one.
+ev = lambda kind, data: {"event": kind, "data": data}
+begin, word, half, err, stop = ev("message_start", {"a": 1}), ev("content_block_delta", {"b": 1}), ev("content_block_delta", '{"b": '), ev("error", {"type": "error"}), ev("message_stop", {})
+for a, b, want in [([begin, word, half, err], [begin, word, err], True), ([begin, word, half, err], [begin, err], False), ([begin, word, half, err], [begin, word], False), ([begin, word, err], [begin, err], False), ([begin, half, word, err], [begin, word, err], False),
+                   ([ev("message_start", "{"), err], [begin, word, stop], True), ([ev("message_start", "{"), err], [begin, word], False), ([ev("message_start", "{"), err], [], False), ([begin, half, err], [begin, word, stop], False)]:
+    assert bool(meant("client.0.body", a, b)) is want, (a, b)
+assert meant("client.1.body.files[0].siwc_bind_supported", True, False) and not meant("client.1.body.files[0].siwc_bind_supported", False, True) and not meant("client.1.body.files[0].disabled", True, False)
 # Go makes these up for others, but Claude Code brought its own.
 sent = lambda agent, headers, body: {"provider": {"0": {"headers": {"user-agent": agent, **headers}, "body": body}}}
 full = ({"x-app": "cli", "x-client-request-id": "<uuid>"}, {"metadata": {"user_id": "u"}})

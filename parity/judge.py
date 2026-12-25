@@ -110,6 +110,15 @@ def lost_marks(go, other):
         if isinstance(x, dict) and isinstance(y, dict) and "metadata" in x and "metadata" not in y: yield f"provider.{i}.body.metadata (the client's own)", x["metadata"], "(absent)"
 
 
+def torn(go, other):
+    """Whether the only difference between two streams is half an event that Go passed on before the error. If that was
+    the first event, nothing had reached the client yet, and ours may have had a whole answer from another try."""
+    if not isinstance(go, list) or not isinstance(other, list) or not all(isinstance(e, dict) for e in go + other) or len(go) < 2: return False
+    half = [i for i, e in enumerate(go) if e.get("event") != "error" and isinstance(e.get("data"), str)]
+    if half != [len(go) - 2] or go[-1].get("event") != "error": return False
+    return go[:-2] + go[-1:] == other or (len(go) == 2 and bool(other) and other[0].get("event") == "message_start" and other[-1].get("event") == "message_stop" and all(isinstance(e.get("data"), dict) for e in other))
+
+
 def meant(at, go, other):
     """Why a difference is meant to be there, or "" when it isn't. It looks at the values, not only the field."""
     if at.startswith("provider.") and at.rpartition(".headers.")[2] in CLAUDE_HEADERS: return OWN_CLAUDE
@@ -125,6 +134,9 @@ def meant(at, go, other):
     if at.startswith("provider.") and at.endswith(".body.metadata") and go == {"user_id": "<hex>"} and other == "(absent)": return "Go invents a user id for clients that aren't Claude Code"
     # Dhruv, 2026-12-25: "answers from the management API that hold tokens, keys or config carry `Cache-Control: no-store`".
     if re.fullmatch(r"client\.\d+\.headers\.cache-control", at) and go == "(absent)" and other == "no-store": return "answers that hold tokens, keys or config aren't for a browser to keep"
+    # Dhruv, 2026-12-25: a half event isn't passed on, and the dashboard doesn't offer what this proxy can't do.
+    if at.startswith("client.") and at.endswith(".body") and torn(go, other): return "Go passes on half an event when Claude's connection breaks, and a client that reads JSON trips over it"
+    if at.startswith("client.") and at.endswith(".siwc_bind_supported") and go is True and other is False: return "a second Codex sign-in can't be added here, so the dashboard doesn't offer it"
     return DISGUISE if disguised(at, go, other) else ""
 
 
@@ -758,6 +770,12 @@ def a_rule_puts_betas_in_the_body(p): return [claude(p, stream=False)]
 @scene(**rules("override", "claude", {"speed": "fast"}))
 def a_rule_needs_a_beta(p): return [claude(p), claude(p, stream=False)]
 def as_stream(events): return b"".join(f"event: {k}\ndata: {json.dumps(v)}\n\n".encode() for k, v in events)
+# The connection breaks inside an event: the third, and the very first. Go passes the half event on.
+@scene(logins=(("claude-a", "claude"),), only=("client",))
+def claude_torn(p):
+    whole = as_stream(claude_events("claude-opus-5-6")); out = []
+    for at in (whole.index(b"content_block_delta") + 60, 40): p.world.push(CLAUDE, ("torn", whole[:at])); out.append(claude(p))
+    return out
 @scene(logins=(("claude-a", "claude"),), only=("client",))
 def claude_packed_without_a_word(p):
     p.world.push(CLAUDE, ("raw", gzip.compress(as_stream(claude_events("claude-opus-5-6"))), "text/event-stream")); return [claude(p)]

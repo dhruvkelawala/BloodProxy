@@ -35,9 +35,12 @@ Ctrl-C stops it once open streams have finished, for as long as `server.shutdown
 
 - **A 5xx to a Claude token refresh.** Go sends the token again at once. The token may be used up by then, and sending it twice can end the sign-in, so this proxy waits unless the answer proves the token unused. Only when the access token has run out too, and nothing is left to lose, does it send the token one last time. It asks the owner to sign in if that fails as well.
 - **No client keys.** With `access.api-keys` empty, missing or blank, Go lets everyone in. This proxy won't start like that, won't save such a config from the dashboard, and keeps the old one if the file is edited that way.
-- **The dashboard's lockout.** Go counts requests without a key as wrong ones, so a page opened without a key can lock its owner out for half an hour. Here only wrong keys count.
+- **The dashboard's lockout.** Go counts requests without a key as wrong ones, so a page opened without a key can lock its owner out for half an hour. Here only wrong keys count, and the right key ends a lockout, which another program with an old key may have caused. Only one new key in two seconds is looked at meanwhile.
 - **What browsers may keep.** Answers of the management API that hold tokens, keys or config say `Cache-Control: no-store`, which most of Go's don't.
 - **The dashboard page.** Go falls back on a page from its project's website, and replaces a page the owner put there. This proxy takes only a page that matches the digest its GitHub release publishes, and never replaces the owner's own.
+- **An upload that is no account** doesn't replace one that is. In Go it does, and that login is gone.
+- **A second Codex sign-in** can't be added from the dashboard, so its button isn't offered. An account file that has one works.
+- **A Claude answer that breaks off inside an event** ends with the error alone. Go passes the half event on first.
 - **A packed request** may unpack to 128 MB unless `server.max-request-body-bytes` says otherwise.
 
 ## How it fits together
