@@ -1,5 +1,8 @@
 /// Every order in which sign-ins from the page and later goes at the ones that wait can meet, explored with
 /// `pkg/verify` on the functions that ship. All of them are for one account, and a higher number is newer.
+///
+/// Another program, the command line say, saves sign-ins of its own. It takes the file's lock and not the queue's, and
+/// tells nobody. And whatever is in the file can be renewed, which gives it another token and makes it no newer.
 namespace accounts.waiting_model
 
 @derive(Copy, Eq, Hash, Show)
@@ -9,46 +12,69 @@ pub enum Law {
     /// The newest sign-in is in the file or waits here. Its code is used up, so nobody else has it.
     NoneLost,
 }
-@derive(Copy, Eq, Hash, Show) pub enum Act { SignIn, Save(bool), Note, Pick, Lock, Write(bool), Settle }
+@derive(Copy, Eq, Hash, Show) pub enum Act { SignIn, Save(bool), Note, Pick, Lock, Write(bool), Settle, Outside, Renew }
 @derive(Copy, Eq, Hash, Show) pub enum Page { Idle, Saving, Noting { ok: bool } }
-/// `number` is the queue's, and `sign_in` which one it was when it came due.
-@derive(Copy, Eq, Hash, Show) pub enum Nurse { Idle, Picked { number: u64, sign_in: u64 }, Holding { number: u64, sign_in: u64 }, Written { number: u64, ok: bool } }
+/// A token: which sign-in it's from, and how often it has been renewed.
+@derive(Copy, Eq, Hash, Show) pub struct Token { pub sign_in: u64 = 0, pub renewed: u64 = 0 }
+/// A sign-in that waits, and the token that the file held before its first go.
+@derive(Copy, Eq, Hash, Show) pub struct Wait { pub sign_in: u64, pub before: Token }
+/// `number` is the queue's, and `it` what went by it when it came due.
+@derive(Copy, Eq, Hash, Show) pub enum Nurse { Idle, Picked { number: u64, it: Wait }, Holding { number: u64, it: Wait }, Written { number: u64, ok: bool } }
 /// Mistakes to see caught.
-@derive(Copy, Eq, Hash, Show) pub enum Slip { None, LocksNothing, LooksAtNothing }
+@derive(Copy, Eq, Hash, Show) pub enum Slip { None, LocksNothing, LooksAtNothing, LeavesFileUnread, TakesRenewedForNew }
 
 @derive(Eq, Hash)
 pub struct World {
-    pub file: u64 = 0
-    pub waiting: accounts.Waiting<u64> = accounts.Waiting {}
+    pub file: Token = Token {}
+    /// What the file held when the page's latest sign-in came.
+    pub before: Token = Token {}
+    pub waiting: accounts.Waiting<Wait> = accounts.Waiting {}
     pub page: Page = .Idle
     pub nurse: Nurse = .Idle
     pub begun: u64 = 0
+    /// The page's own latest.
+    pub latest: u64 = 0
     pub faults: u64 = 0
     pub back: bool = false
 }
 pub struct Machine { pub slip: Slip = .None }
 const SIGN_INS: u64 = 3
 const FAULTS: u64 = 3
+const RENEWALS: u64 = 2
 
-priv fn World.write(mut w: World, n: u64, ok: bool) { if ok { if n < w.file { w.back = true }; w.file = n } else { w.faults += 1 } }
+priv fn World.write(mut w: World, n: u64, ok: bool) { if ok { if n < w.file.sign_in { w.back = true }; w.file = Token { sign_in: n } } else { w.faults += 1 } }
+/// The tokens that one that waits knows of. The journal adds what became of the one that was there before it.
+priv fn known(m: Machine, w: World, it: Wait) -> Vec<Token> {
+    let out: Vec<Token> = [it.before, Token { sign_in: it.sign_in }]
+    if !(m.slip is .TakesRenewedForNew) { for n in 1..=RENEWALS { out.push(Token { sign_in: it.before.sign_in, renewed: n }) } }
+    out
+}
 
 priv fn step(m: Machine, s: World, a: Act) -> Option<World> {
     let w = s.clone()
     match a {
-        .SignIn => { w.begun += 1; w.page = .Saving },
-        .Save(ok) => { w.write(w.begun, ok); w.page = .Noting { ok } },
+        .SignIn => { w.begun += 1; w.before = w.file; w.page = .Saving },
+        .Outside => { w.begun += 1; w.file = Token { sign_in: w.begun } },
+        .Renew => w.file.renewed += 1,
+        .Save(ok) => { w.write(w.begun, ok); w.latest = w.begun; w.page = .Noting { ok } },
         .Note => {
             let .Noting { ok } = w.page else { return .None }
             w.waiting.forget({ _old => true })
-            if !ok { let _ = w.waiting.add(w.begun, 0) }
+            if !ok { let _ = w.waiting.add(Wait { sign_in: w.latest, before: w.before }, 0) }
             w.page = .Idle
         },
-        .Pick => { let n = w.waiting.due(std.i64.MAX)[0]; w.nurse = .Picked { number: n, sign_in: w.waiting.held(n) ?? 0 } },
+        .Pick => { let n = w.waiting.due(std.i64.MAX)[0]; let .Some(it) = w.waiting.held(n) else { return .None }; w.nurse = .Picked { number: n, it } },
         .Lock => {
-            let .Picked { number, sign_in } = w.nurse else { return .None }
-            w.nurse = if w.waiting.held(number) is .Some(_) || m.slip is .LooksAtNothing { .Holding { number, sign_in } } else { .Idle }
+            let .Picked { number, it } = w.nurse else { return .None }
+            w.nurse = if w.waiting.held(number) is .Some(_) || m.slip is .LooksAtNothing { .Holding { number, it } } else { .Idle }
         },
-        .Write(ok) => { let .Holding { number, sign_in } = w.nurse else { return .None }; w.write(sign_in, ok); w.nurse = .Written { number, ok } },
+        // Looking at the file and writing it are one step, under its lock.
+        .Write(ok) => {
+            let .Holding { number, it } = w.nurse else { return .None }
+            let stays = !(m.slip is .LeavesFileUnread) && accounts.is_news(w.file, known(m, w, it))
+            if !stays { w.write(it.sign_in, ok) }
+            w.nurse = .Written { number, ok: ok || stays }
+        },
         .Settle => { let .Written { number, ok } = w.nurse else { return .None }; w.waiting.written(number, ok, 0); w.nurse = .Idle },
     }
     .Some(w)
@@ -63,6 +89,9 @@ impl verify.Model<World, Act> for Machine {
             .Saving => { out.push(.Save(true)); if s.faults < FAULTS { out.push(.Save(false)) } },
             .Noting { .. } => out.push(.Note),
         }
+        // Of two that are saved at the very same moment neither is the newer one.
+        if !free && s.begun < SIGN_INS && !(s.page is .Saving) { out.push(.Outside) }
+        if !free && s.file.renewed < RENEWALS { out.push(.Renew) }
         match s.nurse {
             .Idle => if s.waiting.due(std.i64.MAX).len() > 0 { out.push(.Pick) },
             .Picked { .. } => if free || s.page is .Idle { out.push(.Lock) },
@@ -73,10 +102,10 @@ impl verify.Model<World, Act> for Machine {
     fn step(m: Self, s: World, a: Act) -> Option<World> { step(m, s, a) }
     fn check(_m: Self, s: World, mut broken: Vec<verify.FailureId>) {
         if s.back { broken.push(broke(.NewestStays)) }
-        if s.page is .Idle && s.file != s.begun && !s.waiting.all().contains(s.begun) { broken.push(broke(.NoneLost)) }
+        if s.page is .Idle && s.file.sign_in != s.begun && !s.waiting.all().any({ x => x.sign_in == s.begun }) { broken.push(broke(.NoneLost)) }
     }
 }
-impl verify.Named<Act> for Machine { fn action_name(_m: Self, a: Act) -> str { match a { .SignIn => "sign in", .Save(_) => "save", .Note => "note", .Pick => "pick", .Lock => "lock", .Write(_) => "write", .Settle => "settle" } } }
+impl verify.Named<Act> for Machine { fn action_name(_m: Self, a: Act) -> str { match a { .SignIn => "sign in", .Save(_) => "save", .Note => "note", .Pick => "pick", .Lock => "lock", .Write(_) => "write", .Settle => "settle", .Outside => "outside", .Renew => "renew" } } }
 priv fn broke(law: Law) -> verify.FailureId { verify.FailureId.invariant("house", .Custom("$law")) }
 priv fn explore(move m: Machine, name: str) -> verify.Proof<Act> { verify.spec<Machine, World, Act>(move m).try_explore(.{ name: name.clone(), max_states: .Some(1_000_000) }).verdict }
 
@@ -87,9 +116,11 @@ test "a sign-in that waited never replaces a newer one, in the file or in memory
         proof.assert_proved()
     }
 }
-test "writing one without looking again, or without the lock, is caught" {
+test "writing one without looking again, without the lock, or without a look at the file, is caught" {
     verify.assert_all_break([
-        verify.breaks("looks at nothing", explore(Machine { slip: .LooksAtNothing }, "looks at nothing"), op: .Some("house"), kind: .Some(.Custom("${Law.NewestStays}"))),
-        verify.breaks("locks nothing", explore(Machine { slip: .LocksNothing }, "locks nothing"), op: .Some("house"), kind: .Some(.Custom("${Law.NewestStays}"))),
+        verify.breaks("looks at nothing", explore(Machine { slip: .LooksAtNothing }, "looks at nothing"), op: .Some("house"), kind: .Some(.Custom("${Law.NoneLost}"))),
+        verify.breaks("leaves the file unread", explore(Machine { slip: .LeavesFileUnread }, "leaves the file unread"), op: .Some("house"), kind: .Some(.Custom("${Law.NewestStays}"))),
+        verify.breaks("takes a renewed token for a sign-in", explore(Machine { slip: .TakesRenewedForNew }, "takes a renewed token for a sign-in"), op: .Some("house"), kind: .Some(.Custom("${Law.NoneLost}"))),
+        verify.breaks("locks nothing", explore(Machine { slip: .LocksNothing }, "locks nothing"), op: .Some("house"), kind: .Some(.Custom("${Law.NoneLost}"))),
     ])
 }

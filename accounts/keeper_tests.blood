@@ -827,6 +827,55 @@ test "claude: a refusal that may pass ends nothing, even when the access token w
     }
 }
 
+test "a sign-in that waited gives way to one that somebody else saved meanwhile" {
+    for had in ["nothing", "an account"] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(accounts.fakes.Provider {}), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+            std.sys.Fs.make_dir_all(DIR)?
+            std.sys.write_text("$DIR/ballast", "0123456789")?
+            if had != "nothing" { setup(.Claude, "r0", "2027-12-24T12:00:00Z")? }
+            let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            std.sim.Disk.faults(FULL)
+            assert (try k.save_login(signed_in("first"))) is .Err(.Disk(_))
+            std.sim.Disk.faults(FINE)
+            // The command line signs in, which this proxy doesn't hear of.
+            let _ = accounts.Folder.at(DIR).save_login(signed_in("second"))?
+            Dial.turn(accounts.MINUTE)
+            let _ = k.tend()
+            assert on_disk(.Claude, "refresh_token") == "second" && k.only_here().len() == 0 && k.is_behind()
+        }
+    }
+}
+
+test "a sign-in that waited still replaces the old one, though that was renewed or edited meanwhile" {
+    for how in ["edited", "renewed here", "renewed here, unsaved", "renewed elsewhere", "removed"] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+            setup(.Claude, "r0", GONE)?
+            let used = std.sys.Fs.read_text(path(.Claude))?.len()
+            let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            std.sim.Disk.faults(std.sim.SimFsFaults { space: used + 40, ..FULL })
+            if how == "renewed here, unsaved" { assert (try k.force(name(.Claude))).is_err() && k.only_here().len() == 1 }
+            assert (try k.save_login(signed_in("first"))) is .Err(.Disk(_))
+            std.sim.Disk.faults(FINE)
+            match how {
+                "edited" => { let _ = accounts.Folder.at(DIR).edit(name(.Claude), [("note", .Some(accounts.text_value("mine")))]) },
+                "renewed here" => { let _ = k.force(name(.Claude))? },
+                "renewed elsewhere" => {
+                    // Twice, by a proxy that this one knows only from the journal.
+                    for _i in 0..2 { let r = accounts.Rotation.begin(.Claude, "", ""); accounts.Folder.at(DIR).run(path(.Claude), mut r); assert r.end is .Some(.Fresh) }
+                },
+                "removed" => std.sys.Fs.remove(path(.Claude))?,
+                _ => {},
+            }
+            if how.starts_with("renewed") { assert how.ends_with("unsaved") || on_disk(.Claude, "refresh_token").starts_with("r0+") }
+            Dial.turn(accounts.MINUTE)
+            let _ = k.tend()
+            assert on_disk(.Claude, "refresh_token") == "first" && k.only_here().len() == 0 && (how != "edited" || on_disk(.Claude, "note") == "mine")
+        }
+    }
+}
+
 priv fn codex(k: accounts.Keeper) -> accounts.Account { k.get(name(.Codex)) ?? accounts.Account { id: "", provider: .Codex, doc: accounts.empty_doc() } }
 /// A provider whose tokens last ten days, as Codex's do.
 priv fn openai(live: Vec<str>) -> accounts.fakes.Provider { accounts.fakes.Provider { live: live.clone(), lasts: 864_000 } }

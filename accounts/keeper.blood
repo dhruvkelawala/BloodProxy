@@ -33,6 +33,9 @@ const CAPABILITIES: str = "Current System Capabilities are:"
 
 /// A rotation whose result this machine's disk wouldn't take or give. `next` is by the steady clock.
 priv struct Unsaved { id: str, path: str, r: Rotation, failure: Failure, tries: u32 = 0, next: i64 }
+/// A finished sign-in that the disk wouldn't take. `known` are the tokens that the folder held when it began to wait,
+/// and what this process has got for them since.
+priv struct Homeless { login: Account, known: Vec<str> }
 /// Anthropic asked for no more refreshes with this token until then, by the steady clock.
 priv struct Block { key: str, until: i64 }
 
@@ -42,7 +45,7 @@ priv struct Book {
     policy: Policy
     unsaved: Vec<Unsaved> = []
     /// Finished sign-ins that the disk wouldn't take.
-    homeless: Waiting<Account> = Waiting {}
+    homeless: Waiting<Homeless> = Waiting {}
     blocks: Vec<Block> = []
     senders: Senders = Senders {}
     /// Receipts that the journal wouldn't take, of tokens that are in their account files.
@@ -383,7 +386,7 @@ priv fn Keeper.refresh_locked(k: Keeper, mut a: Account, path: str, spurned: str
         if r.owes() is .Some((of, receipt)) { k.book.with_mutex({ mut b => b.owed.push((g, of.clone(), receipt.clone())) }); k.pay_receipts() }
         if !(r.end is .Some(.Unsaved { .. })) { k.forget_unsaved(id, g) }
         match r.end {
-            .Some(.Fresh) => { fresh = true; k.unblock(key) },
+            .Some(.Fresh) => { fresh = true; k.unblock(key); k.follow(token, g.token(a.doc)) },
             .Some(.Adopted) => moved = true,
             .Some(.Failed(f)) => {
                 if g is .Claude && f.status == 429 { k.block(key, f.retry_after ?? 5 * SECOND) }
@@ -444,6 +447,13 @@ priv fn Keeper.pay_receipts(k: Keeper) needs { std.sys.Fs } {
     }
 }
 
+/// A token was replaced by a refresh, which is no news to a sign-in that waits to take its place.
+priv fn Keeper.follow(k: Keeper, old: str, new: str) {
+    k.book.with_mutex({ mut b =>
+        for i in 0..b.homeless.list.len() { if b.homeless.list[i].what.known.contains(old) { b.homeless.list[i].what.known.push(new.clone()) } }
+    })
+}
+
 priv fn Keeper.forget_unsaved(k: Keeper, id: str, g: Grant) { k.book.with_mutex({ mut b => b.unsaved.retain({ u => u.id != id || u.r.grant != g }) }) }
 priv fn Keeper.keep_unsaved(k: Keeper, id: str, path: str, r: Rotation, f: Failure) needs { std.sys.Clock } {
     let now = steady_ms()
@@ -474,11 +484,13 @@ priv fn Keeper.block(k: Keeper, key: str, wait: i64) needs { std.sys.Clock } { k
 pub fn Keeper.save_login(k: Keeper, fresh: Account) -> Saved needs { std.sys.Fs, Wire, std.sys.Clock } fails { LoginError } {
     let done = k.filing.with_mutex({ mut turn =>
         turn += 1
+        // Looked at before the first go, so that whatever comes after that is newer than this one.
+        let known = known_in(match try k.folder.scan() { .Ok(s) => s.accounts.clone(), .Err(_) => k.all() }, fresh.provider)
         let done = try k.folder.save_login(fresh)
         let now = steady_ms()
         k.book.with_mutex({ mut b => match done {
-            .Ok(_) => { b.homeless.forget({ old => is_same_login(old, fresh) }); b.behind = true },
-            .Err(.Disk(_)) => { b.homeless.forget({ old => is_same_login(old, fresh) }); let _ = b.homeless.add(fresh, now) },
+            .Ok(_) => { b.homeless.forget({ old => is_same_login(old.login, fresh) }); b.behind = true },
+            .Err(.Disk(_)) => { b.homeless.forget({ old => is_same_login(old.login, fresh) }); let _ = b.homeless.add(Homeless { login: fresh.clone(), known }, now) },
             .Err(_) => {},
         } })
         done
@@ -501,18 +513,19 @@ priv fn is_same_login(a: Account, b: Account) -> bool {
 
 /// The owner has put another file in this account's place, or removed it. A sign-in from before that
 /// mustn't come back. For whoever holds `filing`.
-pub fn Keeper.superseded(k: Keeper, id: str) { k.book.with_mutex({ mut b => b.homeless.forget({ old => std.text.eq_ignore_ascii_case(old.id, id) }) }) }
+pub fn Keeper.superseded(k: Keeper, id: str) { k.book.with_mutex({ mut b => b.homeless.forget({ old => std.text.eq_ignore_ascii_case(old.login.id, id) }) }) }
 
 priv fn Keeper.house_logins(k: Keeper, only: Option<Provider>) needs { std.sys.Fs, Wire, std.sys.Clock } {
     let now = steady_ms()
     let due = k.book.with_mutex({ mut b => b.homeless.due(now) })
     for n in due { k.filing.with_mutex({ mut turn => turn += 1; k.house_one(n, only) }) }
 }
-/// Another go at a sign-in that waits, unless a newer one has taken its place since it came due.
+/// Another go at a sign-in that waits, unless a newer one has taken its place: here, since it came due, or in the
+/// file, where the command line and other programs save theirs without a word to this process.
 priv fn Keeper.house_one(k: Keeper, number: u64, only: Option<Provider>) needs { std.sys.Fs, Wire, std.sys.Clock } {
-    let .Some(a) = k.book.with_mutex({ mut b => b.homeless.held(number) }) else { return }
-    if !is_of(a.provider, only) { return }
-    let done = try k.folder.save_login(a)
+    let .Some(h) = k.book.with_mutex({ mut b => b.homeless.held(number) }) else { return }
+    if !is_of(h.login.provider, only) { return }
+    let done = try k.folder.put_login(h.login, .Some(h.known.clone()))
     // Google may have to be asked whose an old file is, and it can be out of reach.
     let waits = done is .Err(.Disk(_)) || done is .Err(.Wire(_))
     let now = steady_ms()
@@ -525,7 +538,7 @@ priv fn is_of(p: Provider, only: Option<Provider>) -> bool { match only { .Some(
 /// those of other providers.
 pub fn Keeper.only_here(k: Keeper, only: Option<Provider> = .None) -> Vec<str> {
     k.book.with_mutex({ mut b =>
-        let out: Vec<str> = [a.id.clone() for a in b.homeless.all() if is_of(a.provider, only)]
+        let out: Vec<str> = [h.login.id.clone() for h in b.homeless.all() if is_of(h.login.provider, only)]
         for u in b.unsaved { if is_of(u.r.grant.provider(), only) && u.r.end is .Some(.Unsaved { noted: false, .. }) { out.push(u.id.clone()) } }
         out
     })

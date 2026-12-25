@@ -286,6 +286,38 @@ pub struct Saved {
 /// it, including being turned off. A file that isn't a usable account is left alone, and the sign-in goes
 /// under another name beside it.
 pub fn Folder.save_login(f: Folder, fresh: Account) -> Saved needs { std.sys.Fs, Wire } fails { LoginError } {
+    f.put_login(fresh, .None)? ?? fail .Disk("somebody else has signed in")
+}
+
+/// What tells one sign-in in a file from another.
+priv fn mark_of(doc: std.json.Value, p: Provider) -> str { let t = (if p is .Claude { Grant.Claude } else { Grant.Codex }).token(doc); if t != "" { t } else { outer_token(doc) } }
+/// The sign-ins that a folder holds for one provider.
+priv fn known_in(all: Vec<Account>, p: Provider) -> Vec<str> { [mark_of(a.doc, p) for a in all if a.provider == p] }
+/// Whether a file holds a sign-in that came after another began to wait for its place, which then stays. `known` is
+/// what that one knows of: itself, whatever was there before it, renewed or not, and "" for nothing at all.
+pub fn is_news<T: Eq>(there: T, known: Vec<T>) -> bool { !known.any({ k => k == there }) }
+/// The same for an account file as it is now. The journal tells a renewed token from somebody's sign-in.
+priv fn Folder.is_newer(f: Folder, there: std.json.Value, mine: Account, before: Vec<str>) -> Result<bool, str> needs { std.sys.Fs } {
+    let known = before.clone()
+    known.push(""); known.push(mark_of(mine.doc, mine.provider))
+    let mark = mark_of(there, mine.provider)
+    if !is_news(mark, known) { return .Ok(false) }
+    let (g, client) = match mine.provider { .Claude => (Grant.Claude, claude.CLIENT.clone()), .Codex => (Grant.Codex, codex.CLIENT.clone()), .Antigravity => return .Ok(true) }
+    // It grows as it goes: a token may have been renewed more than once.
+    let i: u64 = 0
+    while i < known.len() && known.len() < 100_000 {
+        if known[i] != "" {
+            let .Text(receipt) = look(f.claims(g), claim_key(client, known[i])) else { return .Err("the journal can't be read") }
+            if receipt is .Some(text) { let next = field(section(parse_doc(text) ?? empty_doc(), "value"), "refresh_token"); if is_news(next, known) { known.push(next) } }
+        }
+        i += 1
+    }
+    .Ok(is_news(mark, known))
+}
+
+/// The same for a sign-in that had to wait since the folder held the sign-ins in `before`. `.None` when somebody has
+/// signed in to the account since: theirs is the newer one, and stays.
+fn Folder.put_login(f: Folder, fresh: Account, before: Option<Vec<str>>) -> Option<Saved> needs { std.sys.Fs, Wire } fails { LoginError } {
     make_private_dir(f.dir) catch { std.sys.IoError { .. } => fail .Disk("the auth folder can't be made") }
     let found = f.scan() catch { std.sys.IoError { .. } => fail .Disk("the auth folder can't be read") }
     let a = fresh.clone()
@@ -308,22 +340,25 @@ pub fn Folder.save_login(f: Folder, fresh: Account) -> Saved needs { std.sys.Fs,
         if found.accounts.find_index({ x => std.text.eq_ignore_ascii_case(x.id, id) }) is .Some(i) { old = .Some(found.accounts[i].clone()); a.id = found.accounts[i].id.clone() }
     }
     let predecessor: Option<Account> = if a.provider is .Claude { claude_predecessor(found.accounts, a) } else { .None }
+    // This would remove it.
+    if before is .Some(b) { if predecessor is .Some(p) { match f.is_newer(p.doc, a, b) { .Ok(yes) => if yes { return .None }, .Err(why) => fail .Disk(why) } } }
     let path = f.real(a.id)
-    let outcome: Result<std.json.Value, str> = try { with_account(path) { write_login(path, a, old, predecessor) }? } catch { std.sys.IoError { .. } => .Err("the account file can't be locked") }
-    match outcome { .Ok(doc) => a.doc = doc, .Err(why) => fail .Disk(why) }
+    let outcome: Result<Option<std.json.Value>, str> = try { with_account(path) { f.write_login(path, a, old, predecessor, before) }? } catch { std.sys.IoError { .. } => .Err("the account file can't be locked") }
+    match outcome { .Ok(.Some(doc)) => a.doc = doc, .Ok(.None) => return .None, .Err(why) => fail .Disk(why) }
     let leftover: Option<str> = .None
     if predecessor is .Some(p) { if p.id != a.id { std.sys.Fs.remove(f.path(p.id)) catch { std.sys.IoError { .. } => leftover = .Some(p.id.clone()) } } }
     let off = as_flag(a.doc.get_view("disabled")) ?? false
     a.standing = Standing { disabled: off, status: if off { .Disabled } else { .Active } }
-    Saved { account: a, in_the_way: blocked, leftover }
+    .Some(Saved { account: a, in_the_way: blocked, leftover })
 }
 
 /// Writes the sign-in over the file as it is now, provided that's still the account it was a moment ago.
-priv fn write_login(path: str, a: Account, old: Option<Account>, predecessor: Option<Account>) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+priv fn Folder.write_login(f: Folder, path: str, a: Account, old: Option<Account>, predecessor: Option<Account>, before: Option<Vec<str>>) -> Result<Option<std.json.Value>, str> needs { std.sys.Fs } {
     for _go in 0..EDITS {
         let there: Option<str> = match read_whole(path) { .Text(t) => t, _ => return .Err("the account file can't be read") }
+        if before is .Some(b) { if there is .Some(text) { if f.is_newer(parse_doc(text) ?? empty_doc(), a, b)? { return .Ok(.None) } } }
         let doc = merge_login(there, a, old, predecessor)?
-        match replace(path, there, render(doc)) { .Done => return .Ok(doc), .Overtaken => {}, .Failed => return .Err("the account file can't be written") }
+        match replace(path, there, render(doc)) { .Done => return .Ok(.Some(doc)), .Overtaken => {}, .Failed => return .Err("the account file can't be written") }
     }
     .Err("something else keeps writing the account file")
 }
