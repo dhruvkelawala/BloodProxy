@@ -470,3 +470,81 @@ test "turning on an account that is on keeps what's known of its refreshes" {
         assert !has_refresh_error(k)
     }? }
 }
+
+const BODIES: [(str, str, str); 17] = [
+    ("POST", "client-profiles/preview", "{\"policies\":{\"claude\":{\"mode\":\"only\",\"account_ref\":\"bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb\"}}}"), ("POST", "client-profiles", "{\"label\":\"a\",\"policies\":{\"codex\":{\"mode\":\"off\"}}}"), ("POST", "client-profile-keys", "{\"profile_ref\":\"x\",\"key\":\"k\"}"),
+    ("POST", "client-profile-accounts/enroll", "{\"account_ref\":\"x\"}"), ("PUT", "config/routing/retry/request-retry", "1.5e3"), ("PATCH", "config/observability", "{\"logs\":{\"debug\":true}}"), ("PUT", "config.yaml", "config-version: 8\nserver: {port: 1}\n"),
+    ("POST", "requests/api-call", "{\"method\":\"GET\",\"url\":\"https://u@[::1%25a]:1/%41?q#f\",\"header\":{\"Host\":\"h.\"},\"data\":\"$$TOKEN$$\",\"proxy_url\":\"socks5://p:1\"}"), ("POST", "routing/cooldown/reset", "{\"name\":\"a\"}"), ("POST", "credentials?name=n.json", "{\"type\":\"claude\",\"email\":\"n\"}"),
+    ("PATCH", "credentials/status", "{\"name\":\"claude-a@example.com.json\",\"disabled\":false}"), ("PATCH", "credentials/fields", "{\"name\":\"claude-a@example.com.json\",\"weight\":3,\"headers\":{\"X\":\"y\"},\"model_aliases\":[{\"name\":\"a\"}]}"), ("POST", "credentials/refresh", "{\"name\":\"zz\"}"), ("POST", "credentials/verify", "{\"auth_index\":\"zz\",\"model\":\"m\"}"),
+    ("POST", "oauth/auth-url", "{\"provider\":\"codex\",\"verify\":\"yes\"}"), ("POST", "oauth/callback", "{\"redirect_url\":\"http://localhost:1455/auth/callback?code=c&state=s\"}"), ("GET", "observability/logs", ""),
+]
+const ODD: [str; 9] = ["é", "🙂", "\0", "\"", "{", "%", ".", "-", "99999999999999999999"]
+
+/// `s` with something wrong at every `step`th place: cut short there, or with an odd character put in.
+priv fn bent(s: str, step: u64, first: u64 = 0) -> Vec<str> {
+    let out: Vec<str> = [s.clone(), ""]
+    let i = first
+    while i <= s.len() {
+        if s.is_char_boundary(i) {
+            out.push(s[0..i].clone())
+            for k in 0..ODD.len() { out.push("${s[0..i]}${ODD[k]}${s[i..s.len()]}") }
+        }
+        i += step
+    }
+    out
+}
+
+test "a request in any shape is answered without a crash" {
+    provide { World, Stage.At(NOON), dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } { staged() { d, k =>
+        for i in 0..BODIES.len() {
+            let (method, path, body) = BODIES[i]
+            for b in bent(body, 2) { let _ = d.answer(k, ask(method, "/v8/management/$path", b)) }
+            // What was changed on the way mustn't decide what the next one meets.
+            lay_out() catch { std.sys.IoError { .. } => assert false }
+            let _ = try k.reload()
+        }
+        for q in ["config/server/port", "config.yaml?raw=1", "credentials?name=claude-a@example.com.json&page=2", "observability/logs?limit=5&after=1798113600&cursor=MA", "observability/logs/errors/error-v1-messages-2026-12-24T195811-a1b2c3d4.log", "observability/logs/requests/a1b2c3d4", "oauth/auth-url?provider=claude&verify=1", "observability/usage/queue?count=3", "client-profiles/6ea741d4-c122-4c46-924b-c93f15a99f39"] {
+            for x in bent(q, 1) { for method in ["GET", "DELETE", "PUT"] { if method != "DELETE" || !q.starts_with("cred") { let _ = d.answer(k, ask(method, "/v8/management/$x", "1", KEY, [accounts.head("If-Match", x)])) } } }
+        }
+        for path in bent("/v8/management/config", 1) { let _ = d.answer(k, dashboard.Request { method: "GET", path: path.clone(), client: "é[::1]", headers: [accounts.head("Authorization", "Bearer $path")] }); Stage.tick(3_600_000) }
+        let form = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"n.json\"\r\n\r\n{\"type\":\"claude\"}\r\n--b--\r\n"
+        for b in bent(form, 1) { let _ = d.answer(k, ask("POST", "/v8/management/credentials", b, KEY, [accounts.head("Content-Type", "multipart/form-data; boundary=b")])) }
+        for t in bent("multipart/form-data; boundary=\"b\"; x*=utf-8''%41", 1) { let _ = d.answer(k, ask("POST", "/v8/management/credentials", form, KEY, [accounts.head("Content-Type", t)])) }
+    }? }
+}
+
+test "logs with any names and lines in them are listed and read without a crash" {
+    provide { World, Stage.At(NOON), dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } { staged() { d, k =>
+        let lines = ""
+        for l in bent("[2026-12-24 11:00:00] [abcdef01] [info ] one", 1) { lines.push("$l\n") }
+        let _ = try std.sys.write_text("$LOGS/main.log", lines)
+        // A few names at a time: listing them takes longer than the square of their number.
+        for first in 0..16u64 {
+            for n in bent("main-2026-12-24T11-00-00.123-12.log.gz", 16, first) { if n != "" { let _ = try std.sys.write_text("$LOGS/$n", "[2026-12-24 11:00:00] x\n") } }
+            for n in bent("error-v1-messages-2026-12-24T195811-a1b2c3d4.log", 16, first) { if n != "" { let _ = try std.sys.write_text("$LOGS/$n", "x") } }
+            for q in ["observability/logs", "observability/logs?limit=7", "observability/logs?after=1", "observability/logs/errors", "observability/logs/requests/a1b2c3d4", "observability/logs/requests/é"] { let _ = d.answer(k, ask("GET", "/v8/management/$q")) }
+            let all: Vec<std.sys.DirEntry> = std.sys.Fs.list(LOGS) catch { std.sys.IoError { .. } => [] }
+            for e in all { if e.name != "main.log" { let _ = try std.sys.Fs.remove("$LOGS/${e.name}") } }
+        }
+        // Go back page by page, with each page's own mark bent too.
+        let page = d.answer(k, ask("GET", "/v8/management/observability/logs?limit=3"))
+        for name in ["cursor", "next-cursor", "next_cursor"] { let c = part(page, name); if c != "" { for x in bent(c, 1) { let _ = d.answer(k, ask("GET", "/v8/management/observability/logs?cursor=$x")) } } }
+        assert d.answer(k, ask("DELETE", "/v8/management/observability/logs")).status == 200
+    }? }
+}
+
+test "json nested deeper than any stack is refused, wherever it's sent" {
+    provide { World, Stage.At(NOON), dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } { staged() { d, k =>
+        for n in [250u64, 9_000, 300_000] {
+            let deep = ""
+            for _i in 0..n { deep.push("[") }
+            for _i in 0..n { deep.push("]") }
+            for i in 0..BODIES.len() {
+                let (method, path, _b) = BODIES[i]
+                for b in [deep.clone(), "{\"name\":\"$CLAUDE\",\"note\":$deep,\"policies\":$deep,\"provider\":$deep,\"data\":$deep}", "{\"type\":\"claude\",\"x\":$deep}", "a: $deep"] { let _ = d.answer(k, ask(method, "/v8/management/$path", b)) }
+            }
+            let _ = d.answer(k, ask("GET", "/v8/management/config"))
+            let _ = d.answer(k, ask("GET", "/v8/management/credentials"))
+        }
+    }? }
+}

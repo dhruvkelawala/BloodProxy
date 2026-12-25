@@ -1,0 +1,134 @@
+/// Everything here that reads text from outside, given text with something wrong at every place in it. A
+/// trap ends the whole process, and one in the middle of a refresh costs a sign-in.
+namespace accounts.odd_shapes_tests
+
+const NOW: i64 = 1_798_113_600_000
+/// Two, three and four bytes long, white space of more than one byte, and marks that parsers cut at.
+const ODD: [str; 12] = ["é", "€", "🙂", "\u{a0}", "\u{2028}", "\0", "\"", "{", ".", "-", "9", "%"]
+const NUMBERS: [str; 14] = ["0", "-1", "9223372036854775807", "-9223372036854775808", "18446744073709551616", "9223372036854775808", "1e300", "-1e300", "1e999", "1e18", "253402300800", "-62135596801", "0.0000000000000000000001", "99999999999999999999999999999"]
+
+/// `s` cut short at every place, and with every odd character put in, in place of one, and in place of as
+/// many bytes as it's long, so that the length stays right.
+pub fn bent(s: str) -> Vec<str> {
+    let out: Vec<str> = [s.clone(), ""]
+    for i in 0..s.len() + 1 {
+        if !s.is_char_boundary(i) { continue }
+        let (front, back) = (s[0..i].clone(), s[i..s.len()].clone())
+        out.push(front.clone()); out.push(back.clone())
+        for k in 0..ODD.len() {
+            let c = ODD[k].clone()
+            out.push("$front$c$back")
+            if c.len() <= back.len() && back.is_char_boundary(c.len()) { out.push("$front$c${back[c.len()..back.len()]}") }
+        }
+    }
+    out
+}
+
+/// `s` with every run of digits replaced by an enormous number.
+pub fn swollen(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { i += 1; continue }
+        let from = i
+        while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+        for k in 0..NUMBERS.len() { out.push("${s[0..from]}${NUMBERS[k]}${s[i..s.len()]}") }
+    }
+    out
+}
+priv fn all(s: str) -> Vec<str> { let out = bent(s); for x in swollen(s) { out.push(x.clone()) }; out }
+
+const TIMES: [str; 8] = ["2026-11-06T22:05:00Z", "0000-01-01T00:00:00+24:00", "9999-12-31T23:59:59.999999999-24:60", "2026-11-06 22:05", "2024-02-29T00:00:00,5+01:00", "1h30m5.25s", "-9223372036854775808ns9223372036854775808ns", "1790000000000"]
+
+test "times and spans in any shape are read without a crash" {
+    for k in 0..TIMES.len() {
+        for s in all(TIMES[k]) {
+            if accounts.parse_stamp(s) is .Some(t) { let _ = accounts.stamp(t); let _ = accounts.later(t, std.i64.MAX); let _ = accounts.later(t, std.i64.MIN) }
+            let _ = accounts.parse_span(s); let _ = accounts.parse_int(s); let _ = accounts.parse_http_date(s)
+            let v = accounts.text_value(s)
+            let _ = accounts.span_of(v)
+            if accounts.time_of(v) is .Some(t) { let _ = accounts.stamp(t) }
+        }
+    }
+    for t in [std.i64.MIN, std.i64.MIN + 1, std.i64.MAX, -62_135_596_800_001, -62_167_219_200_001, 0] { assert accounts.stamp(t).ends_with("Z") }
+    for s in bent("Thu, 24 Dec 2026 12:02:00 GMT") { let _ = accounts.parse_http_date(s) }
+    assert accounts.parse_http_date("Thu, 24 Dec 2026 12:02:00 GMT") == .Some(NOW + 2 * accounts.MINUTE)
+}
+
+test "an answer with any header is read without a crash" {
+    let waits = all("120")
+    for s in all("Thu, 24 Dec 2026 12:02:00 GMT") { waits.push(s.clone()) }
+    for name in ["Retry-After", "Retry-After-Ms"] {
+        for w in waits {
+            let r = accounts.Response { status: 429, headers: [accounts.head(name, w)], body: "{\"error\":\"slow\"}" }
+            let hold = accounts.claude.retry_after(r, NOW)
+            assert hold >= 5 * accounts.SECOND && hold <= 5 * accounts.MINUTE
+            let _ = accounts.google.read_refresh(r, NOW)
+            let _ = accounts.claude.read_refresh(r, "r0", NOW)
+        }
+    }
+}
+
+priv fn jwt(claims: str) -> str { accounts.fakes.jwt(claims) }
+
+test "answers and tokens in any shape are read without a crash" {
+    let answer = "{\"access_token\":\"${jwt("{\"exp\":1790000000}")}\",\"refresh_token\":\"r\",\"expires_in\":3600,\"earliest_refresh_at\":1790000000,\"scope\":\"a chatgpt.tokens.use.direct\"}"
+    let refusals: Vec<str> = ["{\"error\":\"invalid_grant\",\"error_description\":\"Refresh token expired.\",\"error_uri\":\"https://me@claude.ai:443/restricted/?x#y\"}", "[{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"m\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"TOS_VIOLATION\"}]}}]", "refused: {\"error\":\"invalid_grant\"} (401)"]
+    for s in all(answer) {
+        for r in [accounts.claude.read_tokens(s, "r0", NOW), accounts.codex.read_tokens(s, NOW), accounts.codex.read_siwc_tokens(s, "c", "d", NOW), accounts.google.read_tokens(s, NOW)] {
+            let .Some(v) = r else { continue }
+            for g in [accounts.Grant.Claude, .Codex, .Siwc, .Antigravity] { let d = accounts.empty_doc(); g.apply(mut d, v, NOW); let _ = accounts.render(d) }
+        }
+    }
+    for text in refusals { for s in bent(text) {
+        for status in [400u32, 403] {
+            let r = accounts.Response { status, body: s.clone() }
+            let _ = accounts.claude.read_refresh(r, "r0", NOW); let _ = accounts.codex.read_refresh(r, NOW); let _ = accounts.google.read_refresh(r, NOW); let _ = accounts.google.read_userinfo(r)
+        }
+        let _ = accounts.is_hold_body(s); let _ = accounts.google.hidden_error(s); let _ = accounts.google.ended(400, s)
+    } }
+    let claims = "{\"exp\":1790000000,\"email\":\"a@b\",\"https://api.openai.com/auth\":{\"chatgpt_plan_type\":\"plus\",\"chatgpt_subscription_last_checked\":\"2026-01-01T00:00:00Z\",\"organizations\":[{\"id\":\"x\"}]}}"
+    for s in all(claims) { let _ = accounts.token_expiry(jwt(s)); let _ = accounts.read_claims(jwt(s)) }
+    for s in bent(jwt("{\"exp\":1}")) { let _ = accounts.token_expiry(s); let _ = accounts.from_base64url(s) }
+}
+
+const FILE: str = "{\"type\":\"codex\",\"email\":\"a@b\",\"weight\":3,\"access_token\":\"a.b.c\",\"refresh_token\":\"r\",\"expired\":\"2026-11-06T22:05:00Z\",\"expires_in\":60,\"timestamp\":1790000000,\"last_refresh\":\"2026-11-06 22:05\",\"refresh_interval\":\"1h30m\",\"use_siwc\":true,\"siwc\":{\"access_token\":\"b\",\"refresh_token\":\"s\",\"client_id\":\"c\",\"expires_in\":60,\"last_refresh\":1790000000,\"expires_at\":\"2026-11-06T22:05:00Z\",\"earliest_refresh_at\":5}}"
+
+test "account files in any shape are read, judged and written without a crash" {
+    for p in ["codex", "claude", "antigravity"] {
+        for s in all(FILE.replace("codex", p)) {
+            let .Ok(a) = accounts.read_account("x.json", s) else { continue }
+            let policy = accounts.Policy { lead: std.i64.MAX }
+            let _ = a.next_check(NOW, policy); let _ = a.is_due(NOW, accounts.Policy {}); let _ = a.usable(NOW); let _ = a.ready_for_request(NOW, policy); let _ = accounts.next_wait([a.clone()], NOW, policy)
+            let _ = a.failed([accounts.Failure.refused(429, "", s)], NOW, policy, "a.b.c")
+            a.renewed(NOW, policy, [])
+            let _ = accounts.render(a.doc)
+            let d = accounts.empty_doc(); accounts.keep_settings(mut d, a.doc, a.provider)
+        }
+    }
+}
+
+test "addresses, names and codes in any shape are read without a crash" {
+    let l = provide { std.sys.Random.Live } { accounts.Login.begin(.Claude)? }
+    for s in bent("http://localhost:54545/callback?code=a%20b&state=c+d&error=x#code=e&state=f") {
+        let _ = accounts.parse_callback(s); let _ = accounts.google_host(s); let _ = accounts.poll_url("https://daily-cloudcode-pa.googleapis.com", s)
+        let _ = l.receive("GET", s)
+    }
+    for s in bent("projects/v1internal/operations/My-Project-1.") {
+        let _ = accounts.google.clean_project(s); let _ = accounts.google.is_project(s); let _ = accounts.poll_url("https://a.googleapis.com", s); let _ = accounts.google.clean_email(s)
+        let _ = accounts.codex.plan_slug(s); let _ = accounts.codex.file_name(s, s, s); let _ = accounts.claude.file_name(s, "", s); let _ = accounts.words_of(s); let _ = accounts.trimmed(s)
+    }
+    for s in bent("x\nCurrent System Capabilities are: CPU Graphics Network \n") { let _ = accounts.read_pmset(s) }
+    for s in bent(".swap-0123456789ab-cdef01234567") { let _ = accounts.Trade.mend(s, std.bytes.of_str(FILE), .None) }
+}
+
+test "a file of nothing but brackets is refused, however deep" {
+    for n in [300u64, 100_000] {
+        let deep = "{\"type\":\"claude\",\"x\":"
+        for _i in 0..n { deep.push("[") }
+        for _i in 0..n { deep.push("]") }
+        deep.push("}")
+        assert accounts.read_account("x.json", deep) is .Err(_)
+        let _ = accounts.google.hidden_error(deep); let _ = accounts.is_hold_body(deep)
+    }
+}

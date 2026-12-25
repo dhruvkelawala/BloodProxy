@@ -1,0 +1,99 @@
+/// Everything here that reads text from outside, given text with something wrong at every place in it. A
+/// trap would end the whole process, and the config and the headers of a request can hold anything.
+namespace settings.odd_shapes_tests
+
+const ODD: [str; 14] = ["é", "€", "🙂", "\u{a0}", "\u{2028}", "\0", "\"", "'", ":", "&", "*", "-", "9", "%"]
+
+/// `s` cut short at every place, and with every odd character put in and put in place of what's there.
+priv fn bent(s: str) -> Vec<str> {
+    let out: Vec<str> = [s.clone(), ""]
+    for i in 0..s.len() + 1 {
+        if !s.is_char_boundary(i) { continue }
+        let (front, back) = (s[0..i].clone(), s[i..s.len()].clone())
+        out.push(front.clone()); out.push(back.clone())
+        for k in 0..ODD.len() {
+            let c = ODD[k].clone()
+            out.push("$front$c$back")
+            if c.len() <= back.len() && back.is_char_boundary(c.len()) { out.push("$front$c${back[c.len()..back.len()]}") }
+        }
+    }
+    out
+}
+
+const HASH: str = "$$2a$$10$$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+
+test "keys, addresses and times in any shape are read without a crash" {
+    let salt: [u8; 32] = [7; 32]
+    // Real checking of a password is slow on purpose, so these are hashes that no check gets as far as.
+    for s in bent(HASH) { let _ = settings.is_bcrypt(s); let _ = try settings.bcrypt_cost(s) }
+    for s in ["$$2é${HASH[5..60]}€", "$$2a$$é${HASH[6..60]}", "${HASH[0..27]}€€${HASH[33..60]}", "€$HASH", "$$2a$$10$$€€€€€€€€€€€€€€€€€€€€€€€€€€"] { let _ = settings.bcrypt_matches(s, [1]) }
+    for s in bent("Bearer client-key") {
+        assert settings.bearer(s).len() <= s.len()
+        let _ = settings.management_key(s, s); let _ = settings.fingerprint(s); let _ = settings.is_ref(s)
+        let g = settings.Gate.new(salt)
+        let _ = try g.check(settings.GateRules { secret: "admin" }, s, s, 5)
+    }
+    for s in bent("[::ffff:127.0.0.1%25lo0]:80") { let _ = settings.is_local(s) }
+    for s in bent("key=a%20b+c&auth_token=%E2%82%AC&key") { let _ = settings.query_values(s, "key") }
+    for s in ["1h30m5.25s", "-9223372036854775808ns9223372036854775808ns", "9223372036854775807h", "0.99999999999999999999999999h", "2562047h47m16.854775807s"] { for x in bent(s) { let _ = settings.duration(x) } }
+    for tag in ["", "!!int", "!!float", "!!timestamp", "!!binary", "!!merge", "!!null", "!!bool"] {
+        for s in ["2026-11-06T22:05:00.123456789+01:00", "-0x7fffffffffffffff", "1_000.5e+308", "2001-12-14 21:59:43.10 -5", "0b1111", "=", "aGk="] { for x in bent(s) { let _ = try settings.yml.resolve(tag, x); let _ = settings.yml.implicit_tag(x) } }
+    }
+}
+
+const FILE: str = "config-version: 8\nserver: {server-id: AAAAAAAA-aaaa-4aaa-aaaa-aaaaaaaaaaaa, port: 1, shutdown-timeout: 5, trusted-proxies: ['::1/64']}\nrequests: &a {proxy-url: 'http://u:p@h:1/%41'}\nx: {<<: *a}\nmanagement: {secret-key: |\n    s\n  }\nrouting: {session-affinity-ttl: 1h, retry: {request-retry: 0x3}}\n"
+
+test "a config in any shape is read, checked and edited without a crash" {
+    let salt: [u8; 16] = [3; 16]
+    for s in bent(FILE) {
+        let b = std.bytes.of_str(s)
+        if (try settings.Settings.parse(b)) is .Ok(c) { let _ = c.access(); let _ = c.gate_rules("") }
+        let _ = try settings.normalize_layout(b, true)
+        let _ = try settings.check_v8(b)
+    }
+    // Saving is slower. Every seventh is enough to pass every part of the file.
+    let n: u64 = 0
+    for s in bent(FILE.replace("|\n    s\n  ", "$$x")) {
+        n += 1
+        if n % 7 != 0 { continue }
+        let b = std.bytes.of_str(s)
+        let _ = try settings.edit(b, ["routing", "retry"], .Merge { json: "{\"request-retry\":2}" }, "6f1c1a52-3f7e-4a57-9d0e-0a3b8f1f2c11")
+        let _ = try settings.edit(b, ["server", "port"], .Delete, "6f1c1a52-3f7e-4a57-9d0e-0a3b8f1f2c11")
+    }
+    let _ = salt
+}
+
+test "bytes that aren't text, in either width, are read without a crash" {
+    let whole = std.bytes.of_str("config-version: 8\nserver: {port: 1}\n# café 🙂\n---\nb: 2\n")
+    let wide: Vec<u8> = [0xff, 0xfe]
+    for b in whole { if b < 128 { wide.push(b); wide.push(0) } else { wide.push(b); wide.push(0xd8) } }
+    for file in [whole, wide] {
+        for i in 0..file.len() {
+            for x in [0u8, 0x80, 0xc3, 0xd8, 0xdc, 0xe2, 0xf0, 0xff] {
+                let bad = file.clone()
+                bad[i] = x
+                let _ = try settings.Settings.parse(bad); let _ = try settings.normalize_layout(bad, true)
+                let _ = try settings.edit(bad, ["server", "port"], .Replace { json: "2" }, "6f1c1a52-3f7e-4a57-9d0e-0a3b8f1f2c11")
+            }
+            let _ = try settings.Settings.parse(file.slice(0, i)); let _ = try settings.normalize_layout(file.slice(0, i), true)
+        }
+    }
+}
+
+priv fn times(s: str, n: u64) -> str { let out: str = ""; for _i in 0..n { out.push(s) }; out }
+
+test "a config nested deeper than any stack is refused" {
+    for n in [200u64, 5_000, 200_000] {
+        for s in ["a: ${times("[", n)}${times("]", n)}\n", "a: ${times("{a: ", n)}1${times("}", n)}\n", times("- ", n), times("? ", n), times("[", n)] {
+            let b = std.bytes.of_str(s)
+            assert (try settings.Settings.parse(b)) is .Err(_) || n == 200
+            let _ = try settings.edit(b, ["server", "port"], .Replace { json: "2" }, "6f1c1a52-3f7e-4a57-9d0e-0a3b8f1f2c11")
+        }
+        let file = std.bytes.of_str("config-version: 8\nserver: {port: 1}\n")
+        for json in ["${times("[", n)}${times("]", n)}", times("{\"a\":", n)] { let _ = try settings.edit(file, ["x"], .Replace { json: json.clone() }, "6f1c1a52-3f7e-4a57-9d0e-0a3b8f1f2c11"); let _ = try settings.edit(file, [], .Merge { json: "{\"server\":$json}" }, "6f1c1a52-3f7e-4a57-9d0e-0a3b8f1f2c11") }
+        let path: Vec<str> = []
+        for _i in 0..std.num.min(n, 5_000) { path.push("a") }
+        let _ = try settings.edit(file, path, .Replace { json: "1" }, "6f1c1a52-3f7e-4a57-9d0e-0a3b8f1f2c11")
+        let _ = try settings.edit(file, path, .Delete, "6f1c1a52-3f7e-4a57-9d0e-0a3b8f1f2c11")
+    }
+}
