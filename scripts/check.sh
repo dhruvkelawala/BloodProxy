@@ -21,7 +21,16 @@ step "types and ownership" blood check
 # Optimised, as the proxy ships: unoptimised, the router's proofs come too close to Blood's 30 s a test.
 # One of core's tests runs only without it.
 step "tests: core" blood test core
-for p in live flight accounts settings router hush upstream google dashboard pipe gateway; do step "tests: $p" blood test "$p" --release; done
+for p in live flight accounts settings router hush upstream google dashboard pipe gateway; do step "tests: $p" blood test "$p" --release --skip-tag heavy; done
+# Each of these proofs takes up to 6 GB, so they run one at a time.
+heavy() {
+    local tests name ok=0
+    tests=$(git grep -h '^@tag("heavy") test "' -- "$1" | sed 's/^[^"]*"heavy") test "//; s/" {.*//')
+    [[ -n $tests ]] || return 1
+    while read -r name; do blood test "$2.$name" --release || ok=1; done <<<"$tests"
+    return "$ok"
+}
+step "tests: accounts, the heavy ones" heavy accounts/rotation_model_tests.blood accounts.model
 # The demo's window is macOS only: Blood 0.0.21 can't compile its Linux one.
 [[ $(uname) != Darwin ]] || step "tests: cockpit" blood test cockpit --release
 step "build the proxy" build gateway.main blood-cliproxy
