@@ -164,7 +164,7 @@ GEMINI = {"contents": [{"role": "user", "parts": [{"text": "hello"}]}]}
 GEN = "/v1beta/models/gemini-4-neon:"
 
 
-PORTS = []
+PORTS = {}
 def free_port():
     """A port nobody listens on, from below the ones the system gives to outgoing connections: one of those could
     take it before the proxy does. Two judges may run at once, so a lock keeps it for this one."""
@@ -173,10 +173,9 @@ def free_port():
         lock = open(pathlib.Path(tempfile.gettempdir()) / f"judge-port-{port}", "w")
         try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError: lock.close(); continue
-        PORTS.append(lock)
         with socket.socket() as s:
-            try: s.bind(("127.0.0.1", port)); return port
-            except OSError: pass
+            try: s.bind(("127.0.0.1", port)); PORTS[port] = lock; return port
+            except OSError: lock.close()
 
 
 class Under:
@@ -910,7 +909,7 @@ def run(cmd, name):
     p = Under(cmd, **{k: v for k, v in setup.items() if k not in ("crowd", "only", "claude_limits")})
     try: return view(p, f(p), crowd, setup.get("only", ())), p.dir
     finally:
-        p.stop(); p.world.server.shutdown()
+        p.stop(); p.world.server.shutdown(); PORTS.pop(p.port).close()
 
 
 def compare(name, go, it):

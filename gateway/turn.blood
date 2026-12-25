@@ -716,13 +716,15 @@ pub fn no_leg(body: [u8]) -> str {
 priv fn bad_leg(why: str) -> router.failure.Failure { router.failure.Failure { status: 502, text: why.clone() } }
 
 priv enum Legs { Whole(Vec<u8>), Left, Failed(router.failure.Failure) }
-/// The payloads of one part: the body itself, or the events of one that came as a stream.
-priv fn payloads(body: [u8], events: bool) -> Vec<str> {
-    if !events { return [upstream.text_of(body)] }
+/// The payloads of one part: the body itself, or the events of one that came as a stream, and whether a piece of
+/// it is missing.
+priv fn payloads(body: [u8], events: bool) -> (Vec<str>, bool) {
+    if !events { return ([upstream.text_of(body)], false) }
     // One on several lines goes on as one line, which JSON doesn't mind.
     let out: Vec<str> = []
-    for p in google.response.payloads(body) { out.push(p.replace("\n", " ")) }
-    out
+    let (all, lost) = google.response.payloads(body)
+    for p in all { out.push(p.replace("\n", " ")) }
+    (out, lost)
 }
 /// Where a part paused: the last token in it, and whether Google said that it goes on.
 priv fn pause_of(all: Vec<str>) -> (str, bool) {
@@ -734,10 +736,11 @@ priv fn pause_of(all: Vec<str>) -> (str, bool) {
 /// Asks on until a paused answer is complete, and gives all of its parts as one finished stream. An
 /// answer that wasn't paused comes back as it was, and one that can't be completed isn't an answer.
 priv fn more_legs(job: Job, seat: Seat, made: Made, first: Vec<u8>, mut out: Out, plan: Plan, mut told: u64) -> Legs needs { Around } {
-    let part = payloads(first, made.gather)
+    // `google.response.answer` says so itself when a piece of the first is missing.
+    let (part, torn) = payloads(first, made.gather)
     let (token, paused) = pause_of(part)
     // Without a token there's no going on, which `google.response.answer` says.
-    if !paused || token == "" { return .Whole(first.clone()) }
+    if torn || !paused || token == "" { return .Whole(first.clone()) }
     let all: str = ""
     let spent = Spent {}
     let last: str = ""
@@ -750,7 +753,7 @@ priv fn more_legs(job: Job, seat: Seat, made: Made, first: Vec<u8>, mut out: Out
         if token == "" { return .Failed(bad_leg("upstream returned CONTINUATION finishReason without continuationToken")) }
         if legs >= MOST_LEGS { all.push("data: ${full_stop(upstream.json(last))}\n\n"); break }
         match one_leg(job, seat, made, token, mut out, plan, mut told) {
-            .Body(b) => { let why = if made.gather { "" } else { no_leg(b) }; if why != "" { return .Failed(bad_leg(why)) }; part = payloads(b, made.gather) },
+            .Body(b) => { let why = if made.gather { "" } else { no_leg(b) }; if why != "" { return .Failed(bad_leg(why)) }; let (next, lost) = payloads(b, made.gather); if lost { return .Failed(bad_leg(google.response.CUT)) }; part = next },
             .Full => { all.push("data: ${full_stop(upstream.json(last))}\n\n"); break },
             .Left => return .Left,
             .Failed(f) => return .Failed(f.clone()),
