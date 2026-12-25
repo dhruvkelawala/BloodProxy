@@ -29,7 +29,8 @@ pub bundle Around = { Desk, Front, Log, pipe.Bridge, accounts.Wire, accounts.Pow
 
 /// Whether a request goes out through the account's second sign-in, to OpenAI's own API. Codex's own clients
 /// and its search never do.
-pub fn Job.by_second(j: Job, seat: Seat) -> bool { seat.second && !(j.kind is .Search) && !upstream.goes_by_codex(j.headers) }
+pub fn Job.by_second(j: Job, seat: Seat) -> bool { seat.second && !j.by_main() }
+priv fn Job.by_main(j: Job) -> bool { j.kind is .Search || upstream.goes_by_codex(j.headers) }
 fn Job.format(j: Job) -> str { match j.kind { .Messages | .Count => "claude", .Responses | .Compact | .Search => "openai-response", .Chat => "openai", .Gemini | .GeminiCount => "gemini" } }
 
 /// The providers whose answers this proxy can turn into what each kind of client expects.
@@ -75,7 +76,7 @@ pub fn serve_turn(job: Job, mut out: Out, k: accounts.Keeper, mut note: Note) ne
     }
     let ask = router.Ask {
         request: router.session.Request { headers: gateway.seam.to_router(job.headers), body: job.body.clone(), format: job.format(), caller_scope: job.scope.clone() },
-        model: job.model.clone(), providers, count: job.kind is .Count | .GeminiCount, stream: job.stream, compact: job.kind is .Compact, profile: gateway.seam.profile(job.binding, Desk.stale(job.binding)),
+        model: job.model.clone(), providers, count: job.kind is .Count | .GeminiCount, stream: job.stream, compact: job.kind is .Compact, by_main: job.by_main(), profile: gateway.seam.profile(job.binding, Desk.stale(job.binding)),
     }
     let (run, step) = Desk.begin(ask, gateway.seam.now_ns())
     loop {
@@ -130,15 +131,17 @@ priv fn renew(job: Job, mut run: router.Run, id: str, k: accounts.Keeper) -> rou
     let main = match Desk.seat(id) { .Some(s) => !job.by_second(s), .None => false }
     let old = match before { .Some(a) => a.access_token(main), .None => "" }
     match try k.refresh(id, old, false, false, main) {
-        .Ok(a) => {
-            let t = renewal_of(a)
-            Desk.refreshed(mut run, id, mark_of(a.access_token()), router.Token { until: t.until, next: t.next, rotated: t.rotated }, gateway.seam.now_ns())
-        },
+        .Ok(a) => Desk.refreshed(mut run, id, marks_of(a), renewal_of(a), gateway.seam.now_ns()),
         .Err(f) => {
             let provider = match before { .Some(a) => a.provider, .None => accounts.Provider.Claude }
             let (why, quiet) = gateway.seam.from_fault(provider, f)
-            let next = match k.get(id) { .Some(a) => gateway.seam.ns_of_ms(a.standing.next_refresh), .None => 0 }
-            Desk.refreshed(mut run, id, "", router.Token { failure: .Some(why), quiet, next }, gateway.seam.now_ns())
+            let next: i64 = 0
+            if k.get(id) is .Some(a) {
+                next = gateway.seam.ns_of_ms(a.standing.next_refresh)
+                // The account's other sign-in may have been renewed all the same.
+                Desk.token(id, marks_of(a), renewal_of(a), gateway.seam.now_ns())
+            }
+            Desk.not_refreshed(mut run, router.Token { failure: .Some(why), quiet, next }, gateway.seam.now_ns())
         },
     }
 }
@@ -415,10 +418,9 @@ priv fn attempt(job: Job, send: router.Send, mut run: router.Run, mut out: Out, 
             .Err(f) => { let provider = match k.get(seat.id) { .Some(a) => a.provider, .None => accounts.Provider.Claude }; return failed(gateway.seam.from_fault(provider, f).0) },
         }
         if k.get(seat.id) is .Some(a) {
-            // The router goes by the token that most requests use.
-            let mark = mark_of(a.access_token())
-            if mark != seat.mark { Desk.token(seat.id, mark, renewal_of(a), gateway.seam.now_ns()) }
-            if token == a.access_token() || token == a.outer_token() { Desk.sends(mut run, seat.id, mark) }
+            let marks = marks_of(a)
+            if marks != seat.marks { Desk.token(seat.id, marks, renewal_of(a), gateway.seam.now_ns()) }
+            if token == a.access_token(!job.by_second(seat)) { Desk.sends(mut run, seat.id, marks) }
         }
     }
     out.trace = "${local_stamp(gateway.seam.now_ns(), true)}-${seat.index}-${job.id}"

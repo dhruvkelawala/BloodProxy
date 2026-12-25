@@ -22,10 +22,15 @@ pub struct Seat {
     /// Requests go out through the account's second Codex sign-in, but for those that need the main one.
     pub second: bool = false
     pub offered: Vec<upstream.Served> = []
-    /// A digest of the token last told to the router, and of the last failure to renew it.
-    pub mark: str = ""
+    /// A digest of the tokens last told to the router, and of the last failure to renew one.
+    pub marks: Marks = Marks {}
     pub trouble: str = ""
 }
+
+/// Digests of an account's tokens: the one that most requests go out with, and that of its main sign-in
+/// when the account has a second one for them.
+@derive(Eq)
+pub struct Marks { pub token: str = "", pub main: str = "" }
 
 /// Requests an account has served, which the router doesn't count.
 pub struct Tally { pub success: i64 = 0, pub failed: i64 = 0, pub recent: Vec<dashboard.Bucket> = [], pub verified_at: i64 = -9223372036854775808 }
@@ -146,11 +151,11 @@ pub shareable service Desk {
     fn seats() -> Vec<Seat>
     /// Takes the accounts as they are now. What is known of the ones that stay is kept.
     fn seat_all(all: Vec<Seat>, states: Vec<router.account.Account>, now: i64)
-    /// Tells the router of a token, once, however many saw it change.
-    fn token(id: str, mark: str, t: router.account.Renewal, now: i64)
+    /// Tells the router of an account's tokens, once, however many saw them change.
+    fn token(id: str, marks: Marks, t: router.account.Renewal, now: i64)
     fn no_token(id: str, trouble: str, why: router.failure.Failure, now: i64)
-    /// Tells the router which token this request goes out with, if the account still has it.
-    fn sends(mut run: router.Run, id: str, mark: str)
+    /// Tells the router that this request goes out with a token of these, if the account still has them.
+    fn sends(mut run: router.Run, id: str, marks: Marks)
     /// Every model on offer, from every account that is on.
     fn offered() -> Vec<upstream.Served>
 
@@ -158,7 +163,8 @@ pub shareable service Desk {
     fn providers(model: str) -> Vec<str>
     fn begin(ask: router.Ask, now: i64) -> (router.Run, router.Step)
     fn report(mut run: router.Run, r: router.Report, now: i64) -> router.Step
-    fn refreshed(mut run: router.Run, id: str, mark: str, t: router.Token, now: i64) -> router.Step
+    fn refreshed(mut run: router.Run, id: str, marks: Marks, t: router.account.Renewal, now: i64) -> router.Step
+    fn not_refreshed(mut run: router.Run, t: router.Token, now: i64) -> router.Step
     fn checked(mut run: router.Run, answers: Vec<router.Checked>, now: i64) -> router.Step
     fn resume(mut run: router.Run, now: i64) -> router.Step
     fn due_checks(now: i64) -> Vec<router.Probe>
@@ -251,7 +257,7 @@ priv fn seat_them(mut b: Book, all: Vec<Seat>, states: Vec<router.account.Accoun
     let next: Vec<Seat> = []
     for s in all {
         let n = s.clone()
-        if b.at(s.id) is .Some(i) { n.mark = b.seats[i].mark.clone(); n.trouble = b.seats[i].trouble.clone() }
+        if b.at(s.id) is .Some(i) { n.marks = b.seats[i].marks.clone(); n.trouble = b.seats[i].trouble.clone() }
         next.push(n)
     }
     let gone: Vec<str> = []
@@ -261,14 +267,18 @@ priv fn seat_them(mut b: Book, all: Vec<Seat>, states: Vec<router.account.Accoun
     for a in states { b.router.put(a, now) }
 }
 
-priv fn tell_token(mut b: Book, id: str, mark: str, t: router.account.Renewal, now: i64) {
+priv fn tell_token(mut b: Book, id: str, marks: Marks, t: router.account.Renewal, now: i64) {
     let .Some(i) = b.at(id) else { return }
-    let first = b.seats[i].mark == ""
-    if b.seats[i].mark == mark { return }
-    b.seats[i].mark = mark.clone()
+    let was = b.seats[i].marks.clone()
+    if was == marks { return }
+    b.seats[i].marks = marks.clone()
     b.seats[i].trouble = ""
-    // An account that was just added came with its token already.
-    if !first { b.router.token(id, t, now) }
+    // An account that was just added came with its tokens already.
+    if was.token == "" && was.main == "" { return }
+    let news = t
+    news.token = was.token != marks.token
+    if was.main == marks.main { news.main = .None }
+    b.router.token(id, news, now)
 }
 
 priv fn tell_trouble(mut b: Book, id: str, trouble: str, why: router.failure.Failure, now: i64) {
@@ -278,9 +288,10 @@ priv fn tell_trouble(mut b: Book, id: str, trouble: str, why: router.failure.Fai
     b.router.no_token(id, why, now)
 }
 
-priv fn step_refreshed(mut b: Book, mut run: router.Run, id: str, mark: str, t: router.Token, now: i64) -> router.Step {
-    if mark != "" { if b.at(id) is .Some(i) { b.seats[i].mark = mark.clone(); b.seats[i].trouble = "" } }
-    b.router.refreshed(mut run, t, now)
+/// A request's refresh is over. It may have renewed both of an account's sign-ins, or only one of them.
+priv fn step_refreshed(mut b: Book, mut run: router.Run, id: str, marks: Marks, news: router.account.Renewal, now: i64) -> router.Step {
+    tell_token(mut b, id, marks, news, now)
+    b.router.refreshed(mut run, router.Token { until: if run.ask.by_main { news.main ?? news.until } else { news.until }, next: news.next, rotated: news.rotated }, now)
 }
 
 priv fn offered_by(b: Book) -> Vec<upstream.Served> {
@@ -416,15 +427,16 @@ pub layer Desk.Live(file: Vec<u8>, first: settings.Settings, ca: str): Desk {
         book.with_mutex({ mut b => seat_them(mut b, all, states, now) })
         rest.with_mutex({ mut r => forget_gone(mut r, all) })
     }
-    fn token(id: str, mark: str, t: router.account.Renewal, now: i64) { book.with_mutex({ mut b => tell_token(mut b, id, mark, t, now) }) }
+    fn token(id: str, marks: Marks, t: router.account.Renewal, now: i64) { book.with_mutex({ mut b => tell_token(mut b, id, marks, t, now) }) }
     fn no_token(id: str, trouble: str, why: router.failure.Failure, now: i64) { book.with_mutex({ mut b => tell_trouble(mut b, id, trouble, why, now) }) }
-    fn sends(mut run: router.Run, id: str, mark: str) { book.with_mutex({ mut b => if b.at(id) is .Some(i) { if b.seats[i].mark == mark { b.router.holds_newest(mut run) } } }) }
+    fn sends(mut run: router.Run, id: str, marks: Marks) { book.with_mutex({ mut b => if b.at(id) is .Some(i) { if b.seats[i].marks == marks { b.router.holds_newest(mut run) } } }) }
     fn offered() -> Vec<upstream.Served> { book.with_mutex({ mut b => offered_by(b) }) }
 
     fn providers(model: str) -> Vec<str> { book.with_mutex({ mut b => b.router.providers(model) }) }
     fn begin(ask: router.Ask, now: i64) -> (router.Run, router.Step) { let mine = ask.clone(); book.with_mutex({ mut b => b.router.begin(mine.clone(), now) }) }
     fn report(mut run: router.Run, r: router.Report, now: i64) -> router.Step { book.with_mutex({ mut b => b.router.report(mut run, r, now) }) }
-    fn refreshed(mut run: router.Run, id: str, mark: str, t: router.Token, now: i64) -> router.Step { book.with_mutex({ mut b => step_refreshed(mut b, mut run, id, mark, t, now) }) }
+    fn refreshed(mut run: router.Run, id: str, marks: Marks, t: router.account.Renewal, now: i64) -> router.Step { book.with_mutex({ mut b => step_refreshed(mut b, mut run, id, marks, t, now) }) }
+    fn not_refreshed(mut run: router.Run, t: router.Token, now: i64) -> router.Step { book.with_mutex({ mut b => b.router.refreshed(mut run, t, now) }) }
     fn checked(mut run: router.Run, answers: Vec<router.Checked>, now: i64) -> router.Step { book.with_mutex({ mut b => b.router.checked(mut run, answers, now) }) }
     fn resume(mut run: router.Run, now: i64) -> router.Step { book.with_mutex({ mut b => b.router.resume(mut run, now) }) }
     fn due_checks(now: i64) -> Vec<router.Probe> { book.with_mutex({ mut b => b.router.due_checks(now) }) }

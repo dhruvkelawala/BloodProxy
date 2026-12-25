@@ -430,3 +430,29 @@ test "brackets in text don't count as nesting, however the text is broken" {
     // A quote inside a bare word hides what follows from one way of reading, and not from the other.
     assert router.json.deeper(std.bytes.of_str("{\"a\":1\",\"b\":${times("[", 2_000)}"), most)
 }
+
+priv fn refused_token() -> router.Report { failed(router.failure.Failure { status: 401, text: "{\"error\":{\"message\":\"expired\",\"type\":\"authentication_error\"}}" }) }
+
+priv fn sol(main: bool) -> router.Ask { router.Ask { by_main: main, model: "sol", ..ask("s$main") } }
+
+test "each of an account's two sign-ins has its own refusal, renewal and one retry" {
+    for main_first in [false, true] {
+        let r = router.new(router.Config {}, .RoundRobin, 3600 * SECOND, "any", [], true)
+        r.put(router.account.Account { main: .Some(router.account.Main {}), ..account("two", "codex", ["sol"]) }, NOW)
+        let (early, a) = r.begin(sol(main_first), NOW)
+        let (late, b) = r.begin(sol(!main_first), NOW)
+        assert on(a) == "two" && on(b) == "two"
+        // One token is refused and renewed while the request with the other token is still out.
+        assert on(r.report(mut early, refused_token(), NOW)) == "refresh two"
+        assert on(r.refreshed(mut early, router.Token { until: NOW + 100 * SECOND }, NOW)) == "two"
+        // What was renewed isn't what the second request used.
+        assert on(r.report(mut late, refused_token(), NOW)) == "refresh two"
+        assert on(r.refreshed(mut late, router.Token { until: NOW + 200 * SECOND }, NOW)) == "two"
+        assert on(r.report(mut early, router.Report {}, NOW)) == "done" && on(r.report(mut late, router.Report {}, NOW)) == "done"
+        // The first that runs out keeps away only the requests that need it.
+        let later = NOW + 150 * SECOND
+        let (_p, gone) = r.begin(sol(main_first), later)
+        let (_q, fine) = r.begin(sol(!main_first), later)
+        assert on(gone) == "fail" && on(fine) == "two"
+    }
+}

@@ -387,6 +387,59 @@ def second_codex_sign_in_refused(p):
 def second_codex_sign_in_runs_out(p): return by_sign_in(p, codex, lambda p: p.call("POST", "/v1/responses", {"model": "gpt-6.1-sol", "input": "hello"}))
 
 
+# Both tokens are refused, and the news about the main one comes after the second one was renewed.
+@scene(logins=TWO, lasts=9 * 86_400, before=lambda w: setattr(w, "main_lasts", 10 * 86_400), only=("client", "left"))
+def two_codex_sign_ins_refused_at_once(p):
+    p.world.tokens.clear(); p.world.hangs[CODEX] = 1.5
+    with cf.ThreadPoolExecutor(1) as pool:
+        first = pool.submit(codex, p); time.sleep(0.5)
+        other = p.call("POST", "/v1/responses", {"model": "gpt-6.1-sol", "input": "hello"}, KEY)
+        saw("refresh-codex-two-2" in p.world.used and not first.done(), "a renewal before the other refusal")
+        p.world.hangs.clear()
+        return by_sign_in(p, lambda _: first.result(), lambda _: other)
+
+
+# Each of the two sign-ins in every state: its token good, run out or refused by the provider, and its refresh
+# token good, missing or refused. One account for each pair, asked by Codex and by another client.
+STATES = [f"{t}{r}" for t in ("good", "old", "refused") for r in ("", "none", "dead")]
+PAIRS = {f"{m}-{s}-two": (m, s) for m in STATES for s in STATES}
+
+
+def in_every_state(w):
+    for name, states in PAIRS.items():
+        f = w.dir / "auth" / f"{name}.json"; d = json.loads(f.read_text()); d["prefix"] = name
+        for state, at in zip(states, (d, d["siwc"])):
+            if state.startswith("old"): at.update({k: "2026-01-01T00:00:00Z" for k in ("expired", "expires_at") if k in at})
+            if state.startswith("refused"): del w.tokens[at["access_token"]]
+            if state.endswith("none"): at["refresh_token"] = ""
+            if state.endswith("dead"): del w.refresh[at["refresh_token"]]
+        f.write_text(json.dumps(d))
+    w.main_lasts = 10 * 86_400   # as OpenAI's do; Go renews shorter ones without end
+    w.hangs[CODEX_LOGIN] = 1.5   # Go stops at once when account files change while it starts
+
+
+def ask_all_pairs(p, *kinds):
+    """What the clients got, which token each request went out with, by its host and whether it was a new one, and
+    whether that sign-in was renewed meanwhile. How often, and the other one, aren't compared: when a request
+    renews one, Go's schedule sometimes renews both once more."""
+    p.world.hangs.clear(); known = -1
+    while known != len(p.world.renewals): known = len(p.world.renewals); time.sleep(2)
+    out = [{"status": sorted(set(p.world.renewals))}]
+    for name in PAIRS:
+        for kind in kinds:
+            seen, renewals, model = len(p.world.seen), len(p.world.renewals), name + "/gpt-6.1-sol"
+            r = codex(p, model=model) if kind == "codex" else p.call("POST", "/v1/responses", {"model": model, "input": "hello"}, KEY)
+            sent = [(s["host"], dict((k.lower(), v) for k, v in s["headers"])["authorization"].endswith(("-1", "-2"))) for s in p.world.seen[seen:] if p.world.is_work(s["host"], s["path"])]
+            why = [json.loads(r["body"])["error"].get(k) for k in ("type", "code", "retryable")] if r["status"] != 200 else []
+            out.append({"status": [name, kind, r["status"], why, sent, (name, "main" if kind == "codex" else "second") in p.world.renewals[renewals:]]})
+    return out
+EVERY = dict(logins=[(name, "codex") for name in PAIRS], lasts=9 * 86_400, before=in_every_state, only=("client",))
+@scene(**EVERY)
+def two_codex_sign_ins_in_every_state(p): return ask_all_pairs(p, "codex", "codex", "other", "other")
+@scene(**EVERY)
+def two_codex_sign_ins_in_every_state_the_other_way(p): return ask_all_pairs(p, "other", "other", "codex", "codex")
+
+
 # ---- answers that end badly, or not where they seem to
 codex_whole_answer = lambda p: codex(p, stream=False)
 spent_codex = [("response.failed", {"response": {"id": "resp_01", "status": "failed", "error": {"code": "usage_limit_reached", "message": "Usage limit reached", "resets_in_seconds": 3600}}})]

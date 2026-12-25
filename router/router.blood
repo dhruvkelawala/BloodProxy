@@ -77,6 +77,8 @@ pub struct Ask {
     pub compact: bool = false
     /// The one account to use, by id.
     pub pin: str = ""
+    /// It goes out with an account's main sign-in, where an account has a second one for other requests.
+    pub by_main: bool = false
     pub profile: Option<router.profile.Profile> = .None
 }
 
@@ -194,6 +196,7 @@ pub fn Router.put(mut r: Router, a: router.account.Account, now: i64) {
         k.rounds = a.rounds
         k.rules = a.rules.clone()
         k.can_refresh = a.can_refresh
+        k.main = if a.main is .None { .None } else if was.main is .Some(m) { .Some(m) } else { a.main }
         r.accounts[i] = k
         if a.disabled != was.disabled { r.disable(a.id, a.disabled, now) } else { r.relax(i, now); r.look_at(i, now) }
         return
@@ -202,13 +205,14 @@ pub fn Router.put(mut r: Router, a: router.account.Account, now: i64) {
     let fresh = a.clone()
     fresh.version = std.num.max(a.version, r.floor)
     fresh.grant = std.num.max(a.grant, r.floor)
+    if a.main is .Some(m) { fresh.main = .Some(router.account.Main { version: std.num.max(m.version, r.floor), ..m }) }
     r.accounts.push(fresh)
     r.accounts.sort_by({ x, y => x.id.cmp(y.id) })
 }
 
 /// Forgets an account and lets its conversations go elsewhere.
 pub fn Router.remove(mut r: Router, id: str, now: i64) {
-    if r.at(id) is .Some(i) { r.floor = std.num.max(r.floor, std.num.max(r.accounts[i].version, r.accounts[i].grant) + 1) }
+    if r.at(id) is .Some(i) { r.floor = std.num.max(r.floor, std.num.max(std.num.max(r.accounts[i].version, r.accounts[i].by_main().version), r.accounts[i].grant) + 1) }
     r.accounts.retain({ a => a.id != id })
     router.recovery.forget(mut r.checks, id)
     r.affinity.rotation.forget(id)
@@ -522,7 +526,7 @@ priv fn Router.send(mut r: Router, mut run: Run, id: str, now: i64) -> Step {
         run.held_by = a.runs_on()
     }
     if run.ask.profile is .Some(p) { if r.breaks(p, run, a, .Some(to.upstream.clone()), now) is .Some(e) { return r.end_round(mut run, e, now) } }
-    run.version = a.version
+    run.version = seen(run, a).version
     run.grant = a.grant
     let session = run.thread.canonical.clone()
     let parent = run.thread.parent.clone()
@@ -536,7 +540,10 @@ priv fn Router.send(mut r: Router, mut run: Run, id: str, now: i64) -> Step {
 
 /// The last `Send` is about to go out with the newest token the account has, which may be newer than it was
 /// when the account was chosen. What the provider answers is about that token.
-pub fn Router.holds_newest(r: Router, mut run: Run) { if r.at(run.send.account) is .Some(i) { run.version = r.accounts[i].version; run.grant = r.accounts[i].grant } }
+pub fn Router.holds_newest(r: Router, mut run: Run) { if r.at(run.send.account) is .Some(i) { run.version = seen(run, r.accounts[i]).version; run.grant = r.accounts[i].grant } }
+
+/// The account as this request finds it, by the token it would go out with.
+priv fn seen(run: Run, a: router.account.Account) -> router.account.Account { if run.ask.by_main { a.by_main() } else { a.clone() } }
 
 /// The profile checked once more against the account about to be used, or refreshed when there is no `model`.
 priv fn Router.breaks(r: Router, p: router.profile.Profile, run: Run, a: router.account.Account, model: Option<str>, now: i64) -> Option<router.refusal.Refusal> {
@@ -547,7 +554,7 @@ priv fn Router.breaks(r: Router, p: router.profile.Profile, run: Run, a: router.
     if p.rules[i].only == "" { return .None }
     let (id, wrong) = router.profile.target(r.accounts, on, p.rules[i].only, now)
     if wrong != "" { return .Some(router.refusal.profile(wrong, on)) }
-    if match model { .Some(m) => a.block(m, false, now).blocked(), .None => false } { return .Some(router.refusal.profile("target_unavailable", on)) }
+    if match model { .Some(m) => seen(run, a).block(m, false, now).blocked(), .None => false } { return .Some(router.refusal.profile("target_unavailable", on)) }
     if id != a.id || run.pin != a.id { return .Some(router.refusal.profile("profile_target_changed", on)) }
     .None
 }
@@ -564,10 +571,11 @@ priv fn Router.field(r: Router, run: Run) -> Field {
     for a in r.accounts {
         if a.off() || !open.contains(a.runs_on()) || !serves(a, run.ask.model) || (a.weight == 0 && r.affinity.rotation.strategy is .Weighted) { continue }
         let used = run.tried.contains(a.id)
-        if !used && !(run.bound && a.id != run.pin) { f.peers.push(a.clone()) }
+        let mine = seen(run, a)
+        if !used && !(run.bound && a.id != run.pin) { f.peers.push(mine.clone()) }
         if run.pin != "" && a.id != run.pin { continue }
-        f.all.push(a.clone())
-        if !used { f.fresh.push(a.clone()) }
+        f.all.push(mine.clone())
+        if !used { f.fresh.push(mine) }
     }
     f
 }
@@ -746,8 +754,8 @@ pub fn Router.report(mut r: Router, mut run: Run, report: Report, now: i64) -> S
     if wants {
         run.held = .Some(f.clone())
         let i = r.at(run.send.account) ?? return r.judge(mut run, f, now)
-        // Another request already fetched one.
-        if r.accounts[i].version > run.version { return r.again(mut run, now) }
+        // Another request already fetched one in place of the token that was refused.
+        if seen(run, r.accounts[i]).version > run.version { return r.again(mut run, now) }
         return .Refresh { account: run.send.account.clone() }
     }
     r.judge(mut run, f, now)
@@ -763,15 +771,16 @@ priv fn Router.wants_token(mut r: Router, mut run: Run, f: router.failure.Failur
     if code == router.fault.OTHER_TOKEN || code == router.fault.UNREAD_401 || code == router.fault.FINAL_401 || code == router.fault.REQUEST { return (false, .None) }
     let i = r.at(run.send.account) ?? return (false, .None)
     if router.rule.find(r.rules(r.accounts[i]), f.status, f.code, f.shown()) is .Some(_) { return (false, .None) }
-    let known = r.accounts[i].version == run.version
-    if known { r.accounts[i].rejected = true; r.look_at(i, now) }
+    let known = seen(run, r.accounts[i]).version == run.version
+    if known { r.accounts[i].reject(run.ask.by_main); r.look_at(i, now) }
     if run.renewed || !r.accounts[i].can_refresh { return (false, .None) }
     let a = r.accounts[i].clone()
     if run.ask.profile is .Some(p) { if r.breaks(p, run, a, .None, now) is .Some(e) { return (false, .Some(e)) } }
     if a.signed_out() { return (false, .None) }
     if !known { return (true, .None) }
-    // No use asking with a refresh token that was refused, nor asking Google again so soon.
-    if a.sign_in { r.accounts[i].stuck(now); r.look_at(i, now) } else if !(a.runs_on() == GOOGLE && a.refresh_at > now && (a.refusal is .Some(_) || a.last is .Some(_))) { return (true, .None) }
+    // No use asking with a refresh token that was refused, nor asking Google again so soon. Of an account
+    // with two sign-ins only one may be dead; whoever renews knows which.
+    if a.sign_in && a.main is .None { r.accounts[i].stuck(now); r.look_at(i, now) } else if !(a.runs_on() == GOOGLE && a.refresh_at > now && (a.refusal is .Some(_) || a.last is .Some(_))) { return (true, .None) }
     let why = a.refusal ?? a.last ?? return (false, .None)
     if run.send.provider == GOOGLE && why.code == router.fault.GRANT_GONE { run.free = !run.marks.bound && !run.marks.signed }
     (false, .None)
@@ -791,7 +800,7 @@ priv fn Router.again(mut r: Router, mut run: Run, now: i64) -> Step {
     r.send(mut run, id, now)
 }
 
-/// What a refresh came to: a token that runs out at `until` (0 for unknown), or the provider's refusal.
+/// What a refresh came to: a token for the request that runs out at `until` (0 for unknown), or the provider's refusal.
 /// `quiet` is a refresh that never took place, such as one a client gave up on; it leaves no mark. `next` is
 /// when the account will be refreshed again, if that is planned already.
 /// `rotated` says that the refresh token changed too.
@@ -808,8 +817,9 @@ pub fn Router.refreshed(mut r: Router, mut run: Run, token: Token, now: i64) -> 
             return r.judge(mut run, f, now)
         }
         // Another request that waited for the same refresh has told already.
-        if r.accounts[i].version > run.version { return r.again(mut run, now) }
-        r.token(run.send.account, router.account.Renewal { until: token.until, next: token.next, rotated: token.rotated }, now)
+        if seen(run, r.accounts[i]).version > run.version { return r.again(mut run, now) }
+        let main = run.ask.by_main && r.accounts[i].main is .Some(_)
+        r.token(run.send.account, router.account.Renewal { until: token.until, next: token.next, rotated: token.rotated, token: !main, main: if main { .Some(token.until) } else { .None } }, now)
         return r.again(mut run, now)
     }
     if token.quiet { if r.at(run.send.account) is .Some(i) { r.accounts[i].refresh_at = router.account.later(r.accounts[i].refresh_at, router.account.later(token.next, now + router.account.SECOND)); r.look_at(i, now) } }
@@ -847,14 +857,14 @@ priv fn refusal(run: Run, f: router.failure.Failure, now: i64) -> router.refusal
 priv fn Router.mark(mut r: Router, mut run: Run, fault: Option<router.fault.Fault>, retry_after: Option<i64>, whole: bool, headers: Vec<router.text.Header>, now: i64) {
     if r.at(run.send.account) is .Some(i) {
         let a = r.accounts[i].clone()
-        if run.version < a.version {
+        if run.version < seen(run, a).version {
             // An answer to a token since replaced says nothing, unless Google refused the account itself.
             let about_account = a.runs_on() == GOOGLE && a.can_refresh && run.grant == a.grant && (match fault { .Some(f) => f.terms() || router.google.validation(f.status, f.code, f.message), .None => false })
             if !about_account { return }
         }
         router.recovery.overtaken(mut r.checks, a.id)
         let p = r.policy(a)
-        let o = router.account.Outcome { model: run.send.model.clone(), fault: fault.clone(), retry_after, whole, seq: run.send.attempt, signals: router.failure.rejected_signals(run.send.provider, headers) }
+        let o = router.account.Outcome { model: run.send.model.clone(), fault: fault.clone(), retry_after, whole, seq: run.send.attempt, signals: router.failure.rejected_signals(run.send.provider, headers), main: run.ask.by_main }
         if !r.accounts[i].record_outcome(o, p, r.clock, now) { return }
         if !r.config.sticky { r.look(a.runs_on(), a.id, if whole || a.block("", false, now).blocked() != r.accounts[i].block("", false, now).blocked() { "" } else { router.model.key(run.send.model) }, now) }
     }
@@ -1069,7 +1079,7 @@ priv fn Router.pool(r: Router, run: Run, e: router.refusal.Refusal, now: i64) ->
     let soonest: i64 = 0
     for a in r.accounts {
         if a.off() || (a.weight == 0 && r.affinity.rotation.strategy is .Weighted) || (run.pin != "" && a.id != run.pin) || !run.providers.contains(a.runs_on()) || !serves(a, run.ask.model) { continue }
-        let b = a.block(upstream(a, run.ask.model).upstream, false, now)
+        let b = seen(run, a).block(upstream(a, run.ask.model).upstream, false, now)
         if !b.blocked() { free = true; if !run.ever.is_empty() && !run.ever.contains(a.id) { other_free = true }; continue }
         if b.why is .Cooldown { limit = true }
         if !(b.why is .Disabled) && b.until > now && (soonest == 0 || b.until < soonest) { soonest = b.until }

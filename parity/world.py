@@ -51,6 +51,8 @@ class World:
         self.refresh = {}           # live refresh token -> account
         self.used = []              # refresh tokens presented, in order
         self.denied = []            # the ones that were refused
+        self.renewals = []          # account and which of its sign-ins, for each of those
+        self.main_lasts = 28800     # seconds, for a new token of a Codex account's main sign-in
         self.refusal = {"error": "invalid_grant", "error_description": "Refresh token not found or invalid"}
         self.usage = (200, {"five_hour": {"utilization": 10, "resets_at": None}, "seven_day": {"utilization": 10, "resets_at": None}}, {})
         self.minted = collections.Counter()
@@ -189,12 +191,12 @@ class World:
         body = json.loads(raw) if raw[:1] == b"{" else {k: v for k, _, v in (p.partition("=") for p in raw.decode().split("&"))}
         old = body.get("refresh_token", "")
         with self.lock:
-            self.used.append(old)
+            self.used.append(old); self.renewals.append((old.removeprefix("refresh-").rpartition("-")[0], "second" if body.get("resource") else "main"))
             account = self.refresh.get(old) if host == GOOGLE_LOGIN else self.refresh.pop(old, None)
             if not account: self.denied.append(old); status, out = 400, self.refusal
             else:
                 a, r = self.mint(account)
-                status, out = 200, {"access_token": a, "expires_in": 28800, "token_type": "Bearer", "scope": "chatgpt.tokens.use.direct" if body.get("resource") else "user:inference"}
+                status, out = 200, {"access_token": a, "expires_in": self.main_lasts if host == CODEX_LOGIN and not body.get("resource") else 28800, "token_type": "Bearer", "scope": "chatgpt.tokens.use.direct" if body.get("resource") else "user:inference"}
                 if host != GOOGLE_LOGIN: out["refresh_token"] = r
                 if host == CODEX_LOGIN: out["id_token"] = self.jwt(account)
         self.reply(h, status, json.dumps(out).encode())

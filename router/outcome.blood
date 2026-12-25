@@ -24,6 +24,8 @@ pub struct Outcome {
     pub seq: u64 = 0
     /// Claude's rate-limit headers, when one of them says "rejected".
     pub signals: Vec<router.text.Header> = []
+    /// The request went out with the main one of the account's two sign-ins.
+    pub main: bool = false
 }
 
 /// `now + d`, stopping at the end of time.
@@ -167,7 +169,7 @@ pub fn Account.record_outcome(mut a: Account, o: Outcome, p: Policy, clock: u64,
             a.refusal = .Some(f.clone())
             a.refresh_at = 0
         }
-        if refuses_token(f) { a.rejected = true }
+        if refuses_token(f) { a.reject(o.main) }
     } else { succeed(mut a, model, o, clock, was_out, now) }
     if was_out {
         a.unavailable = true
@@ -840,21 +842,23 @@ priv fn about_token(a: Account) -> bool {
 }
 
 /// A new access token: when it ends (0 for unknown), when another refresh is planned already (0 for not),
-/// and whether the refresh token changed with it.
+/// and whether the refresh token changed with it. `main` is when the main sign-in's token ends, if that one
+/// is new; `token` is off when it's the only one.
 @derive(Copy, Eq, Hash)
-pub struct Renewal { pub until: i64 = 0, pub next: i64 = 0, pub rotated: bool = false }
+pub struct Renewal { pub until: i64 = 0, pub next: i64 = 0, pub rotated: bool = false, pub token: bool = true, pub main: Option<i64> = .None }
 
 /// The account has a new access token. Rests the old one caused are over; usage limits and other rests are
 /// not. `clock` is the number of the last attempt.
 pub fn Account.renewed(mut a: Account, t: Renewal, clock: u64, never_cools: bool, now: i64) {
     let token = a.signed_out() || a.sign_in || about_token(a)
-    a.version += 1
+    if t.token { a.version += 1; a.token_until = t.until; a.rejected = false }
+    if t.main is .Some(until) { if a.main is .Some(m) { a.main = .Some(Main { until, version: m.version + 1 }) } }
     if t.rotated { a.grant += 1 }
-    a.token_until = t.until
+    // Only the main sign-in was renewed, and the token most requests need is still a refused one.
+    if a.rejected { a.refreshed = now; a.refresh_at = t.next; a.updated = now; return }
     a.refreshed = now
     a.refresh_at = 0
     a.updated = now
-    a.rejected = false
     a.refusals = 0
     a.refusal = .None
     a.sign_in = false
@@ -959,7 +963,7 @@ pub fn Account.turn(mut a: Account, off: bool, clock: u64, never_cools: bool, no
 }
 
 priv fn come_back(mut a: Account, old: Account, now: i64) {
-    if a.rejected || (a.sign_in && a.stale_token(now)) {
+    if a.any_rejected() || (a.sign_in && a.stale_token(now)) {
         a.unavailable = true
         a.status = .Failing
         if a.note == "" || router.text.key(a.note).starts_with("disabled") { a.note = if old.note != "" && !router.text.key(old.note).starts_with("disabled") { old.note.clone() } else { DEAD } }
@@ -1253,7 +1257,7 @@ pub fn Account.refresh_failed(mut a: Account, f: router.failure.Failure, now: i6
         a.unavailable = true
         a.status = .Disabled
         if grant { a.note = "disabled (invalid grant)" } else if a.note == "" { a.note = "disabled" }
-        a.refresh_at = if grant { 0 } else if !dead { std.num.max(now + REFRESH_PAUSE, plus(now, f.retry_after ?? 0)) } else if a.rejected || a.token_until <= now { 0 } else { a.token_until }
+        a.refresh_at = if grant { 0 } else if !dead { std.num.max(now + REFRESH_PAUSE, plus(now, f.retry_after ?? 0)) } else if a.any_rejected() || a.token_until <= now { 0 } else { a.token_until }
         return
     }
     let next = now + REFRESH_PAUSE
@@ -1261,15 +1265,15 @@ pub fn Account.refresh_failed(mut a: Account, f: router.failure.Failure, now: i6
         a.refusals += 1
         next = now + std.num.min(MINUTE << std.num.min(a.refusals - 1, 10).to_i64(), 30 * MINUTE)
     } else { a.refusals = 0 }
-    if a.stale_token(now) {
+    if a.any_rejected() || a.stale_token(now) {
         a.unavailable = true
         a.status = .Failing
-        if dead || (a.rejected && grant) {
+        if dead || (a.any_rejected() && grant) {
             a.refresh_at = 0
             a.retry = 0
             a.refusals = 0
             a.last = .Some(router.fault.Fault { code: "unauthorized", message: words, status: 401 })
-            a.note = if refused && (!grant || !a.rejected) { "unauthorized" } else { DEAD }
+            a.note = if refused && (!grant || !a.any_rejected()) { "unauthorized" } else { DEAD }
             return
         }
         a.note = if grant { "invalid grant (retrying)" } else { "token expired" }
