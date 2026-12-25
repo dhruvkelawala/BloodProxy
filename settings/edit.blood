@@ -1,0 +1,525 @@
+/// Changing the file. These are the writes Go's `/v8/management/config` makes, up to but not including
+/// the write to disk.
+namespace settings
+
+/// A changed file.
+pub struct Edited {
+    text: Vec<u8>
+    server_id: str
+    /// Sections no layout knows, now comments in `text`.
+    archived: Vec<Archived>
+}
+
+/// Why an edit was refused, with Go's HTTP status and error code.
+@derive(Eq, Show)
+pub struct EditRefused { status: u32, error: str, message: str = "", field: str = "" }
+
+pub enum Edit {
+    /// Puts a JSON value at the path, replacing what is there.
+    Replace { json: str }
+    /// Merges a JSON object into the path. Null is kept: it means "use the group's value".
+    Merge { json: str }
+    Delete
+    /// Replaces the whole file with new YAML; the path must be empty.
+    Whole { yaml: Vec<u8> }
+}
+
+priv fn refused(status: u32, error: str, message: str) -> EditRefused { EditRefused { status, error: error.clone(), message: message.clone() } }
+
+/// Applies one edit to a file. `path` names YAML keys, never list positions; lists are replaced whole.
+/// Comments, order and later documents are kept. A flat file comes out in the v8 layout.
+///
+/// `new_id` is a fresh UUID, used only when the file has no server id. The result is checked as Go would
+/// check it, so it can be loaded.
+pub fn edit(file: [u8], path: Vec<str>, change: Edit, new_id: str) -> Edited fails { EditRefused } {
+    let layout = normalize_layout(file, true) catch { e => { fail refused(500, "invalid_config", e.message) } }
+    let base = layout.text.clone()
+    let s = read_stream(base) catch { Refused { .. } => { fail refused(500, "invalid_config", "") } }
+    let root = root_of(s)
+    let before = s.tree.copy_deep(root)
+    project_aliases(mut s.tree, root, std.text.join(path, "."))
+    let whole = false
+    match change {
+        .Delete => {
+            if path.len() == 0 { fail refused(400, "cannot_delete_config", "") }
+            if !delete_at(mut s.tree, root, path, 0) { fail refused(404, "not_found", "") }
+        },
+        .Replace { json } => put_json(mut s, root, path, json, false)?,
+        .Merge { json } => put_json(mut s, root, path, json, true)?,
+        .Whole { yaml } => {
+            if path.len() != 0 { fail refused(400, "invalid_path", "") }
+            whole = true
+            base = yaml.clone()
+            put_body(mut s, root, path, yaml, false)?
+        },
+    }
+    finish(mut s, root, before, base, whole, change is .Delete, new_id, layout.archived)?
+}
+
+/// Text in quotes as JSON, for `Edit.Replace`.
+pub fn json_string(s: str) -> str { std.json.encode(s) }
+
+priv fn put_json(mut s: Stream, root: u32, path: Vec<str>, json: str, merge: bool) fails { EditRefused } {
+    if !is_json(json) { fail refused(400, "invalid_json", "") }
+    put_body(mut s, root, path, std.bytes.of_str(json), merge)?
+}
+
+priv fn put_body(mut s: Stream, root: u32, path: Vec<str>, body: [u8], merge: bool) fails { EditRefused } {
+    let r = read_stream(body) catch { e => { fail refused(400, "invalid_body", e.message) } }
+    if r.docs.len() == 0 { fail refused(400, "invalid_body", "empty config") }
+    let doc = graft(mut s.tree, r.tree, r.docs[0])
+    let update = s.tree.child(doc, 0)
+    strip_auth_indexes(mut s.tree, path, update)
+    if path.len() == 0 {
+        if s.tree.kind(update) != .Mapping { fail refused(400, "config_must_be_object", "") }
+        normalize_aliases(mut s.tree, update) catch { e => { fail refused(400, "invalid_config", e.message) } }
+    }
+    let to = root
+    for part in path {
+        if part == "" || s.tree.kind(to) != .Mapping { fail refused(400, "invalid_path", "") }
+        let next = value_of(s.tree, to, part)
+        if next == settings.yml.NONE {
+            next = s.tree.mapping()
+            append_pair(mut s.tree, to, part, next)
+        }
+        to = next
+    }
+    if merge { merge_into(mut s.tree, to, update); return }
+    if path.len() == 0 {
+        let d = s.docs[0].to_u64()
+        s.tree.nodes[d].head = s.tree.nodes[doc.to_u64()].head.clone()
+        s.tree.nodes[d].foot = s.tree.nodes[doc.to_u64()].foot.clone()
+    }
+    if s.tree.kind(to) == .Scalar && s.tree.kind(update) == .Scalar { keep_comments(mut s.tree, to, update) }
+    s.tree.nodes[to.to_u64()] = s.tree.nodes[update.to_u64()].clone()
+}
+
+/// Copies a node of another tree, with everything under it, into this one.
+priv fn graft(mut t: settings.yml.Tree, from: settings.yml.Tree, id: u32) -> u32 {
+    let shift = t.nodes.len().to_u32()
+    for n in from.nodes {
+        let c = n.clone()
+        if c.alias != settings.yml.NONE { c.alias += shift }
+        for i in 0..c.content.len() { c.content[i] += shift }
+        t.nodes.push(move c)
+    }
+    id + shift
+}
+
+priv fn keep_comments(mut t: settings.yml.Tree, from: u32, to: u32) {
+    let f = t.nodes[from.to_u64()].clone()
+    let i = to.to_u64()
+    t.nodes[i].head = f.head.clone()
+    t.nodes[i].line_comment = f.line_comment.clone()
+    t.nodes[i].foot = f.foot.clone()
+}
+
+priv fn merge_into(mut t: settings.yml.Tree, to: u32, from: u32) {
+    if t.kind(to) != .Mapping || t.kind(from) != .Mapping {
+        if t.kind(to) == .Scalar && t.kind(from) == .Scalar { keep_comments(mut t, to, from) }
+        t.nodes[to.to_u64()] = t.nodes[from.to_u64()].clone()
+        return
+    }
+    let i: u64 = 0
+    while i < t.len(from) {
+        let k = t.child(from, i)
+        let v = t.child(from, i + 1)
+        i += 2
+        let name = t.text(k)
+        let old = value_of(t, to, name)
+        if old != settings.yml.NONE { merge_into(mut t, old, v) } else {
+            t.nodes[to.to_u64()].content.push(k)
+            t.nodes[to.to_u64()].content.push(v)
+        }
+    }
+}
+
+/// Removes a key and the sections that only held it.
+priv fn delete_at(mut t: settings.yml.Tree, map: u32, path: Vec<str>, depth: u64) -> bool {
+    let .Some(i) = t.find(map, path[depth]) else { return false }
+    if depth + 1 < path.len() {
+        let child = t.child(map, i + 1)
+        if !delete_at(mut t, child, path, depth + 1) { return false }
+        if t.len(child) > 0 { return true }
+    }
+    cut_pair(mut t, map, i)
+    true
+}
+
+/// The dashboard adds these to what it reads; they are not settings.
+priv fn strip_auth_indexes(mut t: settings.yml.Tree, path: Vec<str>, update: u32) {
+    if path.len() == 0 {
+        let keys = value_of(t, update, "api-keys")
+        if keys != settings.yml.NONE { strip_providers(mut t, keys) }
+        return
+    }
+    if path[0] != "api-keys" { return }
+    if path.len() == 1 { strip_providers(mut t, update) } else { strip_groups(mut t, update) }
+}
+
+priv fn strip_providers(mut t: settings.yml.Tree, id: u32) {
+    if t.kind(id) != .Mapping { return }
+    let i: u64 = 0
+    while i + 1 < t.len(id) { strip_groups(mut t, t.child(id, i + 1)); i += 2 }
+}
+
+priv fn strip_groups(mut t: settings.yml.Tree, id: u32) {
+    if t.kind(id) == .Sequence { for i in 0..t.len(id) { strip_group(mut t, t.child(id, i)) } } else { strip_group(mut t, id) }
+}
+
+priv fn strip_group(mut t: settings.yml.Tree, id: u32) {
+    if t.kind(id) != .Mapping { return }
+    strip_index(mut t, id)
+    let keys = value_of(t, id, "keys")
+    if keys == settings.yml.NONE || t.kind(keys) != .Sequence { return }
+    for i in 0..t.len(keys) { strip_index(mut t, t.child(keys, i)) }
+}
+
+priv fn strip_index(mut t: settings.yml.Tree, id: u32) {
+    for name in ["auth_index", "auth-index"] { if t.find(id, name) is .Some(i) { cut_pair(mut t, id, i) } }
+}
+
+priv fn plain_value(t: settings.yml.Tree, root: u32, path: str) -> Val {
+    let v: Val = .Null
+    let at = at_path(t, root, path)
+    if at != settings.yml.NONE { decode_node(t, at, T_ANY, mut v) catch { Refused { .. } => () } }
+    v
+}
+
+priv fn same_value(a: Val, b: Val) -> bool {
+    match a {
+        .List { items } => match b {
+            .List { items: others } => {
+                if items.len() != others.len() { return false }
+                for i in 0..items.len() { if !same_value(items[i], others[i]) { return false } }
+                true
+            },
+            _ => false,
+        },
+        .Dict { keys, values } => match b {
+            .Dict { keys: k, values: v } => {
+                if keys.len() != k.len() { return false }
+                for i in 0..keys.len() {
+                    let .Some(j) = key_at(k, keys[i]) else { return false }
+                    if !same_value(values[i], v[j]) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+        _ => same_key(a, b),
+    }
+}
+
+/// Profile keys are read without their fingerprints, so writing them back must not lose those.
+priv fn keep_fingerprints(mut t: settings.yml.Tree, root: u32, before: u32) {
+    let revoked: str = "access.revoked-client-profile-keys"
+    let had = at_path(t, before, revoked)
+    let access = value_of(t, root, "access")
+    if had != settings.yml.NONE && access != settings.yml.NONE && !has_path(t, root, revoked) {
+        let copy = t.copy_deep(had)
+        append_pair(mut t, access, "revoked-client-profile-keys", copy)
+    }
+    let next = at_path(t, root, "access.client-profile-keys")
+    let old = at_path(t, before, "access.client-profile-keys")
+    if next == settings.yml.NONE || old == settings.yml.NONE || t.kind(next) != .Sequence || t.kind(old) != .Sequence { return }
+    for i in 0..t.len(next) {
+        let key = t.child(next, i)
+        let ref_ = value_of(t, key, "key_ref")
+        if ref_ == settings.yml.NONE || value_of(t, key, "fingerprint") != settings.yml.NONE { continue }
+        for j in 0..t.len(old) {
+            let was = t.child(old, j)
+            let was_ref = value_of(t, was, "key_ref")
+            let print = value_of(t, was, "fingerprint")
+            if was_ref != settings.yml.NONE && print != settings.yml.NONE && t.value(was_ref) == t.value(ref_) {
+                let copy = t.copy_deep(print)
+                append_pair(mut t, key, "fingerprint", copy)
+                break
+            }
+        }
+    }
+}
+
+/// Relay servers are read without their logins. One written back with the same addresses keeps its login.
+priv fn keep_relay_logins(mut t: settings.yml.Tree, root: u32, before: u32) {
+    let path: str = "oauth.providers.codex.live-media-relay.ice-servers"
+    let next = at_path(t, root, path)
+    let old = at_path(t, before, path)
+    if next == settings.yml.NONE || old == settings.yml.NONE || t.kind(next) != .Sequence || t.kind(old) != .Sequence { return }
+    let used: Set<u64> = Set.new()
+    for i in 0..t.len(next) {
+        let server = t.child(next, i)
+        let .Some(urls) = relay_urls(t, server) else { continue }
+        for j in 0..t.len(old) {
+            let was = t.child(old, j)
+            if used.contains(j) || relay_urls(t, was) != .Some(urls.clone()) { continue }
+            used.insert(j)
+            for name in ["username", "credential"] {
+                let secret = value_of(t, was, name)
+                if value_of(t, server, name) != settings.yml.NONE || secret == settings.yml.NONE { continue }
+                let copy = t.copy_deep(secret)
+                append_pair(mut t, server, name, copy)
+            }
+            break
+        }
+    }
+}
+
+priv fn relay_urls(t: settings.yml.Tree, server: u32) -> Option<Vec<str>> {
+    let at = value_of(t, server, "urls")
+    if at == settings.yml.NONE { return .None }
+    let v: Val = .Null
+    decode_node(t, at, type_id("[]string"), mut v) catch { Refused { .. } => return .None }
+    .Some(texts_of(v))
+}
+
+/// Block style for lists and maps, `[]` for empty lists, and plain keys.
+priv fn plain_style(mut t: settings.yml.Tree, id: u32) {
+    let i = id.to_u64()
+    let kind = t.kind(id)
+    if kind == .Mapping { t.nodes[i].style = 0 }
+    if kind == .Sequence { t.nodes[i].style = if t.len(id) == 0 { settings.yml.FLOW } else { 0 } }
+    if kind != .Mapping && kind != .Sequence { return }
+    for k in 0..t.len(id) {
+        let c = t.child(id, k)
+        if kind == .Mapping && k % 2 == 0 && t.kind(c) == .Scalar && t.tag(c) == "!!str" && t.nodes[c.to_u64()].style == settings.yml.DOUBLE { t.nodes[c.to_u64()].style = 0 }
+        plain_style(mut t, c)
+    }
+}
+
+priv fn finish(mut s: Stream, root: u32, before: u32, base: Vec<u8>, whole: bool, deleting: bool, new_id: str, archived: Vec<Archived>) -> Edited fails { EditRefused } {
+    normalize_aliases(mut s.tree, root) catch { e => { fail refused(400, "invalid_config", e.message) } }
+    if !whole && !deleting { keep_relay_logins(mut s.tree, root, before) }
+    for name in ["credentials.concurrency.lifecycle-config-revision", "credentials.concurrency.observation-barrier-revision", "plugins.auth-revision"] {
+        read_only(s.tree, root, before, name)?
+    }
+    if !whole && !deleting { keep_fingerprints(mut s.tree, root, before) }
+    // Profiles have an API of their own that keeps their revisions right.
+    for name in ["access.client-profiles", "access.client-profile-keys", "access.revoked-client-profile-keys"] { read_only(s.tree, root, before, name)? }
+    let keys = value_of(s.tree, root, "api-keys")
+    if keys != settings.yml.NONE { strip_providers(mut s.tree, keys) }
+    let id = configured_id(s.tree, root) catch { Refused { .. } => "" }
+    if id == "" { id = new_id.clone() }
+    set_id(mut s.tree, root, id) catch { e => { fail refused(422, "invalid_config", e.message) } }
+    plain_style(mut s.tree, root)
+    // The file's other documents come from `base`, which is the new text when the whole file is replaced.
+    let others = read_stream(base) catch { e => { fail refused(400, "invalid_config", e.message) } }
+    let out = Stream { tree: std.mem.replace(mut s.tree, settings.yml.Tree.new()), docs: [s.docs[0]] }
+    if others.docs.len() > 1 { out.docs.push(graft(mut out.tree, others.tree, others.docs[1])) }
+    let text = write_stream(out, base) catch { e => { fail refused(400, "invalid_config", e.message) } }
+    let _ = load(text) catch { e => { fail refused(422, "invalid_config", e.message) } }
+    check_v8(text) catch { e => { fail refused(400, "invalid_config", e.message) } }
+    let final = normalize_layout(text, true) catch { e => { fail refused(400, "invalid_config", e.message) } }
+    // A section archived on the way in counts only if the edit did not remove its comment.
+    let all = still_there(final.text, archived)
+    all.append_cloned(final.archived)
+    Edited { text: final.text.clone(), server_id: id, archived: move all }
+}
+
+priv fn trimmed_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in s.split("\n") {
+        let to = line.len()
+        while to > 0 {
+            let i = to - 1
+            while i > 0 && !line.is_char_boundary(i) { i -= 1 }
+            if !is_go_space(std.text.decode_char(line, i).c) { break }
+            to = i
+        }
+        out.push(line[..to].clone())
+    }
+    out
+}
+
+/// The archived sections whose whole comment is in the file, and is not the start of a longer one.
+priv fn still_there(file: Vec<u8>, archived: Vec<Archived>) -> Vec<Archived> {
+    let out: Vec<Archived> = []
+    if archived.len() == 0 { return out }
+    let lines = trimmed_lines(std.text.from_utf8_lossy(file).replace("\r\n", "\n"))
+    for a in archived { if has_lines(lines, trimmed_lines(a.comment)) { out.push(a.clone()) } }
+    out
+}
+
+priv fn has_lines(lines: Vec<str>, want: Vec<str>) -> bool {
+    if want.len() == 0 || want.len() > lines.len() { return false }
+    for i in 0..=lines.len() - want.len() {
+        let same = true
+        for j in 0..want.len() { if lines[i + j] != want[j] { same = false; break } }
+        if !same { continue }
+        let k = i + want.len()
+        while k < lines.len() && lines[k].starts_with("#") && trimmed(lines[k][1..]) == "" { k += 1 }
+        if k < lines.len() {
+            let next: view str = lines[k]
+            if next.starts_with("#  ") || next.starts_with("# \t") || next.starts_with("#\t") || next == "# -" || next.starts_with("# - ") || next.starts_with("# -\t") { continue }
+        }
+        return true
+    }
+    false
+}
+
+priv fn read_only(t: settings.yml.Tree, root: u32, before: u32, path: str) fails { EditRefused } {
+    if !same_value(plain_value(t, before, path), plain_value(t, root, path)) {
+        let shown = if path.starts_with("access.") { path.clone() } else { path.replace(".", "/") }
+        fail EditRefused { status: 400, error: "read_only_field", field: shown }
+    }
+}
+
+priv fn set_id(mut t: settings.yml.Tree, root: u32, id: str) fails { Refused } {
+    let server = effective(t, root, "server")
+    if server != settings.yml.NONE && t.kind(server) != .Mapping && t.short_tag(server) != "!!null" { fail Refused { message: "server must be a mapping" } }
+    let v = effective(t, root, "server.server-id")
+    if v == settings.yml.NONE || t.short_tag(v) != "!!str" || t.value(v) != id { set_scalar(mut t, root, "server.server-id", id) }
+}
+
+/// Accepts only the v8 layout, with no unknown settings outside what plugins own.
+pub fn check_v8(file: [u8]) fails { Refused } {
+    let s = read_stream(file)?
+    if s.docs.len() == 0 { fail Refused { message: "empty config" } }
+    let first = root_of(s)
+    let _ = configured_id(s.tree, first)?
+    let flat = flatten(mut s.tree, first)?
+    let root = expand(mut s.tree, first)
+    for m in V8_PATHS { check_moved(s.tree, root, m)? }
+    for m in V8_ALIASES { check_moved(s.tree, root, m)? }
+    for m in V8_SHARED {
+        let v = legacy_at(s.tree, root, m.old)
+        if v != settings.yml.NONE && (m.old != "oauth.providers.claude" || is_null(s.tree, v) || s.tree.kind(v) == .Mapping && s.tree.len(v) == 0) {
+            fail Refused { message: "legacy field ${m.old} is not accepted by v8; use ${m.current}" }
+        }
+    }
+    let roots = allowed_roots()
+    let i: u64 = 0
+    while i < s.tree.len(root) {
+        let k = s.tree.value(s.tree.child(root, i))
+        if !roots.contains(k.to_owned()) { fail Refused { message: "unknown v8 configuration section $k" } }
+        i += 2
+    }
+    let groups = value_of(s.tree, root, "api-keys")
+    if groups != settings.yml.NONE && s.tree.kind(groups) == .Mapping {
+        i = 0
+        while i < s.tree.len(groups) {
+            let k = s.tree.value(s.tree.child(groups, i))
+            let found = false
+            for f in KEY_FAMILIES { if f.current == k { found = true } }
+            if !found { fail Refused { message: "unknown API-key provider $k" } }
+            i += 2
+        }
+    }
+    let _ = drop_path(mut s.tree, flat, "server.server-id")
+    let _ = drop_path(mut s.tree, flat, "config-version")
+    for m in V8_PATHS { drop_empty_above(mut s.tree, flat, m.current) }
+    check_known(s.tree, flat)?
+}
+
+priv fn check_moved(t: settings.yml.Tree, root: u32, m: Move) fails { Refused } {
+    if legacy_at(t, root, m.old) != settings.yml.NONE { fail Refused { message: "legacy field ${m.old} is not accepted by v8; use ${m.current}" } }
+}
+
+/// Empty sections are fine in v8 but unknown to the flat layout.
+priv fn drop_empty_above(mut t: settings.yml.Tree, root: u32, path: str) {
+    let at = path.clone()
+    while at.contains(".") {
+        at = at[..at.rfind(".") ?? 0].clone()
+        let v = at_path(t, root, at)
+        if v != settings.yml.NONE && t.kind(v) == .Mapping && t.len(v) == 0 { let _ = drop_path(mut t, root, at) }
+    }
+}
+
+/// Decodes once more from fresh text, so that the lines in its errors are Go's, refusing unknown fields.
+priv fn check_known(t: settings.yml.Tree, flat: u32) fails { Refused } {
+    let text = t.write(flat, 4) catch { b => { fail yaml_refused(b) } }
+    let r = settings.yml.Reader.new(std.bytes.of_str(text))
+    let fresh = settings.yml.Tree.new()
+    let found = r.next(mut fresh) catch { b => { fail yaml_refused(b) } }
+    let .Some(doc) = found else { fail Refused { message: "EOF" } }
+    let c = zero(0)
+    put_at(mut c, "ws-auth", .Bool { value: true })
+    let d = Decoder { known: true }
+    let _ = fill(fresh, mut d, doc, 0, mut c)?
+    if d.errors.len() > 0 { fail Refused { message: type_errors(d) } }
+    let profiles = profiles_of(c)
+    for p in mut profiles { p.policies = with_default_policies(p.policies) }
+    check_clients(c, profiles) catch { e => { fail Refused { message: e.message() } } }
+    check_catalogs(c)?
+    check_antigravity(look(c, "antigravity"))?
+    check_idle(text_at(c, "meta.connection-pool.idle-conn-timeout"), "upstream.meta.")?
+    let mode = trimmed_lower(text_at(c, "kv-store.sync-mode"))
+    put_at(mut c, "kv-store.sync-mode", text_val(mode))
+    trim_at(mut c, "kv-store.thought-signature-ttl")
+    trim_at(mut c, "kv-store.sync-interval")
+    check_kv(look(c, "kv-store"))?
+}
+
+/// The file as it should be saved at startup, and the id it then has.
+pub struct Prepared { text: Vec<u8>, server_id: str }
+
+/// What Go does to the file when it starts: gives the server an id, hashes a plain management secret and
+/// removes flat settings that a v8 one overrides. Returns the same bytes when there is nothing to do.
+///
+/// `new_id` is a fresh UUID and `salt` 16 random bytes; each is used only when needed.
+pub fn prepare(file: [u8], new_id: str, salt: [u8; 16]) -> Prepared fails { Refused } {
+    let l = load(file)?
+    let id = if l.server_id == "" { new_id.clone() } else { l.server_id.clone() }
+    let secret = text_at(l.config, "remote-management.secret-key")
+    let hashed: str = ""
+    if secret != "" && !is_bcrypt(secret) {
+        hashed = bcrypt_hash(std.bytes.of_str(secret), 10, salt) catch { _ => { fail Refused { message: "hash remote management key: crypto/bcrypt failed" } } }
+    }
+    let text = rewrite(file, id, hashed, true)?
+    let state = secret_state(read_stream(file)?)
+    if state.malformed || state.plain && secret_state(read_stream(text)?).plain {
+        // A hidden definition would still hold the plain secret, so leave everything but the id alone.
+        text = rewrite(file, id, "", false)?
+    }
+    Prepared { text: move text, server_id: id }
+}
+
+/// Sets the id, and the hashed secret when there is one.
+priv fn rewrite(file: [u8], id: str, hashed: str, tidy: bool) -> Vec<u8> fails { Refused } {
+    let s = read_stream(file)?
+    if s.docs.len() == 0 { fail Refused { message: "config payload is empty" } }
+    let root = root_of(s)
+    let v = effective(s.tree, root, "server.server-id")
+    let changed = v == settings.yml.NONE || s.tree.value(v) != id
+    if changed { set_scalar(mut s.tree, root, "server.server-id", id) }
+    if hashed != "" {
+        let path = if effective(s.tree, root, "management.secret-key") == settings.yml.NONE { "remote-management.secret-key" } else { "management.secret-key" }
+        set_scalar(mut s.tree, root, path, hashed)
+        changed = true
+    }
+    if tidy { if remove_conflicts(mut s.tree, root) { changed = true } }
+    if !changed { return file.to_vec() }
+    let text = write_stream(s, file)?
+    let again = load(text) catch { e => { fail Refused { message: "validate rewritten config: ${e.message}" } } }
+    if again.stream.docs.len() != s.docs.len() || again.server_id != id || hashed != "" && text_at(again.config, "remote-management.secret-key") != hashed {
+        fail Refused { message: "rewritten config does not contain the expected startup settings" }
+    }
+    text
+}
+
+@derive(Copy)
+priv struct SecretState { plain: bool = false, malformed: bool = false }
+
+/// Looks at every definition of the management secret in every document, hidden ones too.
+priv fn secret_state(s: Stream) -> SecretState {
+    let out = SecretState {}
+    for d in s.docs {
+        for section in ["management", "remote-management"] {
+            let maps: Vec<u32> = []
+            entries(s.tree, s.tree.child(d, 0), section, mut maps)
+            for m in maps {
+                let found: Vec<u32> = []
+                entries(s.tree, m, "secret-key", mut found)
+                for f in found {
+                    let v = s.tree.deref(f)
+                    if s.tree.kind(v) != .Scalar { out.malformed = true; continue }
+                    let tag = s.tree.short_tag(v)
+                    let text = known_text(s.tree, v)
+                    if tag == "!!null" && settings.yml.implicit_tag(text) == "!!null" { continue }
+                    if text != "" && !((tag == "!!str" || tag == "!!binary") && is_bcrypt(text)) { out.plain = true }
+                }
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,273 @@
+/// Where connections wait. One thread holds every connection that is idle or still sending its request,
+/// and hands a worker only whole requests. A client that is slow, silent or gone costs some memory
+/// here and never a worker.
+namespace gateway
+
+/// A request that has arrived whole, or one to turn away before the rest of it is read.
+pub struct Visit {
+    pub fd: i32
+    pub peer: str
+    pub method: str
+    /// The target as sent, path and query.
+    pub target: str
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+    pub modern: bool
+    pub keep: bool
+    /// The body wasn't read, because the request is refused whatever it says.
+    pub unread: bool = false
+    /// Not a request at all: the status to answer.
+    pub broken: u32 = 0
+    /// What the client has sent of its next request.
+    pub rest: Vec<u8> = []
+    pub at_ns: i64 = 0
+}
+
+/// A connection that comes back from a worker.
+pub struct Back { pub fd: i32, pub rest: Vec<u8> = [], pub keep: bool = false }
+
+/// What workers, the lobby and the main thread tell each other.
+pub shareable service Front {
+    /// False once the end has begun: the lobby takes nobody in any more, and the caller has to hang up.
+    fn give_back(b: Back) -> bool
+    fn returned() -> Vec<Back>
+    /// Begins the end: no new requests, and streams still open are cut at `deadline`, in nanoseconds of
+    /// `Clock.now`.
+    fn stop(deadline: u64)
+    fn stopping() -> bool
+    /// Whether an answer on its way has to be cut now.
+    fn overtime(now: u64) -> bool
+}
+/// What `Front.Live` guards. `gateway.stopping` checks these two against every order of events.
+pub struct Hall { back: Vec<Back> = [], deadline: Option<u64> = .None }
+fn Hall.take_in(mut h: Hall, b: Back) -> bool { if h.deadline is .Some(_) { return false }; h.back.push(b.clone()); true }
+fn Hall.let_out(mut h: Hall) -> Vec<Back> { std.mem.replace(mut h.back, []) }
+priv fn shared_hall() -> std.sync.Shared<std.sync.Mutex<Hall>> { std.sync.Shared.new_mutex<Hall>(Hall {}) }
+pub layer Front.Live: Front {
+    let hall: std.sync.Shared<std.sync.Mutex<Hall>> = shared_hall()
+    fn give_back(b: Back) -> bool { let mine = b.clone(); hall.with_mutex({ mut h => h.take_in(mine) }) }
+    fn returned() -> Vec<Back> { hall.with_mutex({ mut h => h.let_out() }) }
+    fn stop(deadline: u64) { hall.with_mutex({ mut h => h.deadline = .Some(deadline) }) }
+    fn stopping() -> bool { hall.with_mutex({ mut h => h.deadline is .Some(_) }) }
+    fn overtime(now: u64) -> bool { hall.with_mutex({ mut h => match h.deadline { .Some(d) => now >= d, .None => false } }) }
+}
+
+/// Go takes a head of up to 1 MB. No client comes near this.
+const LIMITS: http.ConnLimits = http.ConnLimits { max_head: 262_144, max_headers: 512, max_body: 1_073_741_824 }
+/// No body is longer, whatever the config says: it's held in memory.
+const LONGEST: u64 = 1_073_741_824
+const HEAD_MS: i64 = 10_000
+const BODY_MS: i64 = 300_000
+/// How long a client that was turned away may take to read why.
+const PARTING_MS: i64 = 2_000
+/// Beyond this many connections the one that has been quiet longest goes.
+const MOST: u64 = 4_000
+
+@derive(Copy, Eq) priv enum Phase { Idle, Head, Body, Parting }
+
+priv struct Guest {
+    fd: i32
+    phase: Phase = .Idle
+    rx: std.bytes.Bytes
+    scan: u64 = 0
+    /// The head, once it's here: none or one.
+    head: Vec<http.RequestHead> = []
+    end: u64 = 0
+    body: std.bytes.Bytes
+    coder: http.ChunkedDecoder
+    /// How much of `rx` the chunk reader has taken.
+    taken: u64 = 0
+    since: i64
+}
+
+priv fn guest(fd: i32, rest: [u8], now: i64) -> Guest {
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(rest)
+    Guest { fd, rx, body: std.bytes.Bytes.new(), coder: http.ChunkedDecoder.new(), since: now }
+}
+
+@derive(Eq) priv enum Next { Wait, Close, Ready, Broken(u32) }
+
+/// The header lines of a head. `.None` when one isn't UTF-8, which nothing after this could carry on.
+pub fn header_lines(rx: [u8], head: http.RequestHead) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = []
+    let (from, len) = (head.headers.off.to_u64(), head.headers.len.to_u64())
+    if from > rx.len() || len > rx.len() - from { return .None }
+    let at = from
+    let end = from + len
+    while at < end {
+        let stop = std.bytes.find_byte(rx, at, end, '\n')
+        let last = if stop > at && rx[stop - 1] == '\r' { stop - 1 } else { stop }
+        let line = std.text.from_utf8_slice(rx[at..last]) catch { std.Malformed { .. } => return .None }
+        at = stop + 1
+        if line == "" { continue }
+        let cut = line.find(":") ?? return .None
+        out.push((line[0..cut].trim().clone(), line[cut + 1..line.len()].trim().clone()))
+    }
+    .Some(out)
+}
+
+/// Moves a connection on with what it has sent so far.
+priv fn Guest.look(mut g: Guest, max_body: u64) -> Next {
+    if g.phase is .Parting { return .Wait }
+    if g.head.len() == 0 {
+        if g.rx.len() == 0 { g.phase = .Idle; return .Wait }
+        g.phase = .Head
+        match http.next_head(g.rx, mut g.scan, LIMITS) {
+            .More => return .Wait,
+            .Refused { status, .. } => return .Broken(status.to_u32()),
+            .Whole { head, end } => { g.head.push(head); g.end = end; g.taken = end; g.phase = .Body },
+        }
+    }
+    let h = g.head[0]
+    let most = if max_body > 0 && max_body < LONGEST { max_body } else { LONGEST }
+    if h.chunked {
+        if g.taken < g.rx.len() && !g.coder.is_done() {
+            let used = g.coder.feed_bounded(g.rx.view_of()[g.taken..g.rx.len()], mut g.body, most) catch { http.BadReply { .. } => return .Broken(400), http.BodyTooLarge { .. } => return .Broken(413) }
+            g.taken += used
+        }
+        return if g.coder.is_done() { .Ready } else { .Wait }
+    }
+    if h.content_length > most { return .Broken(413) }
+    if g.rx.len() - g.end < h.content_length { .Wait } else { .Ready }
+}
+
+/// A request as the lobby hands it over: the bytes, not yet taken apart. The worker makes the strings it
+/// will free, because Blood keeps a thread's small blocks for that thread: strings made here and freed
+/// there would leave the lobby taking new memory for ever.
+pub struct Parcel {
+    fd: i32
+    rx: Vec<u8> = []
+    /// None or one.
+    head: Vec<http.RequestHead> = []
+    end: u64 = 0
+    taken: u64 = 0
+    /// A chunked body, put together.
+    body: Vec<u8> = []
+    broken: u32 = 0
+    unread: bool = false
+    at_ns: i64 = 0
+}
+
+/// Packs the request at the front and leaves the connection to whoever takes it.
+priv fn Guest.pack(mut g: Guest, broken: u32, unread: bool, now_ns: i64) -> Parcel {
+    Parcel { fd: g.fd, rx: std.bytes.Bytes.into_vec(std.mem.replace(mut g.rx, std.bytes.Bytes.new())), head: g.head.clone(), end: g.end, taken: g.taken, body: std.bytes.Bytes.into_vec(std.mem.replace(mut g.body, std.bytes.Bytes.new())), broken, unread, at_ns: now_ns }
+}
+
+/// Takes a parcel apart.
+fn Parcel.visit(move p: Parcel) -> Visit needs { pipe.Bridge } {
+    let name: [u8; 64] = [0; 64]
+    let n = pipe.Bridge.peer(p.fd, mut name).to_u64()
+    let peer = std.text.from_utf8_lossy(name[0..std.num.min(n, 64)])
+    let v = Visit { fd: p.fd, peer, method: "GET", target: "/", headers: [], body: [], modern: true, keep: false, broken: p.broken, unread: p.unread, at_ns: p.at_ns }
+    if p.head.len() == 0 { return v }
+    let h = p.head[0]
+    v.method = http.method_name(h.method)
+    v.modern = h.minor >= 1
+    let rx = p.rx.view_of()
+    let (from, len) = (h.target.off.to_u64(), h.target.len.to_u64())
+    if from <= rx.len() && len <= rx.len() - from { v.target = std.text.from_utf8_lossy(rx[from..from + len]) }
+    match header_lines(rx, h) { .Some(list) => v.headers = list, .None => v.broken = 400 }
+    if p.broken != 0 || p.unread || v.broken != 0 { return v }
+    v.keep = h.keep_alive
+    if h.chunked { v.body = p.body.clone(); v.rest = rx[std.num.min(p.taken, rx.len())..rx.len()].to_vec() }
+    else { let stop = p.end + h.content_length; v.body = rx[p.end..stop].to_vec(); v.rest = rx[stop..rx.len()].to_vec() }
+    v
+}
+
+/// Whether a request may be turned away on its head alone, before its body is read.
+priv fn turned_away(g: Guest) -> bool needs { Desk } {
+    let h = g.head[0]
+    let rx = g.rx.view_of()
+    let list = header_lines(rx, h) ?? return true
+    let (from, len) = (h.target.off.to_u64(), h.target.len.to_u64())
+    if from > rx.len() || len > rx.len() - from { return true }
+    let target = std.text.from_utf8_lossy(rx[from..from + len])
+    let a = address(target)
+    let door = find_door(http.method_name(h.method), a.path)
+    if door is .Nowhere | .Preflight | .Moved { return true }
+    needs_key(door) && Desk.admit(credentials(list, a.query)) is .Err(_)
+}
+
+/// Runs until the proxy stops. `out` takes the requests; it's closed at the end, which sends the workers
+/// home.
+pub fn lobby(listener: i32, out: std.sync.Channel<Parcel>) needs { Desk, Front, pipe.Bridge, std.sys.Clock } {
+    let guests: Vec<Guest> = []
+    let ready: Vec<u8> = []
+    let buf: [u8; 65_536] = [0; 65_536]
+    let plan = Desk.plan()
+    let planned = 0i64
+    while !Front.stopping() {
+        for b in Front.returned() {
+            let now = accounts.now_ms()
+            if b.keep { guests.push(guest(b.fd, b.rest, now)) }
+            else { pipe.Bridge.say_done(b.fd); let g = guest(b.fd, [], now); g.phase = .Parting; guests.push(g) }
+        }
+        let fds: Vec<i32> = [listener]
+        for g in guests { fds.push(g.fd) }
+        ready.clear()
+        for _f in fds { ready.push(0) }
+        // Requests that came along with the last one are waiting already.
+        let waiting = guests.any({ g => g.rx.len() > 0 && g.phase is .Idle })
+        let _ = pipe.Bridge.poll(fds, mut ready.items.slice_mut(0, fds.len()), if waiting { 0 } else { 250 })
+        let now = accounts.now_ms()
+        if now - planned > 500 { plan = Desk.plan(); planned = now }
+        let all = std.mem.replace(mut guests, [])
+        let i: u64 = 0
+        for g in move all {
+            i += 1
+            let one = move g
+            if attend(mut one, ready[i] == 1, mut buf, plan.max_body, now, out) { guests.push(move one) }
+        }
+        if ready[0] == 1 {
+            for _n in 0..256u64 {
+                let fd = pipe.Bridge.accept(listener)
+                if fd < 0 { break }
+                guests.push(guest(fd, [], now))
+            }
+        }
+        while guests.len() > MOST {
+            let at: u64 = 0
+            for i in 1..guests.len() { if guests[i].since < guests[at].since { at = i } }
+            let fd = guests[at].fd
+            pipe.Bridge.hang_up(fd)
+            guests.retain({ g => g.fd != fd })
+        }
+    }
+    for b in Front.returned() { pipe.Bridge.hang_up(b.fd) }
+    for g in guests { pipe.Bridge.hang_up(g.fd) }
+    std.sync.Channel.close(out)
+}
+
+/// Reads what a connection has for us. False once it is a worker's, or closed.
+priv fn attend(mut g: Guest, readable: bool, mut buf: [u8; 65_536], max_body: u64, now: i64, out: std.sync.Channel<Parcel>) -> bool needs { Desk, pipe.Bridge, std.sys.Clock } {
+    if readable {
+        for _n in 0..64u64 {
+            let n = pipe.Bridge.take(g.fd, mut buf)
+            if n == -1 { break }
+            if n <= 0 { pipe.Bridge.hang_up(g.fd); return false }
+            g.since = now
+            if !(g.phase is .Parting) { g.rx.push_bytes(buf[0..n.to_u64()]) }
+        }
+    }
+    let had = g.head.len() > 0
+    let next = if readable || g.phase is .Idle { g.look(max_body) } else { Next.Wait }
+    let unread = false
+    if next is .Wait && !had && g.head.len() > 0 {
+        if turned_away(g) { next = .Ready; unread = true }
+        else if g.head[0].expect_continue { let _ = pipe.Bridge.put(g.fd, "HTTP/1.1 100 Continue\r\n\r\n", 1_000) }
+    }
+    match next {
+        .Wait => {
+            let quiet = now - g.since
+            let late = match g.phase { .Idle => false, .Head => quiet > HEAD_MS, .Body => quiet > BODY_MS, .Parting => quiet > PARTING_MS }
+            if late { pipe.Bridge.hang_up(g.fd) }
+            !late
+        },
+        .Close => { pipe.Bridge.hang_up(g.fd); false },
+        .Ready => { hand_over(g.pack(0, unread, gateway.seam.now_ns()), out); false },
+        .Broken(status) => { hand_over(g.pack(status, true, gateway.seam.now_ns()), out); false },
+    }
+}
+
+priv fn hand_over(move v: Parcel, out: std.sync.Channel<Parcel>) needs { pipe.Bridge } { let fd = v.fd; pipe.Bridge.in_line(1); if out.send(move v) is .Err(_) { pipe.Bridge.in_line(-1); pipe.Bridge.hang_up(fd) } }

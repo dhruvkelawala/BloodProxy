@@ -1,0 +1,850 @@
+/// Claude's answers as Responses events and bodies.
+namespace upstream
+
+/// A tool call as Claude writes it.
+priv struct Work {
+    block: i64, id: str = "", name: str = "", begun: bool = false, fed: bool = false,
+    index: Option<i64> = .None,
+    text: str = "", sent: u64 = 0,
+    custom: bool = false, added: bool = false, stopped: bool = false, done: bool = false,
+    status: str = "completed",
+    given: str = "", given_bad: bool = false, clash: bool = false,
+    patch: Option<PatchReader> = .None,
+}
+
+priv struct Search { block: i64, id: str, index: i64, input: str = "", results: str = "", found: bool = false, sent: bool = false, status: str = "completed" }
+
+/// Turns Claude's events into Responses events.
+priv struct ResponsesFromClaude {
+    request: std.bytes.Bytes,
+    asked: str,
+    offers: Offers,
+    seq: i64 = 0,
+    id: str = "",
+    created: i64 = 0,
+    next: i64 = 0,
+    /// The open message: its id, place, text and citations.
+    message: str = "",
+    place: i64 = -1,
+    open: bool = false,
+    texting: bool = false,
+    calling: bool = false,
+    text: str = "",
+    cites: Vec<str>,
+    messages: u64 = 0,
+    thinking: bool = false,
+    thought_done: bool = false,
+    thought: str = "",
+    thought_id: str = "",
+    seal: str = "",
+    thought_at: i64 = -1,
+    thought_bytes: u64 = 0,
+    work: Vec<Work>,
+    current: str = "",
+    searches: Vec<Search>,
+    /// Finished items by place.
+    items: Vec<(i64, str)>,
+    reason: str = "",
+    model: str = "",
+    fallbacks: Fallbacks,
+    spent: Spent,
+    complete: bool = false,
+    broken: bool = false,
+}
+
+priv fn responses_from_claude(request: [u8], asked: str) -> ResponsesFromClaude {
+    let own = std.bytes.Bytes.new()
+    own.push_bytes(request)
+    ResponsesFromClaude { request: own, asked: asked.clone(), offers: offers_of(json(request)), cites: [], work: [], searches: [], items: [], fallbacks: no_fallbacks(), spent: Spent {} }
+}
+
+/// The model the client named, in its request or else to us.
+priv fn named_model(s: ResponsesFromClaude) -> str {
+    let m = json(s.request).get("model").text()
+    if m == "" { s.asked.clone() } else { m }
+}
+
+priv fn numbered(mut s: ResponsesFromClaude, start: str) -> Doc {
+    s.seq += 1
+    let d = doc(start)
+    let _ = d.put_int("sequence_number", s.seq)
+    d
+}
+
+priv fn take_place(mut s: ResponsesFromClaude) -> i64 { s.next += 1; s.next - 1 }
+
+priv fn put_plain(mut d: Doc, path: str, text: str) { let _ = Doc.put_raw(mut d, path, quoted(text, false)) }
+
+priv fn put_response_fallbacks(mut d: Doc, f: Fallbacks, at: str) {
+    if f.list.len() == 0 { return }
+    let _ = Doc.put_raw(mut d, "${at}fallback", f.list[f.list.len() - 1])
+    let _ = Doc.put_raw(mut d, "${at}fallbacks", joined(f.list))
+}
+
+priv fn progress(mut s: ResponsesFromClaude, model: str, mut out: Vec<str>) {
+    let d = numbered(mut s, "{\"type\":\"response.in_progress\",\"sequence_number\":0,\"response\":{\"id\":\"\",\"object\":\"response\",\"created_at\":0,\"status\":\"in_progress\",\"output\":[]}}")
+    let _ = d.put("response.id", s.id)
+    let _ = d.put_int("response.created_at", s.created)
+    if model != "" { let _ = d.put("response.model", model) }
+    put_response_fallbacks(mut d, s.fallbacks, "response.")
+    out.push(d.str())
+}
+
+priv fn stopped_short(reason: str) -> bool { let r = low(reason); r == "max_tokens" || r == "model_context_window_exceeded" || r == "refusal" }
+priv fn end_status(reason: str) -> str { if stopped_short(reason) { "incomplete" } else { "completed" } }
+
+priv fn item_event(mut s: ResponsesFromClaude, kind: str, index: i64, item: str) -> str {
+    let d = numbered(mut s, "{\"type\":\"response.output_item.$kind\",\"sequence_number\":0,\"output_index\":0,\"item\":{}}")
+    let _ = d.put_int("output_index", index)
+    let _ = d.put_raw("item", item)
+    d.str()
+}
+
+priv fn close_message(mut s: ResponsesFromClaude, status: str, mut out: Vec<str>) {
+    if !s.open { return }
+    let marks = joined(s.cites)
+    let d = numbered(mut s, "{\"type\":\"response.output_text.done\",\"sequence_number\":0,\"item_id\":\"\",\"output_index\":0,\"content_index\":0,\"text\":\"\",\"logprobs\":[]}")
+    let _ = d.put("item_id", s.message)
+    let _ = d.put_int("output_index", s.place)
+    let _ = d.put("text", s.text)
+    out.push(d.str())
+    let p = numbered(mut s, "{\"type\":\"response.content_part.done\",\"sequence_number\":0,\"item_id\":\"\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"annotations\":[],\"logprobs\":[],\"text\":\"\"}}")
+    let _ = p.put("item_id", s.message)
+    let _ = p.put_int("output_index", s.place)
+    let _ = p.put("part.text", s.text)
+    let _ = p.put_raw("part.annotations", marks)
+    out.push(p.str())
+    let item = message_item(s.message, status, s.text, marks)
+    let place = s.place
+    out.push(item_event(mut s, "done", place, item))
+    s.items.push((place, item))
+    s.messages += 1
+    s.texting = false
+    s.open = false
+    s.message = ""
+    s.place = -1
+    s.text = ""
+    s.cites = []
+}
+
+priv fn message_item(id: str, status: str, text: str, marks: str) -> str {
+    let i = doc(built("{\"id\":\"\",\"type\":\"message\",\"status\":\"\",\"content\":[{\"type\":\"output_text\",\"annotations\":[],\"logprobs\":[],\"text\":\"\"}],\"role\":\"assistant\"}", [("id", id.clone()), ("status", status.clone()), ("content.0.text", text.clone())]))
+    let _ = i.put_raw("content.0.annotations", marks)
+    i.str()
+}
+
+priv fn thinking_item(id: str, status: str, seal: str, text: str) -> str {
+    built("{\"id\":\"\",\"type\":\"reasoning\",\"status\":\"\",\"encrypted_content\":\"\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"\"}]}", [("id", id.clone()), ("status", status.clone()), ("encrypted_content", seal.clone()), ("summary.0.text", text.clone())])
+}
+
+/// Ends the words of the open thinking, though its seal may still come.
+priv fn end_thought(mut s: ResponsesFromClaude, mut out: Vec<str>) {
+    if !s.thinking || s.thought_done { return }
+    s.thought_done = true
+    let d = numbered(mut s, "{\"type\":\"response.reasoning_summary_text.done\",\"sequence_number\":0,\"item_id\":\"\",\"output_index\":0,\"summary_index\":0,\"text\":\"\"}")
+    let _ = d.put("item_id", s.thought_id)
+    let _ = d.put_int("output_index", s.thought_at)
+    let _ = d.put("text", s.thought)
+    out.push(d.str())
+    let p = numbered(mut s, "{\"type\":\"response.reasoning_summary_part.done\",\"sequence_number\":0,\"item_id\":\"\",\"output_index\":0,\"summary_index\":0,\"part\":{\"type\":\"summary_text\",\"text\":\"\"}}")
+    let _ = p.put("item_id", s.thought_id)
+    let _ = p.put_int("output_index", s.thought_at)
+    let _ = p.put("part.text", s.thought)
+    out.push(p.str())
+}
+
+priv fn close_thought(mut s: ResponsesFromClaude, status: str, mut out: Vec<str>) {
+    if !s.thinking && s.thought_id == "" { return }
+    end_thought(mut s, mut out)
+    let item = thinking_item(s.thought_id, status, s.seal, s.thought)
+    let place = s.thought_at
+    out.push(item_event(mut s, "done", place, item))
+    s.items.push((place, item))
+    s.thought_bytes += s.thought.len()
+    s.thinking = false
+    s.thought_id = ""
+    s.thought = ""
+    s.seal = ""
+    s.thought_at = -1
+}
+
+/// What Claude found, as the item keeps it for the next request.
+priv fn kept_results(c: Json) -> str {
+    if c.is_object() { return text_of(c.raw) }
+    if !c.is_array() { return "" }
+    let out: Vec<str> = []
+    for x in c.items() { if x.get("type").is("web_search_tool_result_error") || !blank(x.get("url")) { out.push(text_of(x.raw)) } }
+    joined(out)
+}
+
+priv fn search_item(id: str, status: str, input: str, results: str) -> str {
+    let d = doc(built("{\"id\":\"\",\"type\":\"web_search_call\",\"status\":\"\",\"action\":{\"type\":\"search\",\"query\":\"\"}}", [("id", "ws_$id"), ("status", status.clone()), ("action.query", trim(json(input).get("query").text()))]))
+    if results != "" { let _ = d.put_raw("results", results) }
+    d.str()
+}
+
+priv fn close_search(mut s: ResponsesFromClaude, at: u64, status: str, mut out: Vec<str>) {
+    if s.searches[at].sent { return }
+    s.searches[at].sent = true
+    s.searches[at].status = status.clone()
+    let item = search_item(s.searches[at].id, status, s.searches[at].input, s.searches[at].results)
+    let place = s.searches[at].index
+    out.push(item_event(mut s, "done", place, item))
+}
+
+priv fn search_status(reason: str, status: str, results: str) -> str { let r = low(reason); if results == "" && (r == "pause_turn" || r == "tool_use") { "in_progress" } else { status.clone() } }
+
+priv fn work_at(mut s: ResponsesFromClaude, block: i64) -> u64 {
+    for i in 0..s.work.len() { if s.work[i].block == block { return i } }
+    s.work.push(Work { block })
+    s.work.len() - 1
+}
+
+priv fn work_place(mut s: ResponsesFromClaude, i: u64) -> i64 { if s.work[i].index is .Some(x) { return x }; let x = take_place(mut s); s.work[i].index = .Some(x); x }
+
+/// Gives up on the answer: its patch can't be trusted.
+priv fn fail_patch(mut s: ResponsesFromClaude, mut out: Vec<str>) {
+    if s.broken { return }
+    s.broken = true
+    let d = numbered(mut s, PATCH_FAILURE)
+    let _ = d.put("response.id", s.id)
+    out.push(d.str())
+}
+
+const PATCH_FAILURE: str = "{\"type\":\"response.failed\",\"sequence_number\":0,\"response\":{\"id\":\"\",\"object\":\"response\",\"status\":\"failed\",\"error\":{\"type\":\"server_error\",\"code\":\"invalid_tool_arguments\",\"message\":\"Invalid apply_patch tool arguments received from upstream.\",\"param\":null}}}"
+
+/// Announces a call once its name and id are known, or regardless when `force`.
+priv fn show_work(mut s: ResponsesFromClaude, i: u64, force: bool, mut out: Vec<str>) {
+    if s.work[i].added || s.broken { return }
+    if force && s.work[i].name == "" && s.offers.won.len() == 1 {
+        for o in s.offers.all { if o.kind == "custom" && is_patch_tool(json(o.raw)) && takes_patch(s.offers, o.name) { s.work[i].name = shown_name(s.offers, o.name) } }
+    }
+    let patch = takes_patch(s.offers, s.work[i].name)
+    if patch && (s.work[i].clash || s.work[i].given_bad) { return fail_patch(mut s, mut out) }
+    if !force && (s.work[i].name == "" || s.work[i].id == "") { return }
+    if s.work[i].id == "" { s.work[i].id = "call_${s.id}_${s.work[i].block}"; s.work[i].begun = true }
+    s.work[i].custom = if offer_by_claude(s.offers, s.work[i].name) is .Some(o) { s.offers.all[o].kind == "custom" } else { false }
+    let place = work_place(mut s, i)
+    if patch { s.work[i].patch = .Some(new_patch()) }
+    let item = work_item(s, i, "in_progress", "")
+    out.push(item_event(mut s, "added", place, item))
+    s.work[i].added = true
+}
+
+priv fn work_item(s: ResponsesFromClaude, i: u64, status: str, text: str) -> str {
+    let id: str = if s.work[i].id == "" { s.current.clone() } else { s.work[i].id.clone() }
+    call_item(s.offers, s.work[i].custom, id, s.work[i].name, status, text)
+}
+
+priv fn call_item(o: Offers, custom: bool, id: str, name: str, status: str, text: str) -> str {
+    let d = doc(built(if custom { "{\"id\":\"\",\"type\":\"custom_tool_call\",\"status\":\"\",\"input\":\"\",\"call_id\":\"\",\"name\":\"\"}" } else { "{\"id\":\"\",\"type\":\"function_call\",\"status\":\"\",\"arguments\":\"\",\"call_id\":\"\",\"name\":\"\"}" }, [("id", "${if custom { "ctc" } else { "fc" }}_$id"), ("status", status.clone()), ("call_id", id.clone())]))
+    if custom { let _ = d.put("input", text) } else { put_plain(mut d, "arguments", text) }
+    put_identity(mut d, o, name, "")
+    d.str()
+}
+
+priv fn work_event(mut s: ResponsesFromClaude, i: u64, kind: str, field: str, text: str) -> str {
+    let place = work_place(mut s, i)
+    let id: str = if s.work[i].id == "" { s.current.clone() } else { s.work[i].id.clone() }
+    if s.work[i].patch.is_some() {
+        let d = doc("{\"type\":\"response.custom_tool_call_input.$kind\",\"item_id\":\"\",\"call_id\":\"\",\"output_index\":0,\"sequence_number\":0,\"$field\":\"\"}")
+        s.seq += 1
+        let _ = d.put("item_id", "ctc_$id")
+        let _ = d.put("call_id", id)
+        let _ = d.put_int("output_index", place)
+        let _ = d.put_int("sequence_number", s.seq)
+        let _ = d.put(field, text)
+        return d.str()
+    }
+    let custom = s.work[i].custom
+    let d = numbered(mut s, "{\"type\":\"response.${if custom { "custom_tool_call_input" } else { "function_call_arguments" }}.$kind\",\"sequence_number\":0,\"item_id\":\"\",\"output_index\":0,\"$field\":\"\"}")
+    let _ = d.put("item_id", "${if custom { "ctc" } else { "fc" }}_$id")
+    let _ = d.put_int("output_index", place)
+    if custom { let _ = d.put(field, text) } else { put_plain(mut d, field, text) }
+    d.str()
+}
+
+/// Sends the arguments that came since the last time.
+priv fn show_arguments(mut s: ResponsesFromClaude, i: u64, mut out: Vec<str>) {
+    if !s.work[i].added || s.broken || s.work[i].text.len() <= s.work[i].sent { return }
+    let piece = s.work[i].text[s.work[i].sent..].clone()
+    s.work[i].sent = s.work[i].text.len()
+    if !s.work[i].custom { out.push(work_event(mut s, i, "delta", "delta", piece)); return }
+    let .Some(p) = std.mem.replace(mut s.work[i].patch, .None) else { return }
+    let new = push_patch(mut p, piece)
+    s.work[i].patch = .Some(move p)
+    if new is .Some(t) { if t != "" { out.push(work_event(mut s, i, "delta", "delta", t)) } } else { fail_patch(mut s, mut out) }
+}
+
+priv fn close_work(mut s: ResponsesFromClaude, i: u64, status: str, mut out: Vec<str>) {
+    if s.work[i].done || s.broken { return }
+    show_work(mut s, i, true, mut out)
+    show_arguments(mut s, i, mut out)
+    if s.broken { return }
+    s.work[i].done = true
+    s.work[i].status = status.clone()
+    let place = work_place(mut s, i)
+    let text = s.work[i].text.clone()
+    if !s.work[i].custom && text == "" && status == "completed" { text = "{}" }
+    if s.work[i].custom {
+        if std.mem.replace(mut s.work[i].patch, .None) is .Some(p) {
+            let tail = finish_patch_from(mut p, text, s.work[i].given)
+            text = text_of(p.input)
+            s.work[i].patch = .Some(move p)
+            let .Some(t) = tail else { return fail_patch(mut s, mut out) }
+            if t != "" { out.push(work_event(mut s, i, "delta", "delta", t)) }
+        } else { text = custom_input(text) }
+    }
+    s.calling = false
+    out.push(work_event(mut s, i, "done", if s.work[i].custom { "input" } else { "arguments" }, text))
+    let item = work_item(s, i, status, text)
+    out.push(item_event(mut s, "done", place, item))
+}
+
+/// A patch call an error cut off: what came of it, marked incomplete.
+priv fn drop_work(mut s: ResponsesFromClaude, i: u64, mut out: Vec<str>) {
+    if s.work[i].done { return }
+    s.work[i].done = true
+    s.work[i].status = "incomplete"
+    let place = work_place(mut s, i)
+    let text: str = if s.work[i].patch is .Some(p) { text_of(p.input) } else { "" }
+    s.work[i].custom = true
+    s.calling = false
+    let item = work_item(s, i, "incomplete", text)
+    out.push(item_event(mut s, "done", place, item))
+}
+
+/// The calls that have begun, in the order Claude numbered them.
+priv fn begun_work(s: ResponsesFromClaude) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.work.len() { if s.work[i].begun { out.push(i) } }
+    out.sort_by { a, b => s.work[a].block.cmp(s.work[b].block) }
+    out
+}
+
+const ECHOED: [str; 20] = ["instructions", "max_output_tokens", "max_tool_calls", "model", "parallel_tool_calls", "previous_response_id", "prompt_cache_key", "reasoning", "safety_identifier", "service_tier", "store", "temperature", "text", "tool_choice", "tools", "top_logprobs", "top_p", "truncation", "user", "metadata"]
+
+/// A response repeats what was asked for.
+priv fn echo(mut d: Doc, request: [u8], at: str) {
+    let b = json(request)
+    for name in ECHOED {
+        let v = b.member(name)
+        if !v.exists() { continue }
+        let path: str = "$at$name"
+        match name {
+            "max_output_tokens" | "max_tool_calls" | "top_logprobs" => { let _ = Doc.put_int(mut d, path, v.int()) }
+            "parallel_tool_calls" | "store" => { let _ = Doc.put_bool(mut d, path, v.bool()) }
+            "temperature" | "top_p" => { let _ = Doc.put_number(mut d, path, v.number()) }
+            "instructions" | "model" | "previous_response_id" | "prompt_cache_key" | "safety_identifier" | "service_tier" | "truncation" => { let _ = Doc.put(mut d, path, v.text()) }
+            _ => put_value(mut d, path, v),
+        }
+    }
+}
+
+/// Everything the answer held, in place, and what it cost.
+priv fn put_result_items(mut d: Doc, s: ResponsesFromClaude) {
+    let all = s.items.clone()
+    for x in s.searches { all.push((x.index, search_item(x.id, x.status, x.input, x.results))) }
+    let order: Vec<u64> = []
+    for i in 0..s.work.len() { if s.work[i].begun || s.work[i].fed { order.push(i) } }
+    order.sort_by { a, b => s.work[a].block.cmp(s.work[b].block) }
+    for i in order {
+        let text = s.work[i].text.clone()
+        if s.work[i].custom { text = if s.work[i].patch is .Some(p) { text_of(p.input) } else { custom_input(text) } }
+        else if text == "" && s.work[i].status == "completed" { text = "{}" }
+        all.push((s.work[i].index ?? 0, work_item(s, i, s.work[i].status, text)))
+    }
+    if all.len() > 0 {
+        let list: Vec<str> = []
+        for x in all {
+            while list.len().to_i64() <= x.0 { list.push("null") }
+            list[x.0.to_u64()] = x.1.clone()
+        }
+        let _ = Doc.put_raw(mut d, "response.output", joined(list))
+    }
+    let thought = (s.thought_bytes / 4).to_i64()
+    if !s.spent.any && thought == 0 { return }
+    let input = s.spent.input.wrapping_add(s.spent.write).wrapping_add(s.spent.read)
+    let _ = Doc.put_int(mut d, "response.usage.input_tokens", input)
+    let _ = Doc.put_int(mut d, "response.usage.input_tokens_details.cached_tokens", s.spent.read)
+    let _ = Doc.put_int(mut d, "response.usage.output_tokens", s.spent.output)
+    let _ = Doc.put_int(mut d, "response.usage.output_tokens_details.reasoning_tokens", thought)
+    if input.wrapping_add(s.spent.output) > 0 || s.spent.any { let _ = Doc.put_int(mut d, "response.usage.total_tokens", input.wrapping_add(s.spent.output)) }
+}
+
+priv fn begin_answer(mut s: ResponsesFromClaude, m: Json, now: i64, mut out: Vec<str>) {
+    s.id = m.get("id").text()
+    s.created = now
+    s.next = 0
+    s.message = ""
+    s.place = -1
+    s.open = false
+    s.texting = false
+    s.calling = false
+    s.text = ""
+    s.cites = []
+    s.messages = 0
+    s.thinking = false
+    s.thought_done = false
+    s.thought = ""
+    s.thought_id = ""
+    s.thought_bytes = 0
+    s.work = []
+    s.current = ""
+    s.items = []
+    s.reason = ""
+    s.fallbacks = no_fallbacks()
+    s.spent = Spent {}
+    spend(mut s.spent, m.get("usage"))
+    let named = json(s.request).get("model")
+    let model = if named.is_text() && trim(named.text()) != "" { named.text() } else { s.asked.clone() }
+    let sent = split_model(s.asked).0
+    let _ = fell_before(mut s.fallbacks, s.request, sent, m.get("model").text(), .None)
+    s.model = ""
+    if s.fallbacks.list.len() > 0 { model = trim(m.get("model").text()); s.model = model.clone() }
+    let d = numbered(mut s, "{\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"\",\"object\":\"response\",\"created_at\":0,\"status\":\"in_progress\",\"background\":false,\"error\":null,\"output\":[]}}")
+    let _ = d.put("response.id", s.id)
+    let _ = d.put_int("response.created_at", now)
+    if model != "" { let _ = d.put("response.model", model) }
+    put_response_fallbacks(mut d, s.fallbacks, "response.")
+    out.push(d.str())
+    progress(mut s, model, mut out)
+}
+
+priv fn begin_text(mut s: ResponsesFromClaude, mut out: Vec<str>) {
+    s.texting = true
+    if s.place < 0 { s.place = take_place(mut s) }
+    if s.message == "" { s.message = "msg_${s.id}_${s.messages}" }
+    if s.open { return }
+    s.open = true
+    let place = s.place
+    let item = built("{\"id\":\"\",\"type\":\"message\",\"status\":\"in_progress\",\"content\":[],\"role\":\"assistant\"}", [("id", s.message.clone())])
+    out.push(item_event(mut s, "added", place, item))
+    let p = numbered(mut s, "{\"type\":\"response.content_part.added\",\"sequence_number\":0,\"item_id\":\"\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"annotations\":[],\"logprobs\":[],\"text\":\"\"}}")
+    let _ = p.put("item_id", s.message)
+    let _ = p.put_int("output_index", place)
+    out.push(p.str())
+}
+
+priv fn begin_work(mut s: ResponsesFromClaude, b: Json, block: i64, mut out: Vec<str>) {
+    let i = work_at(mut s, block)
+    s.work[i].begun = true
+    s.calling = true
+    let id = b.get("id").text()
+    let name = b.get("name").text()
+    let old = s.work[i].name.clone()
+    if id != "" && s.work[i].id != "" && id != s.work[i].id { s.work[i].clash = true }
+    if takes_patch(s.offers, old) || takes_patch(s.offers, name) {
+        if s.work[i].clash || (name != "" && old != "" && own_name(s.offers, name) != own_name(s.offers, old)) { return fail_patch(mut s, mut out) }
+    }
+    if !s.work[i].added { if id != "" { s.work[i].id = id }; if name != "" { s.work[i].name = name } }
+    s.current = s.work[i].id.clone()
+    let _ = work_place(mut s, i)
+    let given = b.get("input")
+    if given.exists() && (!given.is_object() || given.count() > 0) {
+        let raw = text_of(given.raw)
+        if !patches_agree(s.work[i].given, raw) { s.work[i].given_bad = true }
+        if s.work[i].done && std.mem.replace(mut s.work[i].patch, .None) is .Some(p) {
+            let ok = finish_patch(mut p, raw).is_some()
+            s.work[i].patch = .Some(move p)
+            if !ok { return fail_patch(mut s, mut out) }
+        }
+        s.work[i].given = raw
+    }
+    if takes_patch(s.offers, s.work[i].name) && s.work[i].given_bad { return fail_patch(mut s, mut out) }
+    show_work(mut s, i, false, mut out)
+    show_arguments(mut s, i, mut out)
+}
+
+/// A tool's own name, whatever Claude calls it.
+priv fn own_name(o: Offers, name: str) -> str { let n = trim(name); if offer_by_claude(o, n) is .Some(i) { o.all[i].name.clone() } else { o.from_claude.lookup(n) ?? n } }
+
+priv fn begin_search(mut s: ResponsesFromClaude, id: str, block: i64, mut out: Vec<str>) -> u64 {
+    let place = take_place(mut s)
+    s.searches.push(Search { block, id: id.clone(), index: place })
+    let item = search_item(id, "in_progress", "", "")
+    out.push(item_event(mut s, "added", place, item))
+    s.searches.len() - 1
+}
+
+priv fn begin_block(mut s: ResponsesFromClaude, e: Json, mut out: Vec<str>) {
+    let b = e.get("content_block")
+    if !b.exists() { return }
+    let block = e.get("index").int()
+    let kind = b.get("type").text()
+    if kind != "text" { let status = end_status(s.reason); close_message(mut s, status, mut out) }
+    close_thought(mut s, "completed", mut out)
+    for i in begun_work(s) {
+        if s.work[i].done || s.work[i].block == block { continue }
+        if (s.work[i].name == "" || takes_patch(s.offers, s.work[i].name)) && !s.work[i].stopped { continue }
+        close_work(mut s, i, "completed", mut out)
+        if s.broken { return }
+    }
+    for i in 0..s.searches.len() { if s.searches[i].found { close_search(mut s, i, "completed", mut out) } }
+    match kind {
+        "fallback" => {
+            let from = trim(b.get("from.model").text())
+            if !blank(b.get("to.model")) { s.model = trim(b.get("to.model").text()) }
+            let model = s.model.clone()
+            let place = s.next
+            if fell_at(mut s.fallbacks, b, if from == "" { named_model(s) } else { from }, model, .Some(("output_index", place))) != "" { progress(mut s, model, mut out) }
+        }
+        "text" => begin_text(mut s, mut out),
+        "tool_use" => begin_work(mut s, b, block, mut out),
+        "server_tool_use" => { if b.get("name").is("web_search") { let _ = begin_search(mut s, b.get("id").text(), block, mut out) } }
+        "web_search_tool_result" => {
+            let id = b.get("tool_use_id").text()
+            let at = NOWHERE
+            for i in 0..s.searches.len() { if s.searches[i].id == id { at = i } }
+            if at == NOWHERE { if id == "" { return }; at = begin_search(mut s, id, block, mut out) }
+            s.searches[at].results = kept_results(b.get("content"))
+            s.searches[at].found = s.searches[at].results != ""
+        }
+        "thinking" | "redacted_thinking" => {
+            s.thinking = true
+            s.thought_done = false
+            s.thought_at = take_place(mut s)
+            s.thought = ""
+            let data = b.get("data").text()
+            s.seal = if kind == "thinking" { b.get("signature").text() } else if data == "" { "" } else { "$REDACTED$data" }
+            s.thought_id = "rs_${s.id}_$block"
+            let place = s.thought_at
+            let item = built("{\"id\":\"\",\"type\":\"reasoning\",\"status\":\"in_progress\",\"encrypted_content\":\"\",\"summary\":[]}", [("id", s.thought_id.clone()), ("encrypted_content", s.seal.clone())])
+            out.push(item_event(mut s, "added", place, item))
+            let p = numbered(mut s, "{\"type\":\"response.reasoning_summary_part.added\",\"sequence_number\":0,\"item_id\":\"\",\"output_index\":0,\"summary_index\":0,\"part\":{\"type\":\"summary_text\",\"text\":\"\"}}")
+            let _ = p.put("item_id", s.thought_id)
+            let _ = p.put_int("output_index", place)
+            out.push(p.str())
+        }
+        _ => {}
+    }
+}
+
+priv fn grow_block(mut s: ResponsesFromClaude, e: Json, mut out: Vec<str>) {
+    let x = e.get("delta")
+    let block = e.get("index").int()
+    let kind = x.get("type").text()
+    if kind == "text_delta" && x.get("text").exists() {
+        if s.place < 0 { s.place = take_place(mut s) }
+        let d = numbered(mut s, "{\"type\":\"response.output_text.delta\",\"sequence_number\":0,\"item_id\":\"\",\"output_index\":0,\"content_index\":0,\"delta\":\"\",\"logprobs\":[]}")
+        let _ = d.put("item_id", s.message)
+        let _ = d.put_int("output_index", s.place)
+        let _ = d.put("delta", x.get("text").text())
+        s.text.push(x.get("text").text())
+        out.push(d.str())
+    } else if kind == "input_json_delta" {
+        let piece = x.get("partial_json")
+        for i in 0..s.searches.len() {
+            let k = s.searches.len() - 1 - i
+            if s.searches[k].block == block { s.searches[k].input.push(piece.text()); return }
+        }
+        if !piece.exists() { return }
+        let i = work_at(mut s, block)
+        s.work[i].fed = true
+        s.work[i].text.push(piece.text())
+        show_arguments(mut s, i, mut out)
+    } else if kind == "thinking_delta" && s.thinking && x.get("thinking").exists() {
+        s.thought.push(x.get("thinking").text())
+        let d = numbered(mut s, "{\"type\":\"response.reasoning_summary_text.delta\",\"sequence_number\":0,\"item_id\":\"\",\"output_index\":0,\"summary_index\":0,\"delta\":\"\"}")
+        let _ = d.put("item_id", s.thought_id)
+        let _ = d.put_int("output_index", s.thought_at)
+        let _ = d.put("delta", x.get("thinking").text())
+        out.push(d.str())
+    } else if kind == "signature_delta" && s.thinking && x.get("signature").text() != "" { s.seal = x.get("signature").text() }
+    else if kind == "citations_delta" && x.get("citation").has() { s.cites.push(valued(x.get("citation"))) }
+}
+
+priv fn valued(v: Json) -> str { let out = std.bytes.Bytes.new(); push_value(mut out, v); text_of(out) }
+
+priv fn finish_answer(mut s: ResponsesFromClaude, mut out: Vec<str>) {
+    let status = end_status(s.reason)
+    close_thought(mut s, status, mut out)
+    close_message(mut s, status, mut out)
+    for i in begun_work(s) { close_work(mut s, i, status, mut out); if s.broken { return } }
+    for i in 0..s.searches.len() { let own = search_status(s.reason, status, s.searches[i].results); close_search(mut s, i, own, mut out) }
+    let d = numbered(mut s, "{\"type\":\"\",\"sequence_number\":0,\"response\":{\"id\":\"\",\"object\":\"response\",\"created_at\":0,\"status\":\"\",\"background\":false,\"error\":null}}")
+    let _ = d.put("type", "response.$status")
+    let _ = d.put("response.id", s.id)
+    let _ = d.put_int("response.created_at", s.created)
+    let _ = d.put("response.status", status)
+    if status == "incomplete" { let _ = d.put_raw("response.incomplete_details", why_short(s.reason)) }
+    if low(s.reason) == "pause_turn" { let _ = d.put_bool("response.end_turn", false) }
+    close_response(mut s, move d, mut out)
+}
+
+priv fn why_short(reason: str) -> str { if low(reason) == "refusal" { "{\"reason\":\"content_filter\"}" } else { "{\"reason\":\"max_output_tokens\"}" } }
+
+priv fn close_response(mut s: ResponsesFromClaude, move d: Doc, mut out: Vec<str>) {
+    echo(mut d, s.request, "response.")
+    if s.model != "" { let _ = d.put("response.model", s.model) }
+    put_response_fallbacks(mut d, s.fallbacks, "response.")
+    put_result_items(mut d, s)
+    s.complete = true
+    out.push(d.str())
+}
+
+/// An error in the middle of the answer: what came is closed, and the response has failed.
+priv fn break_answer(mut s: ResponsesFromClaude, e: Json, now: i64, mut out: Vec<str>) {
+    let whole = s.thought_done
+    close_thought(mut s, if whole { "completed" } else { "incomplete" }, mut out)
+    let texting = s.texting
+    close_message(mut s, if texting { "incomplete" } else { "completed" }, mut out)
+    for i in begun_work(s) {
+        if s.work[i].done { continue }
+        if !s.work[i].stopped && takes_patch(s.offers, s.work[i].name) { drop_work(mut s, i, mut out); continue }
+        close_work(mut s, i, if s.work[i].stopped { "completed" } else { "incomplete" }, mut out)
+        if s.broken { return }
+    }
+    for i in 0..s.searches.len() { let own: str = if s.searches[i].results == "" { "incomplete" } else { "completed" }; close_search(mut s, i, own, mut out) }
+    let d = numbered(mut s, "{\"type\":\"response.failed\",\"sequence_number\":0,\"response\":{\"id\":\"\",\"object\":\"response\",\"created_at\":0,\"status\":\"failed\",\"background\":false,\"error\":null,\"incomplete_details\":null,\"output\":[]}}")
+    let _ = d.put("response.id", s.id)
+    let _ = d.put_int("response.created_at", if s.created > 0 { s.created } else { now })
+    let code = trim(e.get("error.type").text())
+    let said = trim(e.get("error.message").text())
+    let _ = d.put_raw("response.error", built("{\"code\":\"\",\"message\":\"\"}", [("code", if code == "" { "api_error" } else { code }), ("message", if said == "" { "Upstream Claude error" } else { said })]))
+    if s.model == "" && json(s.request).get("model").text() == "" { s.model = s.asked.clone() }
+    close_response(mut s, move d, mut out)
+}
+
+/// Appends the Responses events one of Claude's events becomes.
+priv fn responses_event(mut s: ResponsesFromClaude, event: [u8], now: i64, mut out: Vec<str>) {
+    if s.broken || s.complete { return }
+    let e = json(event)
+    match e.get("type").text() {
+        "message_start" => if e.get("message").exists() { begin_answer(mut s, e.get("message"), now, mut out) },
+        "content_block_start" => begin_block(mut s, e, mut out),
+        "content_block_delta" => grow_block(mut s, e, mut out),
+        "content_block_stop" => {
+            for i in 0..s.work.len() { if s.work[i].block == e.get("index").int() { s.work[i].stopped = true } }
+            if s.texting { s.texting = false } else if s.calling { s.calling = false } else { end_thought(mut s, mut out) }
+        }
+        "message_delta" => {
+            let u = e.get("usage")
+            spend(mut s.spent, u)
+            if e.get("delta.stop_reason").exists() { s.reason = e.get("delta.stop_reason").text() }
+            let (model, more) = fell_in(mut s.fallbacks, u.get("iterations"), named_model(s), .None)
+            if model != "" { s.model = model.clone(); if more { progress(mut s, model, mut out) } }
+        }
+        "message_stop" => finish_answer(mut s, mut out),
+        "error" => break_answer(mut s, e, now, mut out),
+        _ => {}
+    }
+}
+
+/// A Claude answer streamed to a client of the Responses API.
+pub struct ClaudeResponsesStream {
+    priv lines: Lines
+    priv watch: ClaudeStream
+    priv made: ResponsesFromClaude
+    /// The part Codex's answers go through too: what the client is shown, and how it ends.
+    priv front: CodexStream
+    pub usage: Usage = Usage {}
+    /// A real event has gone to the client, so a failure can no longer be an HTTP error.
+    pub started: bool = false
+    pub failure: Option<Failure> = .None
+}
+
+/// `request` is the client's own, `asked` the model name it used.
+pub fn ClaudeResponsesStream.new(headers: Vec<(str, str)>, request: [u8], asked: str) -> ClaudeResponsesStream {
+    ClaudeResponsesStream { lines: Lines.new(), watch: ClaudeStream.new(), made: responses_from_claude(request, asked), front: CodexStream.new(headers, request, asked) }
+}
+
+priv fn show_events(mut s: ClaudeResponsesStream, events: Vec<str>, mut out: std.bytes.Bytes) {
+    for e in events {
+        if s.front.ending != "" { return }
+        let d = doc(e)
+        fill_usage(mut d)
+        s.front.lines_out += 1
+        show(mut s.front, "event: ${d.get("type").text()}\ndata: ${d.str()}\n\n", mut out)
+    }
+}
+
+priv fn responses_line(mut s: ClaudeResponsesStream, line: [u8], now: i64, mut out: std.bytes.Bytes) {
+    let more = watch_line(mut s.watch, line)
+    s.usage = s.watch.usage
+    let events: Vec<str> = []
+    if begins(line, "data:") { responses_event(mut s.made, bare(line[5..]), now, mut events) }
+    show_events(mut s, events, mut out)
+    if s.made.broken { stop(mut s.front, Failure { status: 502, text: BAD_PATCH }, mut out) }
+    else if s.front.failure.is_some() || s.front.ending == "response.completed" { s.front.closed = true }
+    else if !more { end_responses(mut s, mut out) }
+    note_front(mut s)
+}
+
+priv fn note_front(mut s: ClaudeResponsesStream) {
+    s.started = s.front.started
+    if s.front.failure is .Some(f) { s.failure = .Some(copy_failure(f)) }
+    // A refusal reads as a finished answer to the client, but not to the router.
+    else if s.front.closed && s.watch.failure is .Some(f) { s.failure = .Some(copy_failure(f)) }
+}
+
+priv fn end_responses(mut s: ClaudeResponsesStream, mut out: std.bytes.Bytes) {
+    let patches = false
+    for o in s.made.offers.all { if takes_patch(s.made.offers, shown_name(s.made.offers, o.name)) { patches = true } }
+    if patches && !s.made.broken && !s.made.complete {
+        let events: Vec<str> = []
+        fail_patch(mut s.made, mut events)
+        show_events(mut s, events, mut out)
+        stop(mut s.front, Failure { status: 502, text: BAD_PATCH }, mut out)
+        return
+    }
+    if why_broken(mut s.watch) is .Some(f) { stop(mut s.front, copy_failure(f), mut out) }
+    else if s.front.lines_out == 0 { stop(mut s.front, empty_stream(), mut out) }
+    else { close_answer(mut s.front, mut out) }
+}
+
+/// Adds bytes from upstream, received `now` seconds after 1970, and appends what the client should
+/// get. It answers false once the answer is over.
+pub fn ClaudeResponsesStream.feed(mut s: ClaudeResponsesStream, chunk: [u8], now: i64, mut out: std.bytes.Bytes) -> bool {
+    for l in s.lines.feed(chunk) { if !s.front.closed { responses_line(mut s, l, now, mut out) } }
+    !s.front.closed
+}
+
+/// The upstream stream is over. When it ended too soon this appends the error event a client needs,
+/// or, if nothing was sent, sets `failure` for an HTTP error.
+pub fn ClaudeResponsesStream.finish(mut s: ClaudeResponsesStream, now: i64, mut out: std.bytes.Bytes) {
+    if s.front.closed { return }
+    if s.lines.rest() is .Some(l) { responses_line(mut s, l, now, mut out) }
+    if !s.front.closed { end_responses(mut s, mut out); note_front(mut s) }
+}
+
+/// An output item as it is gathered from a finished stream. `unsound` input counts against a patch
+/// even when the tool's name comes later.
+priv struct Part { block: i64, kind: str, id: str = "", name: str = "", text: str = "", seal: str = "", cites: Vec<str>, given: str = "", clash: bool = false, unsound: bool = false }
+
+priv fn part_at(parts: Vec<Part>, by_block: Map<i64, u64>, block: i64) -> Option<u64> { if by_block.lookup(block) is .Some(i) && i < parts.len() { .Some(i) } else { .None } }
+
+/// One Responses body from Claude's event stream, for a client that didn't ask for a stream.
+pub fn claude_responses_whole(data: [u8], request: [u8], asked: str, now: i64) -> Whole fails { Failure } {
+    let events = claude_events(data)?
+    let s = responses_from_claude(request, asked)
+    let parts: Vec<Part> = []
+    let by_block: Map<i64, u64> = Map.new()
+    let message = NOWHERE
+    let messages: u64 = 0
+    let loose: Vec<str> = []
+    let bad_patch = Failure { status: 502, text: BAD_PATCH }
+    for raw in events.list {
+        let e = json(raw)
+        let block = e.get("index").int()
+        let b = e.get("content_block")
+        let x = e.get("delta")
+        let kind = e.get("type").text()
+        if kind == "message_stop" { break }
+        if kind == "message_start" && e.get("message").exists() {
+            let m = e.get("message")
+            s.id = m.get("id").text()
+            s.created = now
+            spend(mut s.spent, m.get("usage"))
+            if fell_before(mut s.fallbacks, request, split_model(asked).0, m.get("model").text(), .None) != "" { s.model = trim(m.get("model").text()) }
+        } else if kind == "content_block_start" && b.exists() {
+            let what = b.get("type").text()
+            if what != "text" { message = NOWHERE }
+            if what == "fallback" {
+                let from = trim(b.get("from.model").text())
+                if !blank(b.get("to.model")) { s.model = trim(b.get("to.model").text()) }
+                let model = s.model.clone()
+                let _ = fell_at(mut s.fallbacks, b, if from == "" { named_model(s) } else { from }, model, .Some(("output_index", parts.len().to_i64())))
+            } else if what == "text" {
+                if message == NOWHERE {
+                    message = parts.len()
+                    parts.push(Part { block, kind: "message", id: "msg_${s.id}_$messages", cites: [] })
+                    messages += 1
+                }
+                by_block.insert(block, message)
+                for c in std.mem.replace(mut loose, []) { parts[message].cites.push(c.clone()) }
+            } else if what == "tool_use" {
+                let name = b.get("name").text()
+                let id = b.get("id").text()
+                let custom = if offer_by_claude(s.offers, name) is .Some(i) { s.offers.all[i].kind == "custom" } else { false }
+                let i = part_at(parts, by_block, block) ?? NOWHERE
+                if i == NOWHERE { i = parts.len(); parts.push(Part { block, kind: if custom { "custom" } else { "function" }, cites: [] }); by_block.insert(block, i) }
+                if id != "" && parts[i].id != "" && id != parts[i].id { parts[i].clash = true }
+                if takes_patch(s.offers, parts[i].name) || takes_patch(s.offers, name) {
+                    if parts[i].clash || (name != "" && parts[i].name != "" && own_name(s.offers, name) != own_name(s.offers, parts[i].name)) { fail bad_patch }
+                }
+                if name != "" { parts[i].name = name; parts[i].kind = if custom { "custom" } else { "function" } }
+                if id != "" { parts[i].id = id }
+                let given = b.get("input")
+                if given.exists() && (!given.is_object() || given.count() > 0) {
+                    if !patches_agree(parts[i].given, text_of(given.raw)) { parts[i].unsound = true }
+                    parts[i].given = text_of(given.raw)
+                }
+                if parts[i].unsound && takes_patch(s.offers, parts[i].name) { fail bad_patch }
+            } else if what == "server_tool_use" && b.get("name").is("web_search") {
+                let query = b.get("input")
+                by_block.insert(block, parts.len())
+                parts.push(Part { block, kind: "search", id: b.get("id").text(), text: if query.is_object() && !blank(query.get("query")) { text_of(query.raw) } else { "" }, cites: [] })
+            } else if what == "web_search_tool_result" {
+                let id = b.get("tool_use_id").text()
+                let at = NOWHERE
+                for i in 0..parts.len() { if parts[i].kind == "search" && parts[i].id == id { at = i } }
+                if at == NOWHERE {
+                    if id == "" { continue }
+                    at = parts.len()
+                    by_block.insert(block, at)
+                    parts.push(Part { block, kind: "search", id, cites: [] })
+                }
+                parts[at].seal = kept_results(b.get("content"))
+            } else if what == "thinking" || what == "redacted_thinking" {
+                let sealed = b.get("data").text()
+                by_block.insert(block, parts.len())
+                parts.push(Part { block, kind: "reasoning", id: "rs_${s.id}_$block", seal: if what == "thinking" { b.get("signature").text() } else if sealed == "" { "" } else { "$REDACTED$sealed" }, cites: [] })
+            }
+        } else if kind == "content_block_delta" && x.exists() {
+            let how = x.get("type").text()
+            let i = part_at(parts, by_block, block) ?? NOWHERE
+            let own: str = if i == NOWHERE { "" } else { parts[i].kind.clone() }
+            if how == "citations_delta" {
+                if !x.get("citation").exists() { continue }
+                let c = valued(x.get("citation"))
+                if own == "message" { parts[i].cites.push(c) } else if message != NOWHERE { parts[message].cites.push(c) } else { loose.push(c) }
+            } else if how == "text_delta" && own == "message" { parts[i].text.push(x.get("text").text()) }
+            else if how == "input_json_delta" && one_of(own, ["function", "custom", "search"]) { parts[i].text.push(x.get("partial_json").text()) }
+            else if how == "thinking_delta" && own == "reasoning" { parts[i].text.push(x.get("thinking").text()) }
+            else if how == "signature_delta" && own == "reasoning" && x.get("signature").text() != "" { parts[i].seal = x.get("signature").text() }
+        } else if kind == "message_delta" {
+            let u = e.get("usage")
+            spend(mut s.spent, u)
+            if e.get("delta.stop_reason").exists() { s.reason = e.get("delta.stop_reason").text() }
+            let (model, _) = fell_in(mut s.fallbacks, u.get("iterations"), named_model(s), .None)
+            if model != "" { s.model = model }
+        }
+    }
+    let status = end_status(s.reason)
+    let d = doc("{\"id\":\"\",\"object\":\"response\",\"created_at\":0,\"status\":\"completed\",\"background\":false,\"error\":null,\"incomplete_details\":null,\"output\":[],\"usage\":{\"input_tokens\":0,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":0,\"output_tokens_details\":{},\"total_tokens\":0}}")
+    let _ = d.put("id", s.id)
+    let _ = d.put_int("created_at", s.created)
+    let _ = d.put("status", status)
+    if status == "incomplete" { let _ = d.put_raw("incomplete_details", why_short(s.reason)) }
+    if low(s.reason) == "pause_turn" { let _ = d.put_bool("end_turn", false) }
+    echo(mut d, request, "")
+    if s.model != "" { let _ = d.put("model", s.model) }
+    put_response_fallbacks(mut d, s.fallbacks, "")
+    let made: Vec<str> = []
+    let thought: u64 = 0
+    for i in 0..parts.len() {
+        // Only the last item was cut short.
+        let own: str = if i + 1 == parts.len() { status.clone() } else { "completed" }
+        let p = parts[i]
+        if p.kind == "reasoning" { thought += p.text.len(); made.push(thinking_item(p.id, own, p.seal, p.text)) }
+        else if p.kind == "message" { made.push(message_item(p.id, own, p.text, joined(p.cites))) }
+        else if p.kind == "search" { made.push(search_item(p.id, search_status(s.reason, own, p.seal), p.text, p.seal)) }
+        else if p.kind == "custom" {
+            let input: str = ""
+            if takes_patch(s.offers, p.name) {
+                let r = new_patch()
+                if push_patch(mut r, p.text) is .None || finish_patch_from(mut r, p.text, p.given) is .None { fail Failure { status: 502, text: BAD_PATCH } }
+                input = text_of(r.input)
+            } else { input = custom_input(p.text) }
+            made.push(call_item(s.offers, true, p.id, p.name, own, input))
+        } else { made.push(call_item(s.offers, false, p.id, p.name, own, if p.text == "" && own == "completed" { "{}" } else { p.text.clone() })) }
+    }
+    if made.len() > 0 { let _ = d.put_raw("output", joined(made)) }
+    let input = s.spent.input.wrapping_add(s.spent.write).wrapping_add(s.spent.read)
+    for f in [("input_tokens", input), ("input_tokens_details.cached_tokens", s.spent.read), ("output_tokens", s.spent.output), ("total_tokens", input.wrapping_add(s.spent.output)), ("output_tokens_details.reasoning_tokens", (thought / 4).to_i64())] {
+        if f.1 != 0 { let _ = d.put_int("usage.${f.0}", f.1) }
+    }
+    fill_usage(mut d)
+    Whole { body: d.take(), usage: events.usage }
+}

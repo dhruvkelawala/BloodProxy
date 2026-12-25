@@ -1,0 +1,644 @@
+/// The v8 layout. Settings are decoded from Go's older flat layout, so a v8 file is first moved there;
+/// writing goes the other way and keeps unknown sections as comments.
+namespace settings
+
+/// The node at a dotted path, or `NONE`.
+priv fn at_path(t: settings.yml.Tree, root: u32, path: str) -> u32 {
+    let at = root
+    let i: u64 = 0
+    loop {
+        let j = path.find_from(".", i) ?? path.len()
+        let part: view str = path[i..j]
+        let .Some(k) = t.find(at, part) else { return settings.yml.NONE }
+        at = t.child(at, k + 1)
+        if j == path.len() { return at }
+        i = j + 1
+    }
+}
+
+priv fn has_path(t: settings.yml.Tree, root: u32, path: str) -> bool { at_path(t, root, path) != settings.yml.NONE }
+
+priv fn is_null(t: settings.yml.Tree, id: u32) -> bool { t.tag(id) == "!!null" }
+
+/// The value of a key, made when missing. Anything that is not a mapping becomes one.
+priv fn make_value(mut t: settings.yml.Tree, map: u32, key: str) -> u32 {
+    if t.kind(map) != .Mapping { make_mapping(mut t, map); t.nodes[map.to_u64()].content = [] }
+    if t.find(map, key) is .Some(i) { return t.child(map, i + 1) }
+    let v = t.scalar("!!str", "")
+    append_pair(mut t, map, key, v)
+    v
+}
+
+priv fn make_mapping(mut t: settings.yml.Tree, id: u32) {
+    t.nodes[id.to_u64()].kind = .Mapping
+    t.nodes[id.to_u64()].tag = "!!map"
+}
+
+priv fn make_empty(mut t: settings.yml.Tree, id: u32) {
+    make_mapping(mut t, id)
+    t.nodes[id.to_u64()].value = ""
+}
+
+priv fn set_path(mut t: settings.yml.Tree, root: u32, path: str, value: u32) -> u32 {
+    let at = root
+    for part in path.split(".") { at = make_value(mut t, at, part) }
+    let copy = t.copy_deep(value)
+    t.nodes[at.to_u64()] = t.nodes[copy.to_u64()].clone()
+    at
+}
+
+/// A value's leading comments move to its key; the writer would drop them from a scalar.
+priv fn set_path_commented(mut t: settings.yml.Tree, root: u32, path: str, value: u32) {
+    let at = set_path(mut t, root, path, value).to_u64()
+    let cut = path.rfind(".") ?? 0
+    let parent = if cut == 0 { root } else { at_path(t, root, path[..cut]) }
+    let name: view str = if cut == 0 { path[0..] } else { path[cut + 1..] }
+    let .Some(i) = t.find(parent, name) else { return }
+    let key = t.child(parent, i).to_u64()
+    t.nodes[key].head = t.nodes[value.to_u64()].head.clone()
+    t.nodes[key].foot = t.nodes[value.to_u64()].foot.clone()
+    t.nodes[at].head = ""
+    t.nodes[at].foot = ""
+}
+
+priv fn join_lines(parts: Vec<str>) -> str { trimmed(std.text.join(parts, "\n")) }
+
+/// Copies a value together with the comments of its key and of the sections a move leaves empty.
+priv fn lift(mut t: settings.yml.Tree, root: u32, path: str) -> u32 {
+    let copy = t.copy_deep(at_path(t, root, path))
+    let c = copy.to_u64()
+    let parts = path.split(".")
+    let parents: Vec<u32> = [root]
+    for p in 0..parts.len() - 1 { parents.push(value_of(t, parents[p], parts[p])) }
+    let last = parts.len() - 1
+    if t.find(parents[last], parts[last]) is .Some(i) {
+        let k: view settings.yml.Node = t.nodes[t.child(parents[last], i).to_u64()]
+        let head = join_lines([k.head.clone(), k.line_comment.clone(), t.nodes[c].head.clone()])
+        let foot = join_lines([t.nodes[c].foot.clone(), k.foot.clone()])
+        t.nodes[c].head = move head
+        t.nodes[c].foot = move foot
+    }
+    let i = last
+    while i > 0 && t.len(parents[i]) == 2 {
+        let .Some(at) = t.find(parents[i - 1], parts[i - 1]) else { break }
+        let k: view settings.yml.Node = t.nodes[t.child(parents[i - 1], at).to_u64()]
+        let p: view settings.yml.Node = t.nodes[parents[i].to_u64()]
+        let head = join_lines([k.head.clone(), k.line_comment.clone(), p.head.clone(), p.line_comment.clone(), t.nodes[c].head.clone()])
+        let foot = join_lines([t.nodes[c].foot.clone(), p.foot.clone(), k.foot.clone()])
+        t.nodes[c].head = move head
+        t.nodes[c].foot = move foot
+        i -= 1
+    }
+    copy
+}
+
+/// Deletes a key and the sections it leaves empty.
+priv fn drop_path(mut t: settings.yml.Tree, root: u32, path: str) -> bool {
+    let cut = path.find(".") ?? path.len()
+    let .Some(i) = t.find(root, path[..cut]) else { return false }
+    if cut < path.len() {
+        let child = t.child(root, i + 1)
+        if !drop_path(mut t, child, path[cut + 1..]) { return false }
+        if t.len(child) != 0 { return true }
+    }
+    cut_pair(mut t, root, i)
+    true
+}
+
+/// Moves a value, unless its new place is taken, and removes it from the old one.
+priv fn move_path(mut t: settings.yml.Tree, root: u32, from: str, to: str) {
+    let copy = lift(mut t, root, from)
+    let taken = has_path(t, root, to)
+    let _ = drop_path(mut t, root, from)
+    if !taken { set_path_commented(mut t, root, to, copy) }
+}
+
+/// The flat layout's `api-keys` lists client keys; the v8 mapping of that name holds upstream keys.
+priv fn legacy_at(t: settings.yml.Tree, root: u32, path: str) -> u32 {
+    let n = at_path(t, root, path)
+    if path == "api-keys" && n != settings.yml.NONE && t.kind(n) == .Mapping { settings.yml.NONE } else { n }
+}
+
+/// Replaces aliases by copies and merges by the keys they bring.
+priv fn expand(mut t: settings.yml.Tree, id: u32) -> u32 {
+    if t.kind(id) == .Alias { return expand(mut t, t.nodes[id.to_u64()].alias) }
+    let n = t.nodes[id.to_u64()].clone()
+    n.anchor = ""
+    let map = n.kind == .Mapping
+    let fresh = t.add(move n)
+    let f = fresh.to_u64()
+    for i in 0..t.len(id) {
+        let c = t.child(id, i)
+        let e = expand(mut t, c)
+        // The stream was checked, so a base64 key is good.
+        if map && i % 2 == 0 { plain_key(mut t, e, t.kind(c) == .Alias) catch { Refused { .. } => () } }
+        t.nodes[f].content[i] = e
+    }
+    if !map { return fresh }
+    let merges: Vec<u32> = []
+    let keys: Set<str> = Set.new()
+    let kept: Vec<u32> = []
+    let i: u64 = 0
+    while i < t.len(fresh) {
+        let k = t.child(fresh, i)
+        let v = t.child(fresh, i + 1)
+        i += 2
+        if is_merge_key(t, k) { merges.push(v) } else {
+            keys.insert(t.text(k))
+            kept.push(k)
+            kept.push(v)
+        }
+    }
+    if merges.len() == 0 { return fresh }
+    for m in merges {
+        let from: Vec<u32> = if t.kind(m) == .Sequence { t.nodes[m.to_u64()].content.clone() } else { [m] }
+        for one in from {
+            let j: u64 = 0
+            while j < t.len(one) {
+                let k = t.child(one, j)
+                if keys.insert(t.text(k)) { kept.push(k); kept.push(t.child(one, j + 1)) }
+                j += 2
+            }
+        }
+    }
+    t.nodes[f].content = move kept
+    fresh
+}
+
+/// `allow-private-remote-ips` is the old, inverted name of `disable-private-remote-ips`.
+priv fn normalize_private_ips(mut t: settings.yml.Tree, root: u32, migrate: bool) -> bool fails { Refused } {
+    let old: str = "codex.live-media-relay.allow-private-remote-ips"
+    let canonical: str = "codex.live-media-relay.disable-private-remote-ips"
+    let v = at_path(t, root, old)
+    if v == settings.yml.NONE { return false }
+    if has_path(t, root, "oauth.providers.$canonical") { return drop_path(mut t, root, old) }
+    if !migrate || has_path(t, root, canonical) { return false }
+    let allow: Val = .Bool { value: false }
+    decode_node(t, v, T_BOOL, mut allow) catch { e => { fail Refused { message: "decode $old: ${e.message}" } } }
+    let fresh = t.scalar("!!bool", if val_bool(allow) { "false" } else { "true" })
+    let _ = set_path(mut t, root, canonical, fresh)
+    let _ = drop_path(mut t, root, old)
+    true
+}
+
+/// Rewrites either layout, or a mix of the two, as the flat one. Where both name a setting v8 wins.
+priv fn flatten(mut t: settings.yml.Tree, given: u32) -> u32 fails { Refused } {
+    if t.kind(given) != .Mapping { fail Refused { message: "config must be a mapping" } }
+    check_shape(mut t, given)?
+    let node = expand(mut t, given)
+    let _ = normalize_private_ips(mut t, node, true)?
+    for m in V8_PATHS { check_sections(t, node, m.current)? }
+    for m in V8_ALIASES { check_sections(t, node, m.current)? }
+    let root = t.copy_deep(node)
+    for m in V8_ALIASES { if has_path(t, root, m.old) { move_path(mut t, root, m.old, m.current) } }
+    for m in V8_SHARED {
+        let v = at_path(t, root, m.old)
+        if v == settings.yml.NONE { continue }
+        if !is_null(t, v) && t.kind(v) != .Mapping { fail Refused { message: "${m.old} must be a mapping" } }
+        if !is_null(t, v) && t.len(v) != 0 { continue }
+        if !has_path(t, root, m.current) {
+            let copy = lift(mut t, root, m.old)
+            make_empty(mut t, copy)
+            set_path_commented(mut t, root, m.current, copy)
+        }
+        let _ = drop_path(mut t, root, m.old)
+    }
+    let version = at_path(t, root, "config-version")
+    if version != settings.yml.NONE && (t.tag(version) != "!!int" || t.value(version) != "8") {
+        fail Refused { message: "unsupported config-version (expected 8)" }
+    }
+    let keys = at_path(t, root, "api-keys")
+    if keys != settings.yml.NONE && t.kind(keys) == .Mapping { let _ = drop_path(mut t, root, "api-keys") }
+    for m in V8_PATHS {
+        if !has_path(t, root, m.current) { continue }
+        let copy = lift(mut t, root, m.current)
+        let _ = drop_path(mut t, root, m.current)
+        set_path_commented(mut t, root, m.old, copy)
+    }
+    for f in KEY_FAMILIES {
+        let groups = at_path(t, node, "api-keys.${f.current}")
+        if groups != settings.yml.NONE {
+            let list = expand_groups(mut t, groups, f.current)?
+            let _ = set_path(mut t, root, f.old, list)
+        }
+    }
+    root
+}
+
+/// Every section above a setting must be a mapping.
+priv fn check_sections(t: settings.yml.Tree, root: u32, path: str) fails { Refused } {
+    let at = root
+    let i: u64 = 0
+    loop {
+        let j = path.find_from(".", i) ?? return
+        let .Some(k) = t.find(at, path[i..j]) else { return }
+        at = t.child(at, k + 1)
+        let name: view str = path[..j]
+        if is_null(t, at) && (name == "routing" || name == "oauth.providers.claude") { return }
+        if t.kind(at) != .Mapping { fail Refused { message: "$name must be a mapping" } }
+        i = j + 1
+    }
+}
+
+/// Settings a group of upstream keys may give to all its keys.
+pub fn is_group_field(provider: str, name: str) -> bool {
+    if one_word(name, "account-id priority prefix proxy-url headers models excluded-models disable-cooling request-retry request-scoped-errors connection-pool") { return true }
+    provider == "vertex" && name == "stream-function-call-arguments"
+        || (provider == "gemini" || provider == "interactions") && name == "allow-vertex-signatures"
+        || provider == "codex" && name == "disable-image-generation"
+}
+
+priv fn check_weights(t: settings.yml.Tree, list: u32, path: str) fails { Refused } {
+    if t.kind(list) != .Sequence { return }
+    for index in 0..t.len(list) {
+        let item = t.child(list, index)
+        if t.kind(item) != .Mapping { continue }
+        let i: u64 = 0
+        while i + 1 < t.len(item) {
+            let v = t.child(item, i + 1)
+            if t.value(t.child(item, i)) == "weight" {
+                let w: Val = .Int { value: 0 }
+                let good = t.kind(v) == .Scalar && t.tag(v) == "!!int"
+                if good { decode_node(t, v, T_INT64, mut w) catch { Refused { .. } => { good = false } } }
+                if !good { fail Refused { message: "$path[$index].weight: weight must be an integer" } }
+                if val_int(w) > 1000000 { fail Refused { message: "$path[$index].weight: weight must not exceed 1000000" } }
+            }
+            i += 2
+        }
+    }
+}
+
+/// One entry per key, each with the group's settings under its own.
+priv fn expand_groups(mut t: settings.yml.Tree, groups: u32, provider: str) -> u32 fails { Refused } {
+    if t.kind(groups) != .Sequence { fail Refused { message: "api-keys.$provider must be a list" } }
+    let out = t.sequence()
+    for index in 0..t.len(groups) {
+        let group = t.child(groups, index)
+        if t.kind(group) != .Mapping { fail Refused { message: "api-keys.$provider[$index] must be a mapping" } }
+        let keys = value_of(t, group, "keys")
+        if keys == settings.yml.NONE || t.kind(keys) != .Sequence { fail Refused { message: "api-keys.$provider[$index].keys must be a list" } }
+        check_weights(t, keys, "api-keys.$provider.keys")?
+        if provider == "openai-compatibility" {
+            if value_of(t, group, "disable-image-generation") != settings.yml.NONE { fail Refused { message: "api-keys.$provider: unsupported group field disable-image-generation" } }
+            let item = t.copy_deep(group)
+            for name in ["keys", "auth_index", "auth-index"] { let _ = drop_path(mut t, item, name) }
+            let clean = t.copy_deep(keys)
+            for i in 0..t.len(clean) {
+                let k = t.child(clean, i)
+                if value_of(t, k, "disable-image-generation") != settings.yml.NONE { fail Refused { message: "api-keys.$provider: unsupported key field disable-image-generation" } }
+                for name in ["auth_index", "auth-index"] { let _ = drop_path(mut t, k, name) }
+            }
+            let _ = set_path(mut t, item, "api-key-entries", clean)
+            t.nodes[out.to_u64()].content.push(item)
+            continue
+        }
+        let i: u64 = 0
+        while i < t.len(group) {
+            let name: view str = t.value(t.child(group, i))
+            if name != "name" && name != "base-url" && name != "keys" && !is_group_field(provider, name) { fail Refused { message: "api-keys.$provider: unsupported group field $name" } }
+            i += 2
+        }
+        for k in 0..t.len(keys) {
+            let item = expand_key(mut t, group, t.child(keys, k), provider)?
+            t.nodes[out.to_u64()].content.push(item)
+        }
+    }
+    out
+}
+
+/// `set_path` for a key that may itself contain dots, which Go also splits.
+priv fn expand_key(mut t: settings.yml.Tree, group: u32, key: u32, provider: str) -> u32 fails { Refused } {
+    if t.kind(key) != .Mapping { fail Refused { message: "api-keys.$provider key must be a mapping" } }
+    if value_of(t, key, "base-url") != settings.yml.NONE { fail Refused { message: "api-keys.$provider: base-url belongs to the group" } }
+    let item = t.mapping()
+    let i: u64 = 0
+    while i < t.len(group) {
+        let name = t.text(t.child(group, i))
+        if name == "base-url" || is_group_field(provider, name) { let _ = set_path(mut t, item, name, t.child(group, i + 1)) }
+        i += 2
+    }
+    i = 0
+    while i < t.len(key) {
+        let name = t.text(t.child(key, i))
+        let v = t.child(key, i + 1)
+        i += 2
+        if name == "auth_index" || name == "auth-index" { continue }
+        if name == "disable-image-generation" && provider != "codex" { fail Refused { message: "api-keys.$provider: unsupported key field $name" } }
+        // Null inherits the group's value.
+        if is_null(t, v) { continue }
+        let from = v
+        if name == "connection-pool" { from = merge_pool(mut t, value_of(t, group, name), v) }
+        let _ = set_path(mut t, item, name, from)
+    }
+    item
+}
+
+/// A key's pool settings extend its group's instead of replacing them.
+priv fn merge_pool(mut t: settings.yml.Tree, base: u32, own: u32) -> u32 {
+    if base == settings.yml.NONE || t.kind(base) != .Mapping || t.kind(own) != .Mapping { return t.copy_deep(own) }
+    let merged = t.copy_deep(base)
+    let i: u64 = 0
+    while i < t.len(own) {
+        let name = t.text(t.child(own, i))
+        let v = t.child(own, i + 1)
+        if !is_null(t, v) { let _ = set_path(mut t, merged, name, v) }
+        i += 2
+    }
+    merged
+}
+
+/// One group per old entry. Equal endpoints do not make equal policies, so entries are never joined.
+priv fn group_keys(mut t: settings.yml.Tree, keys: u32, provider: str) -> u32 {
+    let out = t.sequence()
+    for index in 0..t.len(keys) {
+        let entry = t.child(keys, index)
+        let group = t.copy_deep(entry)
+        if provider == "openai-compatibility" {
+            let list = value_of(t, group, "api-key-entries")
+            if list == settings.yml.NONE { list = t.sequence() }
+            let _ = set_path(mut t, group, "keys", list)
+            let _ = drop_path(mut t, group, "api-key-entries")
+        } else {
+            let key = group
+            group = t.mapping()
+            let name = t.scalar("!!str", "$provider-${index + 1}")
+            let _ = set_path(mut t, group, "name", name)
+            let i: u64 = 0
+            while i < t.len(entry) {
+                let field_name = t.text(t.child(entry, i))
+                if field_name == "base-url" || is_group_field(provider, field_name) {
+                    let _ = set_path(mut t, group, field_name, t.child(entry, i + 1))
+                    let _ = drop_path(mut t, key, field_name)
+                }
+                i += 2
+            }
+            let list = t.sequence()
+            t.nodes[list.to_u64()].content.push(key)
+            let _ = set_path(mut t, group, "keys", list)
+        }
+        t.nodes[out.to_u64()].content.push(group)
+    }
+    out
+}
+
+/// A section v8 does not know, and the comment it was turned into. No `Show`: the comment has its values.
+@derive(Eq)
+pub struct Archived { section: str, comment: str }
+
+/// What Go logs for such a section.
+pub fn Archived.warning(a: Archived) -> str { "unrecognized configuration section ${go_quoted(a.section)} commented out during v8 migration" }
+
+pub struct Layout { text: Vec<u8>, changed: bool, archived: Vec<Archived> }
+
+/// Removes flat settings that a v8 one overrides. With `migrate`, moves everything to v8 and keeps
+/// unknown sections as comments.
+pub fn normalize_layout(data: [u8], migrate: bool) -> Layout fails { Refused } {
+    let s = read_stream(data)?
+    if s.docs.len() == 0 {
+        if migrate { fail Refused { message: "empty config" } }
+        return Layout { text: data.to_vec(), changed: false, archived: [] }
+    }
+    let _ = flatten(mut s.tree, root_of(s))?
+    if !migrate {
+        let root = root_of(s)
+        if !remove_conflicts(mut s.tree, root) { return Layout { text: data.to_vec(), changed: false, archived: [] } }
+        let text = write_stream(s, data)?
+        let _ = read_stream(text)?
+        return Layout { text: move text, changed: true, archived: [] }
+    }
+    let archived = migrate_tree(mut s)?
+    let text = write_stream(s, data)?
+    let _ = read_stream(text)?
+    Layout { text: move text, changed: true, archived: move archived }
+}
+
+/// Moves the first document to the v8 layout in place.
+priv fn migrate_tree(mut s: Stream) -> Vec<Archived> fails { Refused } {
+    let root = expand(mut s.tree, root_of(s))
+    s.tree.nodes[s.docs[0].to_u64()].content[0] = root
+    let _ = normalize_private_ips(mut s.tree, root, true)?
+    for m in V8_ALIASES { if legacy_at(s.tree, root, m.old) != settings.yml.NONE { move_path(mut s.tree, root, m.old, m.current) } }
+    for m in V8_PATHS { if legacy_at(s.tree, root, m.old) != settings.yml.NONE { move_path(mut s.tree, root, m.old, m.current) } }
+    for m in V8_STRUCTS { move_empty(mut s.tree, root, m.old, m.current) }
+    for m in V8_SHARED { move_empty(mut s.tree, root, m.old, m.current) }
+    for f in KEY_FAMILIES {
+        let old = at_path(s.tree, root, f.old)
+        if old == settings.yml.NONE { continue }
+        let path = "api-keys.${f.current}"
+        if !has_path(s.tree, root, path) {
+            let groups = group_keys(mut s.tree, old, f.current)
+            let _ = set_path(mut s.tree, root, path, groups)
+        }
+        let _ = drop_path(mut s.tree, root, f.old)
+    }
+    let archived = comment_unknown(mut s.tree, root)?
+    let eight = s.tree.scalar("!!int", "8")
+    let _ = set_path(mut s.tree, root, "config-version", eight)
+    archived
+}
+
+/// A section with nothing in it has no settings to move, so it moves as a whole.
+priv fn move_empty(mut t: settings.yml.Tree, root: u32, from: str, to: str) {
+    let old = at_path(t, root, from)
+    if old == settings.yml.NONE { return }
+    if is_null(t, old) { make_empty(mut t, old) } else if t.kind(old) != .Mapping || t.len(old) != 0 { return }
+    move_path(mut t, root, from, to)
+}
+
+priv fn remove_conflicts(mut t: settings.yml.Tree, root: u32) -> bool {
+    let seen = expand(mut t, root)
+    let changed = false
+    if has_path(t, seen, "oauth.providers.codex.live-media-relay.disable-private-remote-ips") {
+        changed = remove_path(mut t, root, "codex.live-media-relay.allow-private-remote-ips", false)
+    }
+    for m in V8_ALIASES { if legacy_at(t, seen, m.old) != settings.yml.NONE && has_path(t, seen, m.current) { if remove_path(mut t, root, m.old, false) { changed = true } } }
+    for m in V8_PATHS { if legacy_at(t, seen, m.old) != settings.yml.NONE && has_path(t, seen, m.current) { if remove_path(mut t, root, m.old, false) { changed = true } } }
+    for m in V8_STRUCTS { if has_path(t, seen, m.current) { if remove_path(mut t, root, m.old, true) { changed = true } } }
+    for m in V8_SHARED { if has_path(t, seen, m.current) { if remove_path(mut t, root, m.old, true) { changed = true } } }
+    for f in KEY_FAMILIES { if has_path(t, seen, "api-keys.${f.current}") { if remove_path(mut t, root, f.old, false) { changed = true } } }
+    changed
+}
+
+priv fn allowed_roots() -> Set<str> {
+    let out: Set<str> = Set.new()
+    for name in ["models", "config-version", "api-keys", "plugins", "quota-exceeded", "client"] { out.insert(name.clone()) }
+    for m in V8_PATHS { out.insert(m.current[..(m.current.find(".") ?? m.current.len())].clone()) }
+    out
+}
+
+/// Whether a file already uses v8. Sections both layouts have do not count.
+priv fn is_v8(mut t: settings.yml.Tree, given: u32) -> bool {
+    if given == settings.yml.NONE || t.kind(given) != .Mapping { return false }
+    let root = expand(mut t, given)
+    let sections = allowed_roots()
+    for shared in ["api-keys", "plugins", "quota-exceeded", "routing", "client"] { let _ = sections.remove(shared) }
+    let i: u64 = 0
+    while i < t.len(root) {
+        let k = t.text(t.child(root, i))
+        let v = t.child(root, i + 1)
+        i += 2
+        // A generated server id is put into flat files too.
+        if k == "server" && t.kind(v) == .Mapping && t.len(v) == 2 && direct_key(t, v, "server-id") == .Some(0) { continue }
+        if sections.contains(k) { return true }
+    }
+    let keys = at_path(t, root, "api-keys")
+    if keys != settings.yml.NONE && t.kind(keys) == .Mapping { return true }
+    any_v8(t, root, V8_PATHS) || any_v8(t, root, V8_STRUCTS) || any_v8(t, root, V8_ALIASES)
+}
+
+priv fn any_v8(t: settings.yml.Tree, root: u32, moves: [Move]) -> bool {
+    for i in 0..moves.len {
+        let m: view Move = moves[i]
+        if m.old != m.current && has_path(t, root, m.current) { return true }
+        if m.old.starts_with("providers.") && has_path(t, root, m.old) { return true }
+        if m.old != m.current && m.current.starts_with("routing.") {
+            let rest: view str = m.current[8..]
+            if has_path(t, root, "routing.${rest[..(rest.find(".") ?? rest.len())]}") { return true }
+        }
+    }
+    false
+}
+
+/// The names v8 knows inside each section.
+priv fn known_children() -> Map<str, Set<str>> {
+    let out: Map<str, Set<str>> = Map.new()
+    for m in V8_PATHS { add_children(mut out, m.current) }
+    for m in V8_STRUCTS { add_children(mut out, m.current) }
+    add_child(mut out, "server", "server-id")
+    native_children(mut out, 0, "", allowed_roots())
+    out
+}
+
+priv fn add_child(mut all: Map<str, Set<str>>, parent: str, name: str) {
+    let names = all.remove(parent) ?? Set.new()
+    names.insert(name.clone())
+    all.insert(parent.clone(), move names)
+}
+
+priv fn add_children(mut all: Map<str, Set<str>>, path: str) {
+    let i: u64 = 0
+    loop {
+        let j = path.find_from(".", i) ?? return
+        let k = path.find_from(".", j + 1) ?? path.len()
+        add_child(mut all, path[..j].clone(), path[j + 1..k].clone())
+        i = j + 1
+    }
+}
+
+priv fn native_children(mut all: Map<str, Set<str>>, ty: u32, path: str, roots: Set<str>) {
+    let kind = TYPES[ty.to_u64()].kind
+    if kind != .Struct && kind != .Special { return }
+    for i in TYPES[ty.to_u64()].from..TYPES[ty.to_u64()].to {
+        let f: view Field = FIELDS[i.to_u64()]
+        if path == "" && !roots.contains(f.name) { continue }
+        add_child(mut all, path, f.name)
+        native_children(mut all, f.ty, if path == "" { f.name.clone() } else { "$path.${f.name}" }, roots)
+    }
+}
+
+priv fn comment_unknown(mut t: settings.yml.Tree, root: u32) -> Vec<Archived> fails { Refused } {
+    let out: Vec<Archived> = []
+    comment_fields(mut t, root, root, allowed_roots(), "", mut out)?
+    let children = known_children()
+    let i: u64 = 0
+    while i + 1 < t.len(root) {
+        let name = t.text(t.child(root, i))
+        comment_below(mut t, root, t.child(root, i + 1), name, children, mut out)?
+        i += 2
+    }
+    out
+}
+
+priv fn comment_below(mut t: settings.yml.Tree, root: u32, id: u32, path: str, children: Map<str, Set<str>>, mut out: Vec<Archived>) fails { Refused } {
+    if t.kind(id) != .Mapping { return }
+    let .Some(names) = children.get_view(path) else { return }
+    comment_fields(mut t, id, root, names, path, mut out)?
+    let i: u64 = 0
+    while i + 1 < t.len(id) {
+        let name = "$path.${t.value(t.child(id, i))}"
+        comment_below(mut t, root, t.child(id, i + 1), name, children, mut out)?
+        i += 2
+    }
+}
+
+priv fn comment_fields(mut t: settings.yml.Tree, id: u32, root: u32, allowed: Set<str>, path: str, mut out: Vec<Archived>) fails { Refused } {
+    let comments: Vec<str> = []
+    let i: u64 = 0
+    while i + 1 < t.len(id) {
+        let k = t.child(id, i)
+        let name = t.text(k)
+        if allowed.contains(name) { i += 2; continue }
+        let section: str = if path == "" { name.clone() } else { "$path.$name" }
+        let key = t.nodes[k.to_u64()].clone()
+        key.value = section.clone()
+        let key_id = t.add(move key)
+        let entry = t.mapping()
+        t.nodes[entry.to_u64()].content = [key_id, t.child(id, i + 1)]
+        let text = t.write(entry, 4) catch { b => { fail yaml_refused(b) } }
+        if text.ends_with("\n") { text = text[..text.len() - 1].clone() }
+        let comment = "# ${text.replace("\n", "\n# ")}"
+        comments.push(comment.clone())
+        out.push(Archived { section, comment })
+        cut_pair(mut t, id, i)
+    }
+    // The root keeps them, so that deleting a neighbour later cannot take them along.
+    if comments.len() > 0 {
+        let r = root.to_u64()
+        t.nodes[r].foot = trimmed("${t.nodes[r].foot}\n${std.text.join(comments, "\n")}")
+    }
+}
+
+/// Accepts the old names of v8 settings in a document that is about to be saved.
+priv fn normalize_aliases(mut t: settings.yml.Tree, root: u32) fails { Refused } {
+    check_shape(mut t, root)?
+    let fresh = expand(mut t, root)
+    t.nodes[root.to_u64()] = t.nodes[fresh.to_u64()].clone()
+    // Setting a whole old section to null resets each of its settings.
+    for s in V8_SHARED {
+        let v = at_path(t, root, s.old)
+        if v == settings.yml.NONE || !is_null(t, v) { continue }
+        let copy = lift(mut t, root, s.old)
+        let prefix = "${s.old}."
+        for a in V8_ALIASES {
+            if a.old.starts_with(prefix) && !has_path(t, root, a.current) {
+                set_path_commented(mut t, root, a.current, copy)
+                t.nodes[copy.to_u64()].head = ""
+            }
+        }
+        let _ = drop_path(mut t, root, s.old)
+        for m in V8_PATHS {
+            if m.current.starts_with(prefix) && !has_path(t, root, m.current) {
+                set_path_commented(mut t, root, m.current, copy)
+                t.nodes[copy.to_u64()].head = ""
+            }
+        }
+    }
+    for a in V8_ALIASES { if has_path(t, root, a.old) { move_path(mut t, root, a.old, a.current) } }
+    for s in V8_SHARED {
+        let v = at_path(t, root, s.old)
+        if v == settings.yml.NONE || !is_null(t, v) && (t.kind(v) != .Mapping || t.len(v) != 0) { continue }
+        if !has_path(t, root, s.current) {
+            let copy = lift(mut t, root, s.old)
+            set_path_commented(mut t, root, s.current, copy)
+            make_empty(mut t, at_path(t, root, s.current))
+        }
+        let _ = drop_path(mut t, root, s.old)
+    }
+}
+
+/// Moves v8 settings to the old name a request asks for, so that it can edit them there.
+priv fn project_aliases(mut t: settings.yml.Tree, root: u32, path: str) {
+    if path == "" { return }
+    for a in V8_ALIASES { project_alias(mut t, root, path, a.old, a.current) }
+    for a in V8_SHARED { project_alias(mut t, root, path, a.old, a.current) }
+}
+
+priv fn project_alias(mut t: settings.yml.Tree, root: u32, path: str, old: str, current: str) {
+    if path != old && !old.starts_with("$path.") && !path.starts_with("$old.") { return }
+    let v = at_path(t, root, current)
+    if v == settings.yml.NONE { return }
+    if t.kind(v) == .Mapping && (t.len(v) != 0 || has_path(t, root, old)) { return }
+    let copy = lift(mut t, root, current)
+    set_path_commented(mut t, root, old, copy)
+    let _ = drop_path(mut t, root, current)
+}

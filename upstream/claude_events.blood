@@ -1,0 +1,146 @@
+/// Claude's events as the other dialects read them, and its reports of falling back to another model.
+namespace upstream
+
+/// Watches one line of a Claude stream. It answers false after the last line worth reading.
+priv fn watch_line(mut w: ClaudeStream, line: [u8]) -> bool {
+    w.event.push_bytes(line)
+    w.event.push_byte('\n')
+    if bare(line).len() > 0 { return true }
+    let shown = std.bytes.Bytes.new()
+    end_event(mut w, mut shown)
+    let refused = if w.failure is .Some(f) { is_refusal_text(f.text) } else { false }
+    !(w.complete || (w.failure.is_some() && !refused))
+}
+
+/// Why a stream that has ended can't count as an answer, if it can't.
+priv fn why_broken(mut w: ClaudeStream) -> Option<Failure> {
+    let shown = std.bytes.Bytes.new()
+    end_event(mut w, mut shown)
+    if w.failure is .Some(f) { return .Some(copy_failure(f)) }
+    if w.complete { .None } else { .Some(Failure { status: 502, text: "upstream stream closed before message_stop" }) }
+}
+
+/// The events of a whole stream, once it proves to be a proper answer.
+priv struct Events { list: Vec<std.bytes.Bytes>, usage: Usage }
+
+priv fn claude_events(data: [u8]) -> Events fails { Failure } {
+    let any = false
+    let started = false
+    let ended = false
+    let watch = ClaudeStream.new()
+    let lines = Lines.new()
+    let list: Vec<std.bytes.Bytes> = []
+    let all = lines.feed(data)
+    if lines.rest() is .Some(l) { all.push(l) }
+    for l in all {
+        let line = bare(l)
+        if !begins(line, "data:") { continue }
+        let raw = bare(line[5..])
+        if raw.len() == 0 || raw.eq("[DONE]") { continue }
+        any = true
+        if !is_json(raw) { fail bad_stream("malformed stream data") }
+        let e = json(raw)
+        let kind = e.get("type").text()
+        if kind == "error" {
+            let why = trim(e.get("error.message").text())
+            if why == "" { why = trim(e.get("error.type").text()) }
+            fail bad_stream("error event: ${if why == "" { "unknown upstream error" } else { why }}")
+        }
+        if kind == "message_start" {
+            if blank(e.get("message.id")) || blank(e.get("message.model")) { fail Failure { status: 502, text: "claude executor: upstream stream message_start is missing id or model" } }
+            started = true
+        }
+        if kind == "message_delta" { ended = true }
+    }
+    if !any { fail bad_stream("empty stream response") }
+    if !started { fail Failure { status: 502, text: "claude executor: upstream stream response is missing message_start" } }
+    if !ended { fail Failure { status: 502, text: "claude executor: upstream stream response ended before message completion" } }
+    for l in all {
+        let _ = watch_line(mut watch, l)
+        if begins(l, "data:") { let own = std.bytes.Bytes.new(); own.push_bytes(bare(l.view_of()[5..])); list.push(own) }
+    }
+    let shown = std.bytes.Bytes.new()
+    end_event(mut watch, mut shown)
+    if watch.failure is .Some(f) { fail copy_failure(f) }
+    Events { list, usage: watch.usage }
+}
+
+priv fn bad_stream(what: str) -> Failure { Failure { status: 502, text: "claude executor: upstream returned $what" } }
+
+priv fn is_snapshot(base: str, dated: str) -> bool { dated.len() == base.len() + 9 && dated.starts_with("$base-") && digits(dated[base.len() + 1..], false) }
+
+priv fn same_model(a: str, b: str) -> bool {
+    let x = low(a)
+    let y = low(b)
+    x != "" && y != "" && (x == y || is_snapshot(x, y) || is_snapshot(y, x))
+}
+
+/// The models an answer went through, when Claude says it fell back from the one asked for.
+priv struct Fallbacks { list: Vec<str>, guessed: str = "", told: bool = false }
+
+priv fn no_fallbacks() -> Fallbacks { Fallbacks { list: [] } }
+
+/// `place` is a field that says where in the answer the switch happened.
+priv fn fallback_entry(block: Json, from: str, to: str, place: Option<(str, i64)>) -> str {
+    let d = doc("{}")
+    let any = false
+    for f in [("from", from.clone()), ("to", to.clone())] {
+        let v = block.get(f.0)
+        if v.is_object() { let _ = d.put_raw(f.0, v.raw); any = true }
+        else if trim(f.1) != "" { let _ = d.put("${f.0}.model", trim(f.1)); any = true }
+    }
+    if block.get("trigger").is_object() { let _ = d.put_raw("trigger", block.get("trigger").raw); any = true }
+    if !any { return "" }
+    if place is .Some(p) { let _ = d.put_int(p.0, p.1) }
+    d.str()
+}
+
+/// The entry for an answer that starts on another model than the one asked for, or "".
+priv fn fell_before(mut f: Fallbacks, request: [u8], asked: str, answered: str, place: Option<(str, i64)>) -> str {
+    let to = trim(answered)
+    let from = trim(asked)
+    if to == "" || (from != "" && same_model(from, to)) { return "" }
+    let v = json(request).get("fallbacks")
+    let offered = is_json(request) && ((v.is_text() && !blank(v)) || ((v.is_array() || v.is_object()) && v.count() > 0))
+    if !offered && !(low(from).starts_with("claude-") && low(to).starts_with("claude-")) { return "" }
+    let made = fallback_entry(json(""), from, to, place)
+    f.list = [made.clone()]
+    f.guessed = from
+    f.told = false
+    made
+}
+
+/// The entry for a `fallback` block in the answer, or "".
+priv fn fell_at(mut f: Fallbacks, block: Json, from: str, to: str, place: Option<(str, i64)>) -> str {
+    let made = fallback_entry(block, from, to, place)
+    if made == "" { return "" }
+    let source = trim(block.get("from.model").text())
+    if source == "" { source = trim(from) }
+    if !f.told && f.list.len() == 1 && f.guessed != "" && same_model(f.guessed, source) { f.list[0] = made.clone() } else { f.list.push(made.clone()) }
+    f.guessed = ""
+    f.told = true
+    made
+}
+
+/// Reads the switches the usage lists. Answers the last model, or "", and whether entries were added.
+priv fn fell_in(mut f: Fallbacks, turns: Json, asked: str, place: Option<(str, i64)>) -> (str, bool) {
+    if !turns.is_array() { return ("", false) }
+    let from = trim(asked)
+    let last: str = ""
+    let made: Vec<str> = []
+    for t in turns.items() {
+        let m = trim(t.get("model").text())
+        if m == "" { continue }
+        if t.get("type").is("message") { from = m }
+        else if t.get("type").is("fallback_message") {
+            last = m.clone()
+            if !f.told { let e = fallback_entry(json(""), from, m, place); if e != "" { made.push(e) } }
+            from = m
+        }
+    }
+    if last == "" || f.told || made.len() == 0 { return (last, false) }
+    let more = made.len() > f.list.len()
+    if more { f.list = made }
+    f.guessed = ""
+    (last, more)
+}

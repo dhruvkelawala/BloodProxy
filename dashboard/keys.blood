@@ -1,0 +1,145 @@
+/// The upstream keys in the config, named as Go names them, so that ids and indexes from either proxy
+/// mean the same key.
+namespace dashboard
+
+/// One upstream key. It has no `Show`, because it holds the key.
+pub struct UpKey {
+    /// Go's id for it, which is also its name to `Traffic`.
+    pub id: str
+    /// `claude`, `codex` or `gemini`.
+    pub provider: str
+    /// Its place among the provider's keys as the proxy reads them.
+    pub at: u64
+    pub api_key: str
+    pub base_url: str
+    pub proxy_url: str
+    /// What the dashboard calls the key.
+    pub index: str
+    priv twin: str
+}
+
+priv fn index_of(seed: str) -> str { accounts.hash_hex(accounts.trimmed(seed))[0..16].clone() }
+
+priv fn pool_text(p: Option<settings.Pool>) -> str {
+    let .Some(x) = p else { return "" }
+    let on = match x.enabled { .Some(b) => if b { "true" } else { "false" }, .None => "" }
+    let most = match x.max_idle_per_host { .Some(n) => "$n", .None => "" }
+    "pool:$on\0${accounts.trimmed(x.idle_timeout)}\0$most"
+}
+
+priv fn headers_text(h: Vec<settings.Header>) -> str {
+    let all = h.clone()
+    all.sort_by({ (a: settings.Header, b: settings.Header) -> Ordering => std.text.cmp(a.name, b.name) })
+    let out: str = ""
+    for x in all { out.push("${x.name}\0${x.value}\0") }
+    out
+}
+
+/// Every upstream key of the config this proxy uses, in Go's order.
+pub fn up_keys(s: settings.Settings) -> Vec<UpKey> {
+    let out: Vec<UpKey> = []
+    let seen: Map<str, u64> = Map.new()
+    for i in 0..s.gemini_keys.len() { add_key(mut out, mut seen, "gemini", "gemini-api-key", i, s.gemini_keys[i].common) }
+    for i in 0..s.claude_keys.len() { add_key(mut out, mut seen, "claude", "claude-api-key", i, s.claude_keys[i].common) }
+    for i in 0..s.codex_keys.len() { add_key(mut out, mut seen, "codex", "codex-api-key", i, s.codex_keys[i].common) }
+    out
+}
+
+priv fn add_key(mut out: Vec<UpKey>, mut seen: Map<str, u64>, provider: str, family: str, at: u64, k: settings.UpstreamKey) {
+    let (key, base) = (accounts.trimmed(k.api_key.value), accounts.trimmed(k.base_url))
+    if key == "" && base == "" { return }
+    let (proxy, prefix, pool) = (accounts.trimmed(k.proxy_url.value), accounts.trimmed(k.prefix), pool_text(k.pool))
+    let kind = "$provider:apikey"
+    let named = kind.clone()
+    for part in [key.clone(), base.clone(), proxy.clone(), prefix.clone(), headers_text(k.headers)] { named.push("\0"); named.push(accounts.trimmed(part)) }
+    if pool != "" { named.push("\0"); named.push(accounts.trimmed(pool)) }
+    let id = "$kind:${accounts.hash_hex(named)[0..12]}"
+    let again = seen.lookup(id) ?? 0
+    seen.insert(id.clone(), again + 1)
+    if again > 0 { id = "$id-$again" }
+    let index = if key == "" { index_of("id:$id") } else { index_of(if pool == "" { "$family:$base+$key" } else { "$family:$base+$key\0$pool" }) }
+    out.push(UpKey { id, provider: provider.clone(), at, index, twin: twin(key, base, proxy, prefix, headers_text(k.headers), pool), api_key: key, base_url: base, proxy_url: proxy })
+}
+
+priv fn twin(key: str, base: str, proxy: str, prefix: str, headers: str, pool: str) -> str { "$key\0$base\0$proxy\0$prefix\0$headers\0$pool" }
+
+priv fn value_at(t: settings.yml.Tree, map: u32, key: str) -> u32 {
+    match t.find(map, key) { .Some(i) => t.child(map, i + 1), .None => settings.yml.NONE }
+}
+priv fn has_value(t: settings.yml.Tree, id: u32) -> bool { id != settings.yml.NONE && t.tag(id) != "!!null" }
+
+/// A setting of a key, or of its group when the key has none.
+priv fn inherited(t: settings.yml.Tree, key: u32, group: u32, name: str) -> u32 {
+    let own = value_at(t, key, name)
+    if has_value(t, own) { return own }
+    let shared = value_at(t, group, name)
+    if has_value(t, shared) { shared } else { settings.yml.NONE }
+}
+priv fn bare_text(t: settings.yml.Tree, id: u32) -> str { if id == settings.yml.NONE { "" } else { accounts.trimmed(t.value(id)) } }
+
+priv fn put_index(mut t: settings.yml.Tree, map: u32, index: str) {
+    let v = t.scalar("!!str", index)
+    if t.find(map, "auth_index") is .Some(i) { t.nodes[map.to_u64()].content[i + 1] = v; return }
+    let k = t.scalar("!!str", "auth_index")
+    t.nodes[map.to_u64()].content.push(k)
+    t.nodes[map.to_u64()].content.push(v)
+}
+
+/// Adds each key's index to the config the page reads, so it can match a key with its traffic.
+priv fn add_indexes(mut t: settings.yml.Tree, root: u32, keys: Vec<UpKey>) {
+    let families = value_at(t, root, "api-keys")
+    if families == settings.yml.NONE || t.kind(families) != .Mapping { return }
+    for provider in ["claude", "codex", "gemini"] {
+        let groups = value_at(t, families, provider)
+        if groups == settings.yml.NONE || t.kind(groups) != .Sequence { continue }
+        let at: u64 = 0
+        for g in 0..t.len(groups) {
+            let group = t.child(groups, g)
+            if t.kind(group) != .Mapping { continue }
+            let base = bare_text(t, value_at(t, group, "base-url"))
+            let members = value_at(t, group, "keys")
+            if members == settings.yml.NONE || t.kind(members) != .Sequence || (provider == "codex" && base == "") { continue }
+            for m in 0..t.len(members) {
+                let key = t.child(members, m)
+                if t.kind(key) != .Mapping { continue }
+                let here = at
+                at += 1
+                let found = if provider == "gemini" { let same = gemini_twin(t, key, group, base); keys.find_index({ k => k.provider == "gemini" && k.twin == same }) }
+                    else { keys.find_index({ k => k.provider == provider && k.at == here }) }
+                if found is .Some(i) { put_index(mut t, key, keys[i].index) }
+            }
+        }
+    }
+}
+
+/// Go drops repeated Gemini keys, so their places don't tell them apart, but their settings do.
+priv fn gemini_twin(t: settings.yml.Tree, key: u32, group: u32, base: str) -> str {
+    let headers: Vec<settings.Header> = []
+    let h = inherited(t, key, group, "headers")
+    if h != settings.yml.NONE && t.kind(h) == .Mapping {
+        let i: u64 = 0
+        while i + 1 < t.len(h) {
+            let (name, value) = (bare_text(t, t.child(h, i)), bare_text(t, t.child(h, i + 1)))
+            if name != "" && value != "" { headers.push(settings.Header { name, value }) }
+            i += 2
+        }
+    }
+    let prefix = bare_text(t, inherited(t, key, group, "prefix"))
+    while prefix.starts_with("/") { prefix = prefix[1..].clone() }
+    while prefix.ends_with("/") { prefix = prefix[..prefix.len() - 1].clone() }
+    if prefix.contains("/") { prefix = "" }
+    twin(bare_text(t, value_at(t, key, "api-key")), base, bare_text(t, inherited(t, key, group, "proxy-url")), prefix, headers_text(headers), pool_text(yaml_pool(t, key, group)))
+}
+
+/// A key's own pool settings over its group's, one by one.
+priv fn yaml_pool(t: settings.yml.Tree, key: u32, group: u32) -> Option<settings.Pool> {
+    let (own, shared) = (value_at(t, key, "connection-pool"), value_at(t, group, "connection-pool"))
+    if !has_value(t, own) && !has_value(t, shared) { return .None }
+    let on = settings.yml.resolve("", bare_text(t, inherited(t, own, shared, "enabled"))) ?? settings.yml.Scalar.Null
+    let most = bare_text(t, inherited(t, own, shared, "max-idle-conns-per-host"))
+    .Some(settings.Pool {
+        enabled: match on { .Bool { value } => .Some(value), _ => .None },
+        idle_timeout: bare_text(t, inherited(t, own, shared, "idle-conn-timeout")),
+        max_idle_per_host: if most == "" { .None } else { go_atoi(most) },
+    })
+}

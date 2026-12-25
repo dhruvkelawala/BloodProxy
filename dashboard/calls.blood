@@ -1,0 +1,149 @@
+/// Requests the page makes through the proxy, with an account's own token where it asks for one. This is
+/// how it reads quotas. The owner may send the token anywhere; what keeps others out is the management key.
+namespace dashboard
+
+const TOKEN: str = "$$TOKEN$$"
+
+/// The token as Go finds it in an account file.
+priv fn token_in(doc: std.json.Value) -> str {
+    for name in ["accessToken", "access_token"] { let t = accounts.field(doc, name); if t != "" { return t } }
+    if doc.get_view("token") is .Some(v) { for name in ["access_token", "accessToken"] { let t = accounts.field(v, name); if t != "" { return t } } }
+    for name in ["token", "id_token", "api_key", "session_token", "cookie"] { let t = accounts.field(doc, name); if t != "" { return t } }
+    ""
+}
+
+/// Who a request goes out as.
+priv enum Caller { Nobody, Account(accounts.Account), Key(UpKey) }
+
+priv fn caller_by(k: accounts.Keeper, s: Seat, index: str) -> Caller {
+    if index == "" { return .Nobody }
+    if find_account(k, "", index) is .Some(a) { return .Account(a.clone()) }
+    for u in up_keys(s.settings) { if u.index == index { return .Key(u.clone()) } }
+    .Nobody
+}
+
+/// The token, or why there is none. Only Antigravity's is refreshed here; the others are refreshed long
+/// before they run out.
+priv fn token_for(k: accounts.Keeper, c: Caller, index: str, now: i64) -> Result<str, str> needs { accounts.Wire, accounts.Power, std.sys.Fs, std.sys.Clock } {
+    let token = match c {
+        .Nobody => return .Err(if index != "" { "auth credential not found for auth_index" } else { "auth token not found" }),
+        .Key(u) => u.api_key.clone(),
+        .Account(a) => {
+            let own = token_in(a.doc)
+            if !(a.provider is .Antigravity) || a.is_api_key() || (own != "" && (a.token_expiry() ?? NEVER) > accounts.later(now, 30 * accounts.SECOND)) { own }
+            else { let fresh = k.refresh(a.id) catch { accounts.Fault { .. } => return .Err("auth token refresh failed") }; fresh.outer_token() }
+        },
+    }
+    if token == "" { .Err("auth token not found") } else { .Ok(token) }
+}
+
+priv fn is_token_char(c: u8) -> bool { std.text.is_ascii_alnum(c) || settings.yml.one_of(c, "!#$$%&'*+-.^_`|~") }
+priv fn is_word(s: str) -> bool { for i in 0..s.len() { if !is_token_char(s.byte(i)) { return false } }; s != "" }
+/// Whether a header value could break out of its line.
+priv fn is_header_value(s: str) -> bool { for i in 0..s.len() { let c = s.byte(i); if (c < 32 && c != '\t') || c == 127 { return false } }; true }
+
+/// A proxy setting: `.None` when it's malformed, else the address, which is empty for a direct connection.
+priv fn proxy_address(raw: str) -> Option<str> {
+    let t = accounts.trimmed(raw)
+    if t == "" || std.text.eq_ignore_ascii_case(t, "direct") || std.text.eq_ignore_ascii_case(t, "none") { return .Some("") }
+    let .Some(a) = read_address(t) else { return .None }
+    if a.host == "" || !(a.scheme == "http" || a.scheme == "https" || a.scheme == "socks5" || a.scheme == "socks5h") { return .None }
+    .Some(t)
+}
+
+/// The proxy to go through: the request's own, or else the account's, the key's, the config's.
+priv fn proxy_for(asked: str, c: Caller, s: Seat) -> str {
+    if asked != "" { return proxy_address(asked) ?? "" }
+    let options: Vec<str> = []
+    match c { .Account(a) => options.push(accounts.field(a.doc, "proxy_url")), .Key(u) => options.push(u.proxy_url.clone()), .Nobody => {} }
+    options.push(s.settings.requests.proxy_url.value.clone())
+    for o in options { if accounts.trimmed(o) != "" { if proxy_address(o) is .Some(p) { return p.clone() } } }
+    ""
+}
+
+/// Google's Cloud Code hosts, which want to know the kind of account from newer sign-ins.
+priv fn is_cloud_code(host: str) -> bool {
+    let h = std.text.lower(accounts.trimmed(host))
+    if h.ends_with(".") { h = h[0..h.len() - 1].clone() }
+    h == "cloudcode-pa.googleapis.com" || h.ends_with("-cloudcode-pa.googleapis.com") || h.ends_with(".cloudcode-pa.googleapis.com")
+        || h.ends_with("-cloudcode-pa.sandbox.googleapis.com") || h.ends_with(".cloudcode-pa.sandbox.googleapis.com")
+}
+
+priv fn has_token(s: str) -> bool { s.contains(TOKEN) }
+
+priv fn api_call(k: accounts.Keeper, r: Request, v8: bool, s: Seat) -> Response needs { Outbound, accounts.Wire, accounts.Power, std.sys.Fs, std.sys.Clock } {
+    let q = read_ask(r.body) catch { Unfit {} => return refusal(400, "invalid body") }
+    call_as(k, q, caller_by(k, s, q.index), v8, s)
+}
+
+priv fn call_as(k: accounts.Keeper, q: Ask, caller: Caller, v8: bool, s: Seat) -> Response needs { Outbound, accounts.Wire, accounts.Power, std.sys.Fs, std.sys.Clock } {
+    if q.method == "" { return refusal(400, "missing method") }
+    if q.url == "" { return refusal(400, "missing url") }
+    let to = read_address(q.url) ?? Address { scheme: "", host: "", name: "", port: "", path: "" }
+    if to.scheme == "" || to.host == "" { return refusal(400, "invalid url") }
+    if q.proxy != "" && proxy_address(q.proxy) is .None { return refusal(400, "invalid proxy_url") }
+    let token: str = ""
+    if has_token(q.data) || q.headers.any({ h => has_token(h.value) }) { token = match token_for(k, caller, q.index, s.now) { .Ok(t) => t.clone(), .Err(why) => return refusal(400, why) } }
+    let body = q.data.clone()
+    if has_token(body) {
+        // Inside JSON the token has to stay inside its string.
+        let put = if json_fault(std.bytes.of_str(body)) is .None { let j = accounts.render(text(token)); if token.contains("\"") || token.contains("\\") || token.contains("\n") || token.contains("\r") || token.contains("\t") { j[1..j.len() - 1].clone() } else { token.clone() } } else { token.clone() }
+        body = body.replace(TOKEN, put)
+    }
+    if !is_word(q.method) { return refusal(400, "failed to build request") }
+    let call = Call { method: q.method.clone(), url: q.url.clone(), body: std.bytes.of_str(body), proxy: proxy_for(q.proxy, caller, s) }
+    for h in q.headers {
+        let value = h.value.replace(TOKEN, token)
+        if std.text.eq_ignore_ascii_case(h.name, "host") { call.host = accounts.trimmed(value); continue }
+        if !is_word(h.name) || !is_header_value(value) { return refusal(502, "request failed") }
+        let name = header_case(h.name)
+        call.headers.retain({ x => x.name != name })
+        call.headers.push(accounts.Header { name, value: accounts.trimmed(value) })
+    }
+    if !(to.scheme == "http" || to.scheme == "https") || !is_header_value(call.host) { return refusal(502, "request failed") }
+    if !call.headers.any({ h => h.name == "User-Agent" }) { call.headers.push(accounts.head("User-Agent", accounts.USER_AGENT)) }
+    if v8 && caller is .Account(a) {
+        let there = is_cloud_code(to.name) && to.scheme == "https" && to.path.starts_with("/v1internal") && (call.host == "" || is_cloud_code(call.host.split(":")[0]))
+        if a.provider is .Antigravity && there && accounts.google.is_unified(a.doc) && !call.headers.any({ h => h.name == "X-Aicode-Account-Track" }) {
+            call.headers.push(accounts.head("X-Aicode-Account-Track", "consumer"))
+            call.cloud_code_only.push("X-Aicode-Account-Track")
+        }
+    }
+    let a = Outbound.call(call) catch { Unreached { partial } => return refusal(502, if partial { "failed to read response" } else { "request failed" }) }
+    answer_json(a, token)
+}
+
+priv struct Ask { index: str, method: str, url: str, proxy: str, headers: Vec<accounts.Header>, data: str }
+
+priv fn read_ask(body: Vec<u8>) -> Ask fails { Unfit } {
+    let v = body_object(body)?
+    let index: str = ""
+    // One name also fits the next in any case, so only the exact spellings are told apart by Go here.
+    for name in ["auth_index", "authIndex"] { if index == "" { index = accounts.trimmed(text_field(v, name)? ?? "") } }
+    let headers: Vec<accounts.Header> = []
+    if pick(v, "header") is .Some(h) {
+        let .Object { keys, values } = h else { fail Unfit {} }
+        for i in 0..keys.len() {
+            let x = values.get(i)
+            if x.is_null() { headers.push(accounts.head(keys.get(i), "")) } else if x.as_str() is .Some(t) { headers.push(accounts.head(keys.get(i), t)) } else { fail Unfit {} }
+        }
+    }
+    Ask {
+        index, method: std.text.upper(accounts.trimmed(text_field(v, "method")? ?? "")), url: accounts.trimmed(text_field(v, "url")? ?? ""), proxy: accounts.trimmed(text_field(v, "proxy_url")? ?? ""),
+        headers, data: text_field(v, "data")? ?? "",
+    }
+}
+
+/// What came back, for the page. If the other side repeats the token, it's blotted out.
+priv fn answer_json(a: Answer, token: str) -> Response {
+    let headers: Vec<(str, std.json.Value)> = []
+    let names: Vec<str> = []
+    for h in a.headers { let n = header_case(h.name); if !names.contains(n) { names.push(n) } }
+    for n in names {
+        let values: Vec<str> = []
+        for h in a.headers { if header_case(h.name) == n { values.push(hidden(h.value, token)) } }
+        headers.push((n.clone(), texts(values)))
+    }
+    reply(200, obj([("status_code", num(a.status.to_i64())), ("header", obj(headers)), ("body", text(hidden(std.text.from_utf8_lossy(a.body), token)))]))
+}
+priv fn hidden(s: str, token: str) -> str { if token == "" { s.clone() } else { s.replace(token, TOKEN) } }

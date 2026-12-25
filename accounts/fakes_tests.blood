@@ -1,0 +1,118 @@
+/// A made-up provider for tests: all three token endpoints, the lookups that follow, and whatever can go
+/// wrong with them. It keeps its own record of which refresh tokens it was sent.
+namespace accounts.fakes
+
+@derive(Copy, Eq)
+pub enum Mishap { NotSent, LostGoing, LostComing, Status(u32), Garbage, SameToken, NoAccess }
+
+pub struct Provider {
+    /// Refresh tokens that work now. Codex's and Anthropic's stop working when used.
+    pub live: Vec<str> = []
+    pub used: Vec<str> = []
+    /// Every refresh token received, in order.
+    pub sent: Vec<str> = []
+    pub urls: Vec<str> = []
+    pub agents: Vec<str> = []
+    /// What goes wrong with the next refreshes, first one first.
+    pub mishaps: Vec<Mishap> = []
+    pub minted: u64 = 0
+    pub lasts: u64 = 28_800
+    pub refusal: str = "{\"error\":\"invalid_grant\"}"
+    pub retry_after: str = ""
+    pub profile_fails: bool = false
+    pub slow_ms: i64 = 0
+    pub scope: str = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email"
+    pub subject: str = "1234567890"
+}
+
+pub shareable service Control {
+    fn look() -> Provider
+    fn set(p: Provider)
+    fn answer(req: accounts.Request) -> accounts.Response fails { accounts.WireError }
+}
+
+priv fn shared(p: Provider) -> std.sync.Shared<std.sync.Mutex<Provider>> { std.sync.Shared.new_mutex(p.clone()) }
+pub layer Control.Fake(first: Provider): Control {
+    let state: std.sync.Shared<std.sync.Mutex<Provider>> = shared(first)
+    fn look() -> Provider { state.with_mutex({ mut p => p.clone() }) }
+    fn set(p: Provider) { state.with_mutex({ mut mine => mine = p.clone() }) }
+    fn answer(req: accounts.Request) -> accounts.Response fails { accounts.WireError } { state.with_mutex({ mut p => p.serve(req)? }) }
+}
+
+/// The wire to the made-up provider. It's also how a test points this package's fixed addresses somewhere
+/// else: nothing outside a wire layer can.
+pub layer Wired: accounts.Wire needs { Control } {
+    fn send(req: accounts.Request) -> accounts.Response fails { accounts.WireError } { Control.answer(req)? }
+}
+
+pub fn jwt(claims: str) -> str { "e30.${std.enc.base64_str(claims, .UrlNoPad)}.sig" }
+pub fn id_token(email: str, account: str, plan: str) -> str {
+    jwt("{\"email\":\"$email\",\"aud\":[\"x\"],\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"$account\",\"chatgpt_plan_type\":\"$plan\"}}")
+}
+
+priv fn ok(body: str) -> accounts.Response { accounts.Response { status: 200, body: body.clone() } }
+
+/// What a form or a JSON body has under `key`.
+pub fn asked(req: accounts.Request, key: str) -> str {
+    if req.body.starts_with("{") { return accounts.field_raw(accounts.parse_doc(req.body) ?? accounts.empty_doc(), key) }
+    std.url.query_param(req.body, key) catch { NotFound { .. } => "", std.Malformed { .. } => "" }
+}
+
+pub fn Provider.serve(mut p: Provider, req: accounts.Request) -> accounts.Response fails { accounts.WireError } {
+    p.urls.push(req.url.clone())
+    p.agents.push(req.header("User-Agent"))
+    let google = req.url == accounts.google.TOKEN
+    if req.url == accounts.claude.PROFILE {
+        if p.profile_fails { return accounts.Response { status: 503 } }
+        return ok("{\"account\":{\"uuid\":\"acc-1\",\"email\":\"me@example.com\"},\"organization\":{\"uuid\":\"org-1\",\"name\":\"Mine\",\"organization_type\":\"claude_max\",\"rate_limit_tier\":\"t20\"}}")
+    }
+    if req.url == accounts.google.USERINFO { return ok("{\"email\":\"me@example.com\",\"id\":\"${p.subject}\",\"verified_email\":true}") }
+    if req.url.contains(":loadCodeAssist") { return ok("{\"cloudaicompanionProject\":\"my-project-1\",\"currentTier\":{\"id\":\"free-tier\"},\"paidTier\":{\"id\":\"g1-pro\"},\"region\":\"GB\"}") }
+    if asked(req, "grant_type") == "authorization_code" { p.minted += 1; let t = "login-${p.minted}"; p.live.push(t.clone()); return ok(p.tokens(req.url, t)) }
+
+    let token = asked(req, "refresh_token")
+    let mishap: Option<Mishap> = if p.mishaps.len() > 0 { let m = p.mishaps[0]; p.mishaps = p.mishaps.slice(1, p.mishaps.len()); .Some(m) } else { .None }
+    if mishap == .Some(Mishap.NotSent) { fail accounts.WireError.NotSent }
+    p.sent.push(token.clone())
+    if mishap is .Some(.Status(s)) {
+        let r = accounts.Response { status: s, body: if s == 400 || s == 401 || s == 403 { p.refusal.clone() } else { "{\"error\":\"overloaded\"}" } }
+        if p.retry_after != "" { r.headers.push(accounts.head("Retry-After", p.retry_after)) }
+        return r
+    }
+    if mishap == .Some(Mishap.LostGoing) { fail accounts.WireError.Unknown }
+    if !p.live.contains(token) { return accounts.Response { status: 400, body: p.refusal.clone() } }
+    let next = token.clone()
+    p.minted += 1
+    if !google && mishap != .Some(Mishap.SameToken) {
+        next = "$token+"
+        p.live.retain({ t => t != token })
+        p.used.push(token.clone())
+        p.live.push(next.clone())
+    }
+    if mishap == .Some(Mishap.LostComing) { fail accounts.WireError.Unknown }
+    if mishap == .Some(Mishap.Garbage) { return ok("<html>") }
+    if mishap == .Some(Mishap.NoAccess) { return ok("{\"refresh_token\":\"$next\",\"expires_in\":3600}") }
+    ok(p.tokens(req.url, next))
+}
+
+priv fn Provider.tokens(p: Provider, url: str, refresh: str) -> str {
+    let n = p.minted
+    if url == accounts.claude.TOKEN { return "{\"access_token\":\"access-$n\",\"refresh_token\":\"$refresh\",\"token_type\":\"Bearer\",\"expires_in\":${p.lasts},\"account\":{\"uuid\":\"acc-1\",\"email_address\":\"me@example.com\"},\"organization\":{\"uuid\":\"org-1\",\"name\":\"Mine\"}}" }
+    if url == accounts.codex.TOKEN { return "{\"access_token\":\"access-$n\",\"refresh_token\":\"$refresh\",\"id_token\":\"${id_token("me@example.com", "acct", "Plus")}\",\"expires_in\":${p.lasts}}" }
+    if url == accounts.codex.SIWC_TOKEN { return "{\"access_token\":\"siwc-$n\",\"refresh_token\":\"$refresh\",\"scope\":\"openid chatgpt.tokens.use.direct\",\"expires_in\":${p.lasts}}" }
+    "{\"access_token\":\"access-$n\",\"refresh_token\":\"$refresh\",\"expires_in\":3599,\"scope\":\"${p.scope}\",\"token_type\":\"Bearer\"}"
+}
+
+/// An account file as Go's proxy writes one, with a field neither proxy knows.
+pub fn file(p: accounts.Provider, refresh: str, expired: str) -> str {
+    let doc = accounts.empty_doc()
+    accounts.put_text(mut doc, "type", p.label())
+    accounts.put_text(mut doc, "email", "me@example.com")
+    accounts.put_text(mut doc, "access_token", "access-0")
+    accounts.put_text(mut doc, "refresh_token", refresh)
+    accounts.put_text(mut doc, "expired", expired)
+    accounts.put_text(mut doc, "project_id", "my-project-1")
+    accounts.put(mut doc, "priority", std.json.Value.from_i64(7))
+    accounts.put(mut doc, "mystery", std.json.Value.parse("{\"big\":12345678901234567890,\"list\":[1,null,\"é\"]}") ?? std.json.Value.Null)
+    accounts.render(doc)
+}

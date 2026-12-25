@@ -1,0 +1,302 @@
+/// Which models this package will talk to Google about, and the exact name to ask for.
+///
+/// Antigravity also sells Claude and GPT-OSS. Every request in this package takes a [[google.Model]],
+/// whose name is private, and [[google.admit]] is the only way to make one.
+namespace google
+
+/// A model Google makes. The name is what goes on the wire.
+@derive(Eq, Show)
+pub struct Model { priv id: str }
+
+pub fn Model.name(m: Model) -> str { m.id.clone() }
+
+pub struct NotGoogle { pub asked: str }
+
+pub const MAX_NAME: u64 = 256
+
+/// Words in the names of other companies' models. A name with one of these is refused even when it
+/// starts with `gemini-`: this proxy's ancestor sold Claude as `gemini-claude-opus`.
+const FOREIGN: [str; 24] = [
+    "claude", "anthropic", "opus", "sonnet", "haiku", "fable", "gpt", "openai", "oss", "codex", "o1-", "o3-",
+    "llama", "meta", "muse", "grok", "xai", "kimi", "moonshot", "qwen", "deepseek", "mistral", "swe-", "model_placeholder",
+]
+
+/// Only a plain `gemini-…` name gets through: lower or upper case, letters, digits, `.`, `-` and `_`.
+priv fn is_google(id: str) -> bool {
+    if id.len() <= 7 || id.len() > MAX_NAME { return false }
+    let low = std.text.ascii_lower_str(id)
+    if !low.starts_with("gemini-") { return false }
+    for i in 0..low.len() {
+        let c = low.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '.' || c == '-' || c == '_') { return false }
+    }
+    for word in FOREIGN { if low.contains(word) { return false } }
+    true
+}
+
+/// A name as asked for, cut into the model and the thinking written after it: `gemini-4-neon(high)`.
+pub struct Asked {
+    pub base: str
+    pub suffix: Option<str>
+}
+
+pub fn split_suffix(name: str) -> Asked {
+    if !name.ends_with(")") { return Asked { base: name.clone(), suffix: .None } }
+    let at = name.len()
+    while at > 0 && name.byte(at - 1) != '(' { at -= 1 }
+    if at == 0 { return Asked { base: name.clone(), suffix: .None } }
+    Asked { base: name[0..at - 1].clone(), suffix: .Some(name[at..name.len() - 1].clone()) }
+}
+
+/// Admits a model by name, without its thinking suffix. `models/` in front is accepted.
+pub fn admit(name: str) -> Model fails { NotGoogle } {
+    let base = split_suffix(name).base.trim().clone()
+    let id = if base.starts_with("models/") { base[7..].clone() } else { move base }
+    if !is_google(id) { fail NotGoogle { asked: name.clone() } }
+    Model { id: move id }
+}
+
+/// `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, from any spelling Google uses. Empty when it
+/// is none of them.
+pub fn level_name(raw: str) -> str {
+    let up = std.text.upper(raw.trim())
+    if up.starts_with("THINKING_LEVEL_") { up = up[15..].clone() }
+    if up == "EXTRA_HIGH" { return "xhigh" }
+    for l in ["minimal", "low", "medium", "high", "xhigh", "max"] { if up == std.text.ascii_upper_str(l) { return l.clone() } }
+    ""
+}
+
+/// The level behind Google's number for it.
+pub fn level_of(n: i64) -> str {
+    if n == 1 { "low" } else if n == 2 { "medium" } else if n == 3 { "high" } else if n == 4 { "minimal" }
+    else if n == 5 || n == 7 || n == 100 { "xhigh" } else if n == 6 { "max" } else { "" }
+}
+
+/// Letters and digits joined by single hyphens.
+priv fn is_suffix(s: str) -> bool {
+    let word = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if std.text.is_ascii_alnum(c) { word = true }
+        else if c == '-' && word { word = false }
+        else { return false }
+    }
+    word
+}
+
+priv fn last_hyphen(s: str, before: u64) -> Option<u64> {
+    let i = before
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '-' { return .Some(i) }
+    }
+    .None
+}
+
+/// The level or `tiered` at the end of a model's name. Empty for a bare family such as `gemini-4-neon`.
+pub fn variant_of(id: str) -> str {
+    let low = std.text.ascii_lower_str(id)
+    let .Some(at) = last_hyphen(low, low.len()) else { return "" }
+    if at <= 7 { return "" }
+    let last = low[at + 1..].clone()
+    if last == "tiered" || (last != "" && level_name(last) == last) { last } else { "" }
+}
+
+pub struct Group {
+    pub name: str
+    /// Each level with the most tokens its model may write, 0 when Google doesn't say.
+    pub levels: Vec<(str, u64)>
+}
+
+pub struct Reroute { pub from_id: str, pub to_id: str }
+
+/// What an account may use, from Antigravity's `fetchAvailableModels`.
+pub struct Catalog {
+    /// Lower-case names of the usable models. Other companies' models stay in, so that a name is
+    /// looked up the way Go does it, and [[google.admit]] has the last word.
+    pub models: Vec<str> = []
+    pub groups: Vec<Group> = []
+    pub reroutes: Vec<Reroute> = []
+    /// Level each model thinks at when its name doesn't say.
+    pub levels: Vec<(str, str)> = []
+    /// Models that can search the web.
+    pub search: Vec<str> = []
+}
+
+priv fn present_not(j: google.json.J, keys: [str], fine: google.json.Kind) -> bool {
+    for k in keys {
+        if j.member(k) is .Some(v) && v.kind() != .Null && v.kind() != fine { return true }
+    }
+    false
+}
+
+priv fn unavailable(entry: google.json.J) -> bool {
+    if present_not(entry, ["disabled", "isInternal", "is_internal", "internal", "internalOnly", "internal_only"], .False) { return true }
+    if present_not(entry, ["authorized", "available", "enabled", "isEnabled", "is_enabled", "public", "isPublic", "is_public"], .True) { return true }
+    let seen = match entry.member("visibility") { .Some(v) => if v.is_text() { std.text.upper(v.show().trim()) } else { "" }, .None => "" }
+    seen != "" && seen != "PUBLIC" && seen != "AUTHORIZED"
+}
+
+priv fn id_of(raw: str) -> str {
+    let id = std.text.lower(raw.trim())
+    if id.len() > MAX_NAME { "" } else { id }
+}
+
+/// Reads the answer to `fetchAvailableModels`. Nothing comes back when it isn't one.
+pub fn read_catalog(body: [u8]) -> Option<Catalog> {
+    let top = google.json.parse_bytes(body) catch { google.json.NotJson { .. } => return .None }
+    if !top.is_object() { return .None }
+    let out = Catalog {}
+    let dead: Vec<str> = []
+    if top.member("models") is .Some(models) && !models.is_null() {
+        if !models.is_object() || models.items.len() > 1024 { return .None }
+        for i in 0..models.items.len() { if unavailable(models.items[i]) { dead.push(id_of(models.keys[i].name)) } }
+        for i in 0..models.items.len() {
+            let id = id_of(models.keys[i].name)
+            if id == "" || dead.contains(id) || out.models.contains(id) { continue }
+            let level = match models.items[i].member("thinkingLevel") {
+                .Some(v) => if v.is_number() { level_of(v.as_int()) } else { level_name(v.show()) },
+                .None => "",
+            }
+            if level != "" { out.levels.push((id.clone(), move level)) }
+            out.models.push(move id)
+        }
+        if top.member("groupedModels") is .Some(groups) && groups.is_object() {
+            for i in 0..groups.items.len() {
+                let name = groups.keys[i].name.clone()
+                let levels: Vec<(str, u64)> = []
+                if groups.items[i].member("supportedThinkingLevels") is .Some(declared) && declared.is_list() {
+                    for item in declared.items {
+                        let .Some(suffix) = item.member("thinkingSuffix") else { continue }
+                        if !suffix.is_text() || !is_suffix(suffix.show()) { continue }
+                        let level = std.text.ascii_lower_str(suffix.show())
+                        let member = "$name-$level"
+                        if member.len() > MAX_NAME || dead.contains(id_of(member)) { continue }
+                        let .Some(m) = models.member(member) else { continue }
+                        if !m.is_object() { continue }
+                        let cap = m.int_at("maxOutputTokens")
+                        levels.push((move level, if cap > 0 { cap.to_u64() } else { 0 }))
+                    }
+                }
+                if name != "" && levels.len() > 0 { out.groups.push(Group { name: move name, levels: move levels }) }
+            }
+        }
+    }
+    if top.member("webSearchModelIds") is .Some(ids) && !ids.is_null() {
+        if !ids.is_list() || !ids.items.all({ x => x.is_text() }) { return .None }
+        for x in ids.items { if !dead.contains(id_of(x.show())) { out.search.push(id_of(x.show())) } }
+    }
+    if top.either("deprecatedModelIds", "deprecated_model_ids") is .Some(gone) && !gone.is_null() {
+        if !gone.is_object() { return .None }
+        for i in 0..gone.items.len() {
+            let from_id = id_of(gone.keys[i].name)
+            if gone.items[i].either("newModelId", "new_model_id") is .Some(t) && t.is_text() {
+                let to_id = t.show().trim().clone()
+                if from_id != "" && id_of(to_id) != "" && id_of(to_id) != from_id { out.reroutes.push(Reroute { from_id: move from_id, to_id: move to_id }) }
+            }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn limit_in(c: Catalog, group: str, level: str) -> Option<Option<u64>> {
+    for g in c.groups {
+        if g.name == group {
+            for l in g.levels { if l.0 == level { return .Some(.Some(l.1)) } }
+            return .Some(.None)
+        }
+    }
+    .None
+}
+
+/// The model to ask for, and what the catalogue said about it.
+pub struct Choice {
+    pub model: Model
+    /// The model the client named, which is the one its thinking level is checked against.
+    pub asked: Model
+    /// The most tokens the chosen variant may write. 0 when nothing limits it.
+    pub max_output: u64 = 0
+    /// A bare family name was given and the catalogue only had variants of it.
+    pub resolved: bool = false
+    /// The level the request asked for, empty when it didn't.
+    pub level: str = ""
+    /// The level the catalogue gives this model.
+    pub own_level: str = ""
+    /// The model can search the web.
+    pub search: bool = false
+}
+
+/// Follows a retired name to its replacement. A loop leads nowhere.
+priv fn follow(c: Catalog, id: str) -> str {
+    let seen: Vec<str> = [id_of(id)]
+    let at = id.clone()
+    while true {
+        let next: str = ""
+        for r in c.reroutes { if next == "" && r.from_id == id_of(at) { next = r.to_id.clone() } }
+        if next == "" { break }
+        if seen.contains(id_of(next)) { return id.clone() }
+        seen.push(id_of(next))
+        at = move next
+    }
+    at
+}
+
+/// Order in which a bare family tries its variants when the request names no level that exists.
+const VARIANTS: [str; 7] = ["high", "medium", "xhigh", "low", "max", "minimal", "tiered"]
+
+/// Picks the catalogue's model for a request: a retired name gives way to its replacement, a level
+/// asked for picks that level's variant, and a bare family falls back to a variant it does have.
+/// `level` is lower-case, or empty. The catalogue can't lead away from Google's models.
+pub fn choose(c: Catalog, name: str, level: str) -> Choice fails { NotGoogle } {
+    let asked = admit(name)?
+    let id = follow(c, asked.id)
+    let out = Choice { model: asked.clone(), asked, level: level.clone() }
+    let want: str = if is_suffix(level) { std.text.ascii_lower_str(level) } else { "" }
+    if want != "" && c.groups.len() > 0 {
+        let group = id.clone()
+        let limit = limit_in(c, group, want)
+        if limit is .None {
+            let end = id.len()
+            while last_hyphen(id, end) is .Some(at) && at > 0 {
+                end = at
+                let suffix = id[at + 1..].clone()
+                if !is_suffix(suffix) { continue }
+                if limit_in(c, id[0..at], suffix) is .Some(.Some(_)) {
+                    group = id[0..at].clone()
+                    limit = limit_in(c, group, want)
+                    break
+                }
+            }
+        }
+        if limit is .Some(.Some(cap)) && cap > 0 && c.models.contains(id_of("$group-$want")) {
+            id = "$group-$want"
+            out.max_output = cap
+        }
+    }
+    if out.max_output == 0 && variant_of(id) == "" && !c.models.contains(id_of(id)) {
+        let family = id_of(id)
+        let grouped = limit_in(c, family, "") is .Some(_)
+        let tries: Vec<str> = []
+        if want != "" && (grouped || level_name(want) == want) { tries.push(want.clone()) }
+        let named = tries.len()
+        for v in VARIANTS { tries.push(v.clone()) }
+        for i in 0..tries.len() {
+            let target = "$family-${tries[i]}"
+            let cap: u64 = 0
+            if grouped {
+                let found = limit_in(c, family, tries[i])
+                cap = if found is .Some(.Some(n)) { n } else { 0 }
+                if cap == 0 { continue }
+            }
+            if !c.models.contains(target) { continue }
+            id = move target
+            out.resolved = true
+            if i < named { out.max_output = cap }
+            break
+        }
+    }
+    out.model = admit(id)?
+    for l in c.levels { if l.0 == id_of(id) { out.own_level = l.1.clone() } }
+    out.search = c.search.contains(id_of(id)) || google.think.searches(out.model)
+    out
+}

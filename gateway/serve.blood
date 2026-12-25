@@ -1,0 +1,300 @@
+/// The workers: each takes a visit, answers it and gives the connection back.
+namespace gateway
+
+/// Takes visits until there are no more.
+pub fn worker(visits: std.sync.Channel<Parcel>, d: dashboard.Dashboard, k: accounts.Keeper) needs { Around, dashboard.Needs } {
+    loop {
+        let got = std.sync.Channel.recv(visits) catch { std.sync.ChannelClosed { .. } => return }
+        pipe.Bridge.in_line(-1)
+        let v = got.visit()
+        let fd = v.fd
+        let rest = v.rest.clone()
+        let keep = serve(v, d, k)
+        if !Front.give_back(if keep { Back { fd, rest, keep: true } } else { Back { fd } }) { pipe.Bridge.hang_up(fd) }
+        pipe.Bridge.ring()
+    }
+}
+
+priv fn is_ai(path: str) -> bool { for p in ["/v1", "/v1beta", "/openai/v1", "/backend-api/codex", "/muse-code"] { if path == p || path.starts_with("$p/") { return true } }; false }
+
+/// Answers one request. True when the connection can carry another.
+priv fn serve(v: Visit, d: dashboard.Dashboard, k: accounts.Keeper) -> bool needs { Around, dashboard.Needs } {
+    let began = std.sys.Clock.now()
+    let plan = Desk.plan()
+    let a = address(v.target)
+    let id = if is_ai(a.path) { new_id() } else { "" }
+    let (pack, as_is) = if plan.compress { packing(joined(v.headers, "Accept-Encoding")) } else { ("", true) }
+    let out = Out {
+        fd: v.fd, modern: v.modern, keep: v.keep, bare: v.method == "HEAD", packing: pack, pack_from: if as_is { plan.compress_min } else { 0 },
+        allowed: allowed_headers(if v.method == "OPTIONS" { value_of(v.headers, "Access-Control-Request-Headers") } else { "" }),
+    }
+    let who = client_address(v.peer, v.headers, plan.trusted)
+    let note = Note {}
+    if v.broken != 0 { broken(v, mut out, plan) }
+    else { open_door(find_door(v.method, a.path), v, a, id, who, d, k, mut out, plan, mut note) }
+    // A door that forgot to answer is a bug, and the client should hear of it.
+    if !out.started && !out.gone { out.json(500, "{\"error\":\"internal server error\"}") }
+    write_down(v, a, id, who, out, note, std.sys.Clock.now() - began, plan)
+    out.keep && !out.gone
+}
+
+priv fn joined(h: Vec<(str, str)>, name: str) -> str { let all: Vec<str> = []; for x in h { if std.text.eq_ignore_ascii_case(x.0, name) { all.push(x.1.clone()) } }; std.text.join(all, ",") }
+
+priv fn broken(v: Visit, mut out: Out, plan: Plan) needs { pipe.Bridge, std.sys.Clock } {
+    out.cors = false
+    out.keep = false
+    if v.broken == 413 && plan.max_body > 0 { return out.json(413, "{\"error\":\"http: request body too large\"}") }
+    out.whole(v.broken, [("Content-Type", "text/plain; charset=utf-8")], "${v.broken} ${http.reason(v.broken.to_u16())}")
+}
+
+priv fn open_door(door: Door, v: Visit, a: Address, id: str, who: str, d: dashboard.Dashboard, k: accounts.Keeper, mut out: Out, plan: Plan, mut note: Note) needs { Around, dashboard.Needs } {
+    if plan.example_keys && door != Door.Preflight && warned(door, a, mut out) { return }
+    match door {
+        .Preflight => return out.whole(204, [], []),
+        .Nowhere => return out.whole(404, [], []),
+        .Root => return out.json(200, "{\"endpoints\":[\"POST /v1/chat/completions\",\"POST /v1/completions\",\"GET /v1/models\"],\"message\":\"CLI Proxy API Server\"}"),
+        .Health => return if v.method == "HEAD" { out.whole(200, [], []) } else { out.json(200, "{\"status\":\"ok\"}") },
+        .Moved => return moved(v, mut out),
+        .Dash => return dash(v, a, who, d, k, mut out),
+        _ => {},
+    }
+    let client: Option<settings.Client> = .None
+    if needs_key(door) {
+        match Desk.admit(credentials(v.headers, a.query)) {
+            .Ok(c) => client = match c { .Some(x) => .Some(x.clone()), .None => Option<settings.Client>.None },
+            .Err(e) => { out.keep = out.keep && !v.unread; return out.json(e.status, if e.code.contains("profile") { "{\"error\":{\"code\":${upstream.quoted(e.code, true)},\"message\":${upstream.quoted(e.message, true)}}}" } else { "{\"error\":${upstream.quoted(e.message, true)}}" }) },
+        }
+    }
+    match door {
+        .Unserved(what) => out.refuse(501, "this proxy doesn't serve $what", "invalid_request_error", "unsupported_endpoint"),
+        .Socket => out.refuse(426, "this proxy doesn't serve Responses over a WebSocket; send a POST", "invalid_request_error", "unsupported_endpoint"),
+        .Models => model_list(v, a, mut out),
+        .Model(name) => model_one(v, name, mut out),
+        .GeminiList => out.json(200, gemini_list()),
+        .GeminiModel(name) => gemini_one(name, mut out),
+        _ => ask_model(door, v, a, id, client, k, mut out, plan, mut note),
+    }
+}
+
+/// While the config still has the example's keys, only the way to change them is open.
+priv fn warned(door: Door, a: Address, mut out: Out) -> bool needs { pipe.Bridge, std.sys.Clock } {
+    if door is .Root || (a.path == "/management.html" && !settings.query_values(a.query, "safe-mode").contains("configure")) {
+        out.whole(200, [("Content-Type", "text/html; charset=utf-8"), ("Cache-Control", "no-store")], "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Example API key detected</title></head><body><h1>Example API key detected</h1><p>Proxy API endpoints are disabled because <code>api-keys</code> still contains template values.</p><p><a href=\"/management.html?safe-mode=configure\">Open the management page</a>, set strong random keys, then retry.</p></body></html>")
+        return true
+    }
+    if !is_ai(a.path) { return false }
+    out.whole(403, [("Content-Type", "application/json; charset=utf-8"), ("X-CPA-SAFE-MODE", "example-api-key")], "{\"error\":\"unsafe_example_api_key\",\"message\":\"Proxy API endpoints are disabled because api-keys contains template values. Open /management.html?safe-mode=configure, update api-keys in Management, then retry.\"}")
+    true
+}
+
+priv fn moved(v: Visit, mut out: Out) needs { pipe.Bridge, std.sys.Clock } {
+    let mark = v.target.find("?") ?? v.target.len()
+    let path = v.target[0..mark].clone()
+    // Only a path of this server's own: `//host/` would lead elsewhere.
+    while path.starts_with("//") { path = path[1..path.len()].clone() }
+    let to = "${if path.ends_with("/") { path[0..path.len() - 1].clone() } else { "$path/" }}${v.target[mark..v.target.len()]}"
+    out.cors = false
+    out.keep = out.keep && !v.unread
+    if v.method != "GET" { return out.whole(307, [("Location", to)], []) }
+    out.whole(301, [("Location", to.clone()), ("Content-Type", "text/html; charset=utf-8")], "<a href=\"${to.replace("&", "&amp;").replace("\"", "&#34;").replace("<", "&lt;").replace(">", "&gt;")}\">Moved Permanently</a>.\n\n")
+}
+
+priv fn dash(v: Visit, a: Address, who: str, d: dashboard.Dashboard, k: accounts.Keeper, mut out: Out) needs { Around, dashboard.Needs } {
+    let mark = v.target.find("?") ?? v.target.len()
+    let r = d.answer(k, dashboard.Request { method: v.method.clone(), path: v.target[0..mark].clone(), query: a.query.clone(), headers: gateway.seam.to_accounts(v.headers), body: v.body.clone(), client: who.clone() })
+    if r.status == 301 || r.status == 307 { out.cors = false }
+    // What the owner changed holds from the next request on, whoever sends it.
+    if Desk.noted().0 { seat_everyone(k) }
+    out.whole(r.status, gateway.seam.from_accounts(r.headers), r.body)
+}
+
+/// Unpacks a request's body as Go does. A body that says it's packed and isn't is taken as it is.
+pub fn unpack(body: Vec<u8>, encoding: str, most: u64) -> Result<Vec<u8>, str> {
+    let e = encoding.trim()
+    if e == "" || std.text.eq_ignore_ascii_case(e, "identity") { return .Ok(body.clone()) }
+    let room = if most > 0 { most } else { 1_073_741_824 }
+    let out = body.clone()
+    let parts = e.split(",")
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let how = std.text.lower(parts[i].trim())
+        let done: Result<Vec<u8>, str> = match how {
+            "" | "identity" => continue,
+            "zstd" => match try std.compress.zstd.decompress(out, room) { .Ok(b) => .Ok(b.clone()), .Err(_) => .Err("failed to decode zstd request body") },
+            "gzip" | "x-gzip" => match try std.compress.gzip.decompress(out, room) { .Ok(b) => .Ok(b.clone()), .Err(_) => .Err("failed to decode gzip request body") },
+            _ => .Err("unsupported request content encoding: $how"),
+        }
+        match done { .Ok(b) => out = b.clone(), .Err(why) => return if upstream.is_json(body) { .Ok(body.clone()) } else { .Err(why.clone()) } }
+    }
+    .Ok(out)
+}
+
+/// The newest model on offer, for a client that leaves the choice to the proxy.
+priv fn any_model() -> str needs { Desk } {
+    let (best, at) = ("", -1i64)
+    for m in Desk.offered() {
+        let e = upstream.json(m.entry)
+        let (id, made) = (e.get("id").text(), e.get("created").int())
+        if made > at || (made == at && std.text.cmp(id, best) is .Less) { best = id; at = made }
+    }
+    if best == "" { "auto" } else { best }
+}
+
+/// A request for a model, from any door that has one.
+priv fn ask_model(door: Door, v: Visit, a: Address, id: str, client: Option<settings.Client>, k: accounts.Keeper, mut out: Out, plan: Plan, mut note: Note) needs { Around } {
+    let binding = match client { .Some(c) => c.binding.clone(), .None => settings.Binding {} }
+    let key = match client { .Some(c) => c.key.clone(), .None => "" }
+    let job = Job { id: id.clone(), kind: .Messages, model: "", body: v.body.clone(), headers: v.headers.clone(), scope: gateway.seam.caller_scope(key), cache_name: key, binding }
+    if door is .Gemini(rest) {
+        match google.api.route(rest) {
+            .NoVerb => return out.refuse(404, "${a.path} not found."),
+            .Unknown { verb } => return out.refuse(404, "Unsupported method: $verb"),
+            .Call { asked } => { job.model = asked.model.clone(); job.kind = if asked.verb is .Count { .GeminiCount } else { .Gemini }; job.stream = asked.verb is .Stream },
+        }
+        for name in ["alt", "$$alt"] { let all = settings.query_values(a.query, name); if all.len() > 0 { job.alt = if all[0] == "sse" { "" } else { all[0].clone() }; break } }
+    } else {
+        match unpack(v.body, value_of(v.headers, "Content-Encoding"), plan.max_body) { .Ok(b) => job.body = b.clone(), .Err(why) => return out.refuse(400, "Invalid request: $why") }
+        job.headers.retain({ h => !std.text.eq_ignore_ascii_case(h.0, "content-encoding") })
+        let given = job.body.clone()
+        let b = upstream.json(given)
+        let s = b.get("stream")
+        job.model = b.get("model").text()
+        match door {
+            .Messages | .Count => {
+                let own = upstream.from_claude_menu(job.model)
+                if own != job.model { let d = upstream.doc(job.body); let _ = d.put("model", own); job.body = d.bytes().to_vec(); job.model = own }
+                if door is .Count { job.kind = .Count } else { job.stream = s.exists() && !s.is_false() }
+            },
+            .Responses => { job.kind = .Responses; job.stream = s.is_true() },
+            .Compact => { if s.is_true() { return out.refuse(400, "Streaming not supported for compact responses") }; job.kind = .Compact },
+            .Search => {
+                job.kind = .Search
+                if job.binding.is_strict() { return out.json(503, "{\"error\":{\"code\":\"profile_protocol_unsupported\",\"field\":\"direct_transport\"}}") }
+                if job.model.trim() == "" { job.model = search_model() }
+                let talk = b.get("id").text().trim().clone()
+                if talk != "" { job.headers.retain({ h => !std.text.eq_ignore_ascii_case(h.0, "x-session-id") }); job.headers.push(("X-Session-ID", talk)) }
+            },
+            .Completions => { job.kind = .Chat; job.legacy = true; job.stream = s.is_true(); job.body = from_completion(job.body) },
+            _ => {
+                job.kind = .Chat
+                job.stream = s.is_true()
+                if !b.get("messages").exists() && (b.get("input").exists() || b.get("instructions").exists()) { return out.refuse(400, "this is a Responses request: send it to /v1/responses") }
+            },
+        }
+    }
+    let (base, suffix) = router.model.split(job.model)
+    if base == "auto" { job.model = match suffix { .Some(x) => "${any_model()}($x)", .None => any_model() } }
+    let provider = match Desk.providers(job.model) { p => if p.len() > 0 { p[0].clone() } else { "" } }
+    if provider != "" { Desk.enter(id, provider, accounts.now_ms()) }
+    serve_turn(job, mut out, k, mut note)
+    if provider != "" { Desk.leave(id) }
+}
+/// A model to look for a Codex account by, when a search doesn't name one.
+priv fn search_model() -> str needs { Desk } { for m in Desk.offered() { if m.by.contains("codex") && !upstream.json(m.entry).get("id").text().starts_with("gpt-image") { return upstream.json(m.entry).get("id").text() } }; "" }
+
+// Lists.
+
+const LISTED: str = "application/json; charset=utf-8"
+priv fn for_claude(v: Visit) -> bool { value_of(v.headers, "Anthropic-Version") != "" || value_of(v.headers, "User-Agent").starts_with("claude-cli") }
+
+priv fn model_list(v: Visit, a: Address, mut out: Out) needs { Desk, pipe.Bridge, std.sys.Clock } {
+    let all = Desk.offered()
+    let asked = settings.query_values(a.query, "client_version")
+    let body = if asked.len() > 0 { upstream.codex_models(all, asked[0]) } else if for_claude(v) { upstream.claude_models(all, false) } else { upstream.openai_models(all) }
+    out.whole(200, [("Content-Type", LISTED.clone())], body)
+}
+priv fn model_one(v: Visit, name: str, mut out: Out) needs { Desk, pipe.Bridge, std.sys.Clock } {
+    let all = Desk.offered()
+    let body = if for_claude(v) { upstream.claude_models(all, false) } else { upstream.openai_models(all) }
+    for m in upstream.json(body).get("data").items() { if m.get("id").text() == name { return out.whole(200, [("Content-Type", LISTED.clone())], m.raw) } }
+    if for_claude(v) { return out.json(404, "{\"error\":{\"message\":${upstream.quoted("model: $name", true)},\"type\":\"not_found_error\"},\"type\":\"error\"}") }
+    out.json(404, "{\"error\":{\"code\":\"model_not_found\",\"message\":${upstream.quoted("The model '$name' does not exist", true)},\"param\":\"model\",\"type\":\"invalid_request_error\"}}")
+}
+
+/// Every model as Google's API lists them, by name and once each. Go puts all providers' in.
+priv fn gemini_entries() -> Vec<(str, upstream.Doc)> needs { Desk } {
+    let out: Vec<(str, upstream.Doc)> = []
+    for m in Desk.offered() {
+        let e = upstream.json(m.entry)
+        let id = e.get("id").text()
+        if out.any({ x => x.0 == id }) { continue }
+        let d = upstream.doc("{}")
+        let title = e.get("display_name").text()
+        let _ = d.put("displayName", if title == "" { id.clone() } else { title })
+        if e.get("description").text() != "" { let _ = d.put("description", e.get("description").text()) }
+        if e.get("version").text() != "" { let _ = d.put("version", e.get("version").text()) }
+        let _ = d.put("name", "models/$id")
+        if e.get("context_length").int() > 0 { let _ = d.put_int("inputTokenLimit", e.get("context_length").int()) }
+        if e.get("max_completion_tokens").int() > 0 { let _ = d.put_int("outputTokenLimit", e.get("max_completion_tokens").int()) }
+        for f in ["supportedGenerationMethods", "supportedInputModalities", "supportedOutputModalities"] { if e.get(f).count() > 0 { let _ = d.put_raw(f, e.get(f).raw) } }
+        out.push((id, d))
+    }
+    out.sort_by({ (x: (str, upstream.Doc), y: (str, upstream.Doc)) -> Ordering => std.text.cmp(x.0, y.0) })
+    out
+}
+priv fn gemini_list() -> str needs { Desk } {
+    let list: str = ""
+    for (id, d) in gemini_entries() {
+        let one = d.clone()
+        if !one.get("description").exists() { let _ = one.put("description", id) }
+        if !one.get("supportedGenerationMethods").exists() { let _ = one.put_raw("supportedGenerationMethods", "[\"generateContent\"]") }
+        if list != "" { list.push(",") }
+        list.push(one.str())
+    }
+    "{\"models\":[$list]}"
+}
+priv fn gemini_one(action: str, mut out: Out) needs { Desk, pipe.Bridge, std.sys.Clock } {
+    for (id, d) in gemini_entries() { if id == action || "models/$id" == action { return out.json(200, d.str()) } }
+    out.json(404, "{\"error\":{\"message\":\"Not Found\",\"type\":\"not_found\"}}")
+}
+
+// The record of it.
+
+priv fn lasted(ns: u64) -> str {
+    let ms = ns / 1_000_000
+    if ms < 1000 { return "${ms}ms" }
+    let s = ms / 1000
+    if s < 60 { let rest = ms % 1000; return "$s.${if rest < 10 { "00" } else if rest < 100 { "0" } else { "" }}${rest}s" }
+    if s < 3600 { "${s / 60}m${s % 60}s" } else { "${s / 3600}h${s % 3600 / 60}m${s % 60}s" }
+}
+priv fn padded(s: str, n: u64) -> str { let out: str = ""; for _i in s.len()..std.num.max(n, s.len()) { out.push(" ") }; "$out$s" }
+/// Text for the log: one line, no longer than need be. It may come from anyone.
+priv fn tame(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() { if out.len() > 200 { out.push("..."); break }; if c < 32 || c == 127 || c == '"' { out.push("?") } else { std.text.push_scalar(mut out, c) } }
+    out
+}
+
+priv fn write_down(v: Visit, a: Address, id: str, who: str, out: Out, note: Note, took: u64, plan: Plan) needs { Around } {
+    let status = if out.status == 0 { 499u32 } else { out.status }
+    if a.path == "/healthz" && status >= 200 && status < 300 { return }
+    // The query is left out: a client may put its key there.
+    let line = "${padded("$status", 3)} | ${padded(lasted(took), 13)} | ${padded(who, 15)} | ${v.method} \"${tame(a.path)}\""
+    if note.model != "" { line.push(" model=${tame(note.model)}") }
+    if note.account != "" { line.push(" account=${tame(note.account)}") }
+    if note.why != "" { line.push(" | ${tame(note.why)}") }
+    Log.say(if status >= 500 { "error" } else if status >= 400 { "warn" } else { "info" }, id, line)
+    let s = Desk.settings()
+    let now = gateway.seam.now_ns()
+    if status >= 400 && id != "" && s.observability.error_logs_max_files > 0 {
+        Log.failure(failure_name(a.path, id, now), "$line\nRequest id: $id\nProvider: ${note.provider}\nBodies and headers are not written down by this proxy.\n", s.observability.error_logs_max_files)
+    }
+    if note.account != "" && s.observability.usage_statistics { Desk.put_usage(usage_record(v, a, id, who, note, status, took, now), gateway.seam.seconds(now)) }
+    let _ = plan
+}
+
+/// A record for the dashboard's usage queue, with the fields of Go's that this proxy knows.
+priv fn usage_record(v: Visit, a: Address, id: str, who: str, note: Note, status: u32, took: u64, now: i64) -> str needs { Desk } {
+    let seat = Desk.seat(note.account)
+    let u = note.used
+    let started = now - took.to_i64()
+    let d = upstream.doc("{}")
+    let _ = d.put("timestamp", accounts.stamp(started / 1_000_000))
+    let _ = d.put_int("latency_ms", (took / 1_000_000).to_i64())
+    let _ = d.put_int("ttft_ms", if note.first_ns > started { (note.first_ns - started) / 1_000_000 } else { 0 })
+    for (name, value) in [("auth_index", match seat { .Some(s) => s.index.clone(), .None => "" }), ("auth_id", note.account.clone()), ("provider", note.provider.clone()), ("model", note.model.clone()), ("alias", note.model.clone()), ("endpoint", "${v.method} ${a.path}"), ("client_ip", v.peer.clone()), ("resolved_client_ip", who.clone()), ("user_agent", value_of(v.headers, "User-Agent")), ("request_id", id.clone())] { let _ = d.put(name, value) }
+    let _ = d.put_raw("tokens", "{\"input_tokens\":${u.input},\"output_tokens\":${u.output},\"reasoning_tokens\":${u.reasoning},\"cached_tokens\":${u.cached},\"total_tokens\":${u.input.saturating_add(u.output)}}")
+    let _ = d.put_bool("failed", status >= 400 || note.why != "")
+    d.str()
+}

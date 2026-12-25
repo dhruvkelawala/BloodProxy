@@ -1,0 +1,83 @@
+/// Every order in which three requests can share questions about one account's usage, explored with
+/// `pkg/verify` on the functions that ship. Each may come back for a second question later.
+namespace gateway.questions
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Law {
+    /// The provider hears one question at a time.
+    OneAtOnce,
+    /// Nobody is given an answer from before it asked.
+    Fresh,
+}
+
+@derive(Copy, Eq, Hash, Show) pub enum Act { Come(u64), Answer(u64), Look(u64) }
+@derive(Copy, Eq, Hash, Show) pub enum Asker { Idle, Asking, Waiting { ticket: u64, since: u64 }, Done }
+/// Mistakes to see caught.
+@derive(Copy, Eq, Hash, Show) pub enum Slip { None, AlwaysAsks, TakesOld }
+
+@derive(Eq, Hash)
+pub struct World { pub book: Vec<gateway.Question> = [], pub who: Vec<Asker> = [.Idle, .Idle, .Idle], pub left: Vec<u8> = [2, 2, 2], pub answers: u64 = 0, pub stale: bool = false }
+pub struct Machine { pub slip: Slip = .None }
+
+const ID: str = "a.json"
+
+/// An answer carries the number of answers given before it, so that an old one shows.
+priv fn step(m: Machine, s: World, a: Act) -> Option<World> {
+    let w = s.clone()
+    match a {
+        .Come(i) => {
+            w.left[i] -= 1
+            let ticket = if m.slip is .AlwaysAsks { 0 } else { gateway.first_to_ask(mut w.book, ID) }
+            w.who[i] = if ticket == 0 { .Asking } else { .Waiting { ticket: if m.slip is .TakesOld { 0 } else { ticket }, since: w.answers } }
+            if m.slip is .TakesOld && ticket != 0 { if w.book[0].answer is .None && w.answers > 0 { w.book[0].open = false; w.book[0].answer = .Some(gateway.Told { wait: .Some(w.answers.to_i64() - 1) }) } }
+        },
+        .Answer(i) => { gateway.answered(mut w.book, ID, gateway.Told { recovered: true, wait: .Some(w.answers.to_i64()) }); w.answers += 1; w.who[i] = .Done },
+        .Look(i) => {
+            let .Waiting { ticket, since } = w.who[i] else { return .None }
+            let .Some(t) = gateway.answer_to(w.book, ID, ticket) else { return .None }
+            if (t.wait ?? 0) < since.to_i64() { w.stale = true }
+            w.who[i] = .Done
+        },
+    }
+    .Some(w)
+}
+
+impl verify.Model<World, Act> for Machine {
+    fn init(_m: Self, mut out: Vec<World>) { out.push(World {}) }
+    fn actions(m: Self, s: World, mut out: Vec<Act>) {
+        for i in 0..3u64 {
+            match s.who[i] {
+                .Idle | .Done => if s.left[i] > 0 { out.push(.Come(i)) },
+                .Asking => out.push(.Answer(i)),
+                .Waiting { ticket, .. } => if gateway.answer_to(s.book, ID, ticket) is .Some(_) { out.push(.Look(i)) },
+            }
+        }
+        let _ = m
+    }
+    fn step(m: Self, s: World, a: Act) -> Option<World> { step(m, s, a) }
+    fn check(_m: Self, s: World, mut broken: Vec<verify.FailureId>) {
+        let asking: u64 = 0
+        for w in s.who { if w is .Asking { asking += 1 } }
+        if asking > 1 { broken.push(broke(.OneAtOnce)) }
+        if s.stale { broken.push(broke(.Fresh)) }
+    }
+}
+impl verify.Named<Act> for Machine { fn action_name(_m: Self, a: Act) -> str { match a { .Come(_) => "come", .Answer(_) => "answer", .Look(_) => "look" } } }
+priv fn broke(law: Law) -> verify.FailureId { verify.FailureId.invariant("ask", .Custom("$law")) }
+priv fn explore(move m: Machine, name: str) -> verify.Proof<Act> { verify.spec<Machine, World, Act>(move m).try_explore(.{ name: name.clone(), max_states: .Some(1_000_000) }).verdict }
+
+/// A waiter whose question was answered can always go on, so no state with someone waiting is a dead end:
+/// either somebody is asking, or the answer is there.
+test "requests that ask together share one question, and nobody waits for nothing" {
+    provide { std.sys.Host } {
+        let proof = explore(Machine {}, "questions")
+        if proof is .Proved { stats: .Graph { states, edges, .. } } { std.sys.Stdio.eprintln("  proved over $states states, $edges edges") }
+        proof.assert_proved()
+    }
+}
+test "asking twice at once and answering with old news are both caught" {
+    verify.assert_all_break([
+        verify.breaks("always asks", explore(Machine { slip: .AlwaysAsks }, "always asks"), op: .Some("ask"), kind: .Some(.Custom("${Law.OneAtOnce}"))),
+        verify.breaks("takes old", explore(Machine { slip: .TakesOld }, "takes old"), op: .Some("ask"), kind: .Some(.Custom("${Law.Fresh}"))),
+    ])
+}

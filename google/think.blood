@@ -1,0 +1,544 @@
+/// How hard a model should think: read from the request in either dialect, checked against what the
+/// model can do, and written the way Antigravity wants it.
+namespace google.think
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Budget, Level, Off, Auto }
+
+@derive(Eq, Show)
+pub struct Want {
+    pub mode: Mode = .Budget
+    pub budget: i64 = 0
+    pub level: str = ""
+}
+
+/// The dialect a request came in.
+@derive(Copy, Eq, Show)
+pub enum Dialect { Gemini, OpenAi }
+
+/// What a model can do. All zero with no levels means it can't think.
+pub struct Support {
+    pub min: i64 = 0
+    pub max: i64 = 0
+    pub zero: bool = false
+    pub auto: bool = false
+    pub levels: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct Unsupported { pub message: str }
+
+const ORDER: [str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"]
+
+pub fn Want.asked(w: Want) -> bool { w.mode != .Budget || w.budget != 0 || w.level != "" }
+
+/// Token budget for a level's name.
+fn budget_of(level: str) -> Option<i64> {
+    let l = std.text.lower(level)
+    if l == "none" { .Some(0) } else if l == "auto" { .Some(-1) } else if l == "minimal" { .Some(512) } else if l == "low" { .Some(1024) }
+    else if l == "medium" { .Some(8192) } else if l == "high" { .Some(24576) } else if l == "xhigh" { .Some(32768) } else if l == "max" { .Some(128000) }
+    else { .None }
+}
+
+fn level_for(budget: i64) -> str {
+    if budget < -1 { "" } else if budget == -1 { "auto" } else if budget == 0 { "none" } else if budget <= 512 { "minimal" }
+    else if budget <= 1024 { "low" } else if budget <= 8192 { "medium" } else if budget <= 24576 { "high" } else if budget <= 32768 { "xhigh" }
+    else { "max" }
+}
+
+fn from_level(given: str) -> Want {
+    let t = given.trim().clone()
+    let low = std.text.lower(t)
+    if t == "" { Want {} }
+    else if low == "none" { Want { mode: .Off } }
+    else if low == "auto" { Want { mode: .Auto, budget: -1 } }
+    else if budget_of(low) is .Some(_) { Want { mode: .Level, level: move low } }
+    else { Want { mode: .Level, level: move t } }
+}
+
+fn from_budget(n: i64) -> Want {
+    if n == 0 { Want { mode: .Off } } else if n == -1 { Want { mode: .Auto, budget: -1 } } else { Want { budget: n } }
+}
+
+/// What the text in a model name's brackets asks for.
+pub fn from_suffix(raw: str) -> Want {
+    let low = std.text.lower(raw)
+    if low == "none" { return Want { mode: .Off } }
+    if low == "auto" || low == "-1" { return Want { mode: .Auto, budget: -1 } }
+    for l in ORDER { if low == l { return Want { mode: .Level, level: l.clone() } } }
+    let digits = if raw.starts_with("+") { raw[1..].clone() } else { raw.clone() }
+    let n = std.num.parse_i64(digits) catch { Malformed => return Want {}, std.Overflow => return Want {} }
+    if n < 0 || digits.starts_with("+") { Want {} } else { from_budget_plain(n) }
+}
+
+fn from_budget_plain(n: i64) -> Want { if n == 0 { Want { mode: .Off } } else { Want { budget: n } } }
+
+fn level_value(v: google.json.J) -> Want {
+    if v.is_text() { return from_level(v.show()) }
+    if v.is_number() {
+        let exact = google.json.number(v.encode())
+        if exact == exact.trunc() {
+            let l = google.level_of(v.as_int())
+            if l != "" { return Want { mode: .Level, level: move l } }
+        }
+    }
+    Want {}
+}
+
+const HOMES: [(str, str); 4] = [
+    ("generationConfig", "thinkingConfig"), ("generationConfig", "thinking_config"),
+    ("generation_config", "thinking_config"), ("generation_config", "thinkingConfig"),
+]
+
+/// What a Gemini body asks for. `root` is the request itself, not the envelope.
+pub fn of_gemini(root: google.json.J) -> Want {
+    let budget: Option<i64> = .None
+    for home in HOMES {
+        let .Some(cfg) = root.get("${home.0}.${home.1}") else { continue }
+        for key in ["thinkingLevel", "thinking_level"] {
+            if cfg.member(key) is .Some(v) {
+                let w = level_value(v)
+                if w.asked() { return w }
+            }
+        }
+        if budget is .None {
+            for key in ["thinkingBudget", "thinking_budget"] {
+                if budget is .None && cfg.member(key) is .Some(v) && v.is_number() { budget = .Some(v.as_int()) }
+            }
+        }
+    }
+    match budget { .Some(n) => from_budget(n), .None => Want {} }
+}
+
+/// Google's own fields inside an OpenAI body: `extra_body.google.thinking_config` and its cousins.
+/// The level comes back in `level`, a budget in `budget`.
+priv fn config_fields(cfg: google.json.J) -> Option<Want> {
+    if !cfg.is_object() { return .None }
+    for key in ["thinking_level", "thinkingLevel"] {
+        if cfg.member(key) is .Some(v) && v.is_text() {
+            let l = std.text.lower(v.show().trim())
+            if l != "" { return .Some(Want { mode: .Level, level: move l }) }
+        }
+    }
+    for key in ["thinking_budget", "thinkingBudget"] {
+        if cfg.member(key) is .Some(v) && v.is_number() { return .Some(Want { budget: v.as_int() }) }
+    }
+    .None
+}
+
+pub fn google_fields(root: google.json.J) -> Option<Want> {
+    for path in [
+        "generationConfig.thinkingConfig", "generationConfig.thinking_config", "generation_config.thinking_config", "generation_config.thinkingConfig",
+        "extra_body.google.thinking_config", "extra_body.google.thinkingConfig", "extra_body.extra_body.google.thinking_config",
+        "extra_body.extra_body.google.thinkingConfig", "google.thinking_config", "google.thinkingConfig",
+    ] {
+        if root.get(path) is .Some(cfg) {
+            let found = config_fields(cfg)
+            if found is .Some(_) { return found }
+        }
+    }
+    .None
+}
+
+/// What a Chat Completions body asks for.
+pub fn of_openai(root: google.json.J) -> Want {
+    if root.member("reasoning_effort") is .Some(e) && e.is_text() {
+        let w = from_level(e.show())
+        if w.asked() { return w }
+    }
+    match google_fields(root) {
+        .Some(w) => if w.level != "" { from_level(w.level) } else { from_budget(w.budget) },
+        .None => Want {},
+    }
+}
+
+fn of_body(root: google.json.J, dialect: Dialect) -> Want { if dialect == .Gemini { of_gemini(root) } else { of_openai(root) } }
+
+/// The level that picks a model variant: the suffix's if there is one, else the body's. A budget
+/// counts as the level it falls in.
+pub fn level_asked(root: google.json.J, dialect: Dialect, suffix: Option<str>) -> str {
+    let w = match suffix {
+        .Some(s) => {
+            let w = from_suffix(s.trim())
+            if w.asked() { w } else { Want { mode: .Level, level: s.clone() } }
+        },
+        .None => if dialect == .Gemini { of_gemini(root) } else { chat_level(root) },
+    }
+    if w.mode == .Level {
+        let l = std.text.lower(w.level.trim())
+        return if l == "auto" || l == "none" { "" } else { move l }
+    }
+    if w.mode == .Budget && w.budget > 0 { level_for(w.budget) } else { "" }
+}
+
+/// For picking a variant, a level inside `generationConfig` beats `reasoning_effort`, in this order.
+priv fn chat_level(root: google.json.J) -> Want {
+    let level: Want = Want {}
+    let budget: Option<i64> = .None
+    let seen = false
+    let gen = root.either("generationConfig", "generation_config")
+    let take = std.text.lower(root.str_at("reasoning_effort").trim())
+    if gen is .Some(g) {
+        if g.get("thinkingConfig.thinkingLevel") is .Some(v) { level = level_value(v); seen = true }
+        if g.get("thinkingConfig.thinkingBudget") is .Some(v) { budget = if v.is_number() { .Some(v.as_int()) } else { .None }; seen = true }
+    }
+    if take == "auto" { budget = .Some(-1); seen = true }
+    else if take != "" { level = from_level(take); seen = true }
+    if gen is .Some(g) {
+        for path in ["thinkingConfig.thinking_level", "thinking_config.thinking_level", "thinking_config.thinkingLevel"] {
+            if g.get(path) is .Some(v) { level = level_value(v); seen = true; break }
+        }
+        for path in ["thinkingConfig.thinking_budget", "thinking_config.thinking_budget", "thinking_config.thinkingBudget"] {
+            if g.get(path) is .Some(v) { budget = if v.is_number() { .Some(v.as_int()) } else { .None }; seen = true; break }
+        }
+    }
+    if !seen {
+        let bare = google.json.object()
+        for key in ["extra_body", "google"] { if root.copy_at(key) is .Some(v) { bare.put(key, move v) } }
+        return of_openai(bare)
+    }
+    if level.asked() { return level }
+    match budget { .Some(n) => from_budget(n), .None => Want {} }
+}
+
+priv fn place(level: str) -> Option<u64> {
+    for i in 0..6 { if std.text.eq_ignore_ascii_case(ORDER[i], level.trim()) { return .Some(i) } }
+    .None
+}
+
+fn Support.can(s: Support, level: str) -> bool { s.levels.any { l => std.text.eq_ignore_ascii_case(l.trim(), level) } }
+
+/// The supported level nearest to the one asked for, the lower of two equally near.
+fn nearest(s: Support, level: str) -> str {
+    if s.levels.len() == 0 || s.can(level) { return level.clone() }
+    let .Some(want) = place(level) else { return level.clone() }
+    let best: Option<(u64, u64)> = .None
+    for l in s.levels {
+        let .Some(at) = place(l) else { continue }
+        let gap = if at > want { at - want } else { want - at }
+        let better = match best { .Some(b) => gap < b.1 || (gap == b.1 && at < b.0), .None => true }
+        if better { best = .Some((at, gap)) }
+    }
+    match best { .Some(b) => ORDER[b.0].clone(), .None => level.clone() }
+}
+
+fn lowest(s: Support) -> Option<str> {
+    let best: Option<u64> = .None
+    for l in s.levels { if place(l) is .Some(at) && (best ?? 99) > at { best = .Some(at) } }
+    match best { .Some(at) => .Some(ORDER[at].clone()), .None => .None }
+}
+
+/// Fits what was asked to what the model can do. A Gemini client is told when it asks for something
+/// the model lacks; anyone else gets the nearest thing.
+pub fn fit(move w: Want, s: Support, dialect: Dialect, suffix: bool) -> Want fails { Unsupported } {
+    let same = dialect == .Gemini
+    let strict = same && !suffix
+    let had = w.mode
+    let has_budget = s.min > 0 || s.max > 0
+    let has_levels = s.levels.len() > 0
+    if w.mode == .Level { w.level = std.text.lower(w.level.trim()) }
+    if has_budget && !has_levels && w.mode == .Level && w.level != "auto" {
+        let .Some(n) = budget_of(w.level) else { fail Unsupported { message: "unknown level: ${w.level}" } }
+        w = Want { budget: n }
+    } else if has_levels && !has_budget && w.mode == .Budget {
+        let l = level_for(w.budget)
+        if l == "" { fail Unsupported { message: "budget ${w.budget} cannot be converted to a valid level" } }
+        w = Want { mode: .Level, level: move l }
+    }
+    if w.mode == .Level && has_levels && (had == .Budget || !same) { w.level = nearest(s, w.level) }
+    let derived = w.mode == .Budget && had == .Level
+    if w.mode == .Level && w.level == "none" { w = Want { mode: .Off } }
+    if w.mode == .Level && w.level == "auto" { w = Want { mode: .Auto, budget: -1 } }
+    if w.mode == .Budget && w.budget == 0 { w = Want { mode: .Off } }
+    if has_levels && w.mode == .Level && !s.can(w.level) {
+        let all = std.text.join(s.levels.map { l => std.text.lower(l.trim()) }, ", ")
+        fail Unsupported { message: "level \"${w.level}\" not supported, valid levels: $all" }
+    }
+    if strict && w.mode == .Budget && !derived && (s.min != 0 || s.max != 0) && (w.budget < s.min || w.budget > s.max) {
+        fail Unsupported { message: "budget ${w.budget} out of range [${s.min},${s.max}]" }
+    }
+    if w.mode == .Auto && !s.auto {
+        let mid = (s.min + s.max) / 2
+        if has_levels && s.min == 0 && s.max == 0 { w = Want { mode: .Level, level: nearest(s, "medium") } }
+        else if mid <= 0 && s.zero { w = Want { mode: .Off } }
+        else { w = Want { budget: if mid <= 0 { s.min } else { mid } } }
+    }
+    if w.mode != .Level {
+        if w.budget == 0 && !s.zero { w.budget = s.min }
+        else if w.budget != -1 && (s.min != 0 || s.max != 0) {
+            if w.budget < s.min && !(w.budget == 0 && s.zero) { w.budget = s.min }
+            else if w.budget > s.max { w.budget = s.max }
+        }
+        if w.mode == .Off && has_levels && (w.budget > 0 || (!s.zero && !s.can("none"))) {
+            if lowest(s) is .Some(l) { w.level = move l }
+        }
+    }
+    w
+}
+
+/// Whether the client asked to see the thoughts. Nothing when it didn't say.
+pub fn shown(root: google.json.J, dialect: Dialect) -> Option<bool> {
+    let paths: Vec<str> = if dialect == .Gemini {
+        [
+            "generationConfig.thinkingConfig.includeThoughts", "generationConfig.thinkingConfig.include_thoughts",
+            "generationConfig.thinking_config.include_thoughts", "generationConfig.thinking_config.includeThoughts",
+            "generation_config.thinking_config.include_thoughts", "generation_config.thinking_config.includeThoughts",
+            "generation_config.thinkingConfig.include_thoughts", "generation_config.thinkingConfig.includeThoughts",
+        ]
+    } else {
+        [
+            "extra_body.google.thinking_config.include_thoughts", "extra_body.google.thinking_config.includeThoughts",
+            "extra_body.google.thinkingConfig.include_thoughts", "extra_body.google.thinkingConfig.includeThoughts",
+            "extra_body.extra_body.google.thinking_config.include_thoughts", "extra_body.extra_body.google.thinking_config.includeThoughts",
+            "google.thinking_config.include_thoughts", "google.thinking_config.includeThoughts",
+            "thinking.includeThoughts", "thinking.include_thoughts", "reasoning.includeThoughts", "reasoning.include_thoughts",
+            "generationConfig.thinkingConfig.includeThoughts", "generationConfig.thinkingConfig.include_thoughts",
+            "generation_config.thinking_config.include_thoughts", "generation_config.thinking_config.includeThoughts",
+        ]
+    }
+    for p in paths { if yes_no(root, p) is .Some(b) { return .Some(b) } }
+    if dialect == .Gemini { return .None }
+    for p in ["reasoning.summary", "reasoning.generate_summary"] {
+        if root.get(p) is .Some(v) {
+            if v.is_null() { return .Some(false) }
+            if v.is_text() {
+                let s = std.text.lower(v.show().trim())
+                if s == "auto" || s == "concise" || s == "detailed" { return .Some(true) }
+                if s == "none" { return .Some(false) }
+            }
+        }
+    }
+    if yes_no(root, "reasoning.exclude") is .Some(b) { return .Some(!b) }
+    if yes_no(root, "include_reasoning") is .Some(b) { return .Some(b) }
+    if yes_no(root, "reasoning.enabled") is .Some(b) { return .Some(b) }
+    if root.member("reasoning_effort") is .Some(e) && e.is_text() {
+        let s = std.text.lower(e.show().trim())
+        if s != "" { return .Some(s != "none") }
+    }
+    .None
+}
+
+priv fn yes_no(j: google.json.J, path: str) -> Option<bool> {
+    match j.get(path) { .Some(v) => if v.kind() == .True { .Some(true) } else if v.kind() == .False { .Some(false) } else { .None }, .None => .None }
+}
+
+const CFG: str = "request.generationConfig.thinkingConfig"
+
+priv fn stricter(a: google.json.J, b: Option<google.json.J>) -> bool {
+    if !a.is_number() || a.as_int() <= 0 { return false }
+    match b { .Some(v) => !v.is_number() || v.as_int() <= 0 || a.as_int() < v.as_int(), .None => true }
+}
+
+fn plain_key(k: str) -> str { std.text.ascii_lower_str(k).replace("_", "") }
+
+/// Folds `generation_config` and `thinking_config` into their camelCase homes.
+priv fn one_home(mut env: google.json.J) {
+    let _ = env.drop("request.generationConfig.thinking_config")
+    if env.get("request.generationConfig") is .Some(g) && !g.is_object() { env.set("request.generationConfig", google.json.object()) }
+    let two = env.copy_at("request.generationConfig.max_output_tokens")
+    if two is .Some(alt) && env.has("request.generationConfig.maxOutputTokens") {
+        if stricter(alt, env.copy_at("request.generationConfig.maxOutputTokens")) { env.set("request.generationConfig.maxOutputTokens", alt.clone()) }
+        let _ = env.drop("request.generationConfig.max_output_tokens")
+    }
+    let .Some(snake) = env.copy_at("request.generation_config") else { return }
+    if snake.is_object() {
+        for i in 0..snake.items.len() {
+            let key = plain_key(snake.keys[i].name)
+            if key == "thinkingconfig" { continue }
+            let twin: Option<str> = .None
+            if env.get("request.generationConfig") is .Some(g) {
+                for k in g.keys { if plain_key(k.name) == key { twin = .Some(k.name.clone()) } }
+            }
+            let val = snake.items[i].clone()
+            match twin {
+                .None => put_in(mut env, snake.keys[i].name, move val),
+                .Some(t) => if key == "maxoutputtokens" && stricter(val, env.copy_at("request.generationConfig.$t")) { put_in(mut env, t, move val) },
+            }
+        }
+    }
+    let _ = env.drop("request.generation_config")
+}
+
+priv fn put_in(mut env: google.json.J, key: str, move val: google.json.J) {
+    let home = env.copy_at("request.generationConfig") ?? google.json.object()
+    home.put(key, move val)
+    env.set("request.generationConfig", move home)
+}
+
+priv fn flag(env: google.json.J, camel: str, snake: str) -> Option<bool> {
+    for home in ["generationConfig.thinkingConfig", "generationConfig.thinking_config", "generation_config.thinkingConfig", "generation_config.thinking_config"] {
+        for key in [camel.clone(), snake.clone()] { if yes_no(env, "request.$home.$key") is .Some(b) { return .Some(b) } }
+    }
+    .None
+}
+
+/// Writes a fitted wish into the envelope. A level goes out as `thinkingLevel`, a budget as
+/// `thinkingBudget`, never both.
+priv fn write(mut env: google.json.J, w: Want, as_level: bool) {
+    let include = flag(env, "includeThoughts", "include_thoughts")
+    let raw_too = flag(env, "includeRawThoughts", "include_raw_thoughts")
+    let enable = flag(env, "enableThinking", "enable_thinking")
+    one_home(mut env)
+    for key in ["thinkingBudget", "thinking_budget", "thinking_level", "includeThoughts", "include_thoughts", "include_raw_thoughts", "enable_thinking"] {
+        if key == "thinkingBudget" && !as_level { continue }
+        let _ = env.drop("$CFG.$key")
+    }
+    if as_level {
+        let level = std.text.ascii_upper_str(w.level.trim())
+        if w.mode == .Off && w.budget == 0 && level == "" {
+            let _ = env.drop(CFG)
+            return
+        }
+        if level != "" || w.mode == .Level { env.set("$CFG.thinkingLevel", google.json.text(level)) }
+    } else {
+        let _ = env.drop("$CFG.thinkingLevel")
+        env.set("$CFG.thinkingBudget", google.json.int(w.budget))
+    }
+    if include is .Some(b) { env.set("$CFG.includeThoughts", google.json.boolean(b)) }
+    if raw_too is .Some(b) { env.set("$CFG.includeRawThoughts", google.json.boolean(b)) }
+    if enable is .Some(b) { env.set("$CFG.enableThinking", google.json.boolean(b)) }
+}
+
+/// Sets whether thoughts are sent back, and removes the other spellings of that setting.
+pub fn show_thoughts(mut env: google.json.J, on: bool) {
+    env.set("$CFG.includeThoughts", google.json.boolean(on))
+    let _ = env.drop("$CFG.include_thoughts")
+    for home in ["generationConfig.thinking_config", "generation_config.thinkingConfig", "generation_config.thinking_config"] {
+        let a = env.drop("request.$home.includeThoughts")
+        let b = env.drop("request.$home.include_thoughts")
+        if a || b {
+            if env.get("request.$home") is .Some(v) && v.is_object() && v.is_bare() { let _ = env.drop("request.$home") }
+            if env.get("request.generation_config") is .Some(v) && v.is_object() && v.is_bare() && home.starts_with("generation_config") { let _ = env.drop("request.generation_config") }
+        }
+    }
+}
+
+/// Applies the wish of a request to its envelope.
+///
+/// `support` is what is known of the model; without it the wish is passed on as given. A level the
+/// catalogue matched is in `picked`, and is what goes out.
+pub fn apply(mut env: google.json.J, source: google.json.J, dialect: Dialect, suffix: Option<str>, support: Option<Support>, picked: str) fails { Unsupported } {
+    let visible = shown(source, dialect)
+    if picked != "" {
+        write(mut env, Want { mode: .Level, level: picked.clone() }, true)
+        if visible is .Some(b) { show_thoughts(mut env, b) }
+        let _ = env.drop("request.generationConfig.thinking_config")
+        return
+    }
+    let w = Want {}
+    match suffix {
+        .Some(s) => {
+            w = from_suffix(s)
+            if !w.asked() && support is .Some(_) && s.trim() != "" { w = Want { mode: .Level, level: s.trim().clone() } }
+        },
+        .None => {
+            let inner = env.copy_at("request") ?? google.json.object()
+            if support is .Some(_) {
+                w = of_gemini(inner)
+                if !w.asked() && dialect == .OpenAi { w = of_openai(env) }
+            } else {
+                w = of_body(env, dialect)
+                if !w.asked() { w = of_gemini(inner) }
+            }
+        },
+    }
+    if !w.asked() {
+        if visible is .Some(b) { show_thoughts(mut env, b) }
+        return
+    }
+    match support {
+        .Some(s) => {
+            let fitted = fit(move w, s, dialect, suffix is .Some(_))?
+            let off = fitted.mode == .Off && fitted.budget == 0 && fitted.level == ""
+            write(mut env, fitted, (fitted.mode == .Level || fitted.mode == .Off) && s.levels.len() > 0)
+            if off {
+                if visible is .Some(_) && !env.has("request.generationConfig") { env.set("request.generationConfig", google.json.object()) }
+                return
+            }
+        },
+        .None => {
+            let plain = std.text.lower(w.level)
+            if w.mode == .Level && (dialect == .OpenAi || plain == "none" || plain == "auto") {
+                if budget_of(w.level) is .Some(n) { w = Want { budget: n } }
+            }
+            write(mut env, w, w.mode == .Level || (w.mode == .Off && w.level != ""))
+            if w.mode == .Off && w.budget == 0 && w.level == "" { return }
+        },
+    }
+    if !env.has(CFG) { return }
+    if visible is .Some(b) { show_thoughts(mut env, b) }
+}
+
+/// Name, least and most tokens of thinking, whether it can be off, whether the model can choose for
+/// itself, and its levels.
+const KNOWN: [(str, i64, i64, bool, bool, str); 36] = [
+    ("gemini-2.5-flash", 0, 24576, true, true, ""),
+    ("gemini-2.5-flash-image", 0, 24576, true, true, ""),
+    ("gemini-2.5-flash-lite", 0, 24576, true, true, ""),
+    ("gemini-2.5-pro", 128, 32768, false, true, ""),
+    ("gemini-3-flash", 128, 32768, false, true, "minimal low medium high"),
+    ("gemini-3-flash-preview", 128, 32768, false, true, "minimal low medium high"),
+    ("gemini-3-pro", 128, 32768, false, true, "low high"),
+    ("gemini-3-pro-image", 128, 32768, false, true, "low high"),
+    ("gemini-3-pro-image-preview", 128, 32768, false, true, "low high"),
+    ("gemini-3-pro-preview", 128, 32768, false, true, "low high"),
+    ("gemini-3.1-flash-image", 128, 32768, false, true, "minimal high"),
+    ("gemini-3.1-flash-image-preview", 128, 32768, false, true, "minimal high"),
+    ("gemini-3.1-flash-lite", 1, 65535, true, true, "minimal low medium high"),
+    ("gemini-3.1-flash-lite-preview", 128, 32768, false, true, "minimal high"),
+    ("gemini-3.1-pro", 128, 32768, false, true, "low medium high"),
+    ("gemini-3.1-pro-preview", 128, 32768, false, true, "low medium high"),
+    ("gemini-3.5-flash", 128, 32768, false, true, "minimal low medium high"),
+    ("gemini-3.5-flash-lite", 1, 65535, false, true, "minimal low medium high"),
+    ("gemini-3.6-flash", 128, 32768, false, true, "minimal low medium high"),
+    ("gemini-3.8-flash", 128, 65535, false, true, "low medium high"),
+    ("gemini-3.8-flash-high", 1, 65535, false, true, "low medium high"),
+    ("gemini-3.8-flash-tiered", 1, 65535, false, true, "low medium high"),
+    ("gemini-4-argon", 128, 65535, false, true, "low medium high"),
+    ("gemini-4-argon-high", 1, 65535, false, true, "low medium high"),
+    ("gemini-4-carbon", 128, 65535, false, true, "low medium high"),
+    ("gemini-4-carbon-high", 1, 65535, false, true, "low medium high"),
+    ("gemini-4-hydrogen", 0, 0, false, false, "low medium high xhigh"),
+    ("gemini-4-hydrogen-xhigh", 1, 65535, false, true, "low medium high xhigh"),
+    ("gemini-4-neon", 0, 0, false, false, "low medium high xhigh"),
+    ("gemini-4-neon-xhigh", 1, 65535, false, true, "low medium high xhigh"),
+    ("gemini-flash-latest", 0, 24576, true, true, ""),
+    ("gemini-flash-lite-latest", 512, 24576, true, true, ""),
+    ("gemini-helium", 0, 0, false, false, "minimal low medium high xhigh"),
+    ("gemini-nano-banana-3", 0, 0, false, false, "minimal medium high"),
+    ("gemini-omni-1.2-flash", 128, 32768, false, true, "low high"),
+    ("gemini-pro-latest", 128, 32768, false, true, ""),
+]
+
+/// What is known of a model, from the Go proxy's own list. Google sells more than are on it; those
+/// pass through without a check.
+pub fn known_support(model: google.Model) -> Option<Support> {
+    let id = model.name()
+    for k in KNOWN {
+        if k.0 == id { return .Some(Support { min: k.1, max: k.2, zero: k.3, auto: k.4, levels: if k.5 == "" { [] } else { k.5.split(" ") } }) }
+    }
+    .None
+}
+
+/// The same for the public API, where the light models think less than through Antigravity.
+pub fn key_support(model: google.Model) -> Option<Support> {
+    let .Some(s) = known_support(model) else { return .None }
+    if model.name() == "gemini-3.1-flash-lite" || model.name() == "gemini-3.5-flash-lite" { return .Some(Support { min: 128, max: 32768, zero: false, auto: true, levels: s.levels.clone() }) }
+    .Some(Support { min: s.min, max: s.max, zero: s.zero, auto: s.auto, levels: s.levels.clone() })
+}
+
+/// The most a model may write, where the Go proxy's list says, and otherwise 0.
+pub fn known_output(model: google.Model) -> i64 {
+    let id = std.text.ascii_lower_str(model.name())
+    if id == "gemini-3.1-flash-lite" || id == "gemini-3.5-flash-lite" { return 65535 }
+    let listed = ["gemini-3-flash", "gemini-4-hydrogen", "gemini-4-neon", "gemini-helium", "gemini-omni-1.2-flash"].any { m => m == id }
+    if listed || KNOWN.any({ k => k.0 == id && k.2 == 65535 }) { 65536 } else { 0 }
+}
+
+/// Models known to search the web without a catalogue saying so.
+pub fn searches(model: google.Model) -> bool {
+    [
+        "gemini-4-argon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-xhigh", "gemini-4-neon-xhigh", "gemini-3.8-flash-high",
+        "gemini-3.8-flash-tiered", "gemini-3-flash", "gemini-3.1-flash-image", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite",
+    ].any { m => m == model.name() }
+}

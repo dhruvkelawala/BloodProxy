@@ -1,0 +1,498 @@
+/// What an upstream answer means: token counts, failures, and the bytes a client gets for each.
+namespace upstream
+
+/// Tokens as the provider counted them. Claude counts cached input apart from `input`; Codex includes
+/// it.
+@derive(Copy, Eq)
+pub struct Usage {
+    pub input: i64 = 0
+    pub output: i64 = 0
+    pub reasoning: i64 = 0
+    pub cached: i64 = 0
+    pub cache_read: i64 = 0
+    pub cache_write: i64 = 0
+}
+
+/// Who a failure is about, which decides whether trying another account could help.
+@derive(Copy, Eq)
+pub enum Blame {
+    /// The request itself. Any account would refuse it.
+    Request
+    /// This account, for every model.
+    Account
+    /// This account, for this model.
+    Model
+    /// The provider or the way there.
+    Upstream
+}
+
+/// An answer that wasn't one. `text` is the provider's own body when it sent one.
+pub struct Failure {
+    pub status: u16
+    pub text: str
+    pub blame: Blame = .Upstream
+    /// Unix seconds at which the provider says to try again.
+    pub retry_at: Option<i64> = .None
+    /// The provider's `anthropic-ratelimit-*` or `x-codex-*` headers.
+    pub limits: Vec<(str, str)> = []
+}
+
+/// Go's name for a status, used when a failure has no text.
+pub fn status_text(status: u16) -> str {
+    match status {
+        400 => "Bad Request", 401 => "Unauthorized", 402 => "Payment Required", 403 => "Forbidden", 404 => "Not Found",
+        405 => "Method Not Allowed", 408 => "Request Timeout", 409 => "Conflict", 413 => "Request Entity Too Large",
+        415 => "Unsupported Media Type", 422 => "Unprocessable Entity", 424 => "Failed Dependency", 429 => "Too Many Requests",
+        500 => "Internal Server Error", 501 => "Not Implemented", 502 => "Bad Gateway", 503 => "Service Unavailable", 504 => "Gateway Timeout",
+        _ => "",
+    }
+}
+
+priv fn compact(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let b: [u8] = text
+    let quoted_now = false
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if quoted_now {
+            out.push_byte(c)
+            if c == '\\' { i += 1; out.push_byte(b[i]) }
+            if c == '"' { quoted_now = false }
+        } else if !is_ws(c) {
+            if c == '"' { quoted_now = true }
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    text_of(out)
+}
+
+priv fn claude_kind(status: u16) -> str {
+    match status {
+        401 => "authentication_error", 402 => "billing_error", 403 => "permission_error", 404 => "not_found_error", 409 => "conflict_error",
+        413 => "request_too_large", 429 => "rate_limit_error", 408 | 504 => "timeout_error", 529 => "overloaded_error",
+        _ => if status >= 500 { "api_error" } else { "invalid_request_error" },
+    }
+}
+
+/// Gemini's wording for a prompt that is too long, which Claude Code wouldn't recognise.
+priv fn is_too_many_tokens(lower: str) -> bool {
+    let rest = lower.clone()
+    loop {
+        let at = rest.find("input token count") catch { NotFound => return false }
+        rest = rest[at + 17..].clone()
+        let t = trim(rest)
+        if t.starts_with("(") {
+            let end = t.find(")") catch { NotFound => NOWHERE }
+            if end != NOWHERE { t = trim(t[end + 1..]) }
+        }
+        if t.starts_with("exceeds the maximum") { return true }
+    }
+}
+
+priv fn is_lost_thread(status: u16, text: str) -> bool {
+    if status != 404 { return false }
+    let t = trim(text)
+    if is_json(t) {
+        let m = std.text.lower(json(t).get("error.message").text())
+        return std.text.eq_ignore_ascii_case(trim(json(t).get("error.type").text()), "not_found_error") && m.contains("thread state") && m.contains("previous_message_id")
+    }
+    let l = std.text.lower(t)
+    l.contains("thread state") && l.contains("previous_message_id")
+}
+
+priv fn some_text(v: Json) -> str { if v.is_text() { trim(decoded(contents(v), true)) } else { "" } }
+
+/// The body a Claude client gets for a failure.
+pub fn claude_error(status: u16, text: str) -> str {
+    let message = trim(text)
+    if message == "" { message = status_text(status) }
+    let kind = claude_kind(status)
+    if is_json(message) && json(message).is_object() {
+        let whole = json(message)
+        let e = whole.last("error")
+        let said = if e.is_object() { e.last("type") } else { whole.last("type") }
+        if some_text(said) != "" && (e.is_object() || some_text(said) != "error") { kind = some_text(said) }
+        let words = if e.is_object() { e.last("message") } else { whole.last("message") }
+        if some_text(words) != "" { message = some_text(words) } else if e.is_object() && some_text(e.last("code")) != "" { message = some_text(e.last("code")) }
+    }
+    let l = std.text.lower(message)
+    if kind == "invalid_request_error" && !l.starts_with("prompt is too long") && is_too_many_tokens(l) { message = "prompt is too long: $message" }
+    let lost: str = if is_lost_thread(status, if trim(text) == "" { status_text(status) } else { trim(text) }) { ",\"details\":{\"error_code\":\"thread_not_found\"}" } else { "" }
+    "{\"type\":\"error\",\"error\":{\"type\":${quoted(kind, true)},\"message\":${quoted(message, true)}$lost}}"
+}
+
+/// Cloudflare turning the client's software away, whatever account it uses.
+priv fn is_client_block(status: u16, text: str) -> bool { status == 403 && low(text) == "error code: 1010" }
+
+/// The body an OpenAI client gets for a failure. A provider's own JSON goes through as it is.
+pub fn openai_error(status: u16, text: str) -> str {
+    let t = trim(text)
+    if t != "" && is_json(t) { return compact(t) }
+    let message: str = if t != "" { text.clone() } else if status_text(status) != "" { status_text(status) } else { "HTTP $status" }
+    let (kind, code): (str, str) = match status {
+        401 => ("authentication_error", "invalid_api_key"),
+        403 => ("permission_error", if is_client_block(status, message) { "unauthorized_client" } else { "insufficient_quota" }),
+        429 => ("rate_limit_error", "rate_limit_exceeded"),
+        404 => ("invalid_request_error", "model_not_found"),
+        408 => ("server_error", "request_timeout"),
+        _ => if status >= 500 { ("server_error", "internal_server_error") } else { ("invalid_request_error", "") },
+    }
+    let tail: str = if code == "" { "" } else { ",\"code\":\"$code\"" }
+    "{\"error\":{\"message\":${quoted(message, true)},\"type\":\"$kind\"$tail}}"
+}
+
+/// `Retry-After` in whole seconds, rounded up, for a moment `now` seconds since 1970.
+pub fn retry_after(f: Failure, now: i64) -> Option<i64> {
+    if f.retry_at is .Some(t) && t > now { .Some(t - now) } else { .None }
+}
+
+const HIDDEN: str = " connection keep-alive proxy-authenticate proxy-authorization te trailer transfer-encoding upgrade set-cookie content-length content-encoding access-control-allow-credentials access-control-allow-headers access-control-allow-methods access-control-allow-origin access-control-expose-headers access-control-max-age x-cpa-trace-id "
+
+/// The upstream headers a client may see: none that belong to one connection, set cookies, describe a
+/// body that has been decoded since, or name a gateway in between.
+pub fn visible_headers(headers: Vec<(str, str)>) -> Vec<(str, str)> {
+    let scoped: Vec<str> = []
+    for h in headers { if std.text.eq_ignore_ascii_case(h.0, "connection") { for t in h.1.split(",") { if trim(t) != "" { scoped.push(std.text.ascii_lower_str(trim(t))) } } } }
+    let out: Vec<(str, str)> = []
+    for h in headers {
+        let n = std.text.ascii_lower_str(h.0)
+        if HIDDEN.contains(" $n ") || scoped.contains(n) { continue }
+        let gateway = false
+        for p in ["x-litellm-", "helicone-", "x-portkey-", "cf-aig-", "x-kong-", "x-bt-"] { if n.starts_with(p) { gateway = true } }
+        if !gateway { out.push((h.0.clone(), h.1.clone())) }
+    }
+    out
+}
+
+const MONTHS: str = "janfebmaraprmayjunjulaugsepoctnovdec"
+
+priv fn days_from_epoch(y: i64, m: i64, d: i64) -> i64 {
+    let year = if m <= 2 { y - 1 } else { y }
+    let era = year.div_floor(400)
+    let of_era = year - era * 400
+    let shifted = if m > 2 { m - 3 } else { m + 9 }
+    era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + (153 * shifted + 2) / 5 + d - 1 - 719468
+}
+
+priv fn small(s: str) -> i64 { if digits(s, false) && s.len() < 10 { wrapped(s) } else { -1 } }
+
+/// A moment written as Unix seconds, RFC 3339 or an HTTP date.
+priv fn moment(raw: str) -> Option<f64> {
+    let s = trim(raw)
+    if s == "" { return .None }
+    let n = std.num.parse_f64(s) catch { std.Malformed { .. } => 0.0 }
+    if n > 0.0 { return .Some(n) }
+    if s.len() >= 20 && s.byte(4) == '-' && (s.byte(10) == 'T') {
+        let day = days_from_epoch(small(s[0..4]), small(s[5..7]), small(s[8..10]))
+        let time = small(s[11..13]) * 3600 + small(s[14..16]) * 60 + small(s[17..19])
+        let at: u64 = 19
+        if s.byte(at) == '.' { at += 1; while at < s.len() && std.text.is_ascii_digit(s.byte(at)) { at += 1 } }
+        let zone = s[at..].clone()
+        let off: i64 = 0
+        if zone.len() == 6 {
+            off = small(zone[1..3]) * 3600 + small(zone[4..6]) * 60
+            if zone.byte(0) == '-' { off = 0 - off }
+        } else if zone != "Z" { return .None }
+        return .Some((day * 86400 + time - off).to_f64())
+    }
+    http_date(s)
+}
+
+/// `Mon, 21 Sep 2026 14:13:21 GMT` and nothing else.
+priv fn http_date(s: str) -> Option<f64> {
+    let f = std.text.split_whitespace(s)
+    if f.len() == 6 && f[5] == "GMT" && f[4].len() == 8 {
+        let m = MONTHS.find(std.text.ascii_lower_str(f[2])) catch { NotFound => return .None }
+        let time = small(f[4][0..2]) * 3600 + small(f[4][3..5]) * 60 + small(f[4][6..8])
+        return .Some((days_from_epoch(small(f[3]), m.to_i64() / 3 + 1, small(f[1])) * 86400 + time).to_f64())
+    }
+    .None
+}
+
+/// Whether a header was sent at all, even blank.
+priv fn has_header(h: Vec<(str, str)>, name: str) -> bool { for x in h { if std.text.eq_ignore_ascii_case(x.0, name) { return true } }; false }
+
+priv fn limit_word(h: Vec<(str, str)>, name: str) -> str { low(header(h, "Anthropic-Ratelimit-Unified-$name")) }
+priv fn open_word(s: str) -> bool { s == "allowed" || s == "allowed_warning" }
+
+priv fn healthy(raw: str) -> bool {
+    if raw == "" { return false }
+    let n = std.num.parse_f64(raw) catch { std.Malformed { .. } => return false }
+    n >= 0.0 && n < 1.0
+}
+
+/// A refusal that only concerns extra usage or one model's own allowance; the account's ordinary
+/// windows are still open.
+priv fn only_overage(h: Vec<(str, str)>) -> bool {
+    let whole = limit_word(h, "Status")
+    let five = limit_word(h, "5h-Status")
+    let week = limit_word(h, "7d-Status")
+    let claim = limit_word(h, "Representative-Claim")
+    if five == "rejected" || week == "rejected" { return false }
+    if !(limit_word(h, "7d_oi-Status") == "rejected" || limit_word(h, "Overage-Status") == "rejected" || limit_word(h, "Overage-Disabled-Reason") != "" || claim.contains("overage")) { return false }
+    let u5 = limit_word(h, "5h-Utilization")
+    let u7 = limit_word(h, "7d-Utilization")
+    if open_word(five) && open_word(week) { return true }
+    if open_word(week) && five == "" && (healthy(u5) || (whole == "rejected" && !has_header(h, "Anthropic-Ratelimit-Unified-5h-Utilization"))) { return true }
+    if open_word(five) && week == "" && healthy(u7) { return true }
+    whole == "rejected" && five == "" && week == "" && claim.contains("overage") && (u5 == "" || healthy(u5)) && (u7 == "" || healthy(u7))
+}
+
+/// Whether a 429 closes the whole account rather than one model.
+priv fn closes_account(h: Vec<(str, str)>) -> bool {
+    if limit_word(h, "5h-Status") == "rejected" || limit_word(h, "7d-Status") == "rejected" { return true }
+    limit_word(h, "Status") == "rejected" && !only_overage(h)
+}
+
+const PER_MINUTE: str = " per minute rate limit. please try again later."
+
+priv fn is_per_minute(body: [u8]) -> bool {
+    if !is_json(body) { return false }
+    let e = json(body).member("error")
+    let m = low(e.member("message").text())
+    e.member("type").is("rate_limit_error") && (m == "this request would exceed the requests$PER_MINUTE" || m == "this request would exceed the input tokens$PER_MINUTE" || m == "this request would exceed the output tokens$PER_MINUTE")
+}
+
+/// When Claude says an account opens again. More than a week and an hour away isn't believed. Go adds
+/// up to 30 random seconds on top; the caller does that here.
+priv fn claude_reset(h: Vec<(str, str)>, body: [u8], now: i64) -> Option<i64> {
+    let start = now.to_f64()
+    let far = start + 608400.0
+    let overage = only_overage(h)
+    let five = limit_word(h, "5h-Status")
+    let week = limit_word(h, "7d-Status")
+    let own = limit_word(h, "7d_oi-Status")
+    let whole = limit_word(h, "Status")
+    let after = header(h, "Retry-After")
+    let wait: Option<f64> = .None
+    if after != "" {
+        let n = std.num.parse_f64(after) catch { std.Malformed { .. } => 0.0 }
+        wait = if n > 0.0 { .Some(start + n) } else { moment(after) }
+    }
+    let times: Vec<f64> = []
+    if !overage && wait is .Some(t) { times.push(t) }
+    if five == "rejected" && moment(header(h, "Anthropic-Ratelimit-Unified-5h-Reset")) is .Some(t) { times.push(t) }
+    if week == "rejected" && moment(header(h, "Anthropic-Ratelimit-Unified-7d-Reset")) is .Some(t) { times.push(t) }
+    if own == "rejected" && !overage && moment(header(h, "Anthropic-Ratelimit-Unified-7d_oi-Reset")) is .Some(t) { times.push(t) }
+    let silent = whole == "" && five == "" && week == "" && own == "" && limit_word(h, "Overage-Status") == ""
+    let minute = silent && is_per_minute(body) && (if wait is .Some(t) { t > start && t <= far } else { false })
+    if !overage && !minute && (whole == "rejected" || five == "rejected" || week == "rejected" || own == "rejected" || (whole == "" && !open_word(five) && !open_word(week))) {
+        let reset = moment(header(h, "Anthropic-Ratelimit-Unified-Reset"))
+        let billing = moment(header(h, "Anthropic-Ratelimit-Unified-Overage-Reset"))
+        if reset is .Some(t) {
+            let same = if billing is .Some(b) { b == t } else { false }
+            if !(limit_word(h, "Representative-Claim").contains("overage") && same) { times.push(t) }
+        }
+    }
+    let last = start
+    for t in times { if t > last && t <= far { last = t } }
+    if last > start { let whole_second = last.to_i64(); .Some(if whole_second.to_f64() < last { whole_second + 1 } else { whole_second }) } else { .None }
+}
+
+/// What a refused request to Claude means.
+pub fn claude_failure(status: u16, headers: Vec<(str, str)>, body: [u8], now: i64) -> Failure {
+    let limits: Vec<(str, str)> = []
+    for h in headers { if std.text.ascii_lower_str(trim(h.0)).starts_with("anthropic-ratelimit-") { limits.push((h.0.clone(), h.1.clone())) } }
+    let text = text_of(body)
+    let retry_at: Option<i64> = if status >= 400 && status < 600 { claude_reset(headers, body, now) } else { .None }
+    if status != 429 { return Failure { status, text, blame: if is_client_block(status, text) { .Request } else { blame_for(status) }, retry_at, limits } }
+    let said = std.text.lower(json(body).get("error.message").text())
+    if said == "" { said = std.text.lower(text) }
+    let credits = said.contains("fast request rejected") || (said.contains("fast") && (said.contains("usage credits") || said.contains("credits are required")))
+    let blame: Blame = if closes_account(headers) { .Account } else if credits { .Request } else { .Model }
+    Failure { status, text, blame, retry_at, limits }
+}
+
+priv fn blame_for(status: u16) -> Blame {
+    if status == 400 || status == 405 || status == 409 || status == 413 || status == 422 { .Request } else if status == 401 || status == 402 || status == 403 { .Account } else if status == 404 { .Model } else { .Upstream }
+}
+
+priv fn refusal_category(c: str) -> bool { c == "cyber" || c == "bio" || c == "frontier_llm" || c == "reasoning_extraction" || c == "general_harms" }
+
+/// Claude's words for refusing a prompt on policy grounds, if this message is such a refusal.
+pub fn claude_refusal(b: Json) -> Option<str> {
+    for at in [b.get("delta"), b] {
+        let d = at.member("stop_details")
+        if !d.is_object() && !d.is_array() { continue }
+        let category = low(d.get("category").text())
+        let why = trim(d.get("explanation").text())
+        if !(low(at.member("stop_reason").text()) == "refusal" || low(d.get("type").text()) == "refusal" || refusal_category(category)) { continue }
+        let head: str = if category == "" { "claude refusal" } else { "claude refusal ($category)" }
+        return .Some(if why != "" { "$head: $why" } else if category != "" { head } else { "$head: ${trim(text_of(d.raw))}" })
+    }
+    .None
+}
+
+priv fn is_refusal_text(text: str) -> bool {
+    let l = low(text)
+    l == "claude refusal" || l.starts_with("claude refusal (") || l.starts_with("claude refusal:") || (l.contains("triggered restrictions on violative cyber content") && l.contains("anthropic's usage policy"))
+}
+
+priv fn newer(now: i64, before: i64) -> i64 { if now == 0 && before > 0 { before } else { now } }
+
+/// Counts from a Claude `usage` object. Later events restate earlier ones, and leave out what didn't
+/// change.
+priv fn claude_usage(u: Json, before: Usage) -> Usage {
+    let read = u.get("cache_read_input_tokens").int()
+    let write = u.get("cache_creation_input_tokens").int()
+    let thought: i64 = 0
+    for p in ["output_tokens_details.thinking_tokens", "output_tokens_details.reasoning_tokens", "thinking_tokens"] { if u.get(p).exists() { thought = u.get(p).int(); break } }
+    Usage {
+        input: newer(u.get("input_tokens").int(), before.input), output: newer(u.get("output_tokens").int(), before.output),
+        reasoning: newer(if thought < 0 { 0 } else { thought }, before.reasoning), cached: newer(if read == 0 { write } else { read }, before.cached),
+        cache_read: newer(read, before.cache_read), cache_write: newer(write, before.cache_write),
+    }
+}
+
+/// Counts from a whole Claude message.
+pub fn claude_message_usage(body: [u8]) -> Usage { let u = json(body).get("usage"); if u.exists() { claude_usage(u, Usage {}) } else { Usage {} } }
+
+/// Splits a byte stream into lines, however it was cut into chunks.
+pub struct Lines { priv held: std.bytes.Bytes }
+
+pub fn Lines.new() -> Lines { Lines { held: std.bytes.Bytes.new() } }
+
+/// Adds a chunk and returns the lines it completed, without their line ends.
+pub fn Lines.feed(mut l: Lines, chunk: [u8]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    let from: u64 = 0
+    while from < chunk.len() {
+        let end = std.bytes.find_byte(chunk, from, chunk.len(), '\n')
+        l.held.push_bytes(chunk[from..end])
+        if end == chunk.len() { break }
+        out.push(cut_line(mut l))
+        from = end + 1
+    }
+    out
+}
+
+/// The line the stream ended in the middle of, if any.
+pub fn Lines.rest(mut l: Lines) -> Option<std.bytes.Bytes> { if l.held.len() == 0 { .None } else { .Some(cut_line(mut l)) } }
+
+priv fn cut_line(mut l: Lines) -> std.bytes.Bytes {
+    let line = std.mem.replace(mut l.held, std.bytes.Bytes.new())
+    if line.len() > 0 && line.byte(line.len() - 1) == '\r' { line.truncate(line.len() - 1) }
+    line
+}
+
+priv fn bare(line: [u8]) -> [u8] {
+    let from: u64 = 0
+    let to = line.len()
+    while from < to && (line[from] == ' ' || (line[from] >= 9 && line[from] <= 13)) { from += 1 }
+    while to > from && (line[to - 1] == ' ' || (line[to - 1] >= 9 && line[to - 1] <= 13)) { to -= 1 }
+    line[from..to]
+}
+
+priv fn begins(b: [u8], s: str) -> bool { b.len() >= s.len() && b[0..s.len()].eq(s) }
+
+/// A Claude answer streamed to a Claude client. Whole events pass through byte for byte; this watches
+/// them for the end, errors and token counts.
+pub struct ClaudeStream {
+    priv lines: Lines
+    priv event: std.bytes.Bytes
+    pub usage: Usage = Usage {}
+    pub message_id: str = ""
+    /// The model that answered, by its own account.
+    pub model: str = ""
+    /// Something has gone to the client, so a failure can no longer be an HTTP error.
+    pub started: bool = false
+    /// `message_stop` came.
+    pub complete: bool = false
+    pub failure: Option<Failure> = .None
+    priv error_sent: bool = false
+    priv closed: bool = false
+    /// Upstream answered with one JSON message instead of a stream.
+    priv whole: bool = false
+}
+
+pub fn ClaudeStream.new() -> ClaudeStream { ClaudeStream { lines: Lines.new(), event: std.bytes.Bytes.new() } }
+
+/// What a client gets while nothing comes from upstream.
+pub const KEEP_ALIVE: str = ": keep-alive\n\n"
+
+priv fn claude_data(event: [u8]) -> std.bytes.Bytes {
+    let joined = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < event.len() {
+        let end = std.bytes.find_byte(event, at, event.len(), '\n')
+        let line = bare(event[at..end])
+        if begins(line, "data:") {
+            let data = bare(line[5..])
+            if data.len() > 0 { if joined.len() > 0 { joined.push_byte('\n') }; joined.push_bytes(data) }
+        }
+        at = end + 1
+    }
+    joined
+}
+
+priv fn end_event(mut s: ClaudeStream, mut out: std.bytes.Bytes) {
+    if s.event.len() == 0 { return }
+    let event = std.mem.replace(mut s.event, std.bytes.Bytes.new())
+    out.push_bytes(event)
+    s.started = true
+    let data = claude_data(event)
+    let whole = data.len() == 0
+    let raw = if whole { bare(event) } else { data.view_of() }
+    if !is_json(raw) { return }
+    let b = json(raw)
+    if !b.is_object() { return }
+    let kind = b.get("type").text()
+    if kind == "message_start" {
+        let id = trim(b.get("message.id").text())
+        if id != "" { s.message_id = id }
+        s.model = trim(b.get("message.model").text())
+    }
+    if kind == "message_stop" { s.complete = true }
+    if kind == "message" && whole && trim(b.get("stop_reason").text()) != "" {
+        s.message_id = trim(b.get("id").text())
+        s.complete = true
+        s.whole = true
+    }
+    let u = if b.get("usage").exists() { b.get("usage") } else { b.get("message.usage") }
+    if u.exists() { s.usage = claude_usage(u, s.usage) }
+    if whole { return }
+    if kind == "error" { s.error_sent = true }
+    if s.failure.is_some() { return }
+    if kind == "error" { s.failure = .Some(Failure { status: 502, text: text_of(raw) }) }
+    else if claude_refusal(b) is .Some(m) { s.failure = .Some(Failure { status: 400, text: m, blame: .Request }) }
+}
+
+/// Adds bytes from upstream and appends what the client should get now. It answers false once the
+/// answer is over and nothing more needs reading.
+pub fn ClaudeStream.feed(mut s: ClaudeStream, chunk: [u8], mut out: std.bytes.Bytes) -> bool {
+    for line in s.lines.feed(chunk) {
+        if s.closed { return false }
+        s.event.push_bytes(line)
+        s.event.push_byte('\n')
+        if bare(line).len() == 0 {
+            end_event(mut s, mut out)
+            let refused = if s.failure is .Some(f) { is_refusal_text(f.text) } else { false }
+            if s.complete || (s.failure.is_some() && !refused) { s.closed = true }
+        }
+    }
+    !s.closed
+}
+
+/// The upstream stream is over, or broke with `broken`. Appends what the client still needs: an error
+/// event, unless it already saw one. Before anything was sent the failure should be an HTTP error, and
+/// nothing is appended.
+pub fn ClaudeStream.finish(mut s: ClaudeStream, broken: Option<str>, mut out: std.bytes.Bytes) {
+    let open = !s.closed
+    if open {
+        if s.lines.rest() is .Some(line) { s.event.push_bytes(line); s.event.push_byte('\n') }
+        end_event(mut s, mut out)
+    }
+    s.closed = true
+    if broken is .Some(why) && open && (!s.complete || s.failure.is_some()) { s.failure = .Some(Failure { status: 502, text: why.clone() }) }
+    if !s.complete && s.failure is .None { s.failure = .Some(Failure { status: 502, text: "upstream stream closed before message_stop" }) }
+    if !s.started { return }
+    if !s.whole && !ends_event(out) { out.push_str("\n") }
+    let .Some(f) = s.failure else { return }
+    if s.error_sent || (s.complete && is_refusal_text(f.text)) { return }
+    out.push_str("event: error\ndata: ${claude_error(f.status, f.text)}\n\n")
+}
+
+/// Whether the text ends in a blank line, or is empty because earlier output already did.
+priv fn ends_event(b: [u8]) -> bool { b.len() == 0 || (b.len() >= 2 && b[b.len() - 1] == '\n' && b[b.len() - 2] == '\n') }

@@ -1,0 +1,400 @@
+/// What a failed call says about the account, the model and the request, read from its status, its code
+/// and the provider's own words.
+namespace router.fault
+
+pub const REQUEST: str = "request_scoped"
+pub const CLOSED: str = "connection_lifecycle"
+pub const TRANSPORT: str = "transient_transport"
+pub const FORCED: str = "force_cooldown"
+pub const CUT_SHORT: str = "stream_truncated"
+pub const BUSY: str = "transient_rate_limit"
+pub const QUOTA: str = "credential_quota"
+pub const NO_IMAGES: str = "image_generation_disabled"
+pub const OTHER_TOKEN: str = "alternate_token_unauthorized"
+pub const UNREAD_401: str = "unclassified_unauthorized"
+pub const FINAL_401: str = "terminal_unauthorized"
+pub const POOL_PAUSED: str = "antigravity_tos_pool_paused"
+pub const TERMS: str = "tos_violation"
+pub const GRANT_GONE: str = "antigravity_terminal_oauth_grant"
+pub const TARGET_REJECTED: str = "antigravity_target_rejected"
+
+/// An error as it is kept on an account: short code, the provider's words, HTTP status or 0. `hint` is the
+/// wait Google gave with a usage limit; only a model's copy has it, which tells it from the account's.
+@derive(Eq, Hash, std.Json)
+pub struct Fault { pub code: str = "", pub message: str = "", pub status: u32 = 0, pub retryable: bool = false, pub hint: Option<i64> = .None }
+
+/// The error as text: the code, then the message.
+pub fn Fault.shown(f: Fault) -> str { if f.code == "" { f.message.clone() } else { "${f.code}: ${f.message}" } }
+
+priv fn is_one(s: str, list: [str]) -> bool { list.any({ x => x == s }) }
+priv fn has_any(s: str, list: [str]) -> bool { list.any({ x => s.contains(x) }) }
+
+pub fn Fault.forced(f: Fault) -> bool { f.code == FORCED }
+pub fn Fault.busy(f: Fault) -> bool { f.code == BUSY }
+
+priv fn grant_words(s: str) -> bool { std.text.lower(s).contains("invalid_grant") }
+
+/// The account's refresh token was refused.
+pub fn Fault.grant(f: Fault) -> bool {
+    (grant_words(f.code) || grant_words(f.message)) && (f.status == 400 || f.status == 401 || f.status == 0)
+}
+
+pub fn Fault.terms(f: Fault) -> bool { f.status == 403 && router.text.same(router.text.trim(f.code), TERMS) }
+
+/// A bot check in front of the provider rather than an answer from it.
+pub fn Fault.challenge(f: Fault) -> bool { f.status < 500 && challenge_words(f.message) }
+priv fn challenge_words(s: str) -> bool {
+    let m = router.text.key(s)
+    has_any(m, ["challenge-platform", "cf-mitigated", "cloudflare challenge"]) || (m.contains("just a moment") && m.contains("cloudflare"))
+}
+
+/// The account may not use this model, whatever the request says.
+pub fn Fault.no_model(f: Fault) -> bool {
+    if f.missing_model("") { return true }
+    if f.status != 400 && f.status != 422 && f.status != 404 { return false }
+    has_any(router.text.key(f.message), ["model_not_supported", "requested model is not supported", "requested model is unsupported", "requested model is unavailable", "model is not supported", "model not supported", "unsupported model", "model unavailable", "not available for your plan", "not available for your account"])
+}
+
+pub fn Fault.unauthorized(f: Fault) -> bool {
+    if f.status == 401 { return true }
+    has_any(std.text.lower(f.shown()), ["status 401", "401 unauthorized", "(401)"])
+}
+
+/// A 401 or refused grant that a fresh token would clear.
+pub fn Fault.refreshable(f: Fault) -> bool {
+    if f.forced() || router.text.same(router.text.trim(f.code), FINAL_401) { return false }
+    f.unauthorized() || f.grant()
+}
+
+/// A usage limit, as opposed to the other things a 429 can mean.
+pub fn Fault.quota(f: Fault) -> bool { f.status == 429 && !f.challenge() && !f.busy() && !f.grant() && !f.no_credit() && !f.terms() }
+
+pub fn passing(status: u32) -> bool { is_code(status, [408, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526]) }
+priv fn is_code(s: u32, list: [u32]) -> bool { list.any({ x => x == s }) }
+
+priv fn http2_closed(m: str) -> bool { has_any(m, ["http2: client connection force closed via clientconn.close", "http2: client conn is closed"]) }
+
+pub fn closed_words(message: str) -> bool {
+    let m = router.text.key(message)
+    if m == "" { return false }
+    is_one(m, ["context canceled", "context deadline exceeded", "eof", "unexpected eof"]) || has_any(m, ["websocket: close 1000", "websocket: close 1001", "websocket: close 1006", "unexpected eof"]) || http2_closed(m)
+}
+
+pub fn transport_words(message: str) -> bool {
+    let m = router.text.key(message)
+    m != "" && (has_any(m, ["tls: tls handshake", "tls handshake timeout", "wsarecv", "wsasend", "a connection attempt failed", "connection refused", "connection reset", "i/o timeout", "no such host", "server misbehaving", "network is unreachable", "no route to host", "broken pipe", "connection aborted", "use of closed network connection", "unexpected eof"]) || http2_closed(m))
+}
+
+pub fn Fault.closed(f: Fault) -> bool {
+    if f.code == CLOSED { return true }
+    f.code != TRANSPORT && f.status == 0 && closed_words(f.message)
+}
+pub fn Fault.transport(f: Fault) -> bool {
+    if f.code == TRANSPORT { return true }
+    f.status == 0 && !std.text.lower(f.message).contains("tls handshake timeout") && transport_words(f.message)
+}
+
+/// Says nothing about the account, so the account is not made to rest.
+pub fn Fault.harmless(f: Fault) -> bool {
+    if f.code == FORCED { return false }
+    if f.code == GRANT_GONE { return true }
+    f.request_scoped() || f.code == NO_IMAGES || f.closed() || f.transport() || f.code == CUT_SHORT || f.code == OTHER_TOKEN || f.code == UNREAD_401
+}
+
+/// The request itself is at fault and would fail on every account.
+pub fn Fault.request_scoped(f: Fault) -> bool { f.request_marked() || f.request_invalid() }
+pub fn Fault.request_marked(f: Fault) -> bool { !f.forced() && (f.code == REQUEST || f.status == 405 || (f.status == 404 && unstored_item(f.message))) }
+
+/// Whether a kept conversation should move to another account because of this.
+pub fn Fault.moves(f: Fault) -> bool {
+    if f.harmless() { return false }
+    f.no_model() || f.challenge() || f.grant() || f.no_credit() || is_code(f.status, [401, 402, 403, 404, 429])
+}
+
+pub fn Fault.request_invalid(f: Fault) -> bool {
+    if f.code == CUT_SHORT { return true }
+    if f.code == NO_IMAGES { return false }
+    if f.code == REQUEST { return true }
+    if router.text.same(router.text.trim(f.code), QUOTA) || f.challenge() || f.grant() || f.no_credit() || f.no_model() { return false }
+    request_fault(f.status, f.shown()) || (f.message != "" && request_fault(f.status, f.message))
+}
+
+pub fn Fault.no_credit(f: Fault) -> bool { no_credit(f.status, f.shown()) || (f.message != "" && no_credit(f.status, f.message)) }
+
+/// The model-and-capacity 503 Google answers when a model is full rather than the account.
+pub fn Fault.full_model(f: Fault) -> bool { !f.forced() && f.status == 503 && full_words(f) }
+
+const FULL: [str; 4] = ["model_capacity_exhausted", "capacity_exhausted", "quota_exhausted", "resource_exhausted"]
+
+priv fn full_words(f: Fault) -> bool {
+    let code = router.text.key(f.code)
+    if code == POOL_PAUSED { return false }
+    let body = first_of_list(router.text.trim(if f.message != "" { f.message } else { f.shown() }))
+    let low = std.text.lower(body)
+    if html(low) || low.contains(TERMS) { return false }
+    if is_one(code, ["home_kv_unavailable", "home_unavailable", "home_fallback_unsupported", "thread_auth_unavailable", "manager_unavailable", "session_auth_retry"]) { return false }
+    if is_one(code, FULL) { return true }
+    let b = std.bytes.of_str(body)
+    if router.json.valid(b) {
+        let root = router.json.parse(b)
+        let list = router.json.get(b, root, "error.details")
+        let at: u64 = 0
+        while list.is_tree() {
+            let .Some(m) = router.json.next(b, list, mut at) else { break }
+            if is_one(router.text.key(router.json.text(b, router.json.get(b, m.value, "reason"))), FULL) { return true }
+        }
+        for p in ["error.status", "error.code", "error.type", "code", "type"] { if is_one(router.text.key(router.json.text(b, router.json.get(b, root, p))), FULL) { return true } }
+    }
+    has_any(low, ["model_capacity_exhausted", "no capacity available", "capacity exhausted", "capacity_exhausted", "quota exhausted", "quota_exhausted", "resource_exhausted"])
+}
+
+pub fn html(low: str) -> bool {
+    let t = router.text.trim(low)
+    (t.starts_with("<") && has_any(t, ["<!doctype", "<html", "<head", "<body", "<title"])) || has_any(t, ["<!doctype html", "<html"])
+}
+
+/// Google sometimes wraps its error object in a list of one.
+pub fn first_of_list(body: str) -> str {
+    let t = router.text.trim(body)
+    if !t.starts_with("[") { return body.clone() }
+    let b = std.bytes.of_str(t)
+    let f = router.json.get(b, router.json.parse(b), "0")
+    if f.is_object() && router.json.valid(b[f.from..f.to]) { router.json.raw(b, f) } else { body.clone() }
+}
+
+pub fn unstored_item(message: str) -> bool {
+    let m = std.text.lower(message)
+    m.contains("item with id") && m.contains("not found") && m.contains("items are not persisted when `store` is set to false")
+}
+
+/// The provider's error object, without the note a cut stream puts in front of it.
+priv fn unwrapped(raw: str) -> str {
+    let t = router.text.trim(raw)
+    let lead = "responses stream terminated after "
+    if std.text.lower(t).starts_with(lead) {
+        let at = t.find_from(":", lead.len()) catch { NotFound {} => return t }
+        return router.text.trim(router.text.part(t, at + 1, t.len()))
+    }
+    t
+}
+
+/// Whether `body` is a JSON error with one of `values` at one of `paths`.
+priv fn says(body: str, paths: [str], values: [str], leads: bool) -> bool {
+    let t = unwrapped(body)
+    let b = std.bytes.of_str(t)
+    if t == "" || !router.json.valid(b) { return false }
+    let root = router.json.parse(b)
+    for p in paths {
+        let v = router.text.key(router.json.text(b, router.json.get(b, root, p)))
+        if if leads { values.any({ x => v.starts_with(x) }) } else { is_one(v, values) } { return true }
+    }
+    false
+}
+
+const CODES: [str; 4] = ["error.code", "code", "response.error.code", "body.error.code"]
+const TYPES: [str; 4] = ["error.type", "type", "response.error.type", "body.error.type"]
+const FAULT_CODES: [str; 14] = ["cyber_policy", "cyber_policy_violation", "bio_policy", "misalignment_policy_violation", "content_policy_violation", "image_content_policy_violation", "context_length_exceeded", "message_too_big", "string_above_max_length", "invalid_prompt", "invalid_value", "unsupported_value", "invalid_request_error", "previous_response_not_found"]
+const FAULT_TYPES: [str; 4] = ["invalid_request", "invalid_request_error", "bad_request_error", "invalid_prompt"]
+
+pub fn no_credit(status: u32, text: str) -> bool {
+    status == 400 && says(text, ["error.message", "message", "response.error.message", "body.error.message"], ["your credit balance is too low"], true)
+}
+
+pub fn request_fault(status: u32, text: str) -> bool {
+    if status == 402 || status == 429 { return false }
+    if status == 401 && says(text, TYPES, ["authentication_error"], false) { return false }
+    if lost_thread(status, text) || (status == 403 && (blocked_signature(text) || denied_by_policy(text))) { return true }
+    if no_credit(status, text) || says(text, CODES, ["model_not_found", "model_not_found_error"], false) { return false }
+    if says(text, CODES, FAULT_CODES, false) || says(text, TYPES, FAULT_TYPES, false) { return true }
+    if unstored_item(text) || flagged(text) || filtered(text) || refused(text) { return true }
+    is_code(status, [400, 405, 409, 413, 422])
+}
+
+/// Claude no longer has the thread a request continues.
+pub fn lost_thread(status: u32, text: str) -> bool {
+    let t = router.text.trim(text)
+    if status != 404 || t == "" { return false }
+    let b = std.bytes.of_str(t)
+    let words = if router.json.valid(b) {
+        let root = router.json.parse(b)
+        if router.text.key(router.json.text(b, router.json.get(b, root, "error.type"))) != "not_found_error" { return false }
+        router.json.text(b, router.json.get(b, root, "error.message"))
+    } else { t }
+    let m = std.text.lower(words)
+    m.contains("thread state") && m.contains("previous_message_id")
+}
+
+priv fn blocked_signature(text: str) -> bool { router.text.same(unwrapped(text), "error code: 1010") }
+priv fn denied_by_policy(text: str) -> bool {
+    let m = router.text.key(text)
+    m.contains("permission_denied") && has_any(m, ["unable to process request due to an mcp configuration issue", "blocked by our content policy"])
+}
+
+/// OpenAI's policy blocks. A structured code or type that isn't about the request outweighs the words.
+priv fn flagged(text: str) -> bool {
+    let t = unwrapped(text)
+    let b = std.bytes.of_str(t)
+    if t == "" { return false }
+    if !router.json.valid(b) { return flag_words(t) }
+    let root = router.json.parse(b)
+    for prefix in ["error.", "response.error.", "body.error.", ""] {
+        let code = router.text.key(router.json.text(b, router.json.get(b, root, "${prefix}code")))
+        let kind = router.text.key(router.json.text(b, router.json.get(b, root, "${prefix}type")))
+        if prefix == "" && is_one(kind, ["error", "response.failed", "response.error"]) { kind = "" }
+        let said = router.text.trim(router.json.text(b, router.json.get(b, root, "${prefix}message")))
+        if code == "" && kind == "" && said == "" { continue }
+        if (code != "" && !is_one(code, FAULT_CODES)) || (kind != "" && !is_one(kind, FAULT_TYPES)) { return false }
+        if flag_words(said) { return true }
+    }
+    false
+}
+priv fn flag_words(text: str) -> bool {
+    let m = router.text.key(text)
+    ["this content was flagged for possible biological risk.", "this content was flagged for possible cybersecurity risk.", "this request has been flagged for possible cybersecurity risk.", "this request was blocked due to a misalignment policy violation.", "invalid prompt: we've limited access to this content for safety reasons."].any({ x => m.starts_with(x) })
+}
+
+priv fn filtered(text: str) -> bool {
+    let t = router.text.trim(text)
+    t.starts_with("This request was blocked by Gemini's filters.") && t.contains("https://policies.google.com/terms/generative-ai/use-policy")
+}
+
+priv fn word(b: [u8], n: router.json.Node, path: str) -> str { router.text.key(router.json.text(b, router.json.get(b, n, path))) }
+
+/// Claude's refusals, as words or as the end of an answer.
+priv fn refused(text: str) -> bool {
+    let m = router.text.key(text)
+    if m == "claude refusal" || m.starts_with("claude refusal (") || m.starts_with("claude refusal:") { return true }
+    if m.contains("triggered restrictions on violative cyber content") && m.contains("anthropic's usage policy") { return true }
+    let b = std.bytes.of_str(text)
+    if !text.contains("stop_details") || !router.json.valid(b) { return false }
+    let root = router.json.parse(b)
+    for prefix in ["delta.", ""] {
+        let details = router.json.get(b, root, "${prefix}stop_details")
+        if !details.is_tree() { continue }
+        if router.text.key(router.json.text(b, router.json.get(b, root, "${prefix}stop_reason"))) == "refusal" || word(b, details, "type") == "refusal" || is_one(word(b, details, "category"), ["cyber", "bio", "frontier_llm", "reasoning_extraction", "general_harms"]) { return true }
+    }
+    false
+}
+
+priv fn plain(value: str) -> str { router.text.key(value).replace("-", "_").replace(" ", "_") }
+
+/// A code that says the model doesn't exist, bare or at the end of a URI.
+priv fn missing_code(value: str) -> bool {
+    let c = router.text.key(value)
+    let hash = c.rfind("#") catch { NotFound {} => c.len() }
+    if hash + 1 < c.len() { c = router.text.part(c, hash + 1, c.len()) } else {
+        let q = c.find("?") catch { NotFound {} => c.len() }
+        c = router.text.part(c, 0, q)
+        while c.ends_with("/") { c = router.text.part(c, 0, c.len() - 1) }
+        let slash = c.rfind("/") catch { NotFound {} => std.u64.MAX }
+        let colon = c.rfind(":") catch { NotFound {} => std.u64.MAX }
+        let at = if slash == std.u64.MAX { colon } else if colon == std.u64.MAX { slash } else { std.num.max(slash, colon) }
+        if at != std.u64.MAX { c = router.text.part(c, at + 1, c.len()) }
+    }
+    is_one(c.replace("-", "_").replace(" ", "_"), ["model_not_found", "model_not_found_error", "unknown_model", "model_does_not_exist", "model_not_exist"])
+}
+
+/// The provider says in so many words that the model doesn't exist. `asked` lets it name the model.
+pub fn Fault.missing_model(f: Fault, asked: str) -> bool {
+    missing_code(f.code) || missing_in(f.message, asked) || missing_in(f.shown(), asked)
+}
+
+pub fn missing_in(message: str, asked: str) -> bool {
+    let t = router.text.trim(message)
+    let b = std.bytes.of_str(t)
+    router.json.valid(b) && !router.json.overflows(b) && missing_at(b, router.json.parse(b), asked)
+}
+
+priv fn missing_at(b: [u8], n: router.json.Node, asked: str) -> bool {
+    let gone = false
+    let named = false
+    let at: u64 = 0
+    while n.is_tree() {
+        let .Some(m) = router.json.next(b, n, mut at) else { break }
+        if n.is_array() {
+            if m.value.is_text() && missing_words(router.json.decoded(b, m.value), asked) { return true }
+            if missing_at(b, m.value, asked) { return true }
+            continue
+        }
+        let key = router.json.decoded(b, m.key)
+        if later(b, n, at, key) { continue }
+        if m.value.is_text() {
+            let text = router.json.decoded(b, m.value)
+            match router.text.key(key) {
+                "code" => { if missing_code(text) { return true } },
+                "type" => {
+                    if missing_code(text) { return true }
+                    if is_one(plain(text), ["not_found", "not_found_error"]) { gone = true }
+                },
+                "error" | "message" | "detail" | "error_description" | "title" => {
+                    if missing_words(text, asked) { return true }
+                    if names_only(text, asked) { named = true }
+                },
+                _ => {},
+            }
+        } else if missing_at(b, m.value, asked) { return true }
+    }
+    gone && named
+}
+
+/// Whether a member after `at` has this name too; Go's decoder keeps that one.
+priv fn later(b: [u8], n: router.json.Node, at: u64, key: str) -> bool {
+    let i = at
+    loop { let .Some(m) = router.json.next(b, n, mut i) else { return false }; if router.json.decoded(b, m.key) == key { return true } }
+}
+
+const ENDS: str = " .!;\t\r\n"
+
+/// What follows `prefix` when the text begins with it as a whole word.
+priv fn after(m: str, prefix: str) -> Option<str> {
+    if m != prefix && !m.starts_with("$prefix ") && !m.starts_with("$prefix:") { return .None }
+    let rest = router.text.trim(router.text.part(m, prefix.len(), m.len()))
+    .Some(router.text.trim(router.text.without_prefix(rest, ":") ?? rest))
+}
+
+const SUBJECTS: [str; 4] = ["the requested model", "requested model", "the model", "model"]
+
+priv fn missing_words(text: str, asked: str) -> bool {
+    let m = router.text.strip(router.text.key(text), ENDS)
+    if m == "" || has_any(m, ["in request", "in body", "request body"]) { return false }
+    let n = m.replace("-", "_")
+    if n.contains("model_not_found") || n.contains("unknown_model") { return true }
+    for p in ["no such model", "unknown model"] {
+        let .Some(rest) = after(m, p) else { continue }
+        return rest == "" || (match past_name(rest, asked) { .Some(x) => x == "", .None => false })
+    }
+    for p in SUBJECTS {
+        let .Some(rest) = after(m, p) else { continue }
+        return missing_phrase(rest) || (match past_name(rest, asked) { .Some(x) => missing_phrase(x), .None => false })
+    }
+    false
+}
+
+priv fn names_only(text: str, asked: str) -> bool {
+    let m = router.text.strip(router.text.key(text), ENDS)
+    for p in SUBJECTS {
+        let .Some(rest) = after(m, p) else { continue }
+        return match past_name(rest, asked) { .Some(x) => x == "", .None => false }
+    }
+    false
+}
+
+/// What follows the asked model's name, quoted or not.
+priv fn past_name(value: str, asked: str) -> Option<str> {
+    let model = router.text.key(asked)
+    if model == "" { return .None }
+    for c in [model.clone(), "'$model'", "\"$model\"", "`$model`"] {
+        if value == c { return .Some("") }
+        let .Some(rest) = router.text.without_prefix(value, c) else { continue }
+        if rest == "" || rest.starts_with(" ") || rest.starts_with(":") || rest.starts_with(",") {
+            let from: u64 = 0
+            while from < rest.len() && (rest.byte(from) == ' ' || rest.byte(from) == ':' || rest.byte(from) == ',') { from += 1 }
+            return .Some(router.text.part(rest, from, rest.len()))
+        }
+    }
+    .None
+}
+
+priv fn missing_phrase(value: str) -> bool {
+    is_one(router.text.strip(value, ENDS), ["not found", "was not found", "could not be found", "does not exist", "doesn't exist", "not exist", "is unknown", "does not exist or you do not have access to it"])
+}

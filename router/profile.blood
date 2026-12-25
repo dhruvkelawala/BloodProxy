@@ -1,0 +1,63 @@
+/// A client's profile: for each provider, any account or only one. A profile that can't be kept refuses the
+/// request; it never falls back to another account.
+namespace router.profile
+
+/// `only` is the `account_ref` the provider is pinned to, or `""` for any account.
+@derive(Eq, Hash, std.Json)
+pub struct Rule { pub provider: str, pub only: str = "" }
+
+/// `stale` is a profile whose key or settings changed since the client was let in.
+@derive(Eq, Hash, std.Json)
+pub struct Profile { pub rules: Vec<Rule> = [], pub stale: bool = false }
+
+pub fn Profile.strict(p: Profile) -> bool { p.rules.find_index({ r => r.only != "" }) is .Some(_) }
+
+priv fn supported(provider: str) -> bool { provider == "claude" || provider == "codex" || provider == "antigravity" }
+
+/// References are UUIDs in small letters, and not the empty one.
+priv fn reference(s: str) -> bool {
+    if s.len() != 36 { return false }
+    let some = false
+    for i in 0..36u64 {
+        let c = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 { if c != '-' { return false }; continue }
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+        if c != '0' { some = true }
+    }
+    some
+}
+
+/// The one account with this reference, or the code of what is wrong with it.
+pub fn target(accounts: Vec<router.account.Account>, provider: str, only: str, now: i64) -> (str, str) {
+    if !supported(provider) { return ("", "unknown_provider") }
+    if only == "" { return ("", "automatic") }
+    if !reference(only) { return ("", "invalid_account_ref") }
+    let found: Vec<router.account.Account> = []
+    for a in accounts { if a.account_ref == only { found.push(a.clone()) } }
+    if found.is_empty() { return ("", "target_removed") }
+    if found.len() > 1 { return ("", "duplicate_account_ref") }
+    let a = found[0].clone()
+    if a.provider != provider { return ("", "provider_mismatch") }
+    if away(a, now) { return (a.id.clone(), "target_unavailable") }
+    (a.id.clone(), "")
+}
+
+/// The account itself, whatever the model, can't be used now.
+pub fn away(a: router.account.Account, now: i64) -> bool { a.off() || router.account.held(a.unavailable, false, a.retry, a.quota.recover, now).blocked() }
+
+priv fn no(code: str, field: str) -> (str, Option<router.refusal.Refusal>) { ("", .Some(router.refusal.profile(code, field))) }
+
+/// What stops a request on `providers` under this profile, or the account it is pinned to; `""` and no
+/// refusal when any will do.
+pub fn Profile.pin(p: Profile, accounts: Vec<router.account.Account>, providers: Vec<str>, asked: str, now: i64) -> (str, Option<router.refusal.Refusal>) {
+    if p.stale { return no("client_profile_stale", "binding") }
+    if !p.strict() { return ("", .None) }
+    if providers.len() != 1 { return no("profile_mixed_provider_unsupported", "providers") }
+    let provider = providers[0].clone()
+    let .Some(i) = p.rules.find_index({ r => r.provider == provider }) else { return no("profile_provider_unsupported", provider) }
+    if p.rules[i].only == "" { return ("", .None) }
+    let (id, wrong) = target(accounts, provider, p.rules[i].only, now)
+    if wrong != "" { return no(wrong, provider) }
+    if asked != "" && asked != id { return no("profile_pin_conflict", "auth") }
+    (id, .None)
+}

@@ -1,10 +1,64 @@
-# BloodProxy
+# blood-proxy
+
+A local AI proxy in [Blood](https://github.com/anomalyco/blood) 0.0.21, built to replace [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) without changing anything around it: the same config file, account files, client keys and dashboard. It spreads requests over several Claude, Codex and Antigravity logins.
+
+**Status: on trial.** It matches the Go proxy in every scene of `parity/judge.py`, but has only met pretend providers so far. Blood is pre-alpha, so keep the Go proxy installed.
+
+## Run it
+
+```sh
+blood build gateway.main -o build/blood-cliproxy
+build/blood-cliproxy --config FILE --check                # read the config and say what's wrong with it
+build/blood-cliproxy login claude --config FILE           # or codex, or antigravity
+build/blood-cliproxy status --config FILE                 # the accounts, without secrets
+build/blood-cliproxy --config FILE                        # run it
+```
+
+Ctrl-C stops it once open streams have finished, for as long as `server.shutdown-timeout` allows; a second Ctrl-C stops it at once. It picks up changes to the config and the account folder by itself. Give it an account folder of its own: refresh tokens work once, so sharing one with the Go proxy would sign one of them out.
+
+## What's missing
+
+- Plugins, images, audio, video, live sessions, Responses over WebSocket, and providers other than Claude, Codex, Antigravity and Gemini API keys.
+- A crash can't be kept to one request. It ends the process and cuts every open stream, so run it under something that restarts it.
+- About 230 requests can be active at once; more wait in a queue.
+- It doesn't disguise clients, as the Go proxy does. Whether every provider accepts that is what the trial is for.
+
+## How it fits together
+
+| Folder | Holds |
+|---|---|
+| `gateway/` | the server: connections, routes, reload, shutdown, logs and the command line |
+| `router/` | which account serves a request: cooldowns, retries, sticky conversations, client profiles |
+| `upstream/` | requests to Claude and Codex, their answers, and translation between the formats |
+| `google/` | Gemini requests through Antigravity, and the rule that only Google's models go there |
+| `accounts/` | sign-in, token refresh and account files |
+| `settings/` | the config file, client keys and profiles |
+| `dashboard/` | the management API |
+| `pipe/` | HTTP and TLS through the system's libcurl |
+| `parity/` | the proof against the Go proxy; `parity/setup.sh` prepares it, `parity/judge.py` judges |
+
+## Check it
+
+```sh
+scripts/check.sh              # everything CI and the push hook run
+parity/setup.sh               # once: builds the Go proxy to compare with (macOS)
+python3 parity/judge.py       # 39 scenes against the Go proxy
+parity/gateway/run.sh         # the judge, then load, fuzzing and a soak; about half an hour
+parity/router/run.sh          # Go's own tests answered by Blood; each piece has one
+```
+
+`AGENTS.md` has the rules for working here.
+
+# The quota demo
+
+The first version of this project, kept because its proofs are worth reading. It's a separate program that nothing above uses.
+
 
 A local AI proxy in [Blood](https://github.com/anomalyco/blood) 0.0.21. It spreads requests over two Claude accounts, Codex and Antigravity, and its routing rules are model-checked on the same functions that serve traffic. Every decision is recorded in SQLite and can be replayed.
 
 It's an experiment on a pre-alpha language. It never touches CLIProxyAPI: a config that names port 8317 or 8318 is refused.
 
-## Run it
+### Run it
 
 ```sh
 blood build proxy.main -o build/blood-proxy
@@ -30,7 +84,7 @@ The proxy doesn't translate between formats, so only `/v1/chat/completions` can 
 
 Optional request headers: `x-blood-lane` (`interactive`, `review`, `unattended`), `x-blood-prefer` or `x-blood-only` (a pool), `x-blood-strict` (never change model), `x-blood-author: google` (review of Antigravity's work, which Codex may not do), `x-blood-wait` (seconds).
 
-## Check it
+### Check it
 
 ```sh
 blood check && blood test                       # proofs, races, properties, mutants, budget
@@ -45,7 +99,7 @@ build/blood-proxy replay flight.db              # replay a recording; exits 1 on
 
 Leave `--release` off `blood test`: the virtual-time test runs only on Blood's VM, which `--release` turns off.
 
-## Change the policy without a restart
+### Change the policy without a restart
 
 Edit `live/live.blood`, then:
 
@@ -55,7 +109,7 @@ tools/policy.sh --adopt
 
 It proves the new rules, builds a dylib and hands it to the proxy. The proxy asks it 201,600 questions before adopting it, refuses it if one answer breaks a law, and keeps judging every answer afterwards. Open streams don't notice: the policy only runs while a lease is granted or closed. A restart goes back to the built-in policy.
 
-## How it fits together
+### How it fits together
 
 | Folder | Holds |
 |---|---|
@@ -68,7 +122,7 @@ It proves the new rules, builds a dylib and hands it to the proxy. The proxy ask
 
 `law.blood` works out what was legal from raw fields and shares no code with the router, so a wrong rule can't excuse itself. Time is stored as countdowns, so the router with tiny limits has a finite number of states and can be explored whole.
 
-## What isn't proved or real
+### What isn't proved or real
 
 - It has only talked to mock providers. It sends API keys, not the subscription logins CLIProxyAPI uses, so it can't replace CLIProxyAPI for those accounts yet.
 - The proofs cover the router with tiny limits. Real-size limits are covered by random testing.

@@ -1,0 +1,242 @@
+/// Client profiles: which account a client's key may use with each provider.
+namespace settings
+
+/// What a profile or key got wrong. Never holds a key itself.
+@derive(Eq, Show)
+pub struct ProfileError { code: str, field: str }
+
+pub fn ProfileError.message(e: ProfileError) -> str { "${e.code}: ${e.field}" }
+
+@derive(Eq, Show)
+pub struct Policy { mode: str = "", account_ref: str = "" }
+
+/// Policies by provider.
+pub struct Profile { profile_ref: str = "", label: str = "", revision: u64 = 0, policies: Map<str, Policy> = Map.new() }
+
+/// Ties a client key, known only by its fingerprint, to a profile.
+pub struct ProfileKey { key_ref: str = "", label: str = "", profile_ref: str = "", fingerprint: str = "", revision: u64 = 0 }
+
+pub struct Account { account_ref: str, provider: str, available: bool, target_supported: bool }
+
+/// The profile a request was accepted under. Later steps check it against the config of that moment.
+pub struct Binding {
+    bound: bool = false
+    profile_ref: str = ""
+    key_ref: str = ""
+    profile_revision: u64 = 0
+    key_fingerprint: str = ""
+    key_revision: u64 = 0
+    policies: Map<str, Policy> = Map.new()
+}
+
+pub const PROVIDERS: [str; 3] = ["claude", "codex", "antigravity"]
+
+pub fn is_provider(name: str) -> bool { name == "claude" || name == "codex" || name == "antigravity" }
+
+priv fn has_required(policies: Map<str, Policy>) -> bool { policies.contains("claude") && policies.contains("codex") }
+
+/// Antigravity came later, so a profile that leaves it out means automatic.
+pub fn with_default_policies(policies: Map<str, Policy>) -> Map<str, Policy> {
+    let filled = policies.clone()
+    if has_required(policies) && !filled.contains("antigravity") { filled.insert("antigravity", Policy { mode: "automatic" }) }
+    filled
+}
+
+/// For an update: a provider the update leaves out keeps its saved rule.
+pub fn with_saved_policies(update: Map<str, Policy>, saved: Map<str, Policy>) -> Map<str, Policy> {
+    if !has_required(update) { return update.clone() }
+    let merged = with_default_policies(update)
+    for name in PROVIDERS {
+        if !update.contains(name) { if saved.lookup(name) is .Some(p) { merged.insert(name.clone(), p.clone()) } }
+    }
+    merged
+}
+
+/// SHA-256 of the key without its surrounding spaces, in hex.
+pub fn fingerprint(key: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(trimmed(key)))) }
+
+/// The name an auth file is known by outside the proxy.
+pub fn credential_ref(id: str) -> str { "credential_${fingerprint(id)}" }
+
+/// A UUID in its usual form, lowercase and not zero.
+pub fn is_ref(s: str) -> bool { uuid_text(s) == .Some(s.clone()) }
+
+/// Reads a hyphenated UUID other than zero and gives it in lowercase.
+priv fn uuid_text(s: str) -> Option<str> {
+    if s.len() != 36 { return .None }
+    let zero = true
+    for i in 0..36 {
+        let c = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 { if c != '-' { return .None } } else {
+            if !is_hex_digit(c) { return .None }
+            if c != '0' { zero = false }
+        }
+    }
+    if zero { .None } else { .Some(std.text.ascii_lower_str(s)) }
+}
+
+priv fn is_digest(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64 { if !is_hex_digit(s.byte(i)) { return false } }
+    true
+}
+
+pub fn check_profiles(profiles: Vec<Profile>, keys: Vec<ProfileKey>, api_keys: Vec<str>) fails { ProfileError } {
+    let refs: Set<str> = Set.new()
+    let labels: Set<str> = Set.new()
+    for p in profiles {
+        let at = p.profile_ref.clone()
+        if !is_ref(at) || !refs.insert(at.clone()) { fail ProfileError { code: "invalid_profile_ref", field: at } }
+        if trimmed(p.label) == "" || !labels.insert(p.label.clone()) { fail ProfileError { code: "invalid_label", field: at } }
+        if !has_required(p.policies) { fail ProfileError { code: "missing_provider_policy", field: at } }
+        for provider in p.policies.keys_view() {
+            let policy = p.policies.lookup(provider) ?? Policy {}
+            if !is_provider(provider) { fail ProfileError { code: "unknown_provider", field: provider.clone() } }
+            if policy.mode == "automatic" {
+                if policy.account_ref != "" { fail ProfileError { code: "unexpected_target", field: provider.clone() } }
+            } else if policy.mode == "only" {
+                if !is_ref(policy.account_ref) { fail ProfileError { code: "invalid_account_ref", field: provider.clone() } }
+            } else {
+                fail ProfileError { code: "unknown_mode", field: provider.clone() }
+            }
+        }
+    }
+    let known: Set<str> = Set.new()
+    for k in api_keys { known.insert(fingerprint(k)) }
+    let seen: Set<str> = Set.new()
+    let bound: Set<str> = Set.new()
+    for k in keys {
+        let at = k.key_ref.clone()
+        if !is_ref(at) || !seen.insert(at.clone()) { fail ProfileError { code: "invalid_key_ref", field: at } }
+        if !refs.contains(k.profile_ref) { fail ProfileError { code: "unknown_profile", field: k.profile_ref.clone() } }
+        if !is_digest(k.fingerprint) || !bound.insert(k.fingerprint.clone()) { fail ProfileError { code: "invalid_key_association", field: at } }
+        if !known.contains(k.fingerprint) { fail ProfileError { code: "key_removed", field: at } }
+        if trimmed(k.label) == "" { fail ProfileError { code: "invalid_label", field: at } }
+    }
+}
+
+/// Revoked keys are listed once each, in lowercase, and must not still be tied to a profile.
+pub fn check_revocations(keys: Vec<ProfileKey>, revoked: Vec<str>) fails { ProfileError } {
+    let seen: Set<str> = Set.new()
+    for r in revoked {
+        if !is_digest(r) || !std.enc.is_lower_hex(r) || !seen.insert(r.clone()) { fail ProfileError { code: "invalid_revoked_key", field: "access.revoked-client-profile-keys" } }
+    }
+    for k in keys { if seen.contains(k.fingerprint) { fail ProfileError { code: "revoked_key_bound", field: "access.client-profile-keys" } } }
+}
+
+/// How a policy stands against the accounts there are now. Two accounts with one ref are ambiguous even
+/// when one is disabled.
+pub fn resolve_policy(provider: str, policy: Policy, accounts: Vec<Account>) -> str {
+    if !is_provider(provider) { return "unknown_provider" }
+    if policy.mode == "automatic" && policy.account_ref == "" { return "automatic" }
+    if policy.mode != "only" { return "unknown_mode" }
+    if !is_ref(policy.account_ref) { return "invalid_account_ref" }
+    let found: Option<u64> = .None
+    for i in 0..accounts.len() {
+        if accounts[i].account_ref == policy.account_ref {
+            if found.is_some() { return "duplicate_account_ref" }
+            found = .Some(i)
+        }
+    }
+    let .Some(i) = found else { return "target_removed" }
+    if accounts[i].provider != provider { return "provider_mismatch" }
+    if !accounts[i].target_supported { return "target_unsupported" }
+    if !accounts[i].available { return "target_unavailable" }
+    "available"
+}
+
+/// Every pinned provider of a profile must have its account.
+pub fn check_targets(p: Profile, accounts: Vec<Account>) fails { ProfileError } {
+    for provider in p.policies.keys_view() {
+        let policy = p.policies.lookup(provider) ?? Policy {}
+        if policy.mode != "only" { continue }
+        let state = resolve_policy(provider, policy, accounts)
+        if state != "available" { fail ProfileError { code: state, field: "policies.$provider" } }
+    }
+}
+
+/// The binding of an accepted key, and what is wrong with it. A key tied to a broken profile stays
+/// bound, so that it is refused and not treated as an ordinary key.
+pub struct Bound { binding: Binding, problem: Option<ProfileError> = .None }
+
+pub fn bind_key(profiles: Vec<Profile>, keys: Vec<ProfileKey>, key: str) -> Bound {
+    let print = fingerprint(key)
+    for k in keys {
+        if k.fingerprint != print { continue }
+        let b = Binding { bound: true, key_ref: k.key_ref.clone(), key_fingerprint: print.clone(), key_revision: k.revision, profile_ref: k.profile_ref.clone() }
+        for p in profiles {
+            if p.profile_ref != k.profile_ref { continue }
+            b.profile_revision = p.revision
+            b.policies = with_default_policies(p.policies)
+            let problem: Option<ProfileError> = .None
+            check_profiles([p.clone()], [], []) catch { e => { problem = .Some(e) } }
+            return Bound { binding: move b, problem }
+        }
+        return Bound { binding: move b, problem: .Some(ProfileError { code: "unknown_profile", field: k.profile_ref.clone() }) }
+    }
+    Bound { binding: Binding {} }
+}
+
+priv fn same_policies(a: Map<str, Policy>, b: Map<str, Policy>) -> bool {
+    if a.len() != b.len() { return false }
+    for name in a.keys_view() { if a.lookup(name) != b.lookup(name) || !b.contains(name) { return false } }
+    true
+}
+
+/// Fails when the key, its profile or either's revision changed since the request was accepted.
+pub fn check_binding(b: Binding, profiles: Vec<Profile>, keys: Vec<ProfileKey>, api_keys: Vec<str>) fails { ProfileError } {
+    if !b.bound { return }
+    for k in keys {
+        if k.key_ref != b.key_ref { continue }
+        let accepted = false
+        for raw in api_keys { if fingerprint(raw) == k.fingerprint { accepted = true; break } }
+        if !accepted || k.fingerprint != b.key_fingerprint || k.revision != b.key_revision || k.profile_ref != b.profile_ref { break }
+        for p in profiles {
+            if p.profile_ref == b.profile_ref && p.revision == b.profile_revision && same_policies(with_default_policies(p.policies), b.policies) {
+                return check_profiles([p.clone()], [], [])?
+            }
+        }
+        break
+    }
+    fail ProfileError { code: "client_profile_stale", field: "binding" }
+}
+
+/// Whether any provider is pinned to one account.
+pub fn Binding.is_strict(b: Binding) -> bool {
+    if !b.bound { return false }
+    for p in b.policies.values_view() { if p.mode == "only" { return true } }
+    false
+}
+
+/// The policy for a provider; an unbound request has none.
+pub fn Binding.policy(b: Binding, provider: str) -> Option<Policy> { b.policies.lookup(provider) }
+
+priv fn json_text(s: str) -> str {
+    let out = std.json.encode(s)
+    out.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026").replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029")
+}
+
+/// The metadata form Go passes between its layers.
+pub fn Binding.json(b: Binding) -> str {
+    let out = "{\"bound\":${b.bound}"
+    if b.profile_ref != "" { out.push(",\"profile_ref\":${json_text(b.profile_ref)}") }
+    if b.key_ref != "" { out.push(",\"key_ref\":${json_text(b.key_ref)}") }
+    if b.profile_revision != 0 { out.push(",\"profile_revision\":${b.profile_revision}") }
+    if b.key_fingerprint != "" { out.push(",\"key_fingerprint\":${json_text(b.key_fingerprint)}") }
+    if b.key_revision != 0 { out.push(",\"key_revision\":${b.key_revision}") }
+    if b.policies.len() > 0 {
+        let names = b.policies.keys()
+        names.sort()
+        out.push(",\"policies\":{")
+        for i in 0..names.len() {
+            let p = b.policies.lookup(names[i]) ?? Policy {}
+            if i > 0 { out.push(",") }
+            out.push("${json_text(names[i])}:{\"mode\":${json_text(p.mode)}")
+            if p.account_ref != "" { out.push(",\"account_ref\":${json_text(p.account_ref)}") }
+            out.push("}")
+        }
+        out.push("}")
+    }
+    out.push("}")
+    out
+}

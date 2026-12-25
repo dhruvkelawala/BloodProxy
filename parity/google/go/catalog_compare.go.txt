@@ -1,0 +1,171 @@
+package cliproxy
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/rand"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	blood "github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitycatalog"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+	log "github.com/sirupsen/logrus"
+)
+
+type bloodTrip func(path, body string)
+
+func (f bloodTrip) RoundTrip(q *http.Request) (*http.Response, error) {
+	raw, _ := io.ReadAll(q.Body)
+	f(q.URL.RequestURI(), string(raw))
+	answer := `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}`
+	if strings.Contains(q.URL.Path, "stream") {
+		answer = "data: " + answer + "\n\n"
+	}
+	return &http.Response{StatusCode: 200, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(answer)), Request: q}, nil
+}
+
+func bloodPlain(raw string) string {
+	var v map[string]any
+	d := json.NewDecoder(strings.NewReader(raw))
+	d.UseNumber()
+	if d.Decode(&v) != nil {
+		return raw
+	}
+	delete(v, "userAgent")
+	delete(v, "requestId")
+	if q, ok := v["request"].(map[string]any); ok {
+		delete(q, "labels")
+		delete(q, "sessionId")
+	}
+	out, _ := json.Marshal(v)
+	return string(out)
+}
+
+// Every request goes out against a random catalogue, through Go's own reader and store of catalogues.
+func TestBloodCompareCatalog(t *testing.T) {
+	log.SetOutput(io.Discard)
+	rounds := 100000
+	if n, err := strconv.Atoi(os.Getenv("BLOOD_ROUNDS")); err == nil {
+		rounds = n
+	}
+	r := rand.New(rand.NewSource(21))
+	pick := func(s ...string) string { return s[r.Intn(len(s))] }
+	families := []string{"gemini-4-neon", "gemini-3.8-flash", "gemini-9-new", "gemini-3.1-pro", "gemini-helium"}
+	levels := []string{"minimal", "low", "medium", "high", "xhigh", "max", "tiered"}
+	registry.GetGlobalRegistry().RegisterClient("blood", "antigravity", registry.GetAntigravityModels())
+	defer registry.GetGlobalRegistry().UnregisterClient("blood")
+	e := executor.NewAntigravityExecutor(&config.Config{})
+	var path, body string
+	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(bloodTrip(func(p, b string) { path, body = p, b })))
+	bad, unread, foreign, refused := map[string]int{}, 0, 0, 0
+	for i := 0; i < rounds; i++ {
+		var models, groups, gone, search []string
+		for _, f := range families {
+			if r.Intn(3) == 0 {
+				models = append(models, fmt.Sprintf(`%q:{"model":"M_%s","maxOutputTokens":65536%s}`, f, f, pick("", `,"thinkingLevel":"HIGH"`, `,"thinkingLevel":3`)))
+			}
+			var declared []string
+			for _, l := range levels {
+				if r.Intn(3) == 0 {
+					models = append(models, fmt.Sprintf(`"%s-%s":{"model":"M_%s_%s","maxOutputTokens":%s%s%s}`, f, l, f, l, pick("65536", "8192", "100", "0"), pick("", "", "", "", `,"disabled":true`, `,"isInternal":true`, `,"visibility":"PRIVATE"`), pick("", "", `,"thinkingLevel":"THINKING_LEVEL_LOW"`)))
+				}
+				if r.Intn(2) == 0 {
+					declared = append(declared, `{"thinkingSuffix":"`+l+`"}`)
+				}
+			}
+			if r.Intn(2) == 0 {
+				groups = append(groups, fmt.Sprintf(`%q:{"supportedThinkingLevels":[%s]}`, f, strings.Join(declared, ",")))
+			}
+		}
+		models = append(models, `"claude-opus-4-6-thinking":{"model":"C"}`, `"gpt-oss-120b-medium":{"model":"O"}`)
+		if r.Intn(2) == 0 {
+			for n, from := 1+r.Intn(2), []string{"gemini-old", families[r.Intn(5)]}; n > 0; n-- {
+				gone = append(gone, fmt.Sprintf(`%q:{"newModelId":%q}`, from[n-1], pick("gemini-old", families[r.Intn(5)], families[r.Intn(5)]+"-high", "claude-opus-4-6-thinking", "gpt-oss-120b-medium")))
+			}
+		}
+		if r.Intn(2) == 0 {
+			search = append(search, strconv.Quote(families[r.Intn(5)]+pick("", "-high", "-low")))
+		}
+		catalog := `{"models":{` + strings.Join(models, ",") + `},"groupedModels":{` + strings.Join(groups, ",") + `},"deprecatedModelIds":{` + strings.Join(gone, ",") + `},"webSearchModelIds":[` + strings.Join(search, ",") + `]}`
+		hints, ok := parseAntigravityModelCapabilityHints([]byte(catalog))
+		if !ok {
+			unread++
+			continue
+		}
+		auth := &coreauth.Auth{ID: fmt.Sprintf("blood-%d", i), Provider: "antigravity", Metadata: map[string]any{"access_token": "token-123", "refresh_token": "refresh", "expired": time.Now().Add(24 * time.Hour).Format(time.RFC3339), "project_id": "project-1"}, Attributes: map[string]string{"base_url": "http://test.invalid"}}
+		if !coreauth.StoreAntigravityModelCatalogWithCapabilities(ctx, auth, hints.modelEnums, hints.thinkingGroups, hints.thinkingWebSearch, hints.deprecatedModelReroutes, hints.deprecatedModelEnums, nil, buildCoreModelCatalogCapabilities(hints)) {
+			t.Fatal("Go did not keep the catalogue")
+		}
+		name := pick(families[r.Intn(5)], families[r.Intn(5)], families[r.Intn(5)]+"-"+levels[r.Intn(7)], "gemini-old") + pick("", "", "(high)", "(low)", "(minimal)", "(max)", "(2048)", "(none)")
+		stream := r.Intn(2) == 0
+		format, dialect, verb := sdktranslator.FormatGemini, "gemini", "generate"
+		in := `{"contents":[{"role":"user","parts":[{"text":"q"}]}],"generationConfig":{` + pick("", `"maxOutputTokens":50`, `"maxOutputTokens":70000`, `"temperature":1`) + `}` + pick("", `,"tools":[{"googleSearch":{}}]`) + `}`
+		if think := pick("", "", `"thinkingLevel":"high"`, `"thinkingLevel":"XHIGH"`, `"thinkingLevel":"low","includeThoughts":true`, `"thinkingBudget":1000`); think != "" {
+			in = strings.Replace(in, `"generationConfig":{}`, `"generationConfig":{"thinkingConfig":{`+think+`}}`, 1)
+		}
+		if r.Intn(2) == 0 {
+			format, dialect = sdktranslator.FormatOpenAI, "openai"
+			in = `{"model":"m","messages":[{"role":"user","content":"q"}]` + pick("", `,"reasoning_effort":"high"`, `,"reasoning_effort":"low"`, `,"reasoning_effort":"xhigh"`, `,"reasoning_effort":"none"`) + pick("", `,"max_tokens":70000`, `,"max_tokens":50`) + `}`
+		}
+		path, body = "", ""
+		req := coreexecutor.Request{Model: name, Payload: []byte(in)}
+		opts := coreexecutor.Options{SourceFormat: format, ResponseFormat: format, OriginalRequest: []byte(in), Stream: stream}
+		var err error
+		if stream {
+			verb = "stream"
+			var s *coreexecutor.StreamResult
+			if s, err = e.ExecuteStream(ctx, auth, req, opts); err == nil {
+				for range s.Chunks {
+				}
+			}
+		} else {
+			_, err = e.Execute(ctx, auth, req, opts)
+		}
+		out, fine := blood.BloodCall(19, name, dialect, verb, "", catalog, in)
+		note := func(kind, a, b string) {
+			if bad[kind]++; bad[kind] <= 3 {
+				t.Errorf("catalog %s %s\n  in    %s\n  go    %s\n  blood %s", kind, name, in+" "+catalog, a, b)
+			}
+		}
+		if strings.Contains(body, `"model":"claude`) || strings.Contains(body, `"model":"gpt`) {
+			foreign++
+			if fine || out != "400|not google" {
+				note("another maker's model", body, out)
+			}
+			continue
+		}
+		if body == "" {
+			refused++
+			// Go checks the level before it notices where a retired name leads.
+			if out == "400|not google" {
+				foreign++
+			} else if _, why, _ := strings.Cut(out, "|"); fine || why != fmt.Sprint(err) {
+				note("refusal", fmt.Sprint(err), out)
+			}
+			continue
+		}
+		if !fine {
+			note("only Blood refuses", body, out)
+			continue
+		}
+		lines := strings.SplitN(out, "\n", 3)
+		if lines[0] != "http://test.invalid"+path {
+			note("url", path, lines[0])
+		}
+		if a, b := bloodPlain(body), bloodPlain(lines[2]); a != b {
+			note("body", a, b)
+		}
+	}
+	t.Logf("catalogues: %d inputs, %d not read, %d led Go to another maker's model and Blood refused, %d refused by both, differences: %v", rounds, unread, foreign, refused, bad)
+}

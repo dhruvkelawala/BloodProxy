@@ -1,0 +1,540 @@
+/// Codex's answers as Claude's events and messages.
+namespace upstream
+
+/// A tool call as its events come in. Claude's events need one block at a time, so calls wait.
+priv struct Waited { id: str = "", name: str = "", block: i64 = -1, text: str = "", sent: u64 = 0, pieces: bool = false, announced: bool = false, started: bool = false, done: bool = false, closed: bool = false }
+
+/// Turns Codex's events into Claude's.
+priv struct ClaudeFromCodex {
+    names: Names,
+    /// What to say the prompt counted when the answer starts, as Codex only tells at the end.
+    guess: i64,
+    block: i64 = 0,
+    called: bool = false,
+    spoke: bool = false,
+    text: bool = false,
+    aside: bool = false,
+    thinking: bool = false,
+    seal: str = "",
+    thought: bool = false,
+    searched: Vec<str>,
+    found: Vec<str>,
+    search: str = "",
+    calls: Vec<Waited>,
+    keys: Map<str, u64>,
+    queue: Vec<u64>,
+    active: Option<u64> = .None,
+    latest: Option<u64> = .None,
+    later: Vec<std.bytes.Bytes>,
+}
+
+priv fn claude_from_codex(request: [u8], guess: i64) -> ClaudeFromCodex {
+    ClaudeFromCodex { names: message_names(json(request)), guess, searched: [], found: [], calls: [], keys: Map.new(), queue: [], later: [] }
+}
+
+priv fn tell(mut out: std.bytes.Bytes, d: Doc) { out.push_str("event: ${d.get("type").text()}\ndata: "); out.push_bytes(d.bytes()); out.push_str("\n\n") }
+
+priv fn open_block(index: i64, block: str) -> Doc {
+    let d = doc("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":$block}")
+    let _ = d.put_int("index", index)
+    d
+}
+
+priv fn block_delta(index: i64, kind: str, field: str, text: str) -> Doc {
+    let d = doc("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"$kind\",\"$field\":\"\"}}")
+    let _ = d.put_int("index", index)
+    let _ = d.put("delta.$field", text)
+    d
+}
+
+priv fn tell_end(mut out: std.bytes.Bytes, index: i64) { out.push_str("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":$index}\n\n") }
+
+priv fn start_text(mut s: ClaudeFromCodex, mut out: std.bytes.Bytes) {
+    if s.text { return }
+    s.text = true
+    tell(mut out, open_block(s.block, "{\"type\":\"text\",\"text\":\"\"}"))
+}
+
+priv fn end_text(mut s: ClaudeFromCodex, mut out: std.bytes.Bytes) { if s.text { tell_end(mut out, s.block); s.text = false; s.block += 1 } }
+
+priv fn start_thinking(mut s: ClaudeFromCodex, mut out: std.bytes.Bytes) {
+    if s.thinking { return }
+    s.thinking = true
+    tell(mut out, open_block(s.block, "{\"type\":\"thinking\",\"thinking\":\"\"}"))
+}
+
+priv fn think(s: ClaudeFromCodex, text: str, mut out: std.bytes.Bytes) { if text != "" { tell(mut out, block_delta(s.block, "thinking_delta", "thinking", text)) } }
+
+/// Ends a thinking block with the seal that lets it be sent back.
+priv fn end_thinking(mut s: ClaudeFromCodex, mut out: std.bytes.Bytes) {
+    if !s.thinking { return }
+    let seal: str = if s.aside { COMMENTARY.clone() } else { std.mem.replace(mut s.seal, "") }
+    if seal != "" { tell(mut out, block_delta(s.block, "signature_delta", "signature", seal)) }
+    tell_end(mut out, s.block)
+    s.block += 1
+    s.thinking = false
+}
+
+priv fn end_aside(mut s: ClaudeFromCodex, mut out: std.bytes.Bytes) { if s.aside { end_thinking(mut s, mut out) } }
+
+priv fn waited_keys(e: Json, item: Json) -> Vec<str> {
+    let out: Vec<str> = []
+    if e.get("output_index").exists() { out.push("output:${text_of(e.get("output_index").raw)}") }
+    for k in [("call", item.get("call_id").text()), ("call", e.get("call_id").text()), ("item", item.get("id").text()), ("item", e.get("item_id").text())] {
+        let key: str = "${k.0}:${k.1}"
+        if k.1 != "" && !out.contains(key) { out.push(key) }
+    }
+    out
+}
+
+priv fn waited_by(s: ClaudeFromCodex, keys: Vec<str>) -> Option<u64> { for k in keys { if s.keys.lookup(k) is .Some(x) { return .Some(x) } }; .None }
+
+priv fn alias(mut s: ClaudeFromCodex, at: u64, keys: Vec<str>) { for k in keys { s.keys.insert(k.clone(), at) } }
+
+priv fn note_call(mut s: ClaudeFromCodex, keys: Vec<str>) -> u64 {
+    let at = waited_by(s, keys) ?? NOWHERE
+    if at == NOWHERE { at = s.calls.len(); s.calls.push(Waited {}); s.queue.push(at) }
+    alias(mut s, at, keys)
+    at
+}
+
+/// The call an event is about: by its ids, or the latest when it names none.
+priv fn call_of(mut s: ClaudeFromCodex, e: Json, item: Json) -> u64 {
+    let keys = waited_keys(e, item)
+    if keys.len() == 0 && s.latest is .Some(x) { return x }
+    if waited_by(s, keys) is .Some(x) { return x }
+    let at = note_call(mut s, keys)
+    s.latest = .Some(at)
+    at
+}
+
+priv fn name_call(mut s: ClaudeFromCodex, at: u64, item: Json) {
+    if item.get("call_id").text() != "" { s.calls[at].id = item.get("call_id").text() }
+    if item.get("name").text() != "" { s.calls[at].name = item.get("name").text() }
+}
+
+/// The whole arguments, which win only over pieces they continue.
+priv fn settle_arguments(mut c: Waited, text: str) { if text != "" && (!c.pieces || text.starts_with(c.text)) { c.text = text.clone() } }
+
+priv fn send_arguments(mut s: ClaudeFromCodex, at: u64, mut out: std.bytes.Bytes) {
+    let active = if s.active is .Some(a) { a == at } else { false }
+    if !active || !s.calls[at].started || s.calls[at].closed || s.calls[at].sent >= s.calls[at].text.len() { return }
+    tell(mut out, block_delta(s.calls[at].block, "input_json_delta", "partial_json", s.calls[at].text[s.calls[at].sent..].clone()))
+    s.calls[at].sent = s.calls[at].text.len()
+}
+
+/// Sends the calls that are ready, one after another.
+priv fn send_calls(mut s: ClaudeFromCodex, mut out: std.bytes.Bytes) {
+    while true {
+        if s.active is .Some(at) {
+            send_arguments(mut s, at, mut out)
+            if !s.calls[at].done { return }
+            tell_end(mut out, s.calls[at].block)
+            if s.block <= s.calls[at].block { s.block = s.calls[at].block + 1 }
+            s.calls[at].closed = true
+            s.active = .None
+        }
+        let left: Vec<u64> = []
+        for q in s.queue { if !s.calls[q].closed { left.push(q) } }
+        s.queue = left
+        if s.queue.len() == 0 { return }
+        let at = s.queue[0]
+        if s.calls[at].name == "" { return }
+        s.calls[at].block = s.block
+        tell(mut out, open_block(s.block, built("{\"type\":\"tool_use\",\"id\":\"\",\"name\":\"\",\"input\":{}}", [("id", call_id_for_claude(s.calls[at].id, at)), ("name", restored(s.names, s.calls[at].name))])))
+        if s.calls[at].announced { tell(mut out, block_delta(s.block, "input_json_delta", "partial_json", "")) }
+        s.calls[at].started = true
+        s.active = .Some(at)
+        s.called = true
+        send_arguments(mut s, at, mut out)
+    }
+}
+
+priv fn call_id_for_claude(id: str, at: u64) -> str { short_call_id(claude_call_id(id, 0, at)) }
+
+/// Calls the ending lists, which may be the first word of them.
+priv fn last_calls(mut s: ClaudeFromCodex, r: Json, mut out: std.bytes.Bytes) {
+    let items = r.get("output").items()
+    for i in 0..items.len() {
+        let it = items[i]
+        if !it.get("type").is("function_call") { continue }
+        let keys = waited_keys(json(""), it)
+        if it.get("output_index").exists() { keys.push("output:${text_of(it.get("output_index").raw)}") }
+        if r.get("output").is_array() { keys.push("output:$i") }
+        let at = note_call(mut s, keys)
+        name_call(mut s, at, it)
+        settle_arguments(mut s.calls[at], it.get("arguments").text())
+        s.calls[at].done = true
+    }
+    for q in s.queue { if s.calls[q].name == "" { s.calls[q].closed = true }; s.calls[q].done = true }
+    send_calls(mut s, mut out)
+    s.keys = Map.new()
+    s.queue = []
+    s.active = .None
+    s.latest = .None
+}
+
+/// Events that must wait until the open call is complete.
+priv fn must_wait(e: Json) -> bool {
+    let k = e.get("type").text()
+    if k == "error" || k == "response.completed" || k == "response.incomplete" || k == "response.function_call_arguments.delta" || k == "response.function_call_arguments.done" { return false }
+    if k == "response.output_item.added" || k == "response.output_item.done" { return !e.get("item.type").is("function_call") }
+    true
+}
+
+priv fn replay_later(mut s: ClaudeFromCodex, mut out: std.bytes.Bytes) { for e in std.mem.replace(mut s.later, []) { claude_event(mut s, e, mut out) } }
+
+/// Counts as Claude gives them: cached tokens apart from the rest of the input.
+priv fn put_claude_usage(mut d: Doc, u: Json) {
+    let read = u.get("input_tokens_details.cached_tokens").int()
+    let write = u.get("input_tokens_details.cache_write_tokens").int()
+    if write <= 0 { write = u.get("input_tokens_details.cache_creation_tokens").int() }
+    let input = u.get("input_tokens").int()
+    for n in [read, write] { if n > 0 { input = if input >= n { input - n } else { 0 } } }
+    let output = u.get("output_tokens").int()
+    let _ = Doc.put_int(mut d, "usage.input_tokens", if input < 0 { 0 } else { input })
+    let _ = Doc.put_int(mut d, "usage.output_tokens", output)
+    if read > 0 { let _ = Doc.put_int(mut d, "usage.cache_read_input_tokens", read) }
+    if write > 0 { let _ = Doc.put_int(mut d, "usage.cache_creation_input_tokens", write) }
+    let t = u.get("output_tokens_details.reasoning_tokens")
+    if !t.is_number() || t.raw[0] == '-' { return }
+    let most: i64 = if output < 0 { 0 } else { output }
+    let _ = Doc.put_int(mut d, "usage.output_tokens_details.thinking_tokens", if t.number() >= most.to_f64() { most } else { t.int() })
+}
+
+priv fn claude_stop(r: Json, called: bool) -> str {
+    if called { return "tool_use" }
+    let stopped = r.get("stop_sequence").text() != ""
+    let why = r.get("stop_reason").text()
+    if why == "stop" && stopped { why = "stop_sequence" }
+    if why == "" { why = r.get("incomplete_details.reason").text() }
+    if why == "" && stopped { why = "stop_sequence" }
+    match why {
+        "max_tokens" | "max_output_tokens" => "max_tokens",
+        "stop_sequence" | "pause_turn" | "refusal" | "model_context_window_exceeded" => why,
+        "content_filter" => "refusal",
+        _ => "end_turn",
+    }
+}
+
+/// The words of a reasoning item: its summary, or failing that its text.
+priv fn reasoning_words(item: Json) -> str {
+    for p in ["summary", "content"] {
+        let v = item.get(p)
+        let out: str = ""
+        if v.is_array() { for x in v.items() { out.push(if x.get("text").exists() { x.get("text").text() } else { x.text() }) } } else { out = v.text() }
+        if out != "" { return out }
+    }
+    ""
+}
+
+/// What a search looked for and found, from whichever of the event or its item says.
+priv fn search_words(e: Json, item: Json) -> str {
+    for p in ["action.query", "query", "input.query"] { for v in [item, e] { let q = trim(v.get(p).text()); if q != "" { return q } } }
+    ""
+}
+
+/// The pages a search found, or "" when it doesn't list any.
+priv fn search_pages(e: Json, item: Json) -> str {
+    for list in [item.get("results"), e.get("results"), item.get("action.sources"), e.get("action.sources")] {
+        if !list.is_array() { continue }
+        let out: Vec<str> = []
+        for r in list.items() {
+            let url = trim(r.get("url").text())
+            if url == "" { continue }
+            let title = trim(r.get("title").text())
+            out.push(built("{\"type\":\"web_search_result\",\"title\":\"\",\"url\":\"\",\"page_age\":null}", [("url", url.clone()), ("title", if title == "" { url } else { title })]))
+        }
+        return joined(out)
+    }
+    ""
+}
+
+priv fn search_id(mut s: ClaudeFromCodex, e: Json, item: Json) -> str {
+    for p in ["id", "output_item_id", "call_id"] { for v in [item, e] { let id = trim(v.get(p).text()); if id != "" { return id } } }
+    if s.search != "" { return s.search.clone() }
+    for v in [item, e] { let id = trim(v.get("item_id").text()); if id != "" { return id } }
+    s.search = "web_search_${s.block}"
+    s.search.clone()
+}
+
+priv fn tell_search(mut s: ClaudeFromCodex, e: Json, item: Json, mut out: std.bytes.Bytes) {
+    let id = search_id(mut s, e, item)
+    let query = search_words(e, item)
+    let input: str = "{\"query\":${quoted(query, true)}}"
+    let fresh = !s.searched.contains(id)
+    if fresh {
+        end_text(mut s, mut out)
+        end_thinking(mut s, mut out)
+        tell(mut out, open_block(s.block, built("{\"type\":\"server_tool_use\",\"id\":\"\",\"name\":\"web_search\",\"input\":{}}", [("id", id.clone())])))
+    }
+    if query != "" { tell(mut out, block_delta(s.block, "input_json_delta", "partial_json", input)) }
+    if fresh { tell_end(mut out, s.block); s.searched.push(id.clone()); s.block += 1 }
+    let pages = search_pages(e, item)
+    if s.found.contains(id) || (query == "" && pages == "" && !item.get("action").exists()) { return }
+    let r = doc(built("{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"\",\"content\":[]}", [("tool_use_id", id.clone())]))
+    if pages != "" { let _ = r.put_raw("content", pages) }
+    tell(mut out, open_block(s.block, r.str()))
+    tell_end(mut out, s.block)
+    s.block += 1
+    if s.search == id { s.search = "" }
+    s.found.push(id)
+}
+
+priv fn message_words(item: Json) -> str {
+    let out: str = ""
+    if item.get("content").is_array() { for p in item.get("content").items() { if is_said_part(p) { out.push(refusal_of(p)) } } }
+    out
+}
+
+priv fn close_blocks(mut s: ClaudeFromCodex, mut out: std.bytes.Bytes) { end_thinking(mut s, mut out); end_text(mut s, mut out) }
+
+/// Appends what one of Codex's events becomes.
+priv fn claude_event(mut s: ClaudeFromCodex, event: [u8], mut out: std.bytes.Bytes) {
+    let e = json(event)
+    if s.active.is_some() && must_wait(e) { let own = std.bytes.Bytes.new(); own.push_bytes(event); s.later.push(own); return }
+    let item = e.get("item")
+    let kind = item.get("type").text()
+    let spoken = e.get("part.type").is("output_text") || e.get("part.type").is("refusal")
+    match e.get("type").text() {
+        "response.created" => {
+            let d = doc("{\"type\":\"message_start\",\"message\":{\"id\":\"\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":0,\"output_tokens\":0},\"content\":[],\"stop_reason\":null}}")
+            let _ = d.put("message.model", e.get("response.model").text())
+            let _ = d.put("message.id", e.get("response.id").text())
+            let _ = d.put_int("message.usage.input_tokens", s.guess)
+            s.guess = 0
+            tell(mut out, d)
+        }
+        "response.reasoning_summary_part.added" => {
+            end_text(mut s, mut out)
+            end_aside(mut s, mut out)
+            s.aside = false
+            if s.thinking { think(s, GAP, mut out) } else { start_thinking(mut s, mut out) }
+            s.thought = true
+        }
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+            end_text(mut s, mut out)
+            end_aside(mut s, mut out)
+            s.aside = false
+            start_thinking(mut s, mut out)
+            think(s, e.get("delta").text(), mut out)
+            s.thought = true
+        }
+        "response.content_part.added" => { if spoken && s.aside { start_thinking(mut s, mut out) } else { end_thinking(mut s, mut out); if spoken { start_text(mut s, mut out) } } }
+        "response.output_text.delta" | "response.refusal.delta" => {
+            let text = e.get("delta").text()
+            if text != "" { s.spoke = true }
+            if s.aside { start_thinking(mut s, mut out); think(s, text, mut out) }
+            else {
+                end_thinking(mut s, mut out)
+                start_text(mut s, mut out)
+                tell(mut out, block_delta(s.block, "text_delta", "text", text))
+            }
+        }
+        "response.content_part.done" => { if spoken { if s.aside { end_thinking(mut s, mut out) } else { end_text(mut s, mut out) } } }
+        "response.completed" | "response.incomplete" => {
+            let r = e.get("response")
+            close_blocks(mut s, mut out)
+            last_calls(mut s, r, mut out)
+            replay_later(mut s, mut out)
+            close_blocks(mut s, mut out)
+            let d = doc("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}")
+            let _ = d.put("delta.stop_reason", claude_stop(r, s.called))
+            if r.get("stop_sequence").text() != "" { let _ = d.put_raw("delta.stop_sequence", r.get("stop_sequence").raw) }
+            put_claude_usage(mut d, r.get("usage"))
+            tell(mut out, d)
+            out.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+        }
+        "response.output_item.added" => {
+            if kind == "message" { close_blocks(mut s, mut out); s.spoke = false; s.aside = is_aside(item) }
+            else if kind == "function_call" {
+                close_blocks(mut s, mut out)
+                s.aside = false
+                let at = note_call(mut s, waited_keys(e, item))
+                s.latest = .Some(at)
+                name_call(mut s, at, item)
+                if s.calls[at].name != "" { s.calls[at].announced = true }
+                send_calls(mut s, mut out)
+            } else if kind == "reasoning" {
+                end_text(mut s, mut out)
+                end_thinking(mut s, mut out)
+                s.aside = false
+                s.thought = false
+                s.seal = item.get("encrypted_content").text()
+            }
+        }
+        "response.output_item.done" => {
+            if kind == "message" {
+                let aside = s.aside || is_aside(item)
+                let text = message_words(item)
+                if s.spoke { if aside { end_aside(mut s, mut out) } }
+                else if text != "" && aside {
+                    close_blocks(mut s, mut out)
+                    s.aside = true
+                    start_thinking(mut s, mut out)
+                    think(s, text, mut out)
+                    end_aside(mut s, mut out)
+                } else if text != "" {
+                    end_thinking(mut s, mut out)
+                    start_text(mut s, mut out)
+                    tell(mut out, block_delta(s.block, "text_delta", "text", text))
+                    end_text(mut s, mut out)
+                    if s.queue.len() == 0 { replay_later(mut s, mut out) }
+                }
+                s.aside = false
+                s.spoke = false
+                return
+            }
+            if kind == "function_call" {
+                close_blocks(mut s, mut out)
+                let at = call_of(mut s, e, item)
+                name_call(mut s, at, item)
+                alias(mut s, at, waited_keys(e, item))
+                settle_arguments(mut s.calls[at], item.get("arguments").text())
+                s.calls[at].done = true
+                send_calls(mut s, mut out)
+            } else if kind == "reasoning" {
+                end_text(mut s, mut out)
+                end_aside(mut s, mut out)
+                s.aside = false
+                if item.get("encrypted_content").text() != "" { s.seal = item.get("encrypted_content").text() }
+                let words = if s.thought { "" } else { reasoning_words(item) }
+                if words != "" { start_thinking(mut s, mut out); think(s, words, mut out); s.thought = true }
+                if !s.thought && s.seal != "" { start_thinking(mut s, mut out) }
+                if s.thought || s.seal != "" { end_thinking(mut s, mut out) }
+                s.seal = ""
+                s.thought = false
+            } else if kind == "web_search_call" { tell_search(mut s, e, item, mut out) }
+        }
+        "response.function_call_arguments.delta" => {
+            let at = call_of(mut s, e, json(""))
+            let text = e.get("delta").text()
+            if text != "" { s.calls[at].text.push(text); s.calls[at].pieces = true }
+            send_arguments(mut s, at, mut out)
+        }
+        "response.function_call_arguments.done" => {
+            let at = call_of(mut s, e, json(""))
+            settle_arguments(mut s.calls[at], e.get("arguments").text())
+            send_arguments(mut s, at, mut out)
+        }
+        _ => {}
+    }
+    if s.queue.len() == 0 { replay_later(mut s, mut out) }
+}
+
+/// A Codex answer streamed to a Claude client.
+pub struct CodexMessagesStream {
+    priv reader: Reader
+    priv made: ClaudeFromCodex
+    priv closed: bool = false
+    pub usage: Usage = Usage {}
+    /// Something has gone to the client, so a failure can no longer be an HTTP error.
+    pub started: bool = false
+    pub failure: Option<Failure> = .None
+}
+
+/// `request` is the Claude request as the client sent it. `input_tokens` is what the answer's start
+/// should say the prompt counted; `claude_tokens` estimates it the way Go does.
+pub fn CodexMessagesStream.new(request: [u8], input_tokens: i64) -> CodexMessagesStream { CodexMessagesStream { reader: new_reader(), made: claude_from_codex(request, input_tokens) } }
+
+priv fn messages_line(mut s: CodexMessagesStream, line: [u8], now: i64, mut out: std.bytes.Bytes) {
+    let before = out.len()
+    match read_step(mut s.reader, line, now) {
+        .Skip => return,
+        .Broken(f) => { end_messages(mut s, .Some(copy_failure(f)), mut out); return }
+        .Event(e) => claude_event(mut s.made, e, mut out),
+        .Last(e) => { s.usage = responses_usage(json(e).get("response.usage")); claude_event(mut s.made, e, mut out); s.closed = true }
+    }
+    if out.len() > before { s.started = true }
+}
+
+/// Ends the stream, with an error event when it failed after it had started.
+priv fn end_messages(mut s: CodexMessagesStream, move failure: Option<Failure>, mut out: std.bytes.Bytes) {
+    s.closed = true
+    s.failure = if s.started || failure.is_some() { failure } else { .Some(empty_stream()) }
+    if s.started && s.failure is .Some(f) { out.push_str("event: error\ndata: ${claude_error(f.status, f.text)}\n\n") }
+}
+
+/// Adds bytes from upstream and appends what the client should get. It answers false once the answer
+/// is over.
+pub fn CodexMessagesStream.feed(mut s: CodexMessagesStream, chunk: [u8], now: i64, mut out: std.bytes.Bytes) -> bool {
+    let ready: Vec<std.bytes.Bytes> = []
+    for l in s.reader.lines.feed(chunk) { join_line(mut s.reader.joiner, l, mut ready) }
+    for l in ready { if !s.closed { messages_line(mut s, l, now, mut out) } }
+    !s.closed
+}
+
+/// The upstream stream is over. When it ended too soon this appends the error event a client needs,
+/// or, if nothing was sent, sets `failure` for an HTTP error.
+pub fn CodexMessagesStream.finish(mut s: CodexMessagesStream, now: i64, mut out: std.bytes.Bytes) {
+    if s.closed { return }
+    let ready: Vec<std.bytes.Bytes> = []
+    if s.reader.lines.rest() is .Some(l) { join_line(mut s.reader.joiner, l, mut ready) }
+    let_go(mut s.reader.joiner, mut ready)
+    for l in ready { if !s.closed { messages_line(mut s, l, now, mut out) } }
+    if !s.closed { end_messages(mut s, if s.started { .Some(Failure { status: 408, text: CUT_OFF, blame: .Request }) } else { .None }, mut out) }
+}
+
+/// One Claude message from Codex's event stream, for a client that didn't ask for a stream.
+pub fn codex_messages_whole(data: [u8], request: [u8], now: i64) -> Whole fails { Failure } {
+    let ending = codex_ending(data, now)?
+    let r = json(ending).get("response")
+    if !r.exists() { fail Failure { status: 502, text: BAD_PATCH } }
+    let names = message_names(json(request))
+    let d = doc("{\"id\":\"\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}")
+    let _ = d.put("id", r.get("id").text())
+    let _ = d.put("model", r.get("model").text())
+    put_claude_usage(mut d, r.get("usage"))
+    let blocks: Vec<str> = []
+    let searched: Vec<str> = []
+    let called = false
+    if r.get("output").is_array() {
+        let items = r.get("output").items()
+        for i in 0..items.len() {
+            let it = items[i]
+            let c = it.get("content")
+            match it.get("type").text() {
+                "reasoning" => {
+                    let words = reasoning_words(it)
+                    let seal = it.get("encrypted_content").text()
+                    if words == "" && seal == "" { continue }
+                    let b = doc(built("{\"type\":\"thinking\",\"thinking\":\"\"}", [("thinking", words)]))
+                    if seal != "" { let _ = b.put("signature", seal) }
+                    blocks.push(b.str())
+                }
+                "message" => {
+                    let said: Vec<str> = []
+                    if c.is_array() { for p in c.items() { if is_said_part(p) { said.push(refusal_of(p)) } } } else { said.push(c.text()) }
+                    for t in said {
+                        if t == "" { continue }
+                        blocks.push(if is_aside(it) { built("{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}", [("thinking", t.clone()), ("signature", COMMENTARY.clone())]) } else { text_block(t) })
+                    }
+                }
+                "web_search_call" => {
+                    let id = trim(it.get("id").text())
+                    let query = search_words(json(""), it)
+                    let pages = search_pages(json(""), it)
+                    if id == "" || searched.contains(id) || (query == "" && pages == "") { continue }
+                    let u = doc(built("{\"type\":\"server_tool_use\",\"id\":\"\",\"name\":\"web_search\",\"input\":{}}", [("id", id.clone())]))
+                    if query != "" { let _ = u.put_raw("input", "{\"query\":${quoted(query, true)}}") }
+                    blocks.push(u.str())
+                    let f = doc(built("{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"\",\"content\":[]}", [("tool_use_id", id.clone())]))
+                    if pages != "" { let _ = f.put_raw("content", pages) }
+                    blocks.push(f.str())
+                    searched.push(id)
+                }
+                "function_call" => {
+                    called = true
+                    let u = doc(built("{\"type\":\"tool_use\",\"id\":\"\",\"name\":\"\",\"input\":{}}", [("id", call_id_for_claude(it.get("call_id").text(), i)), ("name", restored(names, it.get("name").text()))]))
+                    let _ = u.put_raw("input", arguments_of(it.get("arguments")))
+                    blocks.push(u.str())
+                }
+                _ => {}
+            }
+        }
+    }
+    if blocks.len() > 0 { let _ = d.put_raw("content", joined(blocks)) }
+    let _ = d.put("stop_reason", claude_stop(r, called))
+    if r.get("stop_sequence").text() != "" { let _ = d.put_raw("stop_sequence", r.get("stop_sequence").raw) }
+    Whole { body: d.take(), usage: responses_usage(r.get("usage")) }
+}

@@ -1,0 +1,125 @@
+/// Who may call the proxy: Go's `config_access` provider and the key owner check that follows it.
+namespace settings
+
+/// Where a request may carry a key. Repeated headers keep their order. A header that is not UTF-8 must not
+/// be patched up to fit here; refuse the request instead.
+pub struct Credentials {
+    authorization: Vec<str> = []
+    goog_api_key: Vec<str> = []
+    api_key: Vec<str> = []
+    /// The raw query string, without `?`.
+    query: str = ""
+}
+
+/// Why a request was turned away. Holds no part of the key.
+@derive(Eq, Show)
+pub struct Denied { code: str, message: str, status: u32 }
+
+/// An accepted caller. There is no `Show`, because `key` is the client's own key.
+pub struct Client {
+    provider: str = "config-inline"
+    key: str
+    /// Which of the five places the key came from.
+    source: str
+    binding: Binding = Binding {}
+}
+
+/// The keys of one config, ready for checking.
+pub struct Access {
+    priv digests: Vec<Vec<u8>>
+    priv profiles: Vec<Profile>
+    priv keys: Vec<ProfileKey>
+    priv revoked: Set<str>
+    priv broken: bool
+}
+
+priv fn no_credentials() -> Denied { Denied { code: "no_credentials", message: "Missing API key", status: 401 } }
+priv fn bad_credential() -> Denied { Denied { code: "invalid_credential", message: "Invalid API key", status: 401 } }
+priv fn bad_profile() -> Denied { Denied { code: "client_profile_invalid", message: "Client profile is unavailable", status: 503 } }
+
+/// The key in an `Authorization` value. Without the `Bearer` scheme the whole value is the key.
+pub fn bearer(header: str) -> str {
+    let cut = header.find(" ") ?? return header.clone()
+    if lowered(header[..cut]) != "bearer" { return header.clone() }
+    trimmed(header[cut + 1..])
+}
+
+priv fn digest(s: str) -> Vec<u8> { let d = std.crypto.sha256(std.bytes.of_str(s)); d.to_vec() }
+
+/// Keys are trimmed; blank and repeated ones are dropped.
+pub fn normalize_keys(keys: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in keys {
+        let t = trimmed(k)
+        if t != "" && !out.contains(t) { out.push(move t) }
+    }
+    out
+}
+
+pub fn Access.new(api_keys: Vec<str>, profiles: Vec<Profile>, keys: Vec<ProfileKey>, revoked: Vec<str>) -> Access {
+    let a = Access { digests: [], profiles: profiles.clone(), keys: keys.clone(), revoked: Set.new(), broken: false }
+    for k in normalize_keys(api_keys) { a.digests.push(digest(k)) }
+    check_profiles(profiles, keys, api_keys) catch { ProfileError { .. } => { a.broken = true } }
+    check_revocations(keys, revoked) catch { ProfileError { .. } => { a.broken = true } }
+    for r in revoked { a.revoked.insert(r.clone()) }
+    a
+}
+
+/// Compares with every configured key, so the time taken says nothing about which one was close.
+priv fn configured(a: Access, key: str) -> bool {
+    let d = digest(key)
+    let found = false
+    for known in a.digests { if std.crypto.ct_eq(known, d) { found = true } }
+    found
+}
+
+priv fn first(v: Vec<str>) -> str { v.get_cloned(0) ?? "" }
+
+/// Go's provider: the first of the five places that holds a configured key wins.
+priv fn inventory(a: Access, c: Credentials) -> Client fails { Denied } {
+    let auth = first(c.authorization)
+    let goog = first(c.goog_api_key)
+    let own = first(c.api_key)
+    let key = first(query_values(c.query, "key"))
+    let token = first(query_values(c.query, "auth_token"))
+    if auth == "" && goog == "" && own == "" && key == "" && token == "" { fail no_credentials() }
+    let places: Vec<(str, str)> = [(bearer(auth), "authorization"), (goog, "x-goog-api-key"), (own, "x-api-key"), (key, "query-key"), (token, "query-auth-token")]
+    for p in places {
+        if p.0 == "" || !configured(a, p.0) { continue }
+        let b = bind_key(a.profiles, a.keys, p.0)
+        if b.problem.is_some() { fail bad_profile() }
+        return Client { key: p.0.clone(), source: p.1.clone(), binding: b.binding.clone() }
+    }
+    fail bad_credential()
+}
+
+/// Checks a request. `None` means that no keys are configured and the caller is let in unnamed.
+///
+/// A revoked key anywhere in the request refuses it, and a key tied to a profile must be the only key
+/// the request carries.
+pub fn Access.authenticate(a: Access, c: Credentials) -> Option<Client> fails { Denied } {
+    let accepted: Option<Client> = if a.digests.len() == 0 { .None } else { .Some(inventory(a, c)?) }
+    if a.broken { fail bad_profile() }
+    let given: Vec<str> = []
+    for h in c.authorization { given.push(bearer(h)) }
+    for h in c.goog_api_key { given.push(h.clone()) }
+    for h in c.api_key { given.push(h.clone()) }
+    given.append_cloned(query_values(c.query, "key"))
+    given.append_cloned(query_values(c.query, "auth_token"))
+    let distinct: Vec<str> = []
+    let bound = false
+    for raw in given {
+        if raw == "" { continue }
+        if !distinct.contains(raw) { distinct.push(raw.clone()) }
+        if a.revoked.contains(fingerprint(raw)) { fail bad_credential() }
+        let b = bind_key(a.profiles, a.keys, raw)
+        if b.problem.is_some() { fail bad_profile() }
+        if b.binding.bound && !configured(a, raw) { fail bad_credential() }
+        bound = bound || b.binding.bound
+    }
+    if bound {
+        if distinct.len() != 1 { fail bad_credential() }
+        return .Some(inventory(a, c)?)
+    }
+    accepted
+}

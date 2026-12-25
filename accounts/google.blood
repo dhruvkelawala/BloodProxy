@@ -1,0 +1,272 @@
+/// Google's sign-in for Antigravity: the tokens, whose account it is, and which Cloud project it uses.
+///
+/// Google's refresh tokens can be used again and again, so unlike the other two a refresh whose answer
+/// was lost may simply be repeated.
+namespace accounts.google
+
+pub const AUTHORIZE: str = "https://accounts.google.com/o/oauth2/v2/auth"
+pub const TOKEN: str = "https://oauth2.googleapis.com/token"
+pub const USERINFO: str = "https://www.googleapis.com/oauth2/v2/userinfo?alt=json"
+pub const CLOUD_CODE: str = "https://daily-cloudcode-pa.googleapis.com"
+pub const PORT: u32 = 51_121
+/// The client Antigravity's own command line signs in with, and the older one that files without an
+/// `oauth_client` field were made by. A refresh token only works with the client that got it.
+pub const CLIENT: str = "884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com"
+const SECRET: str = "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"
+pub const OLD_CLIENT: str = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
+const OLD_SECRET: str = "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"
+pub const SCOPE: str = "https://www.googleapis.com/auth/flexible-api"
+const AICODE_SCOPE: str = "https://www.googleapis.com/auth/aicode"
+const DAY: i64 = 86_400
+pub const NEEDS_VALIDATION: str = "validation_required"
+/// An answer longer than this isn't one Google would send here.
+pub const LARGEST: u64 = 1_048_576
+
+pub fn redirect(port: u32) -> str { "http://localhost:$port/oauth-callback" }
+
+pub fn authorize_url(state: str, challenge: str, redirect: str) -> str {
+    let f: Vec<(str, str)> = [("access_type", "offline"), ("client_id", CLIENT), ("prompt", "consent"), ("redirect_uri", redirect.clone()), ("response_type", "code"), ("scope", SCOPE), ("state", state.clone())]
+    if challenge.bare() != "" { f.push(("code_challenge", challenge.bare())); f.push(("code_challenge_method", "S256")) }
+    "$AUTHORIZE?${accounts.form(f)}"
+}
+
+/// Whether the newer client made this sign-in.
+pub fn is_unified(doc: std.json.Value) -> bool {
+    let made_by = std.text.lower(accounts.field(doc, "oauth_client"))
+    if made_by == "unified" || made_by == "enterprise" || made_by == "gcp" { return true }
+    if made_by == "consumer" || made_by == "legacy" { return false }
+    let flagged = match doc.get_view("unified") { .Some(v) => v.as_bool() == .Some(true), .None => false }
+    flagged || accounts.field(doc, "client_id") == CLIENT
+}
+
+pub fn exchange(code: str, redirect: str, verifier: str) -> accounts.Request {
+    let f: Vec<(str, str)> = [("code", code.clone()), ("client_id", CLIENT), ("client_secret", SECRET), ("redirect_uri", redirect.clone()), ("grant_type", "authorization_code")]
+    if verifier.bare() != "" { f.push(("code_verifier", verifier.bare())) }
+    accounts.post_form(TOKEN, f)
+}
+
+pub fn refresh(token: str, unified: bool) -> accounts.Request {
+    accounts.post_form(TOKEN, [("grant_type", "refresh_token"), ("refresh_token", token.clone()), ("client_id", if unified { CLIENT } else { OLD_CLIENT }), ("client_secret", if unified { SECRET } else { OLD_SECRET })])
+}
+
+/// What Google says about a sign-in that is over for good, as a fixed word; empty for anything else. A
+/// bare `invalid_grant` isn't proof.
+pub fn ended(status: u32, body: str) -> str {
+    if status != 400 && status != 401 && status != 403 { return "" }
+    let .Some(doc) = accounts.parse_doc(body) else { return "" }
+    let code = std.text.lower(first(doc, "error"))
+    for w in ["invalid_client", "unauthorized_client", "invalid_rapt", "token_revoked", "refresh_token_revoked", "refresh_token_expired"] { if code == w { return code } }
+    if code != "invalid_grant" { return "" }
+    if std.text.lower(first(doc, "error_subtype")) == "invalid_rapt" { return "invalid_rapt" }
+    let said = std.text.lower(first(doc, "error_description"))
+    if said.ends_with(".") { said = said[0..said.len() - 1].clone() }
+    for w in ["token has been expired or revoked", "refresh token expired", "refresh token revoked", "refresh token has been revoked"] { if said == w { return "invalid_grant" } }
+    ""
+}
+
+priv fn first(doc: std.json.Value, key: str) -> str { match doc.get_first_view(key) { .Some(v) => (v.as_str() ?? "").bare(), .None => "" } }
+
+/// `Retry-After-Ms`, then `Retry-After` in seconds or as a date. Zero is an answer too.
+pub fn retry_after(r: accounts.Response, now: i64) -> Option<i64> {
+    let ms = accounts.parse_int(r.header("Retry-After-Ms")) ?? -1
+    if ms >= 0 && ms <= 9_223_372_036_854 { return .Some(ms) }
+    let s = accounts.parse_int(r.header("Retry-After")) ?? -1
+    if s >= 0 && s <= 9_223_372_036 { return .Some(s * accounts.SECOND) }
+    match accounts.parse_http_date(r.header("Retry-After")) { .Some(t) => if t > now { .Some(t - now) } else { .None }, .None => .None }
+}
+
+/// A suspension for breaking the terms, told by Google's structured error and nothing looser.
+pub fn is_tos_body(status: u32, body: str) -> bool {
+    if status != 0 && status != 403 { return false }
+    let from = std.text.find_byte_from(body, 0, { c => c == '{' || c == '[' }) ?? return false
+    let v = std.json.Value.parse(body[from..body.len()].clone()) catch { std.json.Bad { .. } => return false }
+    let top = if v.is_array() { v.at(0) ?? std.json.Value.Null } else { v }
+    let e = accounts.section(top, "error")
+    let code = match e.get_view("code") { .Some(c) => c.as_f64() ?? 0.0, .None => 0.0 }
+    if (code != 403.0 && code != 7.0) || std.text.upper(accounts.field(e, "status")) != "PERMISSION_DENIED" { return false }
+    let .Some(details) = e.get_view("details") else { return false }
+    for i in 0..details.len() {
+        if details.at_view(i) is .Some(d) { if accounts.field(d, "@type") == "type.googleapis.com/google.rpc.ErrorInfo" && accounts.is_tos_reason(accounts.field(d, "reason")) { return true } }
+    }
+    false
+}
+
+/// Google sometimes puts an error inside a 200. This is the HTTP status it stands for.
+pub fn hidden_error(body: str) -> Option<u32> {
+    let v = std.json.Value.parse(body) catch { std.json.Bad { .. } => return .None }
+    if v.is_array() {
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { if x.is_object() { if hidden_in(x) is .Some(s) { return .Some(s) } } } }
+        return .None
+    }
+    if v.is_object() { hidden_in(v) } else { .None }
+}
+
+priv fn hidden_in(doc: std.json.Value) -> Option<u32> {
+    let e = first_value(doc, "error")
+    if e.is_null() { e = first_value(first_value(doc, "response"), "error") }
+    if e.is_null() { if first_value(doc, "details").is_array() { return status_of(doc) }; return .None }
+    match e {
+        .Object { .. } => status_of(e),
+        .Str { value } => {
+            let t = accounts.trimmed(value)
+            if t == "" { .None } else if std.text.lower(t) == "invalid_scope" { .Some(400) } else { .Some(status_named(t, std.text.upper(t).contains("ACCESS_TOKEN_SCOPE_INSUFFICIENT"))) }
+        },
+        .Bool { value } => if value { .Some(502) } else { .None },
+        .Number { .. } => if e.as_f64() == .Some(0.0) { .None } else { .Some(502) },
+        .List { items } => if items.len() > 0 { .Some(502) } else { .None },
+        .Null => .None,
+    }
+}
+
+priv fn first_value(doc: std.json.Value, key: str) -> std.json.Value { if doc.get_first_view(key) is .Some(v) { return v.to_owned() }; std.json.Value.Null }
+
+/// An error object says something if any field does; `{"code": 0}` and `{}` don't.
+priv fn status_of(e: std.json.Value) -> Option<u32> {
+    let says = false
+    for k in accounts.keys_of(e) {
+        if e.get_view(k) is .Some(v) {
+            says = says || match v {
+                .Null => false, .Str { value } => accounts.trimmed(value) != "", .List { items } => items.len() > 0, .Bool { .. } | .Object { .. } => true
+                .Number { .. } => !(k == "code" && v.as_f64() == .Some(0.0)),
+            }
+        }
+    }
+    if !says { return .None }
+    let code = match first_value(e, "code") { .Number { value } => accounts.parse_int(value.text) ?? 0, .Str { value } => accounts.parse_int(value) ?? 0, _ => 0 }
+    if code >= 400 && code <= 599 { return .Some(code.to_u32()) }
+    let by_code: [u32; 17] = [0, 499, 500, 400, 504, 404, 409, 403, 429, 400, 409, 400, 501, 500, 503, 500, 401]
+    if code >= 1 && code <= 16 { return .Some(by_code[code.to_u64()]) }
+    let status = match first_value(e, "status") { .Str { value } => accounts.trimmed(value), _ => "" }
+    let said = "${accounts.field(e, "message")} $status"
+    .Some(status_named(status, std.text.upper(said).contains("ACCESS_TOKEN_SCOPE_INSUFFICIENT")))
+}
+
+priv fn status_named(name: str, scope: bool) -> u32 {
+    match std.text.upper(name.bare()) {
+        "CANCELLED" => 499, "UNKNOWN" | "INTERNAL" | "DATA_LOSS" => 500, "INVALID_ARGUMENT" | "FAILED_PRECONDITION" | "OUT_OF_RANGE" => 400
+        "DEADLINE_EXCEEDED" => 504, "NOT_FOUND" => 404, "ALREADY_EXISTS" | "ABORTED" => 409, "PERMISSION_DENIED" => 403, "RESOURCE_EXHAUSTED" => 429
+        "UNIMPLEMENTED" => 501, "UNAVAILABLE" => 503, "UNAUTHENTICATED" => 401
+        _ => if scope { 403 } else { 502 },
+    }
+}
+
+priv fn refused(status: u32, r: accounts.Response, now: i64) -> accounts.Failure {
+    let over = ended(status, r.body)
+    let f = accounts.Failure.refused(if over != "" { 401 } else { status }, over, "antigravity token refresh failed with status $status: ${if over != "" { over } else { r.body }}")
+    f.ended = over != ""
+    f.tos = over == "" && is_tos_body(status, r.body)
+    // The owner has to confirm something with Google, and then the account works again.
+    if status == 403 && !f.tos && r.body.contains("\"VALIDATION_REQUIRED\"") { f.code = NEEDS_VALIDATION }
+    if status == 429 || status == 408 || status == 503 { f.retry_after = retry_after(r, now) }
+    f
+}
+
+pub fn read_refresh(r: accounts.Response, asked: i64) -> accounts.Reply {
+    if r.body.len() > LARGEST { return .No(accounts.Refusal { failure: accounts.Failure.refused(502, "", "antigravity token refresh response exceeded size limit") }) }
+    if !r.ok() { return .No(accounts.Refusal { failure: refused(r.status, r, asked) }) }
+    if hidden_error(r.body) is .Some(status) { return .No(accounts.Refusal { failure: refused(status, r, asked) }) }
+    match read_tokens(r.body, asked) { .Some(value) => .Fresh { value }, .None => .No(accounts.Refusal { failure: accounts.Failure.refused(502, "", "antigravity token refresh returned an unusable answer") }) }
+}
+
+/// The token answer as a flat record. `.None` without an access token that lasts.
+pub fn read_tokens(body: str, asked: i64) -> Option<std.json.Value> {
+    if body.len() > LARGEST { return .None }
+    let .Some(doc) = accounts.parse_doc(body) else { return .None }
+    for k in ["access_token", "refresh_token", "token_type", "scope"] { if doc.get_view(k) is .Some(v) { if !v.is_str() && !v.is_null() { return .None } } }
+    let lasts: i64 = match doc.get_view("expires_in") { .Some(v) => match v { .Number { value } => accounts.parse_int(value.text) ?? 0, _ => 0 }, .None => 0 }
+    if accounts.field(doc, "access_token") == "" || lasts <= 0 { return .None }
+    let out = accounts.empty_doc()
+    accounts.put_text(mut out, "access_token", accounts.field(doc, "access_token"))
+    accounts.put_text(mut out, "refresh_token", accounts.field(doc, "refresh_token"))
+    accounts.put(mut out, "expires_in", std.json.Value.from_i64(std.num.min(lasts, DAY)))
+    accounts.put_text(mut out, "scope", accounts.field_raw(doc, "scope"))
+    accounts.put(mut out, "timestamp", std.json.Value.from_i64(asked))
+    .Some(out)
+}
+
+/// Writes a refresh into the account file's fields. The token's life counts from when it was asked for.
+pub fn apply(mut doc: std.json.Value, value: std.json.Value) {
+    let asked = match value.get_view("timestamp") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+    let lasts = match value.get_view("expires_in") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+    accounts.put_text(mut doc, "access_token", accounts.field(value, "access_token"))
+    accounts.put_known(mut doc, "refresh_token", accounts.field(value, "refresh_token"))
+    accounts.put(mut doc, "expires_in", std.json.Value.from_i64(lasts))
+    accounts.put(mut doc, "timestamp", std.json.Value.from_i64(asked))
+    accounts.put_text(mut doc, "expired", accounts.stamp(accounts.later(asked, lasts * accounts.SECOND)))
+    accounts.put_text(mut doc, "type", "antigravity")
+    accounts.put_text(mut doc, "last_refresh", accounts.stamp(asked))
+}
+
+/// Whether the first token can already look up the account and its project. The newer client's can't
+/// until it's been refreshed once.
+pub fn has_scopes(scope: str) -> bool {
+    let all = accounts.words_of(scope)
+    all.contains("https://www.googleapis.com/auth/cloud-platform") && all.contains("https://www.googleapis.com/auth/userinfo.email")
+}
+pub fn has_aicode(scope: str) -> bool { accounts.words_of(scope).contains(AICODE_SCOPE) }
+
+pub fn userinfo(access: str) -> accounts.Request { accounts.get(USERINFO).bearing(access) }
+
+/// The verified email and Google's own number for the account.
+pub fn read_userinfo(r: accounts.Response) -> Option<(str, str)> {
+    if r.body.len() > LARGEST { return .None }
+    let .Some(doc) = accounts.parse_doc(r.body) else { return .None }
+    let verified = match doc.get_view("verified_email") { .Some(v) => v.as_bool() == .Some(true), .None => false }
+    let (email, id) = (clean_email(accounts.field_raw(doc, "email")), accounts.field_raw(doc, "id"))
+    if r.ok() && verified && email != "" && is_subject(id) { .Some((email, id)) } else { .None }
+}
+
+pub fn is_subject(id: str) -> bool {
+    if id.len() == 0 || id.len() > 128 { return false }
+    for i in 0..id.len() { if !std.text.is_ascii_digit(id.byte(i)) { return false } }
+    true
+}
+
+/// A plain address that's safe in a file name, or nothing.
+pub fn clean_email(raw: str) -> str {
+    for i in 0..raw.len() { if raw.byte(i) < 32 || raw.byte(i) == 127 { return "" } }
+    let e = raw.bare()
+    if e.len() > 240 || e.contains("..") { return "" }
+    let ats: u64 = 0; let at: u64 = 0
+    for i in 0..e.len() {
+        let c = e.byte(i)
+        if c == '@' { ats += 1; at = i; continue }
+        // What Go's address parser allows without quotes.
+        let atom = std.text.is_ascii_alnum(c) || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '+' || c == '-' || c == '=' || c == '^' || c == '_' || c == '`' || c == '{' || c == '}' || c == '~' || c == '.'
+        if !atom { return "" }
+    }
+    if ats != 1 || at == 0 || at + 1 == e.len() || e.starts_with(".") || e.ends_with(".") || e.byte(at - 1) == '.' || e.byte(at + 1) == '.' { return "" }
+    e
+}
+
+/// A lasting name for the account that doesn't give away Google's number for it.
+pub fn binding(subject: str) -> str { if is_subject(subject) { accounts.hash_hex("antigravity-google-subject:$subject") } else { "" } }
+
+pub fn old_file_name(email: str) -> str { let e = clean_email(email); if e == "" { "" } else { "antigravity-$e.json" } }
+
+/// Placeholders the desktop app uses when it has no Cloud project.
+pub fn is_placeholder(id: str) -> bool {
+    let t = std.text.lower(id.bare())
+    if t.starts_with("projects/") { t = t[9..t.len()].clone() }
+    t == "outside-of-project" || t == "default-cli-project" || t == "agy-sobi-project"
+}
+
+/// A Cloud project id out of what an answer calls one, or nothing.
+pub fn clean_project(raw: str) -> str {
+    for c in raw.chars() { if accounts.is_control(c) { return "" } }
+    let t = std.text.trim_bytes(raw, { c => c == ' ' })
+    if std.text.lower(t).starts_with("projects/") { t = t[9..t.len()].clone() }
+    if t == "" || is_placeholder(t) || t.contains("/") { return "" }
+    for c in t.chars() { if accounts.is_space(c) { return "" } }
+    t
+}
+
+/// Google's own rule for project ids: 6 to 30 of `a-z0-9-`, starting with a letter, not ending in a dash.
+pub fn is_project(id: str) -> bool {
+    if is_placeholder(id) || id.len() < 6 || id.len() > 30 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(std.text.is_ascii_lower(c) || (i > 0 && std.text.is_ascii_digit(c)) || (i > 0 && i + 1 < id.len() && c == '-')) { return false }
+    }
+    true
+}

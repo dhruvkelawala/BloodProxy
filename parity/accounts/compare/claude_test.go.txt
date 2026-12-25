@@ -1,0 +1,178 @@
+// Go's Claude sign-in against Blood's on random input. run.sh adds it by overlay.
+package claude
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math/rand"
+	"net/http"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	bloodcall "github.com/router-for-me/CLIProxyAPI/v8/docs"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+)
+
+//COMMON
+
+func TestBloodCompare(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	c := newTally(t)
+	defer c.report()
+	bits := []string{"a", "B", "9", "@", ".", " ", "\t", "\u00a0", "é", "/", "#", "&", "=", "+", "%", "~", "-", "_", "\"", "\\", "<", "\n", "🙂"}
+	for i := 0; i < rounds; i++ {
+		a, b, d := soup(r, 8, bits), soup(r, 5, bits), soup(r, 5, bits)
+		c.same("CredentialFileName", a+"|"+b+"|"+d, CredentialFileName(a, b, d), bloodcall.Text("claude.file", a, b, d))
+		c.same("generateCodeChallenge", a, generateCodeChallenge(a), bloodcall.Text("challenge", a))
+		console := r.Intn(2) == 0
+		scope := ClaudeOAuthScope
+		if console {
+			scope = claudeOAuthAuthorizeScope
+		}
+		link, _, _ := (&ClaudeAuth{authorizeScope: scope}).GenerateAuthURL(a, &PKCECodes{CodeChallenge: b})
+		c.same("GenerateAuthURL", a+"|"+b, link, bloodcall.Text("claude.url", a, b, console))
+
+		code, state := (&ClaudeAuth{}).parseCodeAndState(a)
+		if state == "" {
+			state = b
+		}
+		body, _ := json.Marshal(authorizationCodeExchangeRequest{"authorization_code", code, RedirectURI, ClientID, d, state})
+		var asked struct{ URL, Body string }
+		bloodcall.Into(&asked, "claude.exchange", a, b, d)
+		c.same("exchange body", a+"|"+b+"|"+d, string(body), asked.Body)
+
+	}
+	for i := 0; c.n["parseClaudeRetryAfter"] < rounds; i++ {
+		// Durations, dates and nonsense.
+		wait := soup(r, 5, []string{"1", "2", "0", "9", ".", "-", "+", "s", "m", "h", "e", " ", "_"})
+		if r.Intn(3) == 0 {
+			wait = pick(r, "Sun, 06 Nov 1994 08:49:37 GMT", "Thu, 24 Dec 2026 12:02:00 GMT", "Thu, 24 Dec 2026 12:30:00 GMT", "Thu, 24 Dec 2026 12:00:07 GMT", "120", "5", "301", "4.5", "1e3")
+		}
+		h := http.Header{}
+		h.Set(pick(r, "Retry-After", "Retry-After-Ms"), wait)
+		// Go reads the clock itself, so only waits that don't depend on it can be compared.
+		if _, errDate := http.ParseTime(strings.TrimSpace(wait)); errDate != nil {
+			var ms int64
+			bloodcall.Into(&ms, "claude.wait", map[string]any{"status": 429, "headers": flat(h)}, 0)
+			c.same("parseClaudeRetryAfter", wait, parseClaudeRetryAfter(&http.Response{Header: h}).Milliseconds(), ms)
+		}
+	}
+	compareTokens(r, c)
+	comparePredecessors(r, c)
+}
+
+func flat(h http.Header) map[string]string {
+	out := map[string]string{}
+	for k := range h {
+		out[k] = h.Get(k)
+	}
+	return out
+}
+
+func anyValue(r *rand.Rand, texts ...string) any {
+	switch r.Intn(9) {
+	case 0:
+		return nil
+	case 1:
+		return r.Intn(3) == 0
+	case 2:
+		return []any{}
+	case 3:
+		return map[string]any{}
+	case 4:
+		return r.Intn(100000) - 1000
+	default:
+		return pick(r, texts...)
+	}
+}
+
+// How Go would fill its token data from an answer; the profile lookup that follows is left out.
+func compareTokens(r *rand.Rand, c *tally) {
+	now := time.UnixMilli(1798113600000)
+	for i := 0; i < rounds; i++ {
+		doc := map[string]any{"access_token": "at", "expires_in": 3600}
+		put := func(m map[string]any, k string, texts ...string) {
+			if r.Intn(3) > 0 {
+				m[k] = pick(r, texts...)
+				if r.Intn(12) == 0 {
+					m[k] = anyValue(r, texts...)
+				}
+			}
+		}
+		put(doc, "access_token", "at", " at ", "")
+		put(doc, "refresh_token", "rt", "", " ")
+		put(doc, "token_type", "Bearer")
+		if r.Intn(4) == 0 {
+			doc["expires_in"] = anyValue(r, "3600")
+		}
+		org, who := map[string]any{}, map[string]any{}
+		put(org, "uuid", "o", "")
+		put(org, "name", "Org é", "")
+		put(org, "organization_type", " claude_pro ", "")
+		put(org, "rate_limit_tier", "t", " ")
+		put(who, "uuid", "u", "")
+		put(who, "email_address", "a@b", "")
+		doc["organization"], doc["account"] = org, who
+		if r.Intn(20) == 0 {
+			doc["account"] = anyValue(r, "x")
+		}
+		body, _ := json.Marshal(doc)
+		if r.Intn(40) == 0 {
+			body = body[:r.Intn(len(body))]
+		}
+		var tr tokenResponse
+		var want map[string]any
+		// Blood also refuses an answer without an access token, which Go would store.
+		if err := json.Unmarshal(body, &tr); err == nil && strings.TrimSpace(tr.AccessToken) != "" {
+			if strings.TrimSpace(tr.RefreshToken) == "" {
+				tr.RefreshToken = "sent"
+			}
+			want = map[string]any{"access_token": tr.AccessToken, "refresh_token": tr.RefreshToken, "email": tr.Account.EmailAddress, "account_uuid": tr.Account.UUID,
+				"organization_uuid": tr.Organization.UUID, "organization_name": tr.Organization.Name, "organization_type": strings.TrimSpace(tr.Organization.OrganizationType),
+				"rate_limit_tier": strings.TrimSpace(tr.Organization.RateLimitTier), "expired": now.Add(time.Duration(tr.ExpiresIn) * time.Second).UTC().Format(time.RFC3339)}
+		}
+		var got map[string]any
+		bloodcall.Into(&got, "claude.tokens", string(body), "sent", now.UnixMilli())
+		c.same("token answer", string(body), want, got)
+	}
+}
+
+func comparePredecessors(r *rand.Rand, c *tally) {
+	org := func() string { return pick(r, "", "org-1", "ORG-1", "org-2") }
+	who := func() string { return pick(r, "", "acc-1", "ACC-1", "acc-2") }
+	for i := 0; i < rounds; i++ {
+		email := pick(r, "me@x.com", "Me@x.com", "")
+		o, a := org(), who()
+		target := &coreauth.Auth{Provider: "claude", Metadata: map[string]any{"email": email, "organization_uuid": o, "account_uuid": a}, FileName: CredentialFileName(email, o, a)}
+		if r.Intn(10) == 0 {
+			target.FileName = "other.json"
+		}
+		var all []*coreauth.Auth
+		var sent []map[string]any
+		for n := r.Intn(4); n > 0; n-- {
+			name := CredentialFileName(pick(r, "me@x.com", "ME@x.com"), pick(r, "", "", org()), pick(r, "", who()))
+			doc := map[string]any{"organization_uuid": org(), "account_uuid": who()}
+			p := pick(r, "claude", "claude", "claude", "codex")
+			all = append(all, &coreauth.Auth{ID: name, FileName: name, Provider: p, Metadata: doc})
+			sent = append(sent, map[string]any{"id": name, "provider": p, "doc": doc})
+		}
+		found, _ := FindMatchingLegacyCredential(context.Background(), listOf(all), target)
+		want := ""
+		if found != nil {
+			want = found.FileName
+		}
+		if sent == nil {
+			sent = []map[string]any{}
+		}
+		c.same("FindMatchingLegacyCredential", fmt.Sprint(sent, target.FileName), want, bloodcall.Text("claude.predecessor", sent, map[string]any{"id": target.FileName, "doc": target.Metadata}))
+	}
+}
+
+type listOf []*coreauth.Auth
+
+func (l listOf) List(context.Context) ([]*coreauth.Auth, error)          { return l, nil }
+func (listOf) Save(context.Context, *coreauth.Auth) (string, error) { return "", nil }
+func (listOf) Delete(context.Context, string) error                 { return nil }

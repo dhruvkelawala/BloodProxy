@@ -1,0 +1,758 @@
+/// Codex's answers as `/v1/chat/completions` chunks and bodies.
+namespace upstream
+
+const GAP: str = "\n\n"
+
+/// What a chat request declared about its tools, needed to name calls the way the client did.
+priv struct ChatTools { names: Names, patches: Vec<str> }
+
+priv fn chat_tools(request: [u8]) -> ChatTools {
+    let b = json(request)
+    let patches: Vec<str> = []
+    let functions: Vec<str> = []
+    let decided: Vec<str> = []
+    for t in b.get("tools").items() {
+        let kind = trim(t.get("type").text())
+        if t.get("type").is("function") { functions.push(t.get("function.name").text()) }
+        let c = if t.get("type").is("custom") { custom_part(t) } else { t }
+        let name = trim(c.get("name").text())
+        if name == "" { name = trim(c.get("function.name").text()) }
+        if name == "" || decided.contains(name) || !(kind == "" || kind == "function" || kind == "custom") { continue }
+        decided.push(name.clone())
+        if kind == "custom" && name == "apply_patch" { patches.push(name) }
+    }
+    let kept: Vec<str> = []
+    for p in patches { if !functions.contains(p) { kept.push(p.clone()) } }
+    ChatTools { names: chat_names(b), patches: kept }
+}
+
+priv fn is_patch_call(t: ChatTools, item: Json) -> bool { item.get("type").is("custom_tool_call") && t.patches.contains(full_name(item.get("namespace").text(), item.get("name").text())) }
+
+/// A message item of the answer, which may be ordinary text or commentary shown as reasoning.
+priv struct Said {
+    id: str, index: Option<i64>,
+    added: bool = false, known: bool = false, aside: bool = false, spoke: bool = false, done: bool = false, begun: bool = false, queued: bool = false,
+    text: str = "", notes: Vec<std.bytes.Bytes>,
+}
+
+@derive(Copy)
+priv struct Call { index: i64, sent: bool = false, patch: bool, begun: bool = false, closed: bool = false, done: bool = false }
+
+/// Turns Codex's events into chat chunks.
+priv struct ChatFromCodex {
+    asked: str,
+    tools: ChatTools,
+    tier: str = "",
+    id: str = "",
+    created: i64 = 0,
+    model: str,
+    calls: Vec<Call>,
+    call_keys: Map<str, u64>,
+    said: Vec<Said>,
+    open: Vec<u64>,
+    by_id: Map<str, u64>,
+    by_index: Map<i64, u64>,
+    loose: Option<u64> = .None,
+    active: Option<u64> = .None,
+    queue: Vec<u64>,
+    shown: bool = false,
+    spoke: bool = false,
+    runes: i64 = 0,
+    cited: Set<str>,
+    thought: bool = false,
+    newlines: u64 = 0,
+    /// The commentary message the reasoning so far ends in, if it does.
+    aside: Option<u64> = .None,
+    images: Map<str, str>,
+}
+
+priv fn chat_from_codex(request: [u8], asked: str) -> ChatFromCodex {
+    ChatFromCodex {
+        asked: asked.clone(), tools: chat_tools(request), model: asked.clone(), calls: [], call_keys: Map.new(), said: [], open: [], by_id: Map.new(), by_index: Map.new(),
+        queue: [], cited: Set.new(), images: Map.new(),
+    }
+}
+
+priv fn tier_of(r: Json) -> str { if r.get("service_tier").is_text() { trim(r.get("service_tier").text()) } else { "" } }
+
+priv fn new_chunk(s: ChatFromCodex, e: Json) -> Doc {
+    let d = doc("{\"id\":\"\",\"object\":\"chat.completion.chunk\",\"created\":12345,\"model\":\"model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null,\"native_finish_reason\":null}]}")
+    if s.tier != "" { let _ = d.put("service_tier", s.tier) }
+    let model: str = if e.get("model").exists() { e.get("model").text() } else if s.model != "" { s.model.clone() } else { s.asked.clone() }
+    if e.get("model").exists() || model != "" { let _ = d.put("model", model) }
+    let _ = d.put_int("created", s.created)
+    let _ = d.put("id", s.id)
+    d
+}
+
+/// Token counts under the names chat clients read.
+priv fn put_chat_usage(mut d: Doc, u: Json) {
+    if !u.exists() { return }
+    for f in [("output_tokens", "completion_tokens"), ("total_tokens", "total_tokens"), ("input_tokens", "prompt_tokens"), ("input_tokens_details.cached_tokens", "prompt_tokens_details.cached_tokens")] {
+        if u.get(f.0).exists() { let _ = Doc.put_int(mut d, "usage.${f.1}", u.get(f.0).int()) }
+    }
+    let w = u.get("input_tokens_details.cache_write_tokens")
+    if w.is_number() && digits(text_of(w.raw), false) { for n in ["cache_write_tokens", "cached_creation_tokens"] { let _ = Doc.put_raw(mut d, "usage.prompt_tokens_details.$n", w.raw) } }
+    let r = u.get("output_tokens_details.reasoning_tokens")
+    if r.exists() { let _ = Doc.put_int(mut d, "usage.completion_tokens_details.reasoning_tokens", r.int()) }
+}
+
+priv fn list_of(v: Json) -> Vec<Json> from { v } { if v.is_array() { v.items() } else if v.exists() { [v] } else { [] } }
+
+priv fn keep_notes(mut out: Vec<std.bytes.Bytes>, v: Json) { for n in list_of(v) { let own = std.bytes.Bytes.new(); own.push_bytes(n.raw); out.push(own) } }
+
+priv fn notes_in(e: Json) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    for p in ["annotation", "annotations", "part.annotations"] { keep_notes(mut out, e.get(p)) }
+    keep_notes(mut out, e.get("item.annotations"))
+    let c = e.get("item.content")
+    if c.is_array() { for p in c.items() { keep_notes(mut out, p.get("annotations")) } }
+    out
+}
+
+/// Link citations, moved to where their text ended up, each only once.
+priv fn citations(notes: Vec<std.bytes.Bytes>, offset: i64, mut seen: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in notes {
+        let n = json(raw)
+        if !n.get("type").is("url_citation") { continue }
+        let from = n.get("start_index").int()
+        let to = n.get("end_index").int()
+        if from + offset < 0 || to < from { continue }
+        let url = n.get("url").text()
+        let id = n.get("id").text()
+        let key: str = "${if url == "" { id } else { url }}\0$from"
+        let other: str = "id\0$id"
+        if seen.contains(key) || (id != "" && seen.contains(other)) { continue }
+        let _ = seen.insert(key)
+        if id != "" { let _ = seen.insert(other) }
+        let d = doc("{\"type\":\"url_citation\",\"url\":\"\",\"title\":\"\",\"start_index\":0,\"end_index\":0}")
+        let _ = d.put("url", url)
+        let _ = d.put("title", n.get("title").text())
+        let _ = d.put_int("start_index", from + offset)
+        let _ = d.put_int("end_index", to + offset)
+        out.push(d.str())
+    }
+    out
+}
+
+priv fn trailing(before: u64, text: str) -> u64 {
+    let n = before
+    let b: [u8] = text
+    for c in b { n = if c != '\n' { 0 } else if n < 2 { n + 1 } else { n } }
+    n
+}
+
+/// Reasoning text, set apart from commentary before it. `from` is the message it belongs to, if any.
+priv fn reasoned(mut s: ChatFromCodex, text: str, from: Option<u64>) -> str {
+    let apart = if from is .Some(a) { if s.aside is .Some(b) { a != b } else { true } } else { s.aside.is_some() }
+    let out: str = if s.thought && s.newlines < 2 && apart { "$GAP$text" } else { text.clone() }
+    s.thought = true
+    s.newlines = trailing(s.newlines, out)
+    s.aside = from
+    out
+}
+
+priv fn add_said(mut s: ChatFromCodex, id: str, index: Option<i64>) -> u64 {
+    s.said.push(Said { id: id.clone(), index, notes: [] })
+    s.said.len() - 1
+}
+
+priv fn list_said(mut s: ChatFromCodex, at: u64) {
+    let id = s.said[at].id.clone()
+    if id != "" { s.by_id.insert(id, at) }
+    if s.said[at].index is .Some(i) { s.by_index.insert(i, at) }
+    if !s.open.contains(at) { s.open.push(at) }
+}
+
+priv fn unlist_said(mut s: ChatFromCodex, at: u64) {
+    let id = s.said[at].id.clone()
+    if id != "" && s.by_id.lookup(id) is .Some(x) && x == at { let _ = s.by_id.remove(id) }
+    if s.said[at].index is .Some(i) && s.by_index.lookup(i) is .Some(x) && x == at { let _ = s.by_index.remove(i) }
+    let left: Vec<u64> = []
+    for o in s.open { if o != at { left.push(o) } }
+    s.open = left
+}
+
+priv fn find_said(s: ChatFromCodex, id: str, index: Option<i64>) -> Option<u64> {
+    if id != "" && s.by_id.lookup(id) is .Some(x) { return .Some(x) }
+    let .Some(i) = index else { return .None }
+    let .Some(x) = s.by_index.lookup(i) else { return .None }
+    if id == "" || s.said[x].id == "" { .Some(x) } else { .None }
+}
+
+/// Gives a message seen without id or position the ones that arrived later.
+priv fn adopt(mut s: ChatFromCodex, id: str, index: Option<i64>) -> Option<u64> {
+    let .Some(at) = s.loose else { return .None }
+    if s.open.len() > 0 { return .None }
+    s.loose = .None
+    if id != "" { s.said[at].id = id.clone() }
+    if index.is_some() { s.said[at].index = index }
+    list_said(mut s, at)
+    .Some(at)
+}
+
+priv fn said_key(e: Json, item: Json) -> (str, Option<i64>) {
+    let id = trim(item.get("id").text())
+    if id == "" { id = trim(e.get("item_id").text()) }
+    let i = e.get("output_index")
+    (id, if i.is_number() { .Some(i.int()) } else { .None })
+}
+
+priv fn is_aside(item: Json) -> bool { item.get("phase").is("commentary") }
+
+/// The message a text delta belongs to.
+priv fn said_for_delta(mut s: ChatFromCodex, e: Json, spoke: bool) -> Option<u64> {
+    let (id, index) = said_key(e, json(""))
+    if id == "" && index is .None {
+        let at = NOWHERE
+        if s.open.len() == 1 { at = s.open[0] }
+        else if s.loose is .Some(l) { at = l; if !s.said[l].added { s.said[l].known = true } }
+        else if s.open.len() == 0 { at = add_said(mut s, "", .None); s.said[at].known = true; s.loose = .Some(at) }
+        if at == NOWHERE { if spoke { s.spoke = true }; return .None }
+        if spoke { s.said[at].spoke = true }
+        return .Some(at)
+    }
+    let at = keyed_said(mut s, id, index)
+    if s.said[at].id == "" { s.said[at].id = id.clone() }
+    if s.said[at].index is .None { s.said[at].index = index }
+    if spoke { s.said[at].spoke = true }
+    list_said(mut s, at)
+    .Some(at)
+}
+
+priv fn keyed_said(mut s: ChatFromCodex, id: str, index: Option<i64>) -> u64 {
+    if find_said(s, id, index) is .Some(x) { return x }
+    if adopt(mut s, id, index) is .Some(x) { return x }
+    add_said(mut s, id, index)
+}
+
+priv fn said_for_notes(mut s: ChatFromCodex, e: Json) -> Option<u64> {
+    let (id, index) = said_key(e, json(""))
+    if id == "" && index is .None {
+        if s.open.len() == 1 { return .Some(s.open[0]) }
+        if s.loose.is_some() { return s.loose }
+        if s.open.len() == 0 && s.shown { let at = add_said(mut s, "", .None); s.loose = .Some(at); return .Some(at) }
+        return .None
+    }
+    let fresh = s.said.len()
+    let at = keyed_said(mut s, id, index)
+    if at == fresh { list_said(mut s, at) }
+    .Some(at)
+}
+
+/// The text and notes a message was holding back, as a chunk.
+priv fn show_held(mut s: ChatFromCodex, at: u64, e: Json) -> Option<str> {
+    let text = std.mem.replace(mut s.said[at].text, "")
+    let notes: Vec<std.bytes.Bytes> = std.mem.replace(mut s.said[at].notes, [])
+    if text == "" && notes.len() == 0 { return .None }
+    let offset = s.runes
+    if text != "" {
+        if !s.said[at].begun && s.shown { text = "$GAP$text"; offset += 2 }
+        s.said[at].begun = true
+        s.shown = true
+        s.runes += text.char_count().to_i64()
+    }
+    let links = citations(notes, offset, mut s.cited)
+    if text == "" && links.len() == 0 { return .None }
+    let d = new_chunk(s, e)
+    let _ = d.put("choices.0.delta.role", "assistant")
+    if text != "" { let _ = d.put("choices.0.delta.content", text) }
+    if links.len() > 0 { let _ = d.put_raw("choices.0.delta.annotations", joined(links)) }
+    .Some(d.str())
+}
+
+priv fn show_aside(mut s: ChatFromCodex, at: u64, e: Json) -> Option<str> {
+    s.said[at].notes = []
+    let text = std.mem.replace(mut s.said[at].text, "")
+    if text == "" { return .None }
+    let d = new_chunk(s, e)
+    let _ = d.put("choices.0.delta.role", "assistant")
+    let _ = d.put("choices.0.delta.reasoning_content", reasoned(mut s, text, .Some(at)))
+    .Some(d.str())
+}
+
+priv fn enqueue(mut s: ChatFromCodex, at: u64) { if !s.said[at].queued { s.said[at].queued = true; s.queue.push(at) } }
+priv fn is_active(s: ChatFromCodex, at: u64) -> bool { if s.active is .Some(a) { a == at } else { false } }
+priv fn other_active(s: ChatFromCodex, at: u64) -> bool { s.active.is_some() && !is_active(s, at) }
+
+priv fn next_queued(mut s: ChatFromCodex) -> u64 { let at = s.queue.remove(0) catch { NotFound => NOWHERE }; s.said[at].queued = false; at }
+
+priv fn show_queued(mut s: ChatFromCodex, e: Json, mut out: Vec<str>) {
+    while s.active is .None && s.queue.len() > 0 {
+        let at = next_queued(mut s)
+        if s.said[at].aside { continue }
+        if show_held(mut s, at, e) is .Some(c) { out.push(c) }
+        if !s.said[at].done && s.said[at].begun { s.active = .Some(at); return }
+    }
+}
+
+/// Everything still held back when the answer ends.
+priv fn show_rest(mut s: ChatFromCodex, e: Json, mut out: Vec<str>) {
+    s.active = .None
+    while s.queue.len() > 0 {
+        let at = next_queued(mut s)
+        s.said[at].done = true
+        if !s.said[at].aside && show_held(mut s, at, e) is .Some(c) { out.push(c) }
+    }
+    let rest: Vec<u64> = []
+    for at in s.open { if s.said[at].text != "" || s.said[at].notes.len() > 0 { rest.push(at) } }
+    rest.sort()
+    let output = e.get("response.output")
+    let items = if output.is_array() { output.items() } else { [] }
+    for at in rest {
+        s.said[at].done = true
+        if !s.said[at].known {
+            for i in 0..items.len() {
+                if !items[i].get("type").is("message") || !is_aside(items[i]) { continue }
+                let same = (s.said[at].id != "" && items[i].get("id").is(s.said[at].id)) || (if s.said[at].index is .Some(x) { x == i.to_i64() } else { false })
+                if same { s.said[at].known = true; s.said[at].aside = true }
+            }
+        }
+        unlist_said(mut s, at)
+        if s.said[at].aside { if show_aside(mut s, at, e) is .Some(c) { out.push(c) } }
+        else if show_held(mut s, at, e) is .Some(c) { out.push(c) }
+    }
+    if s.loose is .Some(at) && (s.said[at].text != "" || s.said[at].notes.len() > 0) {
+        s.loose = .None
+        s.said[at].done = true
+        if !(s.said[at].known && s.said[at].aside) && show_held(mut s, at, e) is .Some(c) { out.push(c) }
+    }
+}
+
+/// The loose message holds only notes, so a message that starts now is that one.
+priv fn only_notes(s: ChatFromCodex) -> Option<u64> {
+    let .Some(at) = s.loose else { return .None }
+    if !s.said[at].added && !s.said[at].spoke && !s.said[at].begun && s.said[at].notes.len() > 0 { .Some(at) } else { .None }
+}
+
+priv fn settle(mut s: ChatFromCodex, at: u64, aside: bool) {
+    s.said[at].added = true
+    s.said[at].known = true
+    s.said[at].aside = aside
+    if aside { s.said[at].notes = [] }
+}
+
+priv fn start_message(mut s: ChatFromCodex, e: Json, item: Json, mut out: Vec<str>) {
+    let (id, index) = said_key(e, item)
+    let aside = is_aside(item)
+    if id == "" && index is .None {
+        s.spoke = false
+        if only_notes(s) is .Some(at) { settle(mut s, at, aside); return }
+        if s.loose is .Some(at) && is_active(s, at) { s.active = .None; show_queued(mut s, e, mut out) }
+        let at = add_said(mut s, "", .None)
+        settle(mut s, at, aside)
+        s.loose = .Some(at)
+        return
+    }
+    if find_said(s, id, index) is .Some(at) {
+        if !s.said[at].added {
+            s.said[at].added = true
+            s.said[at].known = true
+            s.said[at].aside = aside
+            if s.said[at].id == "" { s.said[at].id = id.clone() }
+            if s.said[at].index is .None { s.said[at].index = index }
+            list_said(mut s, at)
+            if aside { if show_aside(mut s, at, e) is .Some(c) { out.push(c) } }
+            else if s.said[at].text != "" {
+                if other_active(s, at) { enqueue(mut s, at) }
+                else { s.active = .Some(at); if show_held(mut s, at, e) is .Some(c) { out.push(c) } }
+            }
+            return
+        }
+        unlist_said(mut s, at)
+        if is_active(s, at) { s.active = .None; show_queued(mut s, e, mut out) }
+    }
+    if s.open.len() == 0 && only_notes(s).is_some() { if adopt(mut s, id, index) is .Some(at) { settle(mut s, at, aside) }; return }
+    let at = add_said(mut s, id, index)
+    settle(mut s, at, aside)
+    list_said(mut s, at)
+}
+
+/// The message an ending event closes, and whether its text already went out as deltas.
+priv fn end_message(mut s: ChatFromCodex, e: Json, item: Json) -> (u64, bool) {
+    let aside = is_aside(item)
+    let (id, index) = said_key(e, item)
+    let at = NOWHERE
+    if id == "" && index is .None {
+        if s.open.len() == 1 { at = s.open[0]; unlist_said(mut s, at) }
+        else if s.loose is .Some(l) { at = l; s.loose = .None }
+    } else if find_said(s, id, index) is .Some(x) { at = x; unlist_said(mut s, at) }
+    else if s.loose is .Some(l) && s.open.len() == 0 && (!s.said[l].added || item.get("phase").text() == "" || s.said[l].aside == aside) { at = l; s.loose = .None }
+    let spoke = s.spoke
+    if at == NOWHERE { at = add_said(mut s, id, index); s.spoke = false }
+    else if s.said[at].spoke { spoke = true } else { s.spoke = false }
+    s.said[at].done = true
+    s.said[at].known = true
+    s.said[at].aside = aside || s.said[at].aside
+    (at, spoke)
+}
+
+priv fn refusal_of(p: Json) -> str { let t = p.get("refusal").text(); if p.get("type").is("refusal") && t != "" { t } else { p.get("text").text() } }
+priv fn is_said_part(p: Json) -> bool { p.get("type").is("output_text") || p.get("type").is("refusal") }
+
+priv fn finish_message(mut s: ChatFromCodex, e: Json, item: Json, mut out: Vec<str>) {
+    let (at, spoke) = end_message(mut s, e, item)
+    if !spoke { for p in item.get("content").items() { if is_said_part(p) { s.said[at].text.push(refusal_of(p)) } } }
+    if s.said[at].aside { if show_aside(mut s, at, e) is .Some(c) { out.push(c) }; return }
+    for n in notes_in(e) { let own = std.bytes.Bytes.new(); own.push_bytes(n); s.said[at].notes.push(own) }
+    if other_active(s, at) { if s.said[at].text != "" || s.said[at].notes.len() > 0 { enqueue(mut s, at) }; return }
+    if show_held(mut s, at, e) is .Some(c) { out.push(c) }
+    if is_active(s, at) { s.active = .None }
+    show_queued(mut s, e, mut out)
+}
+
+priv fn find_call(s: ChatFromCodex, e: Json, item: Json) -> Option<u64> {
+    for id in [e.get("item_id").text(), item.get("id").text()] { if id != "" && s.call_keys.lookup("item:$id") is .Some(x) { return .Some(x) } }
+    if e.get("output_index").exists() && s.call_keys.lookup("output:${text_of(e.get("output_index").raw)}") is .Some(x) { return .Some(x) }
+    if s.calls.len() == 0 { .None } else { .Some(s.calls.len() - 1) }
+}
+
+priv fn add_call(mut s: ChatFromCodex, e: Json, item: Json) -> u64 {
+    let at = s.calls.len()
+    s.calls.push(Call { index: at.to_i64(), patch: is_patch_call(s.tools, item) })
+    for id in [e.get("item_id").text(), item.get("id").text()] { if id != "" { s.call_keys.insert("item:$id", at) } }
+    if e.get("output_index").exists() { s.call_keys.insert("output:${text_of(e.get("output_index").raw)}", at) }
+    at
+}
+
+priv fn close_patch(mut c: Call, input: str) -> str {
+    if c.closed { return "" }
+    c.closed = true
+    if c.begun { "\"}" } else { wrap_patch(input) }
+}
+
+priv fn call_input(item: Json) -> str { item.get(if item.get("type").is("custom_tool_call") { "input" } else { "arguments" }).text() }
+
+priv fn arguments_chunk(s: ChatFromCodex, e: Json, at: u64, text: str) -> str {
+    let c = doc("{\"index\":0,\"function\":{\"arguments\":\"\"}}")
+    let _ = c.put_int("index", s.calls[at].index)
+    let _ = c.put("function.arguments", text)
+    let d = new_chunk(s, e)
+    let _ = d.put_raw("choices.0.delta.tool_calls", "[${c.str()}]")
+    d.str()
+}
+
+priv fn call_chunk(s: ChatFromCodex, e: Json, at: u64, item: Json, text: str) -> str {
+    let c = doc("{\"index\":0,\"id\":\"\",\"type\":\"function\",\"function\":{\"name\":\"\",\"arguments\":\"\"}}")
+    let _ = c.put_int("index", s.calls[at].index)
+    let _ = c.put("id", item.get("call_id").text())
+    let _ = c.put("function.name", restored(s.tools.names, item.get("name").text()))
+    let _ = c.put("function.arguments", text)
+    let d = new_chunk(s, e)
+    let _ = d.put("choices.0.delta.role", "assistant")
+    let _ = d.put_raw("choices.0.delta.tool_calls", "[${c.str()}]")
+    d.str()
+}
+
+priv fn image_type(format: str) -> str {
+    if format.contains("/") { return format.clone() }
+    match std.text.lower(format) { "jpg" | "jpeg" => "image/jpeg", "webp" => "image/webp", "gif" => "image/gif", _ => "image/png" }
+}
+
+priv fn image_part(index: i64, format: str, data: str) -> str {
+    let d = doc("{\"type\":\"image_url\",\"image_url\":{\"url\":\"\"}}")
+    let _ = d.put_int("index", index)
+    let _ = d.put("image_url.url", "data:${image_type(format)};base64,$data")
+    d.str()
+}
+
+/// An image, unless the same one was just shown.
+priv fn show_image(mut s: ChatFromCodex, e: Json, id: str, format: str, data: str, mut out: Vec<str>) {
+    if data == "" { return }
+    if id != "" {
+        if s.images.lookup(id) is .Some(x) && x == data { return }
+        s.images.insert(id.clone(), data.clone())
+    }
+    let d = new_chunk(s, e)
+    let _ = d.put("choices.0.delta.role", "assistant")
+    let _ = d.put_raw("choices.0.delta.images", "[${image_part(0, format, data)}]")
+    out.push(d.str())
+}
+
+priv fn delta_chunk(s: ChatFromCodex, e: Json, name: str, text: str) -> Doc {
+    let d = new_chunk(s, e)
+    let _ = d.put("choices.0.delta.role", "assistant")
+    let _ = d.put("choices.0.delta.$name", text)
+    d
+}
+
+priv fn text_delta(mut s: ChatFromCodex, e: Json, mut out: Vec<str>) {
+    if !e.get("delta").exists() { out.push(new_chunk(s, e).str()); return }
+    let text = e.get("delta").text()
+    let .Some(at) = said_for_delta(mut s, e, text != "") else {
+        out.push(delta_chunk(s, e, "content", text).str())
+        s.runes += text.char_count().to_i64()
+        if text != "" { s.shown = true }
+        return
+    }
+    if !s.said[at].known { s.said[at].text.push(text); return }
+    if s.said[at].aside {
+        let shown = if text == "" { "" } else { reasoned(mut s, text, .Some(at)) }
+        out.push(delta_chunk(s, e, "reasoning_content", shown).str())
+        return
+    }
+    if other_active(s, at) { if text != "" { s.said[at].text.push(text); enqueue(mut s, at) }; return }
+    if text == "" { out.push(delta_chunk(s, e, "content", "").str()); return }
+    s.active = .Some(at)
+    let offset = s.runes
+    if !s.said[at].begun && s.shown { text = "$GAP$text"; offset += 2 }
+    s.said[at].begun = true
+    s.shown = true
+    s.runes += text.char_count().to_i64()
+    let d = delta_chunk(s, e, "content", text)
+    let notes: Vec<std.bytes.Bytes> = std.mem.replace(mut s.said[at].notes, [])
+    let links = citations(notes, offset, mut s.cited)
+    if links.len() > 0 { let _ = d.put_raw("choices.0.delta.annotations", joined(links)) }
+    out.push(d.str())
+}
+
+priv fn show_notes(mut s: ChatFromCodex, e: Json, mut out: Vec<str>) {
+    let notes = notes_in(e)
+    if notes.len() == 0 { return }
+    if said_for_notes(mut s, e) is .Some(at) {
+        if s.said[at].known && s.said[at].aside { return }
+        if !s.said[at].known || !s.said[at].begun || other_active(s, at) {
+            for n in notes { let own = std.bytes.Bytes.new(); own.push_bytes(n); s.said[at].notes.push(own) }
+            return
+        }
+    }
+    let links = citations(notes, s.runes, mut s.cited)
+    if links.len() == 0 { return }
+    let d = new_chunk(s, e)
+    let _ = d.put("choices.0.delta.role", "assistant")
+    let _ = d.put_raw("choices.0.delta.annotations", joined(links))
+    out.push(d.str())
+}
+
+priv fn why_incomplete(reason: str) -> str { match reason { "max_tokens" | "max_output_tokens" => "length", "content_filter" => "content_filter", _ => "stop" } }
+
+/// Appends the chunks one of Codex's events becomes.
+priv fn chat_event(mut s: ChatFromCodex, event: [u8], mut out: Vec<str>) {
+    let e = json(event)
+    let tier = tier_of(e.get("response"))
+    if tier == "" { tier = tier_of(e) }
+    if tier != "" { s.tier = tier }
+    let kind = e.get("type").text()
+    let item = e.get("item")
+    match kind {
+        "response.created" => {
+            s.id = e.get("response.id").text()
+            s.created = e.get("response.created_at").int()
+            s.model = e.get("response.model").text()
+            s.spoke = false
+            s.loose = .None
+            s.active = .None
+            s.by_id = Map.new()
+            s.by_index = Map.new()
+            s.open = []
+            s.queue = []
+            s.shown = false
+            s.thought = false
+            s.newlines = 0
+            s.aside = .None
+        }
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+            if !e.get("delta").exists() { out.push(chunk_with_usage(s, e).str()); return }
+            let text = e.get("delta").text()
+            let shown = if text == "" { "" } else { reasoned(mut s, text, .None) }
+            out.push(delta_chunk(s, e, "reasoning_content", shown).str())
+        }
+        "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
+            out.push(delta_chunk(s, e, "reasoning_content", GAP).str())
+            s.thought = true
+            s.newlines = 2
+            s.aside = .None
+        }
+        "response.output_text.delta" | "response.refusal.delta" => text_delta(mut s, e, mut out),
+        "response.output_text.annotation.added" | "response.output_text.done" | "response.content_part.done" => show_notes(mut s, e, mut out),
+        "response.image_generation_call.partial_image" => show_image(mut s, e, e.get("item_id").text(), e.get("output_format").text(), e.get("partial_image_b64").text(), mut out),
+        "response.completed" | "response.incomplete" => {
+            show_rest(mut s, e, mut out)
+            let native: str = if kind == "response.incomplete" { e.get("response.incomplete_details.reason").text() } else if s.calls.len() > 0 { "tool_calls" } else { "stop" }
+            let d = chunk_with_usage(s, e)
+            let _ = d.put("choices.0.finish_reason", if kind == "response.incomplete" { why_incomplete(native) } else { native.clone() })
+            let _ = d.put("choices.0.native_finish_reason", native)
+            out.push(d.str())
+        }
+        "response.output_item.added" => {
+            if item.get("type").is("message") { start_message(mut s, e, item, mut out); return }
+            if !is_call(item) { return }
+            let at = add_call(mut s, e, item)
+            out.push(call_chunk(s, e, at, item, ""))
+        }
+        "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
+            let text = e.get("delta").text()
+            let .Some(at) = find_call(s, e, json("")) else { return }
+            if s.calls[at].done || text == "" { return }
+            s.calls[at].sent = true
+            if s.calls[at].patch { text = patch_piece(text); if !s.calls[at].begun { text = "{\"input\":\"$text"; s.calls[at].begun = true } }
+            out.push(arguments_chunk(s, e, at, text))
+        }
+        "response.function_call_arguments.done" | "response.custom_tool_call_input.done" => {
+            let .Some(at) = find_call(s, e, json("")) else { return }
+            if s.calls[at].done || s.calls[at].closed || (s.calls[at].sent && !s.calls[at].patch) { return }
+            s.calls[at].sent = true
+            let text = e.get(if kind == "response.custom_tool_call_input.done" { "input" } else { "arguments" }).text()
+            if s.calls[at].patch { text = close_patch(mut s.calls[at], text) }
+            if text != "" { out.push(arguments_chunk(s, e, at, text)) }
+        }
+        "response.output_item.done" => {
+            if !item.exists() { return }
+            if item.get("type").is("message") { finish_message(mut s, e, item, mut out); return }
+            if item.get("type").is("image_generation_call") { show_image(mut s, e, item.get("id").text(), item.get("output_format").text(), item.get("result").text(), mut out); return }
+            if !is_call(item) { return }
+            let text = call_input(item)
+            let .Some(at) = find_call(s, e, item) else {
+                let at = add_call(mut s, e, item)
+                s.calls[at].sent = true
+                s.calls[at].done = true
+                if s.calls[at].patch { text = close_patch(mut s.calls[at], text) }
+                out.push(call_chunk(s, e, at, item, text))
+                return
+            }
+            if s.calls[at].done { return }
+            s.calls[at].done = true
+            if s.calls[at].sent && (!s.calls[at].patch || s.calls[at].closed) { return }
+            s.calls[at].sent = true
+            if s.calls[at].patch { text = close_patch(mut s.calls[at], text) }
+            if text != "" { out.push(arguments_chunk(s, e, at, text)) }
+        }
+        _ => {}
+    }
+}
+
+priv fn is_call(item: Json) -> bool { item.get("type").is("function_call") || item.get("type").is("custom_tool_call") }
+
+priv fn chunk_with_usage(s: ChatFromCodex, e: Json) -> Doc { let d = new_chunk(s, e); put_chat_usage(mut d, e.get("response.usage")); d }
+
+/// A Codex answer streamed to a chat client.
+pub struct CodexChatStream {
+    priv reader: Reader
+    priv chat: ChatFromCodex
+    priv sent: ChatOut
+    priv closed: bool = false
+    pub usage: Usage = Usage {}
+    /// A chunk has gone to the client, so a failure can no longer be an HTTP error.
+    pub started: bool = false
+    pub failure: Option<Failure> = .None
+}
+
+/// `request` is the chat request as the client sent it, `asked` the model name it used.
+pub fn CodexChatStream.new(request: [u8], asked: str) -> CodexChatStream { CodexChatStream { reader: new_reader(), chat: chat_from_codex(request, asked), sent: ChatOut {} } }
+
+priv fn chat_line(mut s: CodexChatStream, line: [u8], now: i64, mut out: std.bytes.Bytes) {
+    let chunks: Vec<str> = []
+    let last = false
+    match read_step(mut s.reader, line, now) {
+        .Skip => return,
+        .Broken(f) => { s.closed = true; s.failure = end_chat(s.sent, .Some(copy_failure(f)), mut out); return }
+        .Event(e) => chat_event(mut s.chat, e, mut chunks),
+        .Last(e) => { last = true; s.usage = responses_usage(json(e).get("response.usage")); chat_event(mut s.chat, e, mut chunks) }
+    }
+    for c in chunks { if !put_chunk(mut s.sent, c, mut out) { s.closed = true } }
+    s.started = s.sent.started
+    if last { s.closed = true; s.failure = end_chat(s.sent, .None, mut out) }
+}
+
+/// Adds bytes from upstream and appends what the client should get. It answers false once the answer
+/// is over.
+pub fn CodexChatStream.feed(mut s: CodexChatStream, chunk: [u8], now: i64, mut out: std.bytes.Bytes) -> bool {
+    let ready: Vec<std.bytes.Bytes> = []
+    for l in s.reader.lines.feed(chunk) { join_line(mut s.reader.joiner, l, mut ready) }
+    for l in ready { if !s.closed { chat_line(mut s, l, now, mut out) } }
+    !s.closed
+}
+
+/// The upstream stream is over. When it ended too soon this appends the error a client needs, or, if
+/// nothing was sent, sets `failure` for an HTTP error.
+pub fn CodexChatStream.finish(mut s: CodexChatStream, now: i64, mut out: std.bytes.Bytes) {
+    if s.closed { return }
+    let ready: Vec<std.bytes.Bytes> = []
+    if s.reader.lines.rest() is .Some(l) { join_line(mut s.reader.joiner, l, mut ready) }
+    let_go(mut s.reader.joiner, mut ready)
+    for l in ready { if !s.closed { chat_line(mut s, l, now, mut out) } }
+    if s.closed { return }
+    s.closed = true
+    s.failure = end_chat(s.sent, if s.started { .Some(Failure { status: 408, text: CUT_OFF, blame: .Request }) } else { .None }, mut out)
+}
+
+/// One chat body from Codex's event stream, for a client that didn't ask for a stream. `now` is used
+/// for `created` when Codex doesn't say.
+pub fn codex_chat_whole(data: [u8], request: [u8], now: i64) -> Whole fails { Failure } {
+    let ending = codex_ending(data, now)?
+    let e = json(ending)
+    let r = e.get("response")
+    let tools = chat_tools(request)
+    let d = doc("{\"id\":\"\",\"object\":\"chat.completion\",\"created\":123456,\"model\":\"model\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":null,\"tool_calls\":null},\"finish_reason\":null,\"native_finish_reason\":null}]}")
+    let tier = tier_of(r)
+    if tier == "" { tier = tier_of(e) }
+    if tier != "" { let _ = d.put("service_tier", tier) }
+    if r.get("model").exists() { let _ = d.put("model", r.get("model").text()) }
+    let _ = d.put_int("created", if r.get("created_at").exists() { r.get("created_at").int() } else { now })
+    if r.get("id").exists() { let _ = d.put("id", r.get("id").text()) }
+    put_chat_usage(mut d, r.get("usage"))
+    let text: str = ""
+    let thought: str = ""
+    let after_aside = false
+    let links: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let runes: i64 = 0
+    let calls: Vec<str> = []
+    let images: Vec<str> = []
+    let output = r.get("output")
+    if output.is_array() {
+        for it in output.items() {
+            let kind = it.get("type").text()
+            let content = if it.get("content").is_array() { it.get("content").items() } else { [] }
+            if kind == "reasoning" {
+                let said: str = ""
+                if it.get("summary").is_array() { for p in it.get("summary").items() { if p.get("type").is("summary_text") { said.push(p.get("text").text()) } } }
+                for p in content { if p.get("type").is("reasoning_text") { said.push(p.get("text").text()) } }
+                if said == "" { continue }
+                if thought != "" && after_aside && !thought.ends_with(GAP) { thought.push(GAP) }
+                thought.push(said)
+                after_aside = false
+            } else if kind == "message" && is_aside(it) {
+                let said: str = ""
+                for p in content { if is_said_part(p) { said.push(refusal_of(p)) } }
+                if said == "" { continue }
+                if thought != "" && !thought.ends_with(GAP) { thought.push(GAP) }
+                thought.push(said)
+                after_aside = true
+            } else if kind == "message" {
+                let begun = false
+                for p in content {
+                    if !is_said_part(p) { continue }
+                    let said = refusal_of(p)
+                    if said != "" && !begun { if text != "" { text.push(GAP); runes += 2 }; begun = true }
+                    text.push(said)
+                    let notes: Vec<std.bytes.Bytes> = []
+                    keep_notes(mut notes, p.get("annotations"))
+                    for l in citations(notes, runes, mut seen) { links.push(l.clone()) }
+                    runes += said.char_count().to_i64()
+                }
+            } else if is_call(it) {
+                let c = doc("{\"id\":\"\",\"type\":\"function\",\"function\":{\"name\":\"\",\"arguments\":\"\"}}")
+                if it.get("call_id").exists() { let _ = c.put("id", it.get("call_id").text()) }
+                if it.get("name").exists() { let _ = c.put("function.name", restored(tools.names, it.get("name").text())) }
+                let _ = c.put("function.arguments", if is_patch_call(tools, it) { wrap_patch(call_input(it)) } else { call_input(it) })
+                calls.push(c.str())
+            } else if kind == "image_generation_call" && it.get("result").text() != "" {
+                images.push(image_part(images.len().to_i64(), it.get("output_format").text(), it.get("result").text()))
+            }
+        }
+    }
+    if text != "" { let _ = d.put("choices.0.message.content", text) }
+    if thought != "" { let _ = d.put("choices.0.message.reasoning_content", thought) }
+    if links.len() > 0 { let _ = d.put_raw("choices.0.message.annotations", joined(links)) }
+    if calls.len() > 0 { let _ = d.put_raw("choices.0.message.tool_calls", joined(calls)) }
+    if images.len() > 0 { let _ = d.put_raw("choices.0.message.images", joined(images)) }
+    let status = r.get("status").text()
+    if status == "completed" || status == "incomplete" {
+        let native: str = if status == "incomplete" { r.get("incomplete_details.reason").text() } else if calls.len() > 0 { "tool_calls" } else { "stop" }
+        let _ = d.put("choices.0.finish_reason", if status == "incomplete" { why_incomplete(native) } else { native.clone() })
+        let _ = d.put("choices.0.native_finish_reason", native)
+    }
+    Whole { body: d.take(), usage: responses_usage(r.get("usage")) }
+}

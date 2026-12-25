@@ -1,0 +1,118 @@
+namespace settings
+
+/// From `golang.org/x/crypto/bcrypt`'s tests and John the Ripper's, which most implementations share.
+test "bcrypt agrees with known hashes" {
+    assert bcrypt_matches("$$2a$$10$$XajjQvNhvvRt5GSeFk1xFeyqRrsxkhBkUiQeg0dt.wU1qD4aFDcga", std.bytes.of_str("allmine"))
+    assert bcrypt_matches("$$2a$$05$$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW", std.bytes.of_str("U*U"))
+    assert bcrypt_matches("$$2a$$05$$CCCCCCCCCCCCCCCCCCCCC.VGOzA784oUp/Z0DY336zx7pLYAy0lwK", std.bytes.of_str("U*U*"))
+    assert bcrypt_matches("$$2a$$05$$XXXXXXXXXXXXXXXXXXXXXOAcXxm9kjPGEMsLznoKqmqw7tc8WCx4a", std.bytes.of_str("U*U*U"))
+    assert !bcrypt_matches("$$2a$$05$$XXXXXXXXXXXXXXXXXXXXXOAcXxm9kjPGEMsLznoKqmqw7tc8WCx4a", std.bytes.of_str("U*U*"))
+}
+
+test "a hash is told from plain text" {
+    assert is_bcrypt("$$2b$$10$$XajjQvNhvvRt5GSeFk1xFeyqRrsxkhBkUiQeg0dt.wU1qD4aFDcga")
+    assert !is_bcrypt("$$2a$$10$$short") && !is_bcrypt("$$2a$$99$$XajjQvNhvvRt5GSeFk1xFeyqRrsxkhBkUiQeg0dt.wU1qD4aFDcga")
+    let long: str = "x".repeat(73)
+    let refused = false
+    let _ = bcrypt_hash(std.bytes.of_str(long), 4, [1; 16]) catch { e => { refused = e == .PasswordTooLong; "" } }
+    assert refused
+}
+
+const LOCAL: str = "127.0.0.1"
+
+priv fn knock(mut g: Gate, rules: GateRules, ip: str, key: str, now: i64) -> str {
+    g.check(rules, ip, key, now) catch { d => return "${d.status} ${d.message}" }
+    "in"
+}
+
+priv fn rules() -> GateRules { GateRules { secret: "right" } }
+
+test "five failures lock an address for half an hour, even from the right key" {
+    let g = Gate.new([9; 32])
+    for i in 0..5 { assert knock(mut g, rules(), LOCAL, "wrong", i.to_i64() * SECOND) == "401 invalid management key" }
+    assert knock(mut g, rules(), LOCAL, "right", 5 * SECOND) == "403 IP banned due to too many failed attempts. Try again in 29m59s"
+    assert knock(mut g, rules(), "::1", "right", 5 * SECOND) == "in"
+    assert knock(mut g, rules(), LOCAL, "right", 4 * SECOND + BAN) == "in"
+}
+
+test "a success clears earlier failures" {
+    let g = Gate.new([9; 32])
+    for i in 0..4 { let _ = i; assert knock(mut g, rules(), LOCAL, "", 0) == "401 missing management key" }
+    assert knock(mut g, rules(), LOCAL, "right", 0) == "in"
+    for i in 0..4 { let _ = i; assert knock(mut g, rules(), LOCAL, "wrong", 0).starts_with("401") }
+    assert knock(mut g, rules(), LOCAL, "right", 0) == "in"
+}
+
+test "who may ask at all" {
+    let g = Gate.new([9; 32])
+    assert knock(mut g, rules(), "10.0.0.9", "right", 0) == "403 remote management disabled"
+    assert knock(mut g, GateRules { allow_remote: true, secret: "right" }, "10.0.0.9", "right", 0) == "in"
+    assert knock(mut g, GateRules { env_secret: "env" }, "10.0.0.9", "env", 0) == "in"
+    assert knock(mut g, GateRules {}, LOCAL, "x", 0) == "403 remote management key not set"
+}
+
+/// Go's cache tests, by what they protect: an hour's memory, none of failures, none across secrets.
+test "an accepted key is remembered for an hour and a refused one never" {
+    let hash = bcrypt_hash(std.bytes.of_str("right"), 4, [1; 16])?
+    let other = bcrypt_hash(std.bytes.of_str("left"), 4, [2; 16])?
+    let hashed = GateRules { secret: hash.clone() }
+    let g = Gate.new([9; 32])
+    assert knock(mut g, hashed, LOCAL, "right", 0) == "in" && g.known.len() == 1
+    assert knock(mut g, hashed, LOCAL, "wrong", 0).starts_with("401") && g.known.len() == 1
+    assert knock(mut g, hashed, LOCAL, "right", REMEMBER - 1) == "in" && g.known[0].until == REMEMBER
+    assert knock(mut g, hashed, LOCAL, "right", REMEMBER) == "in" && g.known[0].until == 2 * REMEMBER
+    assert knock(mut g, GateRules { secret: other }, LOCAL, "right", REMEMBER).starts_with("401")
+    g.forget()
+    assert g.known.len() == 0
+}
+
+test "what is remembered is bounded" {
+    let g = Gate.new([9; 32])
+    for i in 0..70u64 {
+        let key = "key-$i"
+        let salt: [u8; 16] = [i.to_u8(); 16]
+        assert knock(mut g, GateRules { secret: bcrypt_hash(std.bytes.of_str(key), 4, salt)? }, LOCAL, key, i.to_i64()) == "in"
+    }
+    assert g.known.len() == 64 && g.known[0].until == REMEMBER + 6
+}
+
+test "idle addresses are dropped and banned ones are kept" {
+    let g = Gate.new([9; 32])
+    assert knock(mut g, rules(), "::1", "wrong", 0).starts_with("401")
+    for i in 0..5 { let _ = i; assert knock(mut g, rules(), LOCAL, "wrong", IDLE - SECOND).starts_with("401") }
+    g.purge(IDLE + SECOND)
+    assert g.attempts.len() == 1 && g.attempts.contains(LOCAL)
+}
+
+/// The gate against a short restatement of its rules, over random visits.
+test "the gate follows its rules whatever happens" {
+    verify.property(.{ name: "gate", seed: 4, trials: 600 }) { mut t =>
+        let g = Gate.new([9; 32])
+        let now: i64 = 0
+        let fails: [u64; 2] = [0, 0]
+        let until: [i64; 2] = [0, 0]
+        let good = true
+        for i in 0..t.pick(40) {
+            let _ = i
+            now += [0i64, SECOND, 60 * SECOND, BAN][t.pick(4)]
+            if t.pick(10) == 0 { g.purge(now) }
+            let who = t.pick(2)
+            let right = t.pick(3) == 0
+            let said = knock(mut g, rules(), if who == 0 { LOCAL } else { "::1" }, if right { "right" } else { "wrong" }, now)
+            if until[who] > now { good = good && said.starts_with("403 IP banned") } else if right {
+                good = good && said == "in"
+                fails[who] = 0
+            } else {
+                good = good && said.starts_with("401")
+                fails[who] += 1
+                if fails[who] == 5 { fails[who] = 0; until[who] = now + BAN }
+            }
+        }
+        good
+    }
+}
+
+test "the key comes from either header" {
+    assert management_key("Bearer a", "b") == "a" && management_key("a", "b") == "a" && management_key("", "b") == "b"
+    assert management_key("Bearer ", "b") == "b"
+}

@@ -1,0 +1,216 @@
+/// The auth folder: one JSON file per account, and the claims that make a refresh happen once.
+namespace accounts
+
+/// Only the owner may read an account file (0600) or list the claims (0700).
+const PRIVATE_FILE: u32 = 384
+const PRIVATE_DIR: u32 = 448
+/// Go's `.codex-refresh`, so a claim made by either proxy stops both. Anthropic's claims are this
+/// proxy's own, because Go keeps none.
+const CODEX_CLAIMS: str = ".codex-refresh"
+const CLAUDE_CLAIMS: str = ".claude-refresh"
+
+@derive(Copy, Eq, Show)
+pub enum Trouble {
+    /// Not one whole JSON object. It may have been cut short, so it's left for the owner to look at.
+    Malformed,
+    /// A provider this proxy doesn't serve, or none at all.
+    OtherProvider,
+    /// Its `weight` isn't a number the router can use.
+    BadWeight,
+    /// It can't be read.
+    Unreadable,
+}
+
+/// A file in the folder that isn't a usable account. Nothing here ever writes to it.
+@derive(Eq, Show)
+pub struct BadFile { pub id: str, pub trouble: Trouble, pub provider: str = "" }
+
+pub struct Scan { pub accounts: Vec<Account> = [], pub bad: Vec<BadFile> = [] }
+
+pub struct Folder { pub dir: str }
+
+pub fn Folder.at(dir: str) -> Folder { Folder { dir: dir.clone() } }
+pub fn Folder.path(f: Folder, id: str) -> str { std.path.join(f.dir, id) }
+
+/// Reads the account in `text`, or says what's wrong with the file.
+pub fn read_account(id: str, text: str) -> Result<Account, BadFile> {
+    let .Some(doc) = parse_doc(text) else { return .Err(BadFile { id: id.clone(), trouble: .Malformed }) }
+    canonical_keys(mut doc)
+    let said = field(doc, "type")
+    let .Some(provider) = Provider.from_text(said) else { return .Err(BadFile { id: id.clone(), trouble: .OtherProvider, provider: if said.len() <= 40 { said } else { "" } }) }
+    if !weight_ok(doc) { return .Err(BadFile { id: id.clone(), trouble: .BadWeight, provider: provider.label() }) }
+    let off = match doc.get_view("disabled") { .Some(v) => v.as_bool() == .Some(true), .None => false }
+    .Ok(Account { id: id.clone(), provider, doc, standing: Standing { disabled: off, status: if off { .Disabled } else { .Active } } })
+}
+
+const MAX_WEIGHT: i64 = 1_000_000
+
+/// The router shares requests out by weight: a whole number up to a million.
+priv fn weight_ok(doc: std.json.Value) -> bool {
+    let .Some(v) = doc.get_view("weight") else { return true }
+    match v {
+        .Number { .. } => { let n = v.as_f64() ?? 0.5; n <= MAX_WEIGHT.to_f64() && (n < -1.0e15 || n.to_i64().to_f64() == n) },
+        .Str { value } => trimmed(value) == "" || (parse_int(trimmed(value)) ?? std.i64.MAX) <= MAX_WEIGHT,
+        _ => false,
+    }
+}
+
+/// Every account in the folder and the folders inside it, and every file that should have been one.
+pub fn Folder.scan(f: Folder) -> Scan needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = Scan {}
+    let dirs: Vec<str> = [""]
+    while dirs.len() > 0 {
+        let rel = dirs.pop() ?? ""
+        for e in std.sys.Fs.list(if rel == "" { f.dir.clone() } else { f.path(rel) })? {
+            let id = if rel == "" { e.name.clone() } else { "$rel/${e.name}" }
+            if e.kind is .Dir { if e.name != CODEX_CLAIMS && e.name != CLAUDE_CLAIMS { dirs.push(id) }; continue }
+            if !std.text.lower(e.name).ends_with(".json") { continue }
+            let text = std.sys.Fs.read_text(f.path(id)) catch {
+                std.sys.IoError { .. } => { out.bad.push(BadFile { id, trouble: .Unreadable }); continue },
+                std.Malformed { .. } => { out.bad.push(BadFile { id, trouble: .Malformed }); continue },
+            }
+            match read_account(id, text) { .Ok(a) => out.accounts.push(a), .Err(b) => out.bad.push(b) }
+        }
+    }
+    out
+}
+
+/// Replaces a file so that it always holds either the old text or the new, power cut or not.
+pub fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, PRIVATE_FILE)?
+    let bad: Option<std.sys.IoError> = try { f.write_all(text)?; .None } catch { std.sys.IoError { path, kind } => .Some(std.sys.IoError { path, kind }) }
+    if bad is .Some(e) { std.sys.AtomicFile.abort(move f); fail e }
+    std.sys.AtomicFile.commit_durable(move f, .Stable)?
+}
+
+/// Runs `work` while nobody else, in this process or another, refreshes the account at `path`. Go's
+/// proxy takes the same lock for Codex files. The kernel lets go of it if this process dies.
+@inline
+pub fn with_file_lock<R>(path: str, work: () -> R from { work }) -> R needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$path.lock"), .ReadWriteCreateNoFollow, PRIVATE_FILE)?
+    let bad: Option<std.sys.IoError> = try { std.sys.Fs.lock(fd, .Exclusive)?; .None } catch { std.sys.IoError { path, kind } => .Some(std.sys.IoError { path, kind }) }
+    if bad is .Some(e) { std.sys.Fs.close_quiet(move fd); fail e }
+    defer std.sys.Fs.close_quiet(move fd)
+    defer { let _ = try std.sys.Fs.lock(fd, .Unlock) }
+    work()
+}
+
+/// The file itself when `path` is a link to it, so a refresh doesn't replace the link.
+pub fn Folder.real(f: Folder, id: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(f.path(id)) catch { std.sys.IoError { .. } => f.path(id) } }
+
+priv fn Folder.claims(f: Folder, g: Grant) -> str { f.path(if g is .Claude { CLAUDE_CLAIMS } else { CODEX_CLAIMS }) }
+
+/// A file's text, `.None` if there's no file, or `Failed`.
+pub fn read_whole(path: str) -> Heard needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => return if kind is .NotFound { .Text(.None) } else { .Failed },
+        // Not text at all. Blank stands for "there, and not an account".
+        std.Malformed { .. } => "",
+    }
+    .Text(.Some(text))
+}
+
+priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? }
+
+/// Making a directory either works or finds one there, whoever else is trying, which is what makes it a
+/// claim. It has to be on disk before the token is sent.
+pub fn claim(dir: str, auth_dir: str, key: str) -> Heard needs { std.sys.Fs } {
+    let path = std.path.join(dir, key)
+    try { std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR)? } catch { std.sys.IoError { kind, .. } => if !(kind is .Exists) { return .Failed } }
+    try { std.sys.Fs.create_dir_mode(path, PRIVATE_DIR)? } catch {
+        std.sys.IoError { kind, .. } => return match kind { .Exists => .Taken, .Other { code } => if is_definite(code) { .Failed } else { .Unsure }, .TimedOut => .Unsure, _ => .Failed },
+    }
+    let synced = try { sync_dir(path)?; sync_dir(dir)?; sync_dir(auth_dir)?; true } catch { std.sys.IoError { .. } => false }
+    if synced { return .Done }
+    // It might not survive a power cut, so it can't be relied on. Take it back.
+    try { std.sys.Fs.remove(path)?; sync_dir(dir)?; Heard.Failed } catch { std.sys.IoError { .. } => .Unsure }
+}
+
+/// No space, a read-only disk, a path too long, or too many links: nothing was made.
+priv fn is_definite(code: i32) -> bool {
+    code == std.os.ENOSPC || code == std.os.EROFS || code == std.os.ENAMETOOLONG || code == std.os.ELOOP
+}
+
+const PENDING: str = "{\"stage\":\"pending\"}"
+
+/// What became of a claim: its receipt, `pending` if it has none yet, or `.None` if there's no claim.
+pub fn look(dir: str, key: str) -> Heard needs { std.sys.Fs } {
+    let path = std.path.join(dir, key)
+    match read_whole(std.path.join(path, "receipt")) {
+        .Text(.None) => {
+            let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return .Failed }
+            if there { .Text(.Some(PENDING)) } else { .Text(.None) }
+        },
+        other => other,
+    }
+}
+
+/// Takes a claim back, if nothing has been written in it.
+pub fn drop_claim(dir: str, key: str) -> Heard needs { std.sys.Fs } {
+    let path = std.path.join(dir, key)
+    try {
+        if std.sys.Fs.exists(std.path.join(path, "receipt"))? { return .Failed }
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)?; sync_dir(dir)? }
+        .Done
+    } catch { std.sys.IoError { .. } => .Failed }
+}
+
+/// Renamed first, because a claim caught halfway through being deleted would read as unanswered.
+priv fn forget(dir: str, key: str) -> Heard needs { std.sys.Fs } {
+    let gone = std.path.join(dir, ".done-$key")
+    try {
+        std.sys.Fs.remove_tree(gone)?
+        std.sys.Fs.rename(std.path.join(dir, key), gone)?
+        sync_dir(dir)?
+        let _ = try std.sys.Fs.remove_tree(gone)
+        .Done
+    } catch { std.sys.IoError { .. } => .Failed }
+}
+
+/// Carries out one step of a rotation on the account at `path`.
+pub fn Folder.perform(f: Folder, path: str, g: Grant, r: Rotation) -> Heard needs { std.sys.Fs, Wire, std.sys.Clock } {
+    let dir = f.claims(g)
+    match r.step {
+        .Read => read_whole(path),
+        .Claim { key } => claim(dir, f.dir, key),
+        .Look { key } => look(dir, key),
+        .Ask { token } => try { Heard.Answer(Wire.send(g.request(r.doc(), token))?) } catch { e => .Cut(e) },
+        .Note { key, receipt } => write_or_fail(std.path.join(std.path.join(dir, key), "receipt"), receipt),
+        .Drop { key } => drop_claim(dir, key),
+        .Forget { key } => forget(dir, key),
+        .Save { text } => write_or_fail(path, text),
+        .Rest { ms } => { std.sys.Clock.sleep(std.time.millis(ms)); .Done },
+        .Stop => .Done,
+    }
+}
+
+pub fn write_or_fail(path: str, text: str) -> Heard needs { std.sys.Fs } { try { write_private(path, text)?; Heard.Done } catch { std.sys.IoError { .. } => .Failed } }
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+
+/// Runs a rotation to its end. Whoever calls it holds the account's lock.
+pub fn Folder.run(f: Folder, path: str, mut r: Rotation) needs { std.sys.Fs, Wire, std.sys.Clock } {
+    while !(r.step is .Stop) {
+        let asked = now_ms()
+        let heard = f.perform(path, r.grant, r)
+        // Google's tokens count from when they were asked for.
+        let at = if r.step is .Ask { .. } && !r.grant.single_use() { asked } else { now_ms() }
+        r.hear(heard, at)
+    }
+}
+
+/// Changes fields of an account file, leaving the rest as it is on disk now. `.None` removes a field.
+/// Answers the new document; a file that's gone or unusable is not touched.
+pub fn Folder.edit(f: Folder, id: str, changes: Vec<(str, Option<std.json.Value>)>) -> Result<std.json.Value, Trouble> needs { std.sys.Fs } {
+    let path = f.real(id)
+    try { with_file_lock(path) { edit_locked(path, changes) }? } catch { std.sys.IoError { .. } => .Err(.Unreadable) }
+}
+
+/// The same for whoever holds the lock already.
+pub fn edit_locked(path: str, changes: Vec<(str, Option<std.json.Value>)>) -> Result<std.json.Value, Trouble> needs { std.sys.Fs } {
+    let .Text(.Some(text)) = read_whole(path) else { return .Err(.Unreadable) }
+    let .Some(doc) = parse_doc(text) else { return .Err(.Malformed) }
+    if Provider.from_text(field(doc, "type")) is .None { return .Err(.OtherProvider) }
+    for c in changes { match c.1 { .Some(v) => put(mut doc, c.0, v), .None => drop_key(mut doc, c.0) } }
+    if write_or_fail(path, render(doc)) is .Done { .Ok(doc) } else { .Err(.Unreadable) }
+}

@@ -1,0 +1,234 @@
+/// Writing answers to a client: whole or as they come, packed when the client can unpack them.
+namespace gateway
+
+/// A client that takes nothing for this long has gone, whatever its connection says.
+const STALLED_MS: u32 = 300_000
+
+pub struct Out {
+    pub fd: i32
+    /// The client speaks HTTP/1.1 and can be sent chunks.
+    pub modern: bool = true
+    /// The connection may carry another request afterwards.
+    pub keep: bool = false
+    /// The request was a HEAD, whose answer has no body.
+    pub bare: bool = false
+    /// `zstd`, `gzip` or empty.
+    pub packing: str = ""
+    pub pack_from: u64 = 1024
+    /// Answers carry the headers that let web pages read them. Only requests refused very early don't.
+    pub cors: bool = true
+    pub allowed: str = ""
+    pub trace: str = ""
+    pub status: u32 = 0
+    pub bytes: u64 = 0
+    /// Something has been sent, so the status can't change any more.
+    pub started: bool = false
+    /// The client left.
+    pub gone: bool = false
+    priv chunked: bool = false
+    /// None or one: packs a stream as it goes.
+    priv packer: Vec<std.compress.zstd.Encoder> = []
+}
+
+const EXPOSED: str = "X-CPA-TRACE-ID, X-CPA-VERSION, X-CPA-COMMIT, X-CPA-BUILD-DATE, X-CPA-SUPPORT-PLUGIN, X-CPA-SERVER-ID, X-CPA-HOME-VERSION, X-CPA-HOME-BUILD-DATE, X-SERVER-VERSION, X-SERVER-BUILD-DATE, Location, Retry-After, ETag, X-Request-Id, OpenAI-Request-Id"
+const ALLOWED: [str; 6] = ["Authorization", "Content-Type", "X-Api-Key", "X-Goog-Api-Key", "Anthropic-Version", "Anthropic-Beta"]
+
+/// Which request headers a page may send: the usual ones and, before the request itself, those it asks for.
+pub fn allowed_headers(asked: str) -> str {
+    let out: Vec<str> = []
+    for a in ALLOWED { out.push(a.clone()) }
+    for n in asked.split(",") {
+        let name = router.text.canonical(n.trim())
+        if name != "" && pipe.is_one_line(name) && !out.any({ x => std.text.eq_ignore_ascii_case(x, name) }) { out.push(name) }
+    }
+    std.text.join(out, ", ")
+}
+
+/// Picks a packing from `Accept-Encoding` as Go does: the best liked, zstd before gzip. The second is
+/// whether the client takes an answer as it is.
+pub fn packing(accept: str) -> (str, bool) {
+    let liked: Vec<(str, f64)> = []
+    for token in accept.split(",") {
+        let parts = token.split(";")
+        let q = 1.0
+        for i in 1..parts.len() {
+            let (key, value) = router.text.cut(parts[i], "=") ?? continue
+            if !std.text.eq_ignore_ascii_case(key.trim(), "q") { continue }
+            q = std.num.parse_f64(value.trim()) catch { std.Malformed { .. } => 0.0 }
+            if !(q >= 0.0 && q <= 1.0) { q = 0.0 }
+        }
+        let name = std.text.lower(parts[0].trim())
+        liked.retain({ x => x.0 != name })
+        liked.push((name, q))
+    }
+    let of = liked.clone()
+    let any = liking(of, "*") ?? 0.0
+    let plain = liking(of, "identity")
+    let as_is = match plain { .Some(q) => q > 0.0, .None => liking(of, "*") is .None || any > 0.0 }
+    let (best, most): (str, f64) = ("", 0.0)
+    for name in ["zstd", "gzip"] { let q = liking(of, name) ?? any; if q > most { best = name.clone(); most = q } }
+    (best, as_is)
+}
+priv fn liking(all: Vec<(str, f64)>, name: str) -> Option<f64> { for x in all { if x.0 == name { return .Some(x.1) } }; .None }
+
+priv fn packable(kind: str) -> bool {
+    let k = std.text.lower(kind.split(";")[0].trim())
+    k.starts_with("text/") || k == "application/json" || (k.starts_with("application/") && k.ends_with("+json")) || k == "application/javascript" || k == "image/svg+xml"
+}
+
+priv fn has(h: Vec<(str, str)>, name: str) -> bool { h.any({ x => std.text.eq_ignore_ascii_case(x.0, name) }) }
+pub fn value_of(h: Vec<(str, str)>, name: str) -> str { for x in h { if std.text.eq_ignore_ascii_case(x.0, name) { return x.1.clone() } }; "" }
+
+const DAYS: [str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+/// Year, month and day of a count of days since 1970.
+pub fn civil(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468
+    let era = z.div_floor(146_097)
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if month <= 2 { 1 } else { 0 }), month, doy - (153 * mp + 2) / 5 + 1)
+}
+pub fn http_date(s: i64) -> str {
+    let days = s.div_floor(86_400)
+    let t = s - days * 86_400
+    let (y, m, d) = civil(days)
+    "${DAYS[days.rem_floor(7).to_u64()]}, ${two(d)} ${MONTHS[(m - 1).to_u64()]} $y ${two(t / 3600)}:${two(t % 3600 / 60)}:${two(t % 60)} GMT"
+}
+/// Local time as `2026-12-24 15:04:05`, or as `20261224150405` when `tight`.
+pub fn local_stamp(ns: i64, tight: bool) -> str needs { std.sys.Clock } {
+    let zone = std.sys.Clock.zone_offset(std.time.Timestamp { ns }) catch { std.sys.IoError { .. } => 0 }
+    let s = gateway.seam.seconds(ns) + zone
+    let days = s.div_floor(86_400)
+    let t = s - days * 86_400
+    let (y, m, d) = civil(days)
+    if tight { "$y${two(m)}${two(d)}${two(t / 3600)}${two(t % 3600 / 60)}${two(t % 60)}" } else { "$y-${two(m)}-${two(d)} ${two(t / 3600)}:${two(t % 3600 / 60)}:${two(t % 60)}" }
+}
+
+priv fn Out.push(mut o: Out, bytes: [u8]) -> bool needs { pipe.Bridge } {
+    if o.gone { return false }
+    if pipe.Bridge.put(o.fd, bytes, STALLED_MS) != 0 { o.gone = true; o.keep = false; return false }
+    o.bytes += bytes.len()
+    true
+}
+
+priv fn Out.head(o: Out, status: u32, headers: Vec<(str, str)>, now_s: i64) -> str {
+    let known = http.reason(status.to_u16())
+    let h: str = "HTTP/1.1 $status ${if known == "" { "status code $status" } else { known }}\r\n"
+    for x in headers { if pipe.is_one_line(x.0) && pipe.is_one_line(x.1) { h.push("${x.0}: ${x.1}\r\n") } }
+    if o.cors {
+        if !has(headers, "Access-Control-Allow-Origin") { h.push("Access-Control-Allow-Origin: *\r\n") }
+        if !has(headers, "Access-Control-Allow-Methods") { h.push("Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n") }
+        if !has(headers, "Access-Control-Allow-Headers") { h.push("Access-Control-Allow-Headers: ${o.allowed}\r\n") }
+        if !has(headers, "Access-Control-Expose-Headers") { h.push("Access-Control-Expose-Headers: $EXPOSED\r\n") }
+        if !has(headers, "Vary") { h.push("Vary: Accept-Encoding\r\n") }
+    }
+    if o.trace != "" { h.push("X-CPA-TRACE-ID: ${o.trace}\r\n") }
+    h.push("Date: ${http_date(now_s)}\r\n")
+    if !o.keep { h.push("Connection: close\r\n") }
+    h
+}
+
+/// Whether an answer with this status ends with its head, whatever was meant to follow. Bytes sent after
+/// it would be taken for the start of the next answer.
+pub fn bodiless(status: u32) -> bool { status < 200 || status == 204 || status == 304 }
+
+/// Sends a whole answer. After [[Out.open]] it adds the body and ends the stream.
+pub fn Out.whole(mut o: Out, status: u32, headers: Vec<(str, str)>, body: [u8]) needs { pipe.Bridge, std.sys.Clock } {
+    if o.started { let _ = o.write(body); o.end(); return }
+    // Only a provider that breaks the rules ends with an interim status, and no client could read it.
+    if status < 200 { return o.whole(502, headers, body) }
+    o.started = true
+    o.status = status
+    let mine = headers.clone()
+    let packed: Vec<u8> = []
+    let small = body.len() < o.pack_from
+    let pack = o.packing != "" && !small && !o.bare && !bodiless(status) && status != 206 && packable(value_of(mine, "Content-Type")) && !has(mine, "Content-Encoding")
+    if pack {
+        packed = if o.packing == "zstd" { std.compress.zstd.compress(body) } else { std.compress.gzip.compress(body) }
+        mine.push(("Content-Encoding", o.packing.clone()))
+    }
+    let h = o.head(status, mine, gateway.seam.seconds(gateway.seam.now_ns()))
+    if !bodiless(status) { h.push("Content-Length: ${if pack { packed.len() } else { body.len() }}\r\n") }
+    h.push("\r\n")
+    let all = std.bytes.Bytes.new()
+    all.push_str(h)
+    if !o.bare && !bodiless(status) { if pack { all.push_bytes(packed) } else { all.push_bytes(body) } }
+    let _ = o.push(all)
+}
+
+/// Starts an answer that comes in pieces.
+pub fn Out.open(mut o: Out, status: u32, headers: Vec<(str, str)>) needs { pipe.Bridge, std.sys.Clock } {
+    if o.started { return }
+    o.started = true
+    o.status = status
+    if bodiless(status) { o.bare = true }
+    let mine = headers.clone()
+    if !o.bare && o.packing == "zstd" && packable(value_of(mine, "Content-Type")) && !has(mine, "Content-Encoding") {
+        mine.push(("Content-Encoding", "zstd"))
+        o.packer.push(std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions { window_log: 17 }))
+    }
+    o.chunked = o.modern && !o.bare
+    if !o.modern { o.keep = false }
+    let h = o.head(status, mine, gateway.seam.seconds(gateway.seam.now_ns()))
+    if o.chunked { h.push("Transfer-Encoding: chunked\r\n") }
+    h.push("\r\n")
+    let _ = o.push(h)
+}
+
+priv fn Out.piece(mut o: Out, bytes: [u8]) -> bool needs { pipe.Bridge } {
+    if bytes.len() == 0 { return !o.gone }
+    if !o.chunked { return o.push(bytes) }
+    let all = std.bytes.Bytes.with_capacity(bytes.len() + 24)
+    all.push_str("${hex(bytes.len())}\r\n")
+    all.push_bytes(bytes)
+    all.push_str("\r\n")
+    o.push(all)
+}
+priv fn hex(n: u64) -> str {
+    let out: str = ""
+    let shift: u64 = 60
+    while shift > 0 && (n >> shift) == 0 { shift -= 4 }
+    loop {
+        out.push_byte("0123456789abcdef".byte((n >> shift) & 15) & 127)
+        if shift == 0 { return out }
+        shift -= 4
+    }
+}
+
+/// Sends the client what there is now. False once it has left.
+pub fn Out.write(mut o: Out, bytes: [u8]) -> bool needs { pipe.Bridge } {
+    if bytes.len() == 0 || o.bare { return !o.gone }
+    if o.packer.len() == 0 { return o.piece(bytes) }
+    let packed: Vec<u8> = []
+    o.packer[0].push(bytes, mut packed)
+    o.packer[0].flush(mut packed)
+    o.piece(packed)
+}
+
+/// Ends an answer that came in pieces.
+pub fn Out.end(mut o: Out) needs { pipe.Bridge } {
+    if o.packer.len() > 0 {
+        let last: Vec<u8> = []
+        let fine = (try o.packer[0].finish_reuse(mut last)) is .Ok(_)
+        o.packer.clear()
+        if !fine { o.cut(); return }
+        let _ = o.piece(last)
+    }
+    if o.chunked { let _ = o.push("0\r\n\r\n") }
+}
+/// Breaks the answer off so that the client sees it isn't whole.
+pub fn Out.cut(mut o: Out) { o.keep = false; o.gone = true }
+
+const JSON: str = "application/json; charset=utf-8"
+/// A JSON answer of the proxy's own.
+pub fn Out.json(mut o: Out, status: u32, body: str) needs { pipe.Bridge, std.sys.Clock } { o.whole(status, [("Content-Type", JSON.clone())], body) }
+/// Go's shape for a request that can't be read or a route that isn't served.
+pub fn Out.refuse(mut o: Out, status: u32, message: str, kind: str = "invalid_request_error", code: str = "") needs { pipe.Bridge, std.sys.Clock } {
+    let more: str = if code == "" { "" } else { ",\"code\":${upstream.quoted(code, true)}" }
+    o.json(status, "{\"error\":{\"message\":${upstream.quoted(message, true)},\"type\":\"$kind\"$more}}")
+}

@@ -1,0 +1,330 @@
+package claude
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand"
+	"net/http"
+	"net/http/httptest"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	blood "github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+)
+
+type fakeWire struct {
+	chunks [][]byte
+	broken string
+}
+
+func (f *fakeWire) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: &fakeBody{f.chunks, f.broken}}, nil
+}
+
+type fakeBody struct {
+	chunks [][]byte
+	broken string
+}
+
+func (b *fakeBody) Close() error { return nil }
+func (b *fakeBody) Read(p []byte) (int, error) {
+	if len(b.chunks) == 0 {
+		if b.broken != "" {
+			return 0, errors.New(b.broken)
+		}
+		return 0, io.EOF
+	}
+	n := copy(p, b.chunks[0])
+	if b.chunks[0] = b.chunks[0][n:]; len(b.chunks[0]) == 0 {
+		b.chunks = b.chunks[1:]
+	}
+	return n, nil
+}
+
+func cut(r *rand.Rand, s string) [][]byte {
+	var out [][]byte
+	for b := []byte(s); len(b) > 0; {
+		n := 1 + r.Intn(min(len(b), 1+r.Intn(200)))
+		out = append(out, append([]byte(nil), b[:n]...))
+		b = b[n:]
+	}
+	return out
+}
+
+func sse(r *rand.Rand, name, data string) string {
+	nl := "\n"
+	if r.Intn(8) == 0 {
+		nl = "\r\n"
+	}
+	s := "data: " + data + nl
+	if r.Intn(10) == 0 {
+		s = "data:" + data + nl
+	}
+	if r.Intn(12) > 0 {
+		s = "event: " + name + nl + s
+	}
+	return s + nl
+}
+
+func claudeAnswer(r *rand.Rand) string {
+	var b strings.Builder
+	if r.Intn(20) == 0 {
+		return blood.Pick(r, "", "\n\n", `{"type":"message","id":"m","stop_reason":"end_turn"}`, "garbage", ": ping\n\n")
+	}
+	if r.Intn(15) > 0 {
+		b.WriteString(sse(r, "message_start", `{"type":"message_start","message":{"id":"msg_1","model":"claude-opus-5","usage":{"input_tokens":`+blood.Pick(r, "3", "0")+`,"cache_creation_input_tokens":7,"cache_read_input_tokens":`+blood.Pick(r, "0", "11")+`,"output_tokens":1}}}`))
+	}
+	for i := r.Intn(5); i > 0; i-- {
+		b.WriteString(blood.Pick(r, sse(r, "ping", `{"type":"ping"}`), sse(r, "content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"`+blood.Soup(r, 4)+`"}}`), ": note\n\n", sse(r, "x", "not json"), sse(r, "x", `{"a":`+"\ndata: 1}")))
+	}
+	if r.Intn(8) == 0 {
+		b.WriteString(sse(r, "error", blood.Pick(r, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`, `{"type":"error","error":{"message":"<b> \"x\""}}`)))
+	}
+	if r.Intn(8) == 0 {
+		b.WriteString(sse(r, "message_delta", blood.Pick(r, `{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":"no"}}}`, `{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"category":"bio"}}}`, `{"type":"message_delta","delta":{"stop_details":{"a": 1}}}`)))
+	}
+	if r.Intn(10) > 0 {
+		b.WriteString(sse(r, "message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":`+blood.Pick(r, "42", "0")+blood.Pick(r, "", `,"output_tokens_details":{"thinking_tokens":5}`, `,"input_tokens":9`)+`}}`))
+	}
+	if r.Intn(8) > 0 {
+		b.WriteString(sse(r, "message_stop", `{"type":"message_stop"}`))
+	}
+	s := b.String()
+	switch r.Intn(10) {
+	case 0:
+		s = s[:r.Intn(len(s)+1)]
+	case 1:
+		s = strings.TrimRight(s, "\r\n")
+	case 2:
+		s += sse(r, "extra", `{"type":"ping"}`)
+	}
+	return s
+}
+
+func TestBloodClaudeStream(t *testing.T) {
+	gin.SetMode(gin.ReleaseMode)
+	d := blood.NewDiff(t)
+	r := rand.New(rand.NewSource(9))
+	cfg := &config.Config{DisableClaudeCloakMode: true}
+	ex := executor.NewClaudeExecutor(cfg)
+	h := NewClaudeCodeAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
+	auth := &cliproxyauth.Auth{ID: "a", Provider: "claude", Attributes: map[string]string{"api_key": "sk-ant-api-test", "base_url": "https://gateway.invalid"}}
+	body := []byte(`{"model":"claude-opus-5","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	for i := 0; i < blood.N(); i++ {
+		s := claudeAnswer(r)
+		wire := &fakeWire{chunks: cut(r, s)}
+		if r.Intn(6) == 0 {
+			wire.broken = "connection reset"
+		}
+		args := [][]byte{[]byte(wire.broken)}
+		args = append(args, wire.chunks...)
+		in := fmt.Sprintf("%q broken=%q", s, wire.broken)
+		got := blood.Call("claude.stream", args...)
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(wire))
+		res, err := ex.ExecuteStream(ctx, auth, cliproxyexecutor.Request{Model: "claude-opus-5", Payload: body}, cliproxyexecutor.Options{Stream: true, SourceFormat: sdktranslator.FormatClaude, OriginalRequest: body})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, errs := make(chan []byte, 10000), make(chan *interfaces.ErrorMessage, 1)
+		failed, n := "", 0
+		for c := range res.Chunks {
+			if c.Err != nil {
+				status := 502
+				var sc interface{ StatusCode() int }
+				if errors.As(c.Err, &sc) {
+					status = sc.StatusCode()
+				}
+				failed = fmt.Sprintf("%d %s", status, c.Err.Error())
+				errs <- &interfaces.ErrorMessage{StatusCode: status, Error: c.Err}
+				break
+			}
+			n++
+			data <- c.Payload
+		}
+		d.Same("stream.failure", in, failed, string(got[1]))
+		d.Same("stream.started", in, map[bool]string{true: "1"}[n > 0], string(got[3]))
+		close(data)
+		close(errs)
+		if n == 0 {
+			continue
+		}
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "/", nil)
+		// The error is handed over only after the chunks, as the executor does.
+		pending := make(chan *interfaces.ErrorMessage)
+		if failed != "" {
+			pending = make(chan *interfaces.ErrorMessage, 1)
+		}
+		state := &claudeSSEStreamState{trailingNewlines: 2}
+		all := make(chan []byte, len(data)+1)
+		for chunk := range data {
+			state.ObserveChunk(chunk)
+			_, _ = c.Writer.Write(chunk)
+		}
+		close(all)
+		if failed != "" {
+			pending <- <-errs
+		}
+		h.forwardClaudeStreamWithState(c, c.Writer, func(error) {}, all, pending, state)
+		d.Same("stream.bytes", in, w.Body.String(), string(got[0]))
+	}
+	d.Done()
+}
+
+func TestBloodErrors(t *testing.T) {
+	d := blood.NewDiff(t)
+	r := rand.New(rand.NewSource(4))
+	h := NewClaudeCodeAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
+	keys := []string{"error", "type", "message", "code"}
+	for i := 0; i < blood.N(); i++ {
+		status := blood.Pick(r, 400, 401, 402, 403, 404, 408, 409, 413, 422, 429, 500, 502, 503, 504, 529)
+		var s string
+		switch r.Intn(6) {
+		case 0:
+			s = blood.Value(r, 3, keys)
+		case 1:
+			s = `{"type":"error","error":{"type":"` + blood.Pick(r, "invalid_request_error", "not_found_error", "") + `","message":"` + blood.Pick(r, "The input token count (12) exceeds the maximum number", "input token count exceeds the maximum", "Prompt is too long: x", "thread state for previous_message_id gone", blood.Soup(r, 4)) + `"}}`
+		case 2:
+			s = blood.Pick(r, "", " ", "plain <b> & \"q\"", "thread state previous_message_id", "input token count input token count (1) exceeds the maximum", "é🙂\u2028")
+		case 3:
+			s = `{ "message" : "a  b", "type": "error", "code":"c" }`
+		case 4:
+			s = `{"error":"text"}`
+		default:
+			s = `{"error":{"code":"some_code","message":""},"message":"outer"}`
+		}
+		got := blood.Call("error", []byte(fmt.Sprint(status)), []byte(s))
+		in := fmt.Sprintf("%d %q", status, s)
+		b, _ := json.Marshal(h.toClaudeError(&interfaces.ErrorMessage{StatusCode: status, Error: errors.New(s)}))
+		d.Same("claude_error", in, string(b), string(got[0]))
+		d.Same("openai_error", in, string(handlers.BuildErrorResponseBody(status, s)), string(got[1]))
+	}
+	d.Done()
+}
+
+func TestBloodLimits(t *testing.T) {
+	d := blood.NewDiff(t)
+	r := rand.New(rand.NewSource(8))
+	now := time.Unix(1790000000, 0)
+	when := func() string {
+		at := now.Add(time.Duration(r.Intn(900000)-50000) * time.Second)
+		return blood.Pick(r, fmt.Sprint(at.Unix()), fmt.Sprint(at.Unix()), at.UTC().Format(time.RFC3339), at.Format("2006-01-02T15:04:05-07:00"), at.UTC().Format(http.TimeFormat), "soon", "0", "-5")
+	}
+	word := func() string {
+		return blood.Pick(r, "rejected", "rejected", "allowed", "allowed_warning", "Rejected ", "")
+	}
+	for i := 0; i < blood.N(); i++ {
+		headers := http.Header{}
+		add := func(p int, k, v string) {
+			if r.Intn(10) < p {
+				headers.Set(k, v)
+			}
+		}
+		u := "Anthropic-Ratelimit-Unified-"
+		add(6, u+"Status", word())
+		add(4, u+"5h-Status", word())
+		add(4, u+"7d-Status", word())
+		add(2, u+"7d_oi-Status", word())
+		add(2, u+"Overage-Status", word())
+		add(1, u+"Overage-Disabled-Reason", "org")
+		add(3, u+"Representative-Claim", blood.Pick(r, "five_hour", "seven_day", "overage", "seven_day_overage_included"))
+		add(3, u+"5h-Utilization", blood.Pick(r, "0.5", "1.0", "x", "1.2"))
+		add(3, u+"7d-Utilization", blood.Pick(r, "0.5", "1.0", "x"))
+		reset := when()
+		add(5, u+"Reset", reset)
+		add(5, u+"5h-Reset", when())
+		add(5, u+"7d-Reset", when())
+		add(3, u+"7d_oi-Reset", when())
+		add(2, u+"Overage-Reset", blood.Pick(r, reset, when()))
+		add(4, "Retry-After", blood.Pick(r, "30", "3600", "0", "9999999", when()))
+		add(3, "X-Other", "1")
+		status := blood.Pick(r, 429, 429, 429, 500, 529)
+		body := blood.Pick(r, `{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed the requests per minute rate limit. Please try again later."}}`, `{"error":{"type":"rate_limit_error","message":"Usage credits are required for fast mode"}}`, `fast request rejected`, `{"error":{"type":"rate_limit_error","message":"x"}}`)
+		args := [][]byte{[]byte(fmt.Sprint(status)), []byte(body), []byte(fmt.Sprint(now.Unix()))}
+		for k, v := range headers {
+			args = append(args, []byte(k), []byte(v[0]))
+		}
+		got := blood.Call("claude.failure", args...)
+		in := fmt.Sprintf("%d %s %v", status, body, headers)
+		want := helps.ParseClaudeRateLimitResetForError(headers, []byte(body), now)
+		same := "none"
+		if want != nil {
+			same = fmt.Sprint(now.Add(*want).Unix())
+			var at int64
+			fmt.Sscan(string(got[0]), &at)
+			// Go adds 1 to 30 random seconds.
+			if extra := now.Add(*want).Unix() - at; extra >= 0 && extra <= 30 {
+				same = string(got[0])
+			}
+		}
+		if string(got[0]) == "" {
+			got[0] = []byte("none")
+		}
+		d.Same("retry_at", in, same, string(got[0]))
+		if status == 429 {
+			account := helps.ClaudeHeadersIndicateUnifiedRateLimitRejection(headers)
+			d.Same("closes_account", in, fmt.Sprint(account), fmt.Sprint(string(got[1]) == "account"))
+		}
+		var a, b []string
+		for k, v := range headers {
+			if strings.HasPrefix(k, "Anthropic-") {
+				a = append(a, k+v[0])
+			}
+		}
+		for k := 2; k+1 < len(got); k += 2 {
+			b = append(b, string(got[k])+string(got[k+1]))
+		}
+		sort.Strings(a)
+		sort.Strings(b)
+		d.Same("limits", in, strings.Join(a, "|"), strings.Join(b, "|"))
+	}
+	d.Done()
+}
+
+func TestBloodVisible(t *testing.T) {
+	d := blood.NewDiff(t)
+	r := rand.New(rand.NewSource(2))
+	names := []string{"Connection", "Keep-Alive", "Set-Cookie", "Content-Length", "Content-Encoding", "X-Litellm-Key", "Cf-Aig-X", "Request-Id", "Content-Type", "X-Custom", "Anthropic-Ratelimit-Unified-Status", "Access-Control-Allow-Origin", "x-cpa-trace-id", "Trailer", "Te", "Helicone-Id"}
+	for i := 0; i < blood.N(); i++ {
+		h := http.Header{}
+		var args [][]byte
+		for _, k := range names {
+			if r.Intn(3) == 0 {
+				v := blood.Pick(r, "a", "close, x-custom", "Request-Id")
+				h[k] = []string{v}
+				args = append(args, []byte(k), []byte(v))
+			}
+		}
+		got := blood.Call("visible", args...)
+		b := http.Header{}
+		for k := 0; k+1 < len(got); k += 2 {
+			b[string(got[k])] = []string{string(got[k+1])}
+		}
+		a := handlers.FilterUpstreamHeaders(h)
+		if a == nil {
+			a = http.Header{}
+		}
+		d.Same("visible", fmt.Sprint(h), fmt.Sprint(a), fmt.Sprint(b))
+	}
+	d.Done()
+}
+
+var _ = bytes.Clone

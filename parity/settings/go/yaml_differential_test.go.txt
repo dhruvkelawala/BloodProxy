@@ -1,0 +1,206 @@
+// Compares yaml.v3 with Blood's port on random documents. run.sh adds it to yaml.v3 by overlay.
+package yaml
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"math/rand"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func trials(t *testing.T) int {
+	n, _ := strconv.Atoi(os.Getenv("BP_TRIALS"))
+	if n == 0 {
+		n = 100000
+	}
+	return n
+}
+
+// Go reads the position of an empty value in a one-pair flow map, as in [a,\nc:\n], through a pointer into
+// a queue that may have moved. Positions are therefore compared apart from everything else.
+var positions = true
+
+func dump(b *strings.Builder, n *Node, seen map[*Node]int) {
+	if n == nil {
+		b.WriteString("nil")
+		return
+	}
+	if id, ok := seen[n]; ok {
+		fmt.Fprintf(b, "#%d", id)
+		return
+	}
+	seen[n] = len(seen)
+	fmt.Fprintf(b, "(%d %d %q %q %q %q %q %q", n.Kind, n.Style, n.Tag, n.Value, n.Anchor, n.HeadComment, n.LineComment, n.FootComment)
+	if positions {
+		fmt.Fprintf(b, " %d:%d", n.Line, n.Column)
+	}
+	if n.Alias != nil {
+		b.WriteString("*")
+		dump(b, n.Alias, seen)
+	}
+	for _, c := range n.Content {
+		b.WriteString("\n ")
+		dump(b, c, seen)
+	}
+	b.WriteString(")")
+}
+
+func goRead(data []byte) (docs []*Node, problem string) {
+	dec := NewDecoder(bytes.NewReader(data))
+	for {
+		var n Node
+		err := func() (err error) {
+			defer func() {
+				if v := recover(); v != nil {
+					err = fmt.Errorf("PANIC %v", v)
+				}
+			}()
+			return dec.Decode(&n)
+		}()
+		if err == io.EOF {
+			return docs, ""
+		}
+		if err != nil {
+			return docs, err.Error()
+		}
+		docs = append(docs, &n)
+	}
+}
+
+func goWrite(n *Node, indent int) (out []byte, problem string) {
+	defer func() {
+		if v := recover(); v != nil {
+			problem = fmt.Sprintf("PANIC %v", v)
+		}
+	}()
+	var buf bytes.Buffer
+	enc := NewEncoder(&buf)
+	enc.SetIndent(indent)
+	if err := enc.Encode(n); err != nil {
+		return nil, err.Error()
+	}
+	if err := enc.Close(); err != nil {
+		return nil, err.Error()
+	}
+	return buf.Bytes(), ""
+}
+
+var scraps = []string{"a", "b", "key", "x y", "1", "0x1F", "-3.5", "true", "no", "~", "null", ": ", ":", "- ", "-", "? ", ", ", "[", "]", "{", "}", "\n", "\n", "\n", "\n  ", "\n  ", "\n    ", "\n\n", " ", "  ", "# note", " # note", "#", "\n# top\n", "\n  # in\n", "'", "\"", "''", "\\n", "\\x41", "\\u00e9", "|", ">", "|-", "|+\n", ">2\n", "&n ", "*n", "!!str ", "!t ", "!<x> ", "<<", "<<: *n", "---", "\n---\n", "...", "\n...\n", "%YAML 1.1\n", "%TAG ! tag:x,1:\n", "é", "\u2028", "\u0085", "🙂", "\t", "\r\n", "\r", "2001-01-02", "@", "`", "=", "\ufeff", "0o17", "0b11", "1_000", "_", "5", "e", "+", "0b", ".5_1", ".5", ".inf", "\x01", "\xff"}
+
+var lines = []string{"a: 1", "b: two # why", "c:", "  d: 'x'", "  e: \"q\\t\"", "- one", "  - two", "- # lead", "  - k: v", "    z: 3", "# head", "  # nested", "", "", "f: [1, 2, {g: h}]", "g: {a: b, c: [d]} # flow", "h: |", "  text", "   more", "", "i: >-", "  folded", "  text", "j: &anc", "  k: 1", "l: *anc", "m:", "  <<: *anc", "  n: 2", "[a,", "b]", "? cx", ": cv", "'s q': 1", "\"d q\": 2", "o: # tail", "p: !!str 5", "# foot", "#", "q: ~", "- ", "-", "r: a", "  b c", "server:", "  host: \"\" # any", "  port: 8317", "    - x", "k: - v", "u: [ # c", "  1, # one", "  2", "]", "w: {", "y: \"\\_ \\N\\L\\P\\e\\x01\\U0001F642\"", "z: \u00a0nb\u00a0", "\"\\t\": '\ufeffx'", "  a: 1, # one", "  # two", "}", "x: ''"}
+
+func sample(r *rand.Rand) string {
+	var b strings.Builder
+	if r.Intn(3) == 0 {
+		for i := r.Intn(14); i >= 0; i-- {
+			b.WriteString(scraps[r.Intn(len(scraps))])
+		}
+		return b.String()
+	}
+	for i := r.Intn(12); i >= 0; i-- {
+		if r.Intn(6) == 0 {
+			b.WriteString(strings.Repeat(" ", r.Intn(5)))
+		}
+		b.WriteString(lines[r.Intn(len(lines))])
+		if r.Intn(25) == 0 {
+			b.WriteString(scraps[r.Intn(len(scraps))])
+		}
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+// mangle edits a real config file in a few places.
+func mangle(r *rand.Rand, src string) string {
+	all := strings.Split(src, "\n")
+	from := r.Intn(len(all))
+	part := append([]string(nil), all[from:min(len(all), from+r.Intn(60)+1)]...)
+	for k := r.Intn(4); k > 0; k-- {
+		i := r.Intn(len(part))
+		switch r.Intn(5) {
+		case 0:
+			part = append(part[:i], part[i+1:]...)
+		case 1:
+			part[i] = strings.TrimPrefix(strings.TrimSpace(part[i]), "# ")
+		case 2:
+			part[i] = strings.Repeat(" ", r.Intn(4)) + part[i]
+		case 3:
+			part[i] += scraps[r.Intn(len(scraps))]
+		default:
+			part[i] = strings.Replace(part[i], "# ", "", 1)
+		}
+		if len(part) == 0 {
+			return ""
+		}
+	}
+	return strings.Join(part, "\n")
+}
+
+func TestDifferentialYAML(t *testing.T) {
+	seed, _ := strconv.ParseInt(os.Getenv("BP_SEED"), 10, 64)
+	r := rand.New(rand.NewSource(seed*1000 + 1))
+	example, _ := os.ReadFile(os.Getenv("BP_EXAMPLE"))
+	bad := map[string]int{}
+	good, wrote := 0, 0
+	seen := func(what, in, a, b string) {
+		if a != b {
+			if bad[what]++; bad[what] <= 3 {
+				t.Errorf("%s(%q)\n   go    %s\n   blood %s", what, in, a, b)
+			}
+		}
+	}
+	n := trials(t)
+	for i := 0; i < n+1; i++ {
+		s := sample(r)
+		if len(example) > 0 && r.Intn(4) == 0 {
+			s = mangle(r, string(example))
+		}
+		if i == n {
+			s = string(example)
+		}
+		docs, problem := goRead([]byte(s))
+		got, gotProblem := bloodRead([]byte(s))
+		if strings.HasPrefix(problem, "PANIC") {
+			bad["go panics"]++
+			continue
+		}
+		seen("read.error", s, problem, gotProblem)
+		if len(docs) != len(got) {
+			seen("read.count", s, fmt.Sprint(len(docs)), fmt.Sprint(len(got)))
+			continue
+		}
+		for d := range docs {
+			var a, b strings.Builder
+			dump(&a, docs[d], map[*Node]int{})
+			dump(&b, got[d], map[*Node]int{})
+			if a.String() != b.String() {
+				positions = false
+				a.Reset()
+				b.Reset()
+				dump(&a, docs[d], map[*Node]int{})
+				dump(&b, got[d], map[*Node]int{})
+				positions = true
+				if a.String() == b.String() {
+					bad["known: position only"]++
+				}
+			}
+			seen("read", s, a.String(), b.String())
+			good++
+			for _, indent := range []int{2, 4} {
+				x, px := goWrite(docs[d], indent)
+				y, py := bloodWrite(docs[d], indent)
+				if strings.HasPrefix(px, "PANIC") {
+					bad["go panics"]++
+					continue
+				}
+				seen("write", s, string(x)+px, string(y)+py)
+				wrote++
+			}
+		}
+	}
+	t.Logf("%d streams, %d documents, %d writes, differences: %v", n+1, good, wrote, bad)
+}

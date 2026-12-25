@@ -1,0 +1,246 @@
+/// Every function under test goes through [[call]]: a number for the function, and its arguments,
+/// each a 4-byte length and its bytes. The answer is a status byte, 1 for yes, and the result.
+namespace google_parity
+
+priv struct Args { bytes: Vec<u8>, at: u64 = 0 }
+
+priv fn Args.next(mut a: Args) -> str {
+    if a.at + 4 > a.bytes.len() { return "" }
+    let n = a.bytes[a.at].to_u64() + a.bytes[a.at + 1].to_u64() * 256 + a.bytes[a.at + 2].to_u64() * 65536 + a.bytes[a.at + 3].to_u64() * 16777216
+    let from = a.at + 4
+    a.at = from + n
+    std.text.from_utf8_lossy(a.bytes.view_of()[from..from + n])
+}
+
+priv struct Answer { yes: bool, body: str = "" }
+
+priv fn yes(move body: str) -> Answer { Answer { yes: true, body: move body } }
+priv fn no(move body: str) -> Answer { Answer { yes: false, body: move body } }
+
+priv fn json(s: str) -> Option<google.json.J> { .Some(google.json.parse(s) catch { google.json.NotJson { .. } => return .None }) }
+
+priv fn made(r: Result<google.json.J, google.request.BadRequest>) -> Answer {
+    match r { .Ok(j) => yes(j.encode()), .Err(e) => no(e.message.clone()) }
+}
+
+/// The base of an envelope around a Gemini body, as Go's translator leaves it.
+priv fn enveloped(name: str, body: google.json.J) -> google.json.J fails { google.request.BadRequest } {
+    let root = google.request.from_gemini(body, true)?
+    if !root.has("safetySettings") { root.put("safetySettings", google.request.lenient_settings()) }
+    let out = google.json.object()
+    out.put("project", google.json.text(""))
+    out.put("request", move root)
+    out.put("model", google.json.text(name))
+    out
+}
+
+priv fn dialect(s: str) -> google.think.Dialect { if s == "openai" { .OpenAi } else { .Gemini } }
+
+/// Feeds `body` to a relay in pieces of `size` bytes and gives back all it sent.
+priv fn relayed(body: str, d: google.think.Dialect, original: str, alt: str, size: u64) -> Answer {
+    let names = match json(original) { .Some(j) => google.names.of_request(j), .None => google.names.Names {} }
+    pieces(google.response.Relay.new(d, names, alt, "salt"), body, size)
+}
+
+priv fn pieces(move r: google.response.Relay, body: str, size: u64) -> Answer {
+    let out: str = ""
+    let bytes = std.bytes.of_str(body)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = if at + size < bytes.len() { at + size } else { bytes.len() }
+        let step = r.push(bytes.view_of()[at..end])
+        for s in step.send { out.push(s) }
+        if step.broken is .Some(b) { return no("$out|${b.status}|${b.message}") }
+        at = end
+    }
+    let step = r.finish(true)
+    for s in step.send { out.push(s) }
+    match step.broken { .Some(b) => no("$out|${b.status}|${b.message}"), .None => yes(move out) }
+}
+
+priv fn number(s: str) -> i64 { std.num.parse_i64(s) catch { _ => 0 } }
+
+priv fn run(op: u32, mut a: Args) -> Answer {
+    match op {
+        1 => match json(a.next()) { .Some(j) => yes(google.schema.for_tool(j, a.next() == "1").encode()), .None => no("") },
+        2 => match json(a.next()) { .Some(j) => yes(google.schema.for_answer(j).encode()), .None => no("") },
+        3 => {
+            let name = a.next()
+            match json(a.next()) { .Some(j) => made(try enveloped(name, j)), .None => no("not json") }
+        },
+        4 => {
+            let name = a.next()
+            let search = a.next() == "1"
+            match json(a.next()) {
+                .Some(j) => match (try google.admit(name)) { .Ok(m) => made(try google.chat.to_envelope(j, m, search)), .Err(_) => no("not google") },
+                .None => no("not json"),
+            }
+        },
+        5 => {
+            let body = a.next()
+            let d = dialect(a.next())
+            let original = a.next()
+            let alt = a.next()
+            relayed(body, d, original, alt, number(a.next()).to_u64())
+        },
+        6 => {
+            let original = a.next()
+            let names = match json(original) { .Some(j) => google.names.of_request(j), .None => google.names.Names {} }
+            match json(a.next()) { .Some(j) => yes(google.response.whole(j, names).encode()), .None => no("") }
+        },
+        7 => {
+            let original = a.next()
+            let names = match json(original) { .Some(j) => google.names.of_request(j), .None => google.names.Names {} }
+            match json(a.next()) { .Some(j) => match google.chat.whole(j, names, "salt") { .Some(s) => yes(s.clone()), .None => no("") }, .None => no("") }
+        },
+        8 => {
+            let status = number(a.next()).to_u16()
+            let headers: Vec<(str, str)> = []
+            for line in a.next().lines() {
+                let at = line.find(":") catch { NotFound => continue }
+                headers.push((line[0..at].clone(), line[at + 1..].clone()))
+            }
+            let body = a.next()
+            let f = google.errors.read(status, headers, body, number(a.next()))
+            let wait = match f.retry_ns { .Some(n) => "$n", .None => "none" }
+            let (url, words) = match f.appeal { .Some(p) => (p.url.clone(), p.text.clone()), .None => ("", "") }
+            let limit = match f.limit { .None => "None", .Slow => "Slow", .Again => "Again", .Rest => "Rest", .Spent => "Spent", .Refused => "Refused" }
+            yes("$limit|${f.reason}|$wait|${f.account}|${f.request}|${f.stop}|${f.signed_out}|${f.validation}|${f.terms}|$url|$words|${f.hiccup}")
+        },
+        9 => yes(google.api.error_body(number(a.next()).to_u16(), a.next())),
+        10 => {
+            let vertex = a.next() == "1"
+            match json(a.next()) { .Some(j) => { google.signature.clean_history(mut j, vertex); yes(j.encode()) }, .None => no("") }
+        },
+        11 => match json(a.next()) {
+            .Some(j) => {
+                if j.find("request") is .Some(r) && j.items[r].find("contents") is .Some(c) && j.items[r].items[c].is_list() { google.turns.settle_results(mut j.items[r].items[c]) }
+                yes(j.encode())
+            },
+            .None => no(""),
+        },
+        12 => match json(a.next()) { .Some(j) => match google.turns.mismatch(j) { .Some(why) => no(why.clone()), .None => yes("") }, .None => no("") },
+        13 => match google.signature.replayable(a.next(), a.next() == "1") { .Some(s) => yes(s.clone()), .None => no("") },
+        14 => {
+            let body = a.next()
+            let name = a.next()
+            let level = a.next()
+            let .Some(c) = google.read_catalog(body) else { return no("no catalogue") }
+            match (try google.choose(c, name, level)) { .Ok(ch) => yes("${ch.model.name()}|${ch.max_output}|${ch.resolved}"), .Err(_) => no("not google") }
+        },
+        15 => {
+            // A Gemini or Chat envelope with thinking applied: name, suffix flag and text, dialect, source, envelope.
+            let name = a.next()
+            let suffix: Option<str> = if a.next() == "1" { .Some(a.next()) } else { let _ = a.next(); .None }
+            let d = dialect(a.next())
+            let source = json(a.next()) ?? google.json.object()
+            let env = json(a.next()) ?? google.json.object()
+            let support: Option<google.think.Support> = match (try google.admit(name)) { .Ok(m) => google.think.known_support(m), .Err(_) => .None }
+            match (try google.think.apply(mut env, source, d, suffix, support, "")) { .Ok(_) => yes(env.encode()), .Err(e) => no(e.message.clone()) }
+        },
+        16 => match google.errors.duration(a.next()) { .Some(n) => yes("$n"), .None => no("") },
+        17 => {
+            let j = json(a.next()) ?? google.json.object()
+            let d = dialect(a.next())
+            yes(google.think.level_asked(j, d, if a.next() == "1" { .Some(a.next()) } else { .None }))
+        },
+        18 => {
+            // One step of a stream translator: the dialect, the request, `alt`, and every payload so far.
+            // Only what the last one adds comes back, a piece to a line.
+            let d = dialect(a.next())
+            let names = match json(a.next()) { .Some(j) => google.names.of_request(j), .None => google.names.Names {} }
+            let alt = a.next()
+            let gem = google.response.Stream.new(names, alt)
+            let chat = google.chat.Stream.new(names, "salt")
+            let last: Vec<str> = []
+            while a.at < a.bytes.len() {
+                let p = a.next()
+                last = if p == "[DONE]" { if d == .OpenAi { chat.done() } else { gem.done() } }
+                    else { match json(p) { .Some(j) => if d == .OpenAi { chat.push(j) } else { gem.push(j) }, .None => [] } }
+            }
+            yes(std.text.join(last, "\n"))
+        },
+        19 => {
+            // The whole request path: name, dialect, verb, `alt`, catalogue, body. Gives the URL, the header
+            // names and the body, a line each.
+            let name = a.next()
+            let d = dialect(a.next())
+            let word = a.next()
+            let alt = a.next()
+            let catalog = google.read_catalog(a.next()) ?? google.Catalog {}
+            let .Some(body) = json(a.next()) else { return no("400|not json") }
+            let verb: google.request.Verb = if word == "count" { .Count } else if word == "stream" { .Stream } else { .Generate }
+            let account = google.request.Account { token: "token-123", project: "project-1", base_url: "http://test.invalid" }
+            try {
+                let ids = google.request.Ids { request: "id" }
+                let r = google.request.through_antigravity(name, body, d, verb, alt, catalog, account, ids, [])?
+                let foreign: Vec<str> = google.request.replays(r.0).filter { s => s.contains("DwgKDwgB") }
+                if foreign.len() > 0 {
+                    google.request.disown(mut r.0, foreign)
+                    r.1 = google.request.seal(r.0, account, ids, alt, [])?
+                }
+                let names = r.1.headers.map { h => h.0.clone() }
+                yes("${r.1.url}\n${std.text.join(names, ",")}\n${r.1.body}")
+            } catch {
+                google.NotGoogle { .. } => no("400|not google"),
+                google.request.BadRequest { status, message } => no("$status|$message"),
+            }
+        },
+        20 => {
+            let all: Vec<str> = []
+            while a.at < a.bytes.len() { all.push(a.next()) }
+            yes(google.response.gather(all).encode())
+        },
+        21 => {
+            // A whole answer: body, dialect, request, whether it came as a stream.
+            let body = a.next()
+            let d = dialect(a.next())
+            let names = match json(a.next()) { .Some(j) => google.names.of_request(j), .None => google.names.Names {} }
+            match (try google.response.answer(std.bytes.of_str(body), d, names, "salt", a.next() == "1")) {
+                .Ok(w) => yes(w.body.clone()),
+                .Err(e) => no("${e.status}|${e.message}"),
+            }
+        },
+        22 => {
+            // The key path: name, verb, `alt`, body.
+            let name = a.next()
+            let word = a.next()
+            let alt = a.next()
+            let .Some(body) = json(a.next()) else { return no("400|not json") }
+            let verb: google.request.Verb = if word == "count" { .Count } else if word == "stream" { .Stream } else { .Generate }
+            try {
+                let s = google.request.with_key(name, body, verb, alt, "key-123", "http://test.invalid")?
+                yes("${s.url}\n${std.text.join(s.headers.map { h => h.0.clone() }, ",")}\n${s.body}")
+            } catch {
+                google.NotGoogle { .. } => no("400|not google"),
+                google.request.BadRequest { status, message } => no("$status|$message"),
+            }
+        },
+        23 => {
+            let given = a.next()
+            match google.response.token_count(std.bytes.of_str(given)) { .Some(s) => yes(s.clone()), .None => no("") }
+        },
+        24 => {
+            // An answer to a request with a key: body, `alt`, piece size, or 0 for a whole answer.
+            let body = a.next()
+            let alt = a.next()
+            let size = number(a.next()).to_u64()
+            if size > 0 { return pieces(google.response.Relay.with_key(alt), body, size) }
+            match (try google.response.answer_with_key(std.bytes.of_str(body))) { .Ok(w) => yes(w.body.clone()), .Err(e) => no("${e.status}|${e.message}") }
+        },
+        25 => yes(google.errors.hushed(a.next())),
+        _ => no("no such function"),
+    }
+}
+
+@export("bp_go_google")
+pub fn call(op: u32, args: [u8], mut out: [u8]) -> i64 {
+    let a = Args { bytes: args.to_vec() }
+    let r = run(op, mut a)
+    let n = r.body.len() + 1
+    if n <= out.len() {
+        out[0] = if r.yes { 1 } else { 0 }
+        for i in 0..r.body.len() { out[i + 1] = r.body.byte(i) }
+    }
+    n.to_i64()
+}

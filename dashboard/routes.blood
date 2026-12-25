@@ -1,0 +1,182 @@
+/// The smaller routes: traffic, quotas, models and versions.
+namespace dashboard
+
+priv fn in_flight() -> Response needs { Traffic } {
+    let f = Traffic.in_flight()
+    let by: Vec<(str, std.json.Value)> = []
+    for p in f.by_provider { by.push((p.0.clone(), num(p.1))) }
+    let out: Vec<(str, std.json.Value)> = [("in_flight", num(f.count)), ("by_provider", obj(by))]
+    if f.oldest != NEVER { out.push(("oldest_started_at", text(ms_text(f.oldest)))) }
+    reply(200, obj(out))
+}
+
+/// Traffic by upstream key. The page looks a key up by its address and the key itself, as Go gives them.
+priv fn key_usage(s: Seat) -> Response needs { Traffic, std.sys.Clock } {
+    let all: Vec<(str, str, Live)> = []
+    for u in up_keys(s.settings) {
+        if u.api_key == "" { continue }
+        let (name, live) = ("${u.base_url}|${u.api_key}", Traffic.live(u.id))
+        match all.find_index({ x => x.0 == u.provider && x.1 == name }) {
+            .Some(i) => {
+                let sum = all[i].2.clone()
+                sum.success += live.success
+                sum.failed += live.failed
+                for b in live.recent { match sum.recent.find_index({ x => x.slot == b.slot }) { .Some(j) => { sum.recent[j].success += b.success; sum.recent[j].failed += b.failed }, .None => sum.recent.push(b) } }
+                all[i] = (u.provider.clone(), name, sum)
+            },
+            .None => all.push((u.provider.clone(), name, live)),
+        }
+    }
+    let out: Vec<(str, std.json.Value)> = []
+    for provider in ["claude", "codex", "gemini"] {
+        let keys: Vec<(str, std.json.Value)> = []
+        for x in all { if x.0 == provider { keys.push((x.1.clone(), obj([("success", num(x.2.success)), ("failed", num(x.2.failed)), ("recent_requests", recent_requests(x.2, s.now))]))) } }
+        if keys.len() > 0 { out.push((provider.clone(), obj(keys))) }
+    }
+    reply(200, obj(out))
+}
+
+priv fn usage_queue(r: Request) -> Response needs { Traffic } {
+    let raw = r.asked_bare("count")
+    let n = if raw == "" { 1i64 } else { go_atoi(raw) ?? 0 }
+    if n <= 0 { return refusal(400, "count must be a positive integer") }
+    let out: Vec<std.json.Value> = []
+    for rec in Traffic.take_usage(n) { out.push(read_value(rec) ?? text(rec)) }
+    reply(200, list(out))
+}
+
+priv fn cooldown_reset(k: accounts.Keeper, r: Request, s: Seat) -> Response needs { Traffic } {
+    let v = body_object(r.body) catch { Unfit {} => return refusal(400, "invalid request body") }
+    let index = accounts.trimmed(text_field(v, "auth_index") catch { Unfit {} => return refusal(400, "invalid request body") } ?? "")
+    if index == "" { return refusal(400, "auth_index is required") }
+    let id = match caller_by(k, s, index) { .Account(a) => a.id.clone(), .Key(u) => u.id.clone(), .Nobody => return refusal(404, "auth not found") }
+    reply(200, obj([("status", text("ok")), ("auth_index", text(index)), ("models", texts(Traffic.reset(id)))]))
+}
+
+priv fn released_json(r: Released, name: str, value: str) -> Response {
+    reply(200, obj([("status", text("ok")), (name.clone(), text(value)), ("removed", num(r.removed)), ("cache_removed", num(r.cached)), ("lcp_removed", num(r.prefixes)), ("active", flag(r.active))]))
+}
+
+priv fn session_release(k: accounts.Keeper, r: Request) -> Response needs { Traffic } {
+    let by_session = r.has("session_id")
+    let by_account = r.has("auth_index") || r.has("name")
+    if by_session && by_account { return refusal(400, "specify either session_id or credential (auth_index/name), not both") }
+    if !by_session && !by_account { return refusal(400, "session_id, auth_index, or name is required") }
+    if by_session {
+        let raw = r.asked("session_id")
+        for c in raw.chars() { if accounts.is_control(c) { return refusal(400, "invalid session_id") } }
+        let id = accounts.trimmed(raw)
+        if id == "" || id.len() > 256 { return refusal(400, "invalid session_id") }
+        return released_json(Traffic.release_session(id), "session_id", id)
+    }
+    let (name, index) = (r.asked_bare("name"), r.asked_bare("auth_index"))
+    if name == "" && index == "" { return refusal(400, "auth_index or name must not be empty") }
+    let .Some(a) = find_account(k, name, index) else { return refusal(404, "auth not found") }
+    released_json(Traffic.release_account(a.id), "auth_index", account_index(a, k.folder.path(a.id)))
+}
+
+priv fn model_definitions(channel: str) -> Response needs { Catalog } {
+    let name = accounts.trimmed(channel)
+    if name == "" { return refusal(400, "channel is required") }
+    let low = std.text.lower(name)
+    let models = match Catalog.channel(low) { .Some(j) => read_value(j), .None => Option<std.json.Value>.None }
+    let .Some(all) = models else { return reply(400, obj([("error", text("unknown channel")), ("channel", text(name))])) }
+    if all.len() == 0 { return reply(400, obj([("error", text("unknown channel")), ("channel", text(name))])) }
+    reply(200, obj([("channel", text(low)), ("models", all)]))
+}
+
+priv fn model_refresh() -> Response needs { Catalog } {
+    let said = Catalog.refresh() catch { CatalogError { message } => return reply(502, obj([("ok", flag(false)), ("error", text(shown_message(message)))])) }
+    let out = read_value(said) ?? obj([])
+    accounts.put(mut out, "ok", flag(true))
+    accounts.put_text(mut out, "status", "ok")
+    reply(200, out)
+}
+
+const RELEASES: str = "https://api.github.com/repos/router-for-me/CLIProxyAPI/releases/latest"
+
+/// The newest CLIProxyAPI, whose releases the page compares its version with.
+priv fn latest_version(d: Dashboard, s: Seat) -> Response needs { Outbound } {
+    let c = Call { method: "GET", url: RELEASES, timeout: 10_000, proxy: proxy_address(s.settings.requests.proxy_url.value) ?? "", headers: [accounts.head("Accept", "application/vnd.github+json"), accounts.head("User-Agent", accounts.USER_AGENT)] }
+    let key = if accounts.trimmed(d.options.github_token) != "" { accounts.trimmed(d.options.github_token) } else { accounts.trimmed(s.settings.server.github_token.value) }
+    if key != "" { c.headers.push(accounts.head("Authorization", "Bearer $key")) }
+    let a = Outbound.call(c) catch { Unreached { .. } => return explained(502, "request_failed", "GitHub can't be reached") }
+    if a.status != 200 { return explained(502, "unexpected_status", "status ${a.status}: ${shown_message(std.text.from_utf8_lossy(a.body.view_of()[0..std.num.min(a.body.len(), 1024)]))}") }
+    let .Some(v) = first_value(a.body) else { return explained(502, "decode_failed", "GitHub's answer isn't JSON") }
+    let name = text_field(v, "tag_name") catch { Unfit {} => return explained(502, "decode_failed", "GitHub's answer has no version") } ?? ""
+    if accounts.trimmed(name) == "" { name = text_field(v, "name") catch { Unfit {} => return explained(502, "decode_failed", "GitHub's answer has no version") } ?? "" }
+    if accounts.trimmed(name) == "" { return explained(502, "invalid_response", "missing release version") }
+    reply(200, obj([("latest-version", text(accounts.trimmed(name)))]))
+}
+
+/// The refreshes the owner asks for.
+priv fn refresh(k: accounts.Keeper, r: Request, s: Seat) -> Response needs { Traffic, accounts.Wire, accounts.Power, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let v = obj([])
+    if accounts.trimmed(std.text.from_utf8_lossy(r.body)) != "" { v = body_object(r.body) catch { Unfit {} => return refusal(400, "invalid request body: ${json_fault(r.body) ?? "it isn't an object"}") } }
+    let name = text_field(v, "name") catch { Unfit {} => return refusal(400, "invalid request body: name isn't text") } ?? ""
+    let index = text_field(v, "auth_index") catch { Unfit {} => return refusal(400, "invalid request body: auth_index isn't text") } ?? ""
+    let all = flag_field(v, "all") catch { Unfit {} => return refusal(400, "invalid request body: all isn't a boolean") } ?? false
+    if all || r.asked("all") == "true" {
+        let due: Vec<str> = []
+        for a in k.all() {
+            let second = a.siwc("refresh_token") != "" && a.siwc("client_id") != ""
+            if !a.is_disabled() && !a.is_api_key() && (a.refresh_token() != "" || second) && !(k.policy.skip_tos && a.tos_violation()) { due.push(a.id.clone()) }
+        }
+        let results = std.tasks.par_map<str, std.json.Value>(due) { id => refresh_one(k, id) }
+        return reply(200, obj([("ok", flag(true)), ("results", list(results))]))
+    }
+    if name == "" { name = r.asked_bare("name") }
+    if index == "" { index = r.asked_bare("auth_index") }
+    if accounts.trimmed(name) == "" { return refusal(400, "name or all=true is required") }
+    let .Some(a) = find_account(k, name, index) else { return refusal(404, "auth file not found") }
+    let fresh = k.force(a.id) catch { accounts.Fault { message, .. } => return refusal(500, shown_about(a, message)) }
+    Traffic.accounts_changed()
+    let shown_as = match row(k, fresh) { .Some(x) => entry(x, true, s.now), .None => std.json.Value.Null }
+    reply(200, obj([("ok", flag(true)), ("auth", shown_as)]))
+}
+
+priv fn refresh_one(k: accounts.Keeper, id: str) -> std.json.Value needs { accounts.Wire, accounts.Power, std.sys.Fs, std.sys.Clock } {
+    match try k.force(id) { .Ok(_) => obj([("id", text(id)), ("success", flag(true))]), .Err(f) => obj([("id", text(id)), ("success", flag(false)), ("error", text(shown_message(f.message)))]) }
+}
+
+/// Tries an account with one small request.
+priv fn verify(k: accounts.Keeper, r: Request, s: Seat) -> Response needs { Traffic, std.sys.Fs, std.sys.Clock } {
+    let name: str = ""
+    for q in ["name", "target_auth_id", "auth_id"] { if name == "" { name = r.asked_bare(q) } }
+    let (index, model) = (r.asked_bare("auth_index"), r.asked_bare("model"))
+    if accounts.trimmed(std.text.from_utf8_lossy(r.body)) != "" {
+        let v = whole_value(r.body) ?? std.json.Value.Null
+        if !v.is_object() { return refusal(400, "invalid request body") }
+        for q in ["name", "target_auth_id", "auth_id", "auth_index", "model"] {
+            let .Some(x) = v.get_view(q) else { continue }
+            if x.is_null() { continue }
+            if !x.is_str() { return refusal(400, "invalid $q") }
+            let t = accounts.field(v, q)
+            if q == "auth_index" { if index == "" { index = t } } else if q == "model" { if model == "" { model = t } } else if name == "" { name = t }
+        }
+    }
+    if name == "" && index == "" { return refusal(400, "name or auth_index is required") }
+    let .Some(a) = find_account(k, name, index) else { return refusal(404, "auth file not found") }
+    let bad = (try Traffic.verify(a.id, model)).err()
+    let now = accounts.now_ms()
+    let out: Vec<(str, std.json.Value)> = [("status", text(if bad is .Some(_) { "error" } else { "ok" })), ("verified", flag(bad is .None))]
+    if bad is .Some(e) { out.push(("error", text(shown_about(a, e.message)))) }
+    if row(k, k.get(a.id) ?? a) is .Some(x) {
+        let e = entry(x, true, now)
+        for f in ["recovery_stage", "renewal_state", if bad is .Some(_) { "quota_blocked" } else { "inference_verified" }] { out.push((f.clone(), e.get(f) ?? std.json.Value.Null)) }
+        out.push(("credential", e))
+    }
+    let _ = s
+    reply(match bad { .Some(e) => if e.status >= 400 { e.status } else { 502 }, .None => 200 }, obj(out))
+}
+
+priv fn siwc_request(k: accounts.Keeper, r: Request, s: Seat) -> Response {
+    let name = r.asked_bare("name")
+    if name == "" { name = r.asked_bare("id") }
+    let index = r.asked_bare("auth_index")
+    if index == "" { index = r.asked_bare("authIndex") }
+    if name == "" && index == "" { return refusal(400, "name or auth_index is required") }
+    let .Some(a) = find_account(k, name, index) else { return refusal(404, "auth file not found") }
+    if !(a.provider is .Codex) { return refusal(400, "SIWC status requires a Codex credential") }
+    reply(200, obj([("status", text(siwc_status(a, s.now)))]))
+}

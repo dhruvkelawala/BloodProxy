@@ -1,0 +1,290 @@
+package PKG
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math/rand"
+	"net/http"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+)
+
+func bloodTrials() int {
+	if n, err := strconv.Atoi(os.Getenv("BP_TRIALS")); err == nil {
+		return n
+	}
+	return 1000
+}
+
+// What providers answer, and answers near them.
+var bFaults = []bFault{
+	{"", `{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit."}}`, 429, false, nil},
+	{"", `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}`, 429, false, nil},
+	{"transient_rate_limit", `{"error":{"type":"overloaded_error","message":"busy"}}`, 429, false, nil},
+	{"", `{"type":"error","error":{"type":"authentication_error","message":"Invalid bearer token"}}`, 401, false, nil},
+	{"terminal_unauthorized", "API key not valid", 401, false, nil},
+	{"unclassified_unauthorized", "{", 401, false, nil},
+	{"alternate_token_unauthorized", "no", 401, false, nil},
+	{"", "invalid_grant", 400, false, nil},
+	{"", `{"error":{"message":"Your credit balance is too low to access the API"}}`, 400, false, nil},
+	{"", `{"error":{"type":"invalid_request_error","message":"messages: too long"}}`, 400, false, nil},
+	{"", `{"error":{"code":"model_not_found","message":"The model 'x' does not exist"}}`, 404, false, nil},
+	{"", `{"error":{"type":"not_found_error","message":"model: claude-x"}}`, 404, false, nil},
+	{"", "requested model is not supported", 400, false, nil},
+	{"", "payment required", 402, false, nil},
+	{"", `{"error":{"status":"PERMISSION_DENIED","message":"no"}}`, 403, false, nil},
+	{"tos_violation", "terms", 403, false, nil},
+	{"", "<html>Just a moment... cloudflare</html>", 403, false, nil},
+	{"", "cf-mitigated", 429, false, nil},
+	{"", `{"error":{"status":"UNAVAILABLE","message":"No capacity available for model","details":[{"reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`, 503, false, nil},
+	{"", "overloaded", 503, false, nil}, {"", "bad gateway", 502, false, nil}, {"", "oops", 500, false, nil}, {"", "timeout", 408, false, nil}, {"", "origin", 522, false, nil}, {"", "teapot", 418, false, nil},
+	{"force_cooldown", "rule says rest", 429, false, nil}, {"force_cooldown", "rule says rest", 400, false, nil}, {"force_cooldown", "x", 403, false, nil},
+	{"request_scoped", "rule says request", 429, false, nil}, {"credential_quota", "account is out", 429, false, nil},
+	{"antigravity_terminal_oauth_grant", "invalid_grant", 401, false, nil}, {"connection_lifecycle", "context canceled", 0, false, nil}, {"", "dial tcp: connection refused", 0, false, nil},
+	{"", "unexpected EOF", 0, false, nil}, {"stream_truncated", "cut", 0, false, nil}, {"", "something else", 0, false, nil}, {"image_generation_disabled", "off", 404, false, nil}, {"", "status 401 seen", 0, false, nil},
+	{"unauthorized", "signed out", 401, false, nil},
+}
+
+type bWaitError struct {
+	bThrownError
+	d time.Duration
+}
+
+func (e bWaitError) RetryAfter() *time.Duration { return &e.d }
+
+func bPick[T any](r *rand.Rand, xs ...T) T { return xs[r.Intn(len(xs))] }
+
+func bRenew(m *Manager, a *Auth, n int, until, next, now time.Time) *Auth {
+	updated := a.Clone()
+	base := a.Clone()
+	updated.Metadata["access_token"] = fmt.Sprintf("token-%d", n)
+	if until.IsZero() {
+		delete(updated.Metadata, "expired")
+	} else {
+		updated.Metadata["expired"] = until.UTC().Format(time.RFC3339)
+	}
+	if _, ok := updated.Metadata["refresh_token"]; ok {
+		updated.Metadata["refresh_token"] = fmt.Sprintf("refresh-%d", n)
+	}
+	updated.LastRefreshedAt, updated.NextRefreshAfter, updated.UpdatedAt = now, time.Time{}, now
+	applyPreservedRenewalState(base, updated, updateModeRefresh, now)
+	applyPreservedRejectedTokens(base, updated, true)
+	if can := !updated.RequiresSignIn || updated.HasValidAccessToken(now); can && (updated.RejectedAccessToken == "" || authAccessToken(updated) != updated.RejectedAccessToken) {
+		updated.RefreshFailures = 0
+		cleared := reconcileAuthGrantCooldownAfterRefresh(updated, base, true, now)
+		if !cleared && !updated.credentialRetryAfter.After(now) && !effectiveAuthForceUntil(updated).After(now) && !(updated.Quota.Exceeded && updated.Quota.NextRecoverAt.After(now)) {
+			updated.LastError, updated.StatusMessage, updated.Unavailable = nil, "", false
+			if updated.Status == StatusError || updated.Status == "" {
+				updated.Status = StatusActive
+			}
+		}
+		_ = clearUnauthorizedModelStates(updated, now)
+		if updated.credentialRetryAfter.After(now) || effectiveAuthForceUntil(updated).After(now) {
+			updateAggregatedAvailability(updated, now)
+		}
+	}
+	updated.NextRefreshAfter = next
+	// The commit merges this into the live account.
+	saved, _, _, err := m.updateRefreshedAuthWithStatus(context.Background(), base, updated)
+	if err != nil || saved == nil {
+		panic(fmt.Sprint("renewal not committed: ", err))
+	}
+	return m.auths[a.ID]
+}
+
+// What the management API does to an account it turns off or on.
+func bDisable(a *Auth, off bool) {
+	was := a.Disabled || a.Status == StatusDisabled
+	a.Disabled = off
+	if off {
+		a.Status = StatusDisabled
+		if strings.TrimSpace(a.StatusMessage) == "" {
+			a.StatusMessage = "disabled via management API"
+		}
+	} else if was {
+		a.Status, a.StatusMessage, a.Unavailable, a.LastError = StatusActive, "", false, nil
+	}
+	a.Metadata["disabled"] = off
+}
+
+func bReset(a *Auth, clock uint64, now time.Time) {
+	ResetCredentialQuota(a, nil, now)
+	if clock > a.quotaResetSeq {
+		a.quotaResetSeq = clock
+	}
+	for _, s := range a.ModelStates {
+		if clock > s.quotaResetSeq {
+			s.quotaResetSeq = clock
+		}
+	}
+	a.UpdatedAt = now
+}
+
+func TestBloodAccountLife(t *testing.T) {
+	seed, _ := strconv.ParseInt(os.Getenv("BP_SEED"), 10, 64)
+	r := rand.New(rand.NewSource(seed + 1))
+	total, bad := 0, 0
+	kinds := map[string]int{}
+	story := func(t *testing.T) {
+		m := NewManager(nil, nil, nil)
+		a := &Auth{ID: "a", Provider: bPick(r, "claude", "codex", "antigravity"), Status: StatusActive, Metadata: map[string]any{"access_token": "token-0"}}
+		if r.Intn(5) > 0 {
+			a.Metadata["refresh_token"] = "refresh-0"
+		}
+		first := bAccountOf(a)
+		now, clock := time.Now(), uint64(0)
+		var ops []bChange
+		var want []bStage
+		for range 1 + r.Intn(12) {
+			time.Sleep(time.Duration(bPick(r, 0, 1, 1, 5, 9, 10, 30, 60, 90, 600, 1800, 3600, 43200)) * time.Second)
+			now = time.Now()
+			c := bChange{Op: "outcome", Signals: []bHeader{}, Now: bTime(now), Ask: []string{"m1", "m2", "M1(high)", ""}, Never: r.Intn(12) == 0, Seconds: bPick(r, 0, 0, 0, 0, 5, -1)}
+			ok := true
+			switch k := r.Intn(20); {
+			case k == 0:
+				until := time.Time{}
+				if r.Intn(2) == 0 {
+					until = now.Add(time.Hour)
+				}
+				c.Op, c.Until = "renewed", bTime(until)
+				clear(m.auths)
+				m.SetConfig(&internalconfig.Config{DisableCooling: c.Never})
+				m.executionSeq.Store(clock)
+				m.auths[a.ID] = a
+				c.Clock = clock
+				next := time.Time{}
+				if r.Intn(3) == 0 {
+					next = now.Add(30 * time.Second)
+				}
+				c.Next = bTime(next)
+				a = bRenew(m, a, len(ops)+1, until, next, now)
+			case k == 3 || (k < 8 && a.Disabled):
+				clear(m.auths)
+				m.SetConfig(&internalconfig.Config{DisableCooling: c.Never})
+				m.executionSeq.Store(clock)
+				m.auths[a.ID] = a
+				c.Op, c.Clock = "off", clock
+				off := !a.Disabled
+				if !off {
+					c.Op = "on"
+				}
+				if _, _, err := m.Modify(context.Background(), a.ID, 0, func(x *Auth) error { bDisable(x, off); return nil }); err != nil {
+					panic(err)
+				}
+				a = m.auths[a.ID]
+			case k == 2 && a.Metadata["refresh_token"] != nil:
+				f := bPick(r, bFault{"", "Unauthorized", 401, false, nil}, bFault{"", "invalid_grant", 400, false, nil}, bFault{"", "boom", 500, false, nil}, bFault{"", "refresh_token_reused", 400, false, nil}, bFault{"", "invalid_client", 0, false, nil}, bFault{"", `{"error":"invalid_grant","error_description":"account_on_hold"}`, 400, false, nil}, bFault{"", `400: {"error":"invalid_grant","error_uri":"https://claude.ai/restricted/x"} end`, 0, false, nil})
+				c.Op, c.Fault = "refused", &f
+				why := bThrown{Status: f.Status, Text: f.Message}
+				failed := ""
+				if hasRejectedActiveAccessToken(a) { // A request names the token it was refused with.
+					failed = authAccessToken(a)
+				}
+				var err error = bThrownError{why}
+				if r.Intn(3) == 0 {
+					d := time.Duration(bPick(r, 5, 900)) * time.Second
+					n := int64(d)
+					c.Retry = &n
+					err = bWaitError{bThrownError{why}, d}
+				}
+				ApplyCredentialRefreshFailure(a, err, now, RefreshFailureOptions{RejectedAccessToken: failed})
+			case k == 1:
+				c.Op, c.Clock = "reset", clock
+				bReset(a, clock, now)
+			default:
+				clock += uint64(r.Intn(3))
+				c.Clock = clock
+				if r.Intn(6) > 0 && clock > 0 {
+					c.Seq = 1 + uint64(r.Intn(int(clock)))
+					if r.Intn(3) > 0 {
+						c.Seq = clock
+					}
+				}
+				c.Model = bPick(r, "m1", "m1", "m2", "M1", "m1(high)")
+				if r.Intn(8) == 0 {
+					c.Model = ""
+				}
+				res := Result{AuthID: a.ID, Provider: a.Provider, Model: c.Model, ExecutionSeq: c.Seq, Success: r.Intn(4) == 0}
+				h := http.Header{}
+				if r.Intn(2) == 0 {
+					h.Set("Anthropic-Ratelimit-Unified-Status", bPick(r, "rejected", "allowed"))
+					h.Set("Anthropic-Ratelimit-Unified-5h-Reset", strconv.Itoa(r.Intn(3)))
+				}
+				if !res.Success {
+					f := bPick(r, bFaults...)
+					if r.Intn(3) == 0 {
+						f = bFaults[r.Intn(3)]
+					}
+					c.Fault = &f
+					res.Error = &Error{Code: f.Code, Message: f.Message, HTTPStatus: f.Status}
+					if r.Intn(2) == 0 {
+						d := time.Duration(bPick(r, 0, 1, 9, 10, 45, 600, 3600, 604800, -5)) * time.Second
+						res.RetryAfter = &d
+						n := int64(d)
+						c.Retry = &n
+					}
+					res.CredentialScope = r.Intn(3) == 0
+					c.Whole = res.CredentialScope
+				}
+				c.Signals = bSignals(rejectedClaudeSignalsForCooldown(a.Provider, h))
+				policy := CredentialResultPolicy{DisableCooling: c.Never, TransientErrorCooldownSeconds: c.Seconds}
+				effect := applyCredentialResult(context.Background(), a, res, canonicalModelKey(c.Model), now, h, policy, rejectsAccessToken(res), func() uint64 { return clock })
+				ok = !effect.stale
+				if ok {
+					kinds["applied"]++
+				} else {
+					kinds["late"]++
+				}
+			}
+			s := bStage{Ok: ok, Account: bAccountOf(a)}
+			for _, m := range c.Ask {
+				s.Blocks = append(s.Blocks, bBlockOf(a, m, now, false), bBlockOf(a, m, now, true))
+				s.Views = append(s.Views, bViewOf(a, m, now))
+			}
+			ops, want = append(ops, c), append(want, s)
+			total++
+		}
+		var got []bStage
+		first.Status = "Active"
+		bloodJSON("life", map[string]any{"account": first, "ops": ops}, nil, &got)
+		for i := range want {
+			sort.Slice(got[i].Account.Models, func(x, y int) bool { return got[i].Account.Models[x].Name < got[i].Account.Models[y].Name })
+			for k := range got[i].Views {
+				if got[i].Views[k].Claude != nil {
+					got[i].Views[k].Claude = append(got[i].Views[k].Claude, bHeader{"some", "limit"})
+				}
+			}
+			if want[i].Account.Rejected { // Go reads a refused token as ended long ago.
+				got[i].Account.TokenUntil = want[i].Account.TokenUntil
+			}
+			w, g := bNorm(want[i]), bNorm(got[i])
+			if w != g {
+				bad++
+				hist := ""
+				for _, o := range ops[:i+1] {
+					b, _ := json.Marshal(o)
+					hist += string(b) + "\n"
+				}
+				if i > 0 {
+					b, _ := json.Marshal(want[i-1].Account)
+					hist += "before: " + string(b) + "\n"
+				}
+				t.Errorf("provider %s step %d\n%s%s", a.Provider, i, hist, bDiff(want[i], got[i]))
+				break
+			}
+		}
+	}
+	for total < bloodTrials() && bad < 5 {
+		synctest.Test(t, story)
+	}
+	t.Logf("%d operations, %v", total, kinds)
+}
+

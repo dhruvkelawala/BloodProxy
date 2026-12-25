@@ -1,0 +1,766 @@
+/// `yaml.v3`'s encoder and emitter, for writing a node tree back as text.
+namespace settings.yml
+
+@derive(Copy, Eq)
+priv enum Out {
+    DocContent, DocEnd, FlowSeqFirst, FlowSeqTrail, FlowSeqItem, FlowMapFirst, FlowMapTrail, FlowMapKey, FlowMapSimple,
+    FlowMapValue, SeqFirst, SeqItem, MapFirst, MapKey, MapSimple, MapValue, DocStart,
+}
+
+priv struct OutEvent {
+    typ: Ev
+    anchor: str = ""
+    tag: str = ""
+    value: str = ""
+    style: u32 = 0
+    head: str = ""
+    line: str = ""
+    foot: str = ""
+    tail: str = ""
+}
+
+priv struct Emitter {
+    out: Vec<u8> = []
+    events: Vec<OutEvent> = []
+    at: u64 = 0
+    state: Out = .DocStart
+    states: Vec<Out> = []
+    best_indent: i64
+    indent: i64 = -1
+    indents: Vec<i64> = []
+    flow: u64 = 0
+    column: i64 = 0
+    whitespace: bool = true
+    indention: bool = true
+    foot_indent: i64 = -1
+    simple_key: bool = false
+    head: str = ""
+    line: str = ""
+    foot: str = ""
+    tail: str = ""
+    key_line: str = ""
+    anchor: str = ""
+    alias: bool = false
+    handle: str = ""
+    suffix: str = ""
+    value: Vec<u8> = []
+    multiline: bool = false
+    flow_plain: bool = false
+    block_plain: bool = false
+    single_ok: bool = false
+    block_ok: bool = false
+    style: u32 = 0
+}
+
+/// Writes one document with the given indent, as `yaml.Encoder` does.
+pub fn Tree.write(t: Tree, doc: u32, indent: i64) -> str fails { Bad } {
+    let e = Emitter { best_indent: indent }
+    if t.kind(doc) == .Document {
+        events_of(t, doc, "", mut e.events)?
+    } else {
+        e.events.push(OutEvent { typ: .DocStart })
+        events_of(t, doc, "", mut e.events)?
+        e.events.push(OutEvent { typ: .DocEnd })
+    }
+    while e.at < e.events.len() {
+        analyze(mut e)
+        step(mut e)?
+        e.at += 1
+    }
+    std.text.from_utf8_lossy(e.out)
+}
+
+priv fn events_of(t: Tree, id: u32, tail: str, mut out: Vec<OutEvent>) fails { Bad } {
+    let n: view Node = t.nodes[id.to_u64()]
+    let tag = n.tag.clone()
+    let short = short_tag(tag)
+    let quote = false
+    if tag != "" && n.style & TAGGED == 0 {
+        if n.kind == .Scalar {
+            if short == "!!str" && n.style & QUOTED != 0 { tag = "" }
+            // `<<` looks like plain text to the original, so a merge key is written as `!!merge <<`.
+            else if implicit_tag(n.value) == short { tag = "" }
+            else if short == "!!str" { tag = ""; quote = true }
+        } else if n.kind == .Mapping && short == "!!map" || n.kind == .Sequence && short == "!!seq" || n.kind != .Mapping && n.kind != .Sequence && short == "" {
+            tag = ""
+        }
+    }
+    match n.kind {
+        .Zero => {
+            if !(n.style == 0 && n.tag == "" && n.value == "" && n.anchor == "" && n.alias == NONE && n.content.len() == 0
+                && n.head == "" && n.line_comment == "" && n.foot == "" && n.line == 0 && n.column == 0) {
+                fail Bad { message: "yaml: cannot encode node with unknown kind 0" }
+            }
+            out.push(OutEvent { typ: .Scalar, value: "null" })
+        },
+        .Document => {
+            out.push(OutEvent { typ: .DocStart, head: n.head.clone() })
+            for c in n.content { events_of(t, c, "", mut out)? }
+            out.push(OutEvent { typ: .DocEnd, foot: n.foot.clone() })
+        },
+        .Sequence => {
+            out.push(OutEvent { typ: .SeqStart, anchor: n.anchor.clone(), tag: long_tag(tag), style: n.style & FLOW, head: n.head.clone() })
+            for c in n.content { events_of(t, c, "", mut out)? }
+            out.push(OutEvent { typ: .SeqEnd, line: n.line_comment.clone(), foot: n.foot.clone() })
+        },
+        .Mapping => {
+            out.push(OutEvent { typ: .MapStart, anchor: n.anchor.clone(), tag: long_tag(tag), style: n.style & FLOW, head: n.head.clone(), tail: tail.clone() })
+            // A key's foot comment comes after its whole value, so it is written before the next key.
+            let after: str = ""
+            let i: u64 = 0
+            while i + 1 < n.content.len() {
+                let from = out.len()
+                events_of(t, n.content[i], after, mut out)?
+                after = t.nodes[n.content[i].to_u64()].foot.clone()
+                if after != "" { drop_foot(mut out, from) }
+                events_of(t, n.content[i + 1], "", mut out)?
+                i += 2
+            }
+            out.push(OutEvent { typ: .MapEnd, line: n.line_comment.clone(), foot: n.foot.clone(), tail: after })
+        },
+        .Alias => out.push(OutEvent { typ: .Alias, anchor: n.value.clone(), head: n.head.clone(), line: n.line_comment.clone(), foot: n.foot.clone() }),
+        .Scalar => {
+            let style = if n.style & DOUBLE != 0 { DOUBLE }
+                else if n.style & SINGLE != 0 { SINGLE }
+                else if n.style & LITERAL != 0 { LITERAL }
+                else if n.style & FOLDED != 0 { FOLDED }
+                else if n.value.contains("\n") { LITERAL }
+                else if quote { DOUBLE }
+                else { 0 }
+            out.push(OutEvent {
+                typ: .Scalar, anchor: n.anchor.clone(), tag: long_tag(tag), value: n.value.clone(), style,
+                head: n.head.clone(), line: n.line_comment.clone(), foot: n.foot.clone(), tail: tail.clone(),
+            })
+        },
+    }
+}
+
+/// Clears the foot comment of the key whose events start at `from`; it is on the last of them.
+priv fn drop_foot(mut out: Vec<OutEvent>, from: u64) {
+    let last = out.len() - 1
+    if last >= from { out[last].foot = "" }
+}
+
+priv fn put(mut e: Emitter, c: u8) { e.out.push(c); e.column += 1 }
+
+priv fn put_break(mut e: Emitter) {
+    e.out.push('\n')
+    e.column = 0
+    e.indention = true
+}
+
+priv fn copy_char(mut e: Emitter, s: Vec<u8>, mut i: u64) {
+    let w = std.num.max(width(s[i]), 1)
+    for k in 0..w { e.out.push(get(s, i + k)) }
+    e.column += 1
+    i += w
+}
+
+priv fn copy_break(mut e: Emitter, s: Vec<u8>, mut i: u64) {
+    if s[i] == '\n' { put_break(mut e); i += 1; return }
+    copy_char(mut e, s, mut i)
+    e.column = 0
+    e.indention = true
+}
+
+priv fn put_text(mut e: Emitter, s: str) {
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len() { copy_char(mut e, b, mut i) }
+}
+
+priv fn indicator(mut e: Emitter, s: str, spaced: bool, whitespace: bool, indention: bool) {
+    if spaced && !e.whitespace { put(mut e, ' ') }
+    put_text(mut e, s)
+    e.whitespace = whitespace
+    e.indention = e.indention && indention
+}
+
+priv fn write_indent(mut e: Emitter) {
+    let indent = std.num.max(e.indent, 0)
+    if !e.indention || e.column > indent || e.column == indent && !e.whitespace { put_break(mut e) }
+    if e.foot_indent == indent { put_break(mut e) }
+    while e.column < indent { put(mut e, ' ') }
+    e.whitespace = true
+    e.foot_indent = -1
+}
+
+priv fn deeper(mut e: Emitter, flow: bool) {
+    e.indents.push(e.indent)
+    if e.indent < 0 {
+        e.indent = if flow { e.best_indent } else { 0 }
+    } else if e.states.len() > 0 && e.states[e.states.len() - 1] == .SeqItem {
+        // Inside `- ` the text lines up after the dash, whatever the indent is.
+        e.indent += 2
+    } else {
+        e.indent = e.best_indent * ((e.indent + e.best_indent) / e.best_indent)
+    }
+}
+
+priv fn shallower(mut e: Emitter) {
+    let n = e.indents.len()
+    e.indent = e.indents[n - 1]
+    e.indents.truncate(n - 1)
+}
+
+priv fn leave(mut e: Emitter) {
+    let n = e.states.len()
+    e.state = e.states[n - 1]
+    e.states.truncate(n - 1)
+}
+
+priv fn write_comment(mut e: Emitter, text: str) {
+    let b = std.bytes.of_str(text)
+    let breaks = false
+    let pound = false
+    let i: u64 = 0
+    while i < b.len() {
+        if is_break(b, i) {
+            copy_break(mut e, b, mut i)
+            breaks = true
+            pound = false
+        } else {
+            if breaks { write_indent(mut e) }
+            if !pound {
+                if b[i] != '#' { put(mut e, '#'); put(mut e, ' ') }
+                pound = true
+            }
+            copy_char(mut e, b, mut i)
+            e.indention = false
+            breaks = false
+        }
+    }
+    if !breaks { put_break(mut e) }
+    e.whitespace = true
+}
+
+priv fn head_comment(mut e: Emitter) {
+    if e.tail != "" {
+        write_indent(mut e)
+        let text = std.mem.take(mut e.tail)
+        write_comment(mut e, text)
+        e.foot_indent = std.num.max(e.indent, 0)
+    }
+    if e.head == "" { return }
+    write_indent(mut e)
+    let text = std.mem.take(mut e.head)
+    write_comment(mut e, text)
+}
+
+priv fn line_comment_out(mut e: Emitter) {
+    if e.line == "" { return }
+    if !e.whitespace { put(mut e, ' ') }
+    let text = std.mem.take(mut e.line)
+    write_comment(mut e, text)
+}
+
+priv fn foot_comment(mut e: Emitter) {
+    if e.foot == "" { return }
+    write_indent(mut e)
+    let text = std.mem.take(mut e.foot)
+    write_comment(mut e, text)
+    e.foot_indent = std.num.max(e.indent, 0)
+}
+
+priv fn after_node(mut e: Emitter) { line_comment_out(mut e); foot_comment(mut e) }
+
+priv fn printable(b: Vec<u8>, i: u64) -> bool {
+    let c = b[i]
+    let d = get(b, i + 1)
+    let f = get(b, i + 2)
+    c == 0x0a || c >= 0x20 && c <= 0x7e || c == 0xc2 && d >= 0xa0 || c > 0xc2 && c < 0xed || c == 0xed && d < 0xa0 || c == 0xee
+        || c == 0xef && !(d == 0xbb && f == 0xbf) && !(d == 0xbf && (f == 0xbe || f == 0xbf))
+}
+
+priv fn analyze(mut e: Emitter) {
+    let ev = e.events[e.at].clone()
+    e.anchor = ""
+    e.handle = ""
+    e.suffix = ""
+    e.value = []
+    if ev.head != "" { e.head = ev.head.clone() }
+    if ev.line != "" { e.line = ev.line.clone() }
+    if ev.foot != "" { e.foot = ev.foot.clone() }
+    if ev.tail != "" { e.tail = ev.tail.clone() }
+    if ev.typ == .Alias || ev.typ == .Scalar || ev.typ == .SeqStart || ev.typ == .MapStart {
+        e.anchor = ev.anchor.clone()
+        e.alias = ev.typ == .Alias
+        if ev.tag.starts_with("!") {
+            e.handle = "!"
+            e.suffix = ev.tag[1..].clone()
+        } else if ev.tag.starts_with(LONG) {
+            e.handle = "!!"
+            e.suffix = ev.tag[LONG.len()..].clone()
+        } else {
+            e.suffix = ev.tag.clone()
+        }
+    }
+    if ev.typ == .Scalar { analyze_scalar(mut e, ev.value) }
+}
+
+priv fn analyze_scalar(mut e: Emitter, text: str) {
+    let v = std.bytes.of_str(text)
+    let n = v.len()
+    if n == 0 {
+        e.multiline = false
+        e.flow_plain = false
+        e.block_plain = true
+        e.single_ok = true
+        e.block_ok = false
+        return
+    }
+    let marker = text.starts_with("---") || text.starts_with("...")
+    let block_bad = marker
+    let flow_bad = marker
+    let breaks = false
+    let special = false
+    let tabs = false
+    let edge_space = false
+    let trailing_space = false
+    let edge_break = false
+    let break_space = false
+    let space_break = false
+    let after_space = true
+    let was_space = false
+    let was_break = false
+    let i: u64 = 0
+    while i < n {
+        let c = v[i]
+        let w = std.num.max(width(c), 1)
+        let before_space = i + w >= n || is_blank(get(v, i + w))
+        if i == 0 {
+            if one_of(c, "#,[]{}&*!|>'\"%@`") { flow_bad = true; block_bad = true }
+            else if c == '?' || c == ':' { flow_bad = true; if before_space { block_bad = true } }
+            else if c == '-' && before_space { flow_bad = true; block_bad = true }
+        } else {
+            if one_of(c, ",?[]{}") { flow_bad = true }
+            else if c == ':' { flow_bad = true; if before_space { block_bad = true } }
+            else if c == '#' && after_space { flow_bad = true; block_bad = true }
+        }
+        if c == '\t' { tabs = true } else if !printable(v, i) { special = true }
+        if c == ' ' {
+            if i == 0 { edge_space = true }
+            if i + w == n { trailing_space = true }
+            if was_break { break_space = true }
+            was_space = true
+            was_break = false
+        } else if is_break(v, i) {
+            breaks = true
+            if i == 0 || i + w == n { edge_break = true }
+            if was_space { space_break = true }
+            was_space = false
+            was_break = true
+        } else {
+            was_space = false
+            was_break = false
+        }
+        after_space = is_blankz(v, i)
+        i += w
+    }
+    let plain = !(edge_space || trailing_space || edge_break || break_space || space_break || tabs || special || breaks)
+    e.multiline = breaks
+    e.flow_plain = plain && !flow_bad
+    e.block_plain = plain && !block_bad
+    e.single_ok = !(break_space || space_break || tabs || special)
+    e.block_ok = !(trailing_space || space_break || special)
+    e.value = move v
+}
+
+priv fn next_is(e: Emitter, typ: Ev) -> bool { e.at + 1 < e.events.len() && e.events[e.at + 1].typ == typ }
+
+priv fn is_simple_key(e: Emitter) -> bool {
+    let length = e.anchor.len()
+    match e.events[e.at].typ {
+        .Alias => (),
+        .Scalar => {
+            if e.multiline { return false }
+            length += e.handle.len() + e.suffix.len() + e.value.len()
+        },
+        .SeqStart => {
+            if !next_is(e, .SeqEnd) { return false }
+            length += e.handle.len() + e.suffix.len()
+        },
+        .MapStart => {
+            if !next_is(e, .MapEnd) { return false }
+            length += e.handle.len() + e.suffix.len()
+        },
+        _ => return false,
+    }
+    length <= 128
+}
+
+priv fn step(mut e: Emitter) fails { Bad } {
+    match e.state {
+        .DocStart => {
+            if e.head != "" { head_comment(mut e); put_break(mut e) }
+            e.state = .DocContent
+        },
+        .DocContent => {
+            e.states.push(.DocEnd)
+            head_comment(mut e)
+            node(mut e, false)?
+            after_node(mut e)
+        },
+        .DocEnd => {
+            e.foot_indent = 0
+            foot_comment(mut e)
+            e.foot_indent = -1
+            write_indent(mut e)
+            e.state = .DocStart
+        },
+        .FlowSeqFirst => flow_seq(mut e, true, false)?,
+        .FlowSeqTrail => flow_seq(mut e, false, true)?,
+        .FlowSeqItem => flow_seq(mut e, false, false)?,
+        .FlowMapFirst => flow_map(mut e, true, false)?,
+        .FlowMapTrail => flow_map(mut e, false, true)?,
+        .FlowMapKey => flow_map(mut e, false, false)?,
+        .FlowMapSimple => flow_value(mut e, true)?,
+        .FlowMapValue => flow_value(mut e, false)?,
+        .SeqFirst => block_seq(mut e, true)?,
+        .SeqItem => block_seq(mut e, false)?,
+        .MapFirst => block_map(mut e, true)?,
+        .MapKey => block_map(mut e, false)?,
+        .MapSimple => block_value(mut e, true)?,
+        .MapValue => block_value(mut e, false)?,
+    }
+}
+
+priv fn has_trailing_comment(e: Emitter) -> bool { e.line != "" || e.foot != "" || e.tail != "" }
+
+priv fn flow_seq(mut e: Emitter, first: bool, trail: bool) fails { Bad } {
+    if first {
+        indicator(mut e, "[", true, true, false)
+        deeper(mut e, true)
+        e.flow += 1
+    }
+    if e.events[e.at].typ == .SeqEnd {
+        e.flow -= 1
+        shallower(mut e)
+        if e.column == 0 { write_indent(mut e) }
+        indicator(mut e, "]", false, false, false)
+        after_node(mut e)
+        leave(mut e)
+        return
+    }
+    if !first && !trail { indicator(mut e, ",", false, false, false) }
+    head_comment(mut e)
+    if e.column == 0 { write_indent(mut e) }
+    let trailing = has_trailing_comment(e)
+    e.states.push(if trailing { Out.FlowSeqTrail } else { Out.FlowSeqItem })
+    node(mut e, false)?
+    if has_trailing_comment(e) { indicator(mut e, ",", false, false, false) }
+    after_node(mut e)
+}
+
+priv fn flow_map(mut e: Emitter, first: bool, trail: bool) fails { Bad } {
+    if first {
+        indicator(mut e, "{", true, true, false)
+        deeper(mut e, true)
+        e.flow += 1
+    }
+    if e.events[e.at].typ == .MapEnd {
+        if (e.head != "" || e.foot != "" || e.tail != "") && !first && !trail { indicator(mut e, ",", false, false, false) }
+        head_comment(mut e)
+        e.flow -= 1
+        shallower(mut e)
+        indicator(mut e, "}", false, false, false)
+        after_node(mut e)
+        leave(mut e)
+        return
+    }
+    if !first && !trail { indicator(mut e, ",", false, false, false) }
+    head_comment(mut e)
+    if e.column == 0 { write_indent(mut e) }
+    if is_simple_key(e) {
+        e.states.push(.FlowMapSimple)
+        node(mut e, true)?
+        return
+    }
+    indicator(mut e, "?", true, false, false)
+    e.states.push(.FlowMapValue)
+    node(mut e, false)?
+}
+
+priv fn flow_value(mut e: Emitter, simple: bool) fails { Bad } {
+    indicator(mut e, ":", !simple, false, false)
+    let trailing = has_trailing_comment(e)
+    e.states.push(if trailing { Out.FlowMapTrail } else { Out.FlowMapKey })
+    node(mut e, false)?
+    if has_trailing_comment(e) { indicator(mut e, ",", false, false, false) }
+    after_node(mut e)
+}
+
+priv fn block_seq(mut e: Emitter, first: bool) fails { Bad } {
+    if first { deeper(mut e, false) }
+    if e.events[e.at].typ == .SeqEnd {
+        shallower(mut e)
+        leave(mut e)
+        return
+    }
+    head_comment(mut e)
+    write_indent(mut e)
+    indicator(mut e, "-", true, false, true)
+    e.states.push(.SeqItem)
+    node(mut e, false)?
+    after_node(mut e)
+}
+
+priv fn block_map(mut e: Emitter, first: bool) fails { Bad } {
+    if first { deeper(mut e, false) }
+    head_comment(mut e)
+    if e.events[e.at].typ == .MapEnd {
+        shallower(mut e)
+        leave(mut e)
+        return
+    }
+    write_indent(mut e)
+    if e.line != "" { e.key_line = std.mem.take(mut e.line) }
+    if is_simple_key(e) {
+        e.states.push(.MapSimple)
+        node(mut e, true)?
+        return
+    }
+    indicator(mut e, "?", true, false, true)
+    e.states.push(.MapValue)
+    node(mut e, false)?
+}
+
+priv fn block_value(mut e: Emitter, simple: bool) fails { Bad } {
+    if simple {
+        indicator(mut e, ":", false, false, false)
+    } else {
+        write_indent(mut e)
+        indicator(mut e, ":", true, false, true)
+    }
+    if e.key_line != "" {
+        let typ = e.events[e.at].typ
+        if typ == .Scalar {
+            if e.line == "" { e.line = std.mem.take(mut e.key_line) }
+        } else if e.events[e.at].style & FLOW == 0 && (typ == .MapStart || typ == .SeqStart) {
+            let own = std.mem.take(mut e.line)
+            e.line = std.mem.take(mut e.key_line)
+            line_comment_out(mut e)
+            e.line = move own
+        }
+    }
+    e.states.push(.MapKey)
+    node(mut e, false)?
+    after_node(mut e)
+}
+
+priv fn node(mut e: Emitter, simple_key: bool) fails { Bad } {
+    e.simple_key = simple_key
+    let typ = e.events[e.at].typ
+    let style = e.events[e.at].style
+    match typ {
+        .Alias => {
+            check_name(e)?
+            anchor_out(mut e)
+            leave(mut e)
+        },
+        .Scalar => {
+            choose_style(mut e, style)
+            if e.anchor != "" { check_name(e)? }
+            anchor_out(mut e)
+            tag_out(mut e)
+            deeper(mut e, true)
+            scalar_out(mut e)
+            shallower(mut e)
+            leave(mut e)
+        },
+        .SeqStart => {
+            if e.anchor != "" { check_name(e)? }
+            anchor_out(mut e)
+            tag_out(mut e)
+            e.state = if e.flow > 0 || style & FLOW != 0 || next_is(e, .SeqEnd) { Out.FlowSeqFirst } else { Out.SeqFirst }
+        },
+        .MapStart => {
+            if e.anchor != "" { check_name(e)? }
+            anchor_out(mut e)
+            tag_out(mut e)
+            e.state = if e.flow > 0 || style & FLOW != 0 || next_is(e, .MapEnd) { Out.FlowMapFirst } else { Out.MapFirst }
+        },
+        _ => { fail Bad { message: "yaml: expected SCALAR, SEQUENCE-START, MAPPING-START, or ALIAS" } },
+    }
+}
+
+priv fn check_name(e: Emitter) fails { Bad } {
+    let what: str = if e.alias { "alias" } else { "anchor" }
+    if e.anchor == "" { fail Bad { message: "yaml: $what value must not be empty" } }
+    for i in 0..e.anchor.len() {
+        if !is_alpha(e.anchor.byte(i)) { fail Bad { message: "yaml: $what value must contain alphanumerical characters only" } }
+    }
+}
+
+priv fn choose_style(mut e: Emitter, asked: u32) {
+    let style = asked
+    if e.simple_key && e.multiline { style = DOUBLE }
+    if style == 0 {
+        if if e.flow > 0 { !e.flow_plain } else { !e.block_plain } { style = SINGLE }
+        if e.value.len() == 0 && (e.flow > 0 || e.simple_key) { style = SINGLE }
+    }
+    if style == SINGLE && !e.single_ok { style = DOUBLE }
+    if (style == LITERAL || style == FOLDED) && (!e.block_ok || e.flow > 0 || e.simple_key) { style = DOUBLE }
+    e.style = style
+}
+
+priv fn anchor_out(mut e: Emitter) {
+    if e.anchor == "" { return }
+    indicator(mut e, if e.alias { "*" } else { "&" }, true, false, false)
+    let name = e.anchor.clone()
+    put_text(mut e, name)
+    e.whitespace = false
+    e.indention = false
+}
+
+priv fn tag_out(mut e: Emitter) {
+    if e.handle == "" && e.suffix == "" { return }
+    let handle = e.handle.clone()
+    if handle != "" {
+        if !e.whitespace { put(mut e, ' ') }
+        put_text(mut e, handle)
+        e.whitespace = false
+        e.indention = false
+        if e.suffix != "" { tag_content(mut e) }
+    } else {
+        indicator(mut e, "!<", true, false, false)
+        tag_content(mut e)
+        indicator(mut e, ">", false, false, false)
+    }
+}
+
+priv fn tag_content(mut e: Emitter) {
+    let b = std.bytes.of_str(e.suffix)
+    let hex: str = "0123456789ABCDEF"
+    for c in b {
+        if is_alpha(c) || one_of(c, ";/?:@&=+$$,_.~*'()[]") { put(mut e, c) } else {
+            put(mut e, '%')
+            put(mut e, hex.byte((c >> 4).to_u64()))
+            put(mut e, hex.byte((c & 15).to_u64()))
+        }
+    }
+    e.whitespace = false
+    e.indention = false
+}
+
+priv fn scalar_out(mut e: Emitter) {
+    let v = e.value.clone()
+    if e.style == DOUBLE { return double_out(mut e, v) }
+    if e.style == LITERAL { return literal_out(mut e, v) }
+    if e.style == FOLDED { return folded_out(mut e, v) }
+    let quoted = e.style == SINGLE
+    if quoted { indicator(mut e, "'", true, false, false) } else if v.len() > 0 && !e.whitespace { put(mut e, ' ') }
+    let breaks = false
+    let i: u64 = 0
+    while i < v.len() {
+        if v[i] == ' ' {
+            copy_char(mut e, v, mut i)
+        } else if is_break(v, i) {
+            if !breaks && v[i] == '\n' { put_break(mut e) }
+            copy_break(mut e, v, mut i)
+            breaks = true
+        } else {
+            if breaks { write_indent(mut e) }
+            if quoted && v[i] == '\'' { put(mut e, '\'') }
+            copy_char(mut e, v, mut i)
+            e.indention = false
+            breaks = false
+        }
+    }
+    if quoted { indicator(mut e, "'", false, false, false) }
+    if quoted || v.len() > 0 { e.whitespace = false }
+    e.indention = false
+}
+
+priv fn double_out(mut e: Emitter, v: Vec<u8>) {
+    indicator(mut e, "\"", true, false, false)
+    let hex: str = "0123456789ABCDEF"
+    // The original looks for a byte order mark at the start of the text, so one there escapes it all.
+    let marked = get(v, 0) == 0xef && get(v, 1) == 0xbb && get(v, 2) == 0xbf
+    let i: u64 = 0
+    while i < v.len() {
+        if marked || !printable(v, i) || is_break(v, i) || v[i] == '"' || v[i] == '\\' {
+            let w = std.num.max(width(v[i]), 1)
+            let c: u32 = if w == 1 { v[i].to_u32() } else if w == 2 { (v[i] & 0x1f).to_u32() } else if w == 3 { (v[i] & 0x0f).to_u32() } else { (v[i] & 0x07).to_u32() }
+            for k in 1..w { c = (c << 6) + (get(v, i + k) & 0x3f).to_u32() }
+            i += w
+            put(mut e, '\\')
+            let short: u8 = if c == 0 { '0' } else if c == 7 { 'a' } else if c == 8 { 'b' } else if c == 9 { 't' } else if c == 10 { 'n' }
+                else if c == 11 { 'v' } else if c == 12 { 'f' } else if c == 13 { 'r' } else if c == 27 { 'e' } else if c == 34 { '"' }
+                else if c == 92 { '\\' } else if c == 0x85 { 'N' } else if c == 0xa0 { '_' } else if c == 0x2028 { 'L' } else if c == 0x2029 { 'P' } else { 0 }
+            if short != 0 { put(mut e, short); continue }
+            let digits: u32 = if c <= 0xff { 2 } else if c <= 0xffff { 4 } else { 8 }
+            put(mut e, if digits == 2 { 'x' } else if digits == 4 { 'u' } else { 'U' })
+            for k in 0..digits { put(mut e, hex.byte(((c >> ((digits - 1 - k) * 4)) & 15).to_u64())) }
+        } else {
+            copy_char(mut e, v, mut i)
+        }
+    }
+    indicator(mut e, "\"", false, false, false)
+    e.whitespace = false
+    e.indention = false
+}
+
+priv fn block_hints(mut e: Emitter, v: Vec<u8>) {
+    if v[0] == ' ' || is_break(v, 0) {
+        let digit = "${e.best_indent}"
+        indicator(mut e, digit, false, false, false)
+    }
+    let i = v.len() - 1
+    while v[i] & 0xc0 == 0x80 { i -= 1 }
+    let chomp: str = ""
+    if !is_break(v, i) { chomp = "-" }
+    else if i == 0 { chomp = "+" }
+    else {
+        i -= 1
+        while v[i] & 0xc0 == 0x80 { i -= 1 }
+        if is_break(v, i) { chomp = "+" }
+    }
+    if chomp != "" { indicator(mut e, chomp, false, false, false) }
+}
+
+priv fn literal_out(mut e: Emitter, v: Vec<u8>) {
+    indicator(mut e, "|", true, false, false)
+    block_hints(mut e, v)
+    line_comment_out(mut e)
+    e.whitespace = true
+    let breaks = true
+    let i: u64 = 0
+    while i < v.len() {
+        if is_break(v, i) {
+            copy_break(mut e, v, mut i)
+            breaks = true
+        } else {
+            if breaks { write_indent(mut e) }
+            copy_char(mut e, v, mut i)
+            e.indention = false
+            breaks = false
+        }
+    }
+}
+
+priv fn folded_out(mut e: Emitter, v: Vec<u8>) {
+    indicator(mut e, ">", true, false, false)
+    block_hints(mut e, v)
+    line_comment_out(mut e)
+    e.whitespace = true
+    let breaks = true
+    let leading = true
+    let i: u64 = 0
+    while i < v.len() {
+        if is_break(v, i) {
+            if !breaks && !leading && v[i] == '\n' {
+                let k: u64 = 0
+                while is_break(v, k) { k += width(v[k]) }
+                if !is_blankz(v, k) { put_break(mut e) }
+            }
+            copy_break(mut e, v, mut i)
+            breaks = true
+        } else {
+            if breaks { write_indent(mut e); leading = is_blank(v[i]) }
+            copy_char(mut e, v, mut i)
+            e.indention = false
+            breaks = false
+        }
+    }
+}

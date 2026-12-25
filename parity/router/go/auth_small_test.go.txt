@@ -1,0 +1,181 @@
+package PKG
+
+import (
+	"errors"
+	"math/rand"
+	"os"
+	"reflect"
+	"strconv"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clientprofiles"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+)
+
+func bRandom(n int64) *rand.Rand {
+	seed, _ := strconv.ParseInt(os.Getenv("BP_SEED"), 10, 64)
+	return rand.New(rand.NewSource(seed + n))
+}
+
+// The owner's names for models.
+func TestBloodAlias(t *testing.T) {
+	r := bRandom(20)
+	names := []string{"m1", "M1", "m2", "claude-opus-5", " claude-opus-5 ", "m1(high)", "m2(8000)", "nick", "NICK", "(x)", "a(b)c", "", "m1()"}
+	hits, bad := 0, 0
+	for range bloodTrials() {
+		var rules []internalconfig.OAuthModelAlias
+		sent := []map[string]any{}
+		for range r.Intn(4) {
+			x := internalconfig.OAuthModelAlias{Name: bPick(r, names...), Alias: bPick(r, names...), ForceMapping: r.Intn(2) == 0}
+			rules = append(rules, x)
+		}
+		rules = sanitizeOAuthModelAliases(rules)
+		for _, x := range rules {
+			sent = append(sent, map[string]any{"name": x.Name, "alias": x.Alias, "force": x.ForceMapping})
+		}
+		asked := bPick(r, names...)
+		want, _ := resolveUpstreamModelFromAliases(rules, asked)
+		var got struct {
+			Upstream string `json:"upstream"`
+			Force    bool   `json:"force"`
+			Shown    string `json:"shown"`
+		}
+		bloodJSON("alias", map[string]any{"rules": sent, "asked": asked}, nil, &got)
+		if want.UpstreamModel != "" {
+			hits++
+		}
+		if want != (OAuthModelAliasResult{UpstreamModel: got.Upstream, ForceMapping: got.Force, OriginalAlias: got.Shown}) {
+			t.Errorf("%q with %+v: go %+v, blood %+v", asked, rules, want, got)
+			if bad++; bad > 5 {
+				return
+			}
+		}
+	}
+	t.Logf("%d names changed", hits)
+}
+
+// The account a client's profile names.
+func TestBloodTarget(t *testing.T) {
+	r := bRandom(21)
+	refs := []string{"9f3e0c1a-1111-4222-8333-444455556666", "9f3e0c1a-1111-4222-8333-444455556667", "9F3E0C1A-1111-4222-8333-444455556666", "00000000-0000-0000-0000-000000000000", "nobody", ""}
+	states := map[string]int{}
+	for range bloodTrials() {
+		var accounts []clientprofiles.Account
+		list := []map[string]any{}
+		for i := range r.Intn(4) {
+			a := clientprofiles.Account{AccountRef: bPick(r, refs...), Provider: bPick(r, "claude", "codex", "antigravity"), Available: r.Intn(3) > 0, TargetSupported: true}
+			accounts = append(accounts, a)
+			list = append(list, map[string]any{"id": strconv.Itoa(i), "provider": a.Provider, "account_ref": a.AccountRef, "disabled": !a.Available})
+		}
+		provider, only := bPick(r, "claude", "codex", "antigravity", "other"), refs[r.Intn(5)]
+		want := clientprofiles.Resolve(provider, clientprofiles.Policy{Mode: "only", AccountRef: only}, accounts)
+		got := bloodCall("target", map[string]any{"accounts": list, "provider": provider, "only": only}, nil)
+		if got == "" {
+			got = "available"
+		}
+		states[want]++
+		if got != want {
+			t.Fatalf("%s %s in %+v: go %s, blood %s", provider, only, accounts, want, got)
+		}
+	}
+	t.Logf("%v", states)
+}
+
+// What a refused refresh is remembered by.
+func TestBloodRenewalWords(t *testing.T) {
+	r := bRandom(22)
+	pieces := []string{"invalid_grant", "token refresh failed with status 400: ", "https://claude.ai/x?code=abc ", "eyJhbGciOi.eyJzdWIi.c2ln ", "Bearer abc.def ", `{"error":"invalid_grant","error_description":"Token has been revoked"}`, `"code":"abc" `, `"code":"invalid_grant" `, `"state":"xyz" `, "code=abc&state=def ", "refresh_token=1//0gabc ", "ya29.a0Af ", "sk-0123456789abcdefghij ", "plt=SECRET ", "?plt=SECRET&x=1 ",
+		"code%3Dabc%26state%3Dxyz ", "Authorization: Basic Zm9v ", "client_secret: 'a b' ", "password=\"x\\\"y\" ", "http://me:pw@host/ ", "Access Token Expired ", "upstream 503 Service Unavailable ", "\n\t ", "ünïcode ✓ ", "a long line that says nothing at all about anything in particular, twice over ", "token=", "secret : ", "}", ","}
+	bad, cut := 0, 0
+	for range bloodTrials() {
+		s := ""
+		n := r.Intn(8)
+		if r.Intn(10) == 0 {
+			n = 20 + r.Intn(40)
+		}
+		for range n {
+			s += bPick(r, pieces...)
+		}
+		want := sanitizeRenewalMessage(s)
+		var got []string
+		bloodJSON("renewal", map[string]any{"s": []string{s}}, nil, &got)
+		if len(want) > 300 {
+			cut++
+		}
+		if want != got[0] {
+			t.Errorf("%q\n go    %q\n blood %q", s, want, got[0])
+			if bad++; bad > 3 {
+				return
+			}
+		}
+	}
+	t.Logf("%d cut short", cut)
+}
+
+type bRetry struct{ d *time.Duration }
+
+func (bRetry) Error() string                { return "lookup failed" }
+func (e bRetry) RetryAfter() *time.Duration { return e.d }
+
+// When an account's usage may be looked up again.
+func TestBloodRecovery(t *testing.T) {
+	r := bRandom(23)
+	type probe struct {
+		Op        string `json:"op"`
+		Now       int64  `json:"now"`
+		Recovered bool   `json:"recovered"`
+		Failed    bool   `json:"failed"`
+		Retry     *int64 `json:"retry"`
+	}
+	total, open := 0, 0
+	for total < bloodTrials() {
+		synctest.Test(t, func(t *testing.T) {
+			m := NewManager(nil, nil, nil)
+			var ops []probe
+			var want []bool
+			for range 1 + r.Intn(20) {
+				time.Sleep(time.Duration(bPick(r, 0, 1, 14, 15, 16, 59, 60, 61, 120, 180, 900)) * time.Second)
+				now := time.Now()
+				p := probe{Op: "look", Now: now.UnixNano()}
+				job := m.quotaRecoveryJobs["a"]
+				switch {
+				case (job == nil || !job.running) && r.Intn(3) > 0:
+					p.Op = "start"
+					m.startQuotaRecoveryJobLocked("a", now)
+				case job != nil && job.running && r.Intn(5) > 0:
+					p.Op, p.Recovered, p.Failed = "finish", r.Intn(5) == 0, r.Intn(2) == 0
+					var err error
+					if p.Failed {
+						p.Recovered = false
+						e := bRetry{}
+						if r.Intn(2) == 0 {
+							d := time.Duration(bPick(r, 1, 30, 300, 4000)) * time.Second
+							n := int64(d)
+							e.d, p.Retry = &d, &n
+						}
+						err = e
+					}
+					m.finishQuotaRecovery("a", job, p.Recovered, err)
+				}
+				job = m.quotaRecoveryJobs["a"]
+				ask := job != nil && job.running || canRunQuotaRecoveryOnDemand(job, now)
+				due := job == nil || !(job.running || job.nextCheck.After(now))
+				if ask {
+					open++
+				}
+				ops, want = append(ops, p), append(want, ask, due)
+				total++
+			}
+			var got []bool
+			bloodJSON("checks", ops, nil, &got)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("%+v\n go    %v\n blood %v", ops, want, got)
+			}
+		})
+	}
+	t.Logf("%d steps, a request may ask after %d", total, open)
+}
+
+var _ = errors.New

@@ -1,0 +1,297 @@
+package PKG
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// An account and its models as Blood keeps them, read off Go's own.
+
+type bFault struct {
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+	Status    int    `json:"status"`
+	Retryable bool   `json:"retryable"`
+	Hint      *int64 `json:"hint"`
+}
+type bHeader struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+type bQuota struct {
+	Exceeded bool      `json:"exceeded"`
+	Reason   string    `json:"reason"`
+	Recover  int64     `json:"recover"`
+	Level    int       `json:"level"`
+	Signals  []bHeader `json:"signals"`
+}
+type bFailure struct {
+	At          int64   `json:"at"`
+	ForcedUntil int64   `json:"forced_until"`
+	Fault       *bFault `json:"fault"`
+	Challenge   bQuota  `json:"challenge"`
+}
+type bModel struct {
+	Name              string    `json:"name"`
+	Status            string    `json:"status"`
+	Note              string    `json:"note"`
+	Unavailable       bool      `json:"unavailable"`
+	Retry             int64     `json:"retry"`
+	Last              *bFault   `json:"last"`
+	Quota             bQuota    `json:"quota"`
+	Updated           int64     `json:"updated"`
+	ForcedUntil       int64     `json:"forced_until"`
+	QuotaForcedUntil  int64     `json:"quota_forced_until"`
+	OtherUntil        int64     `json:"other_until"`
+	SpareOtherUntil   int64     `json:"spare_other_until"`
+	LastingUntil      int64     `json:"lasting_until"`
+	SpareLastingUntil int64     `json:"spare_lasting_until"`
+	Failure           *bFailure `json:"failure"`
+	Own               []bModel  `json:"own"`
+	Covered           bool      `json:"covered"`
+	Recorded          uint64    `json:"recorded"`
+	Recovered         uint64    `json:"recovered"`
+	Reset             uint64    `json:"reset"`
+	Expired           uint64    `json:"expired"`
+}
+type bAccount struct {
+	ID               string   `json:"id"`
+	Provider         string   `json:"provider"`
+	Disabled         bool     `json:"disabled"`
+	CanRefresh       bool     `json:"can_refresh"`
+	TokenUntil       int64    `json:"token_until"`
+	Refreshed        int64    `json:"refreshed"`
+	RefreshAt        int64    `json:"refresh_at"`
+	Rejected         bool     `json:"rejected"`
+	SignIn           bool     `json:"sign_in"`
+	Refusals         int      `json:"refusals"`
+	Status           string   `json:"status"`
+	Note             string   `json:"note"`
+	Unavailable      bool     `json:"unavailable"`
+	Retry            int64    `json:"retry"`
+	Last             *bFault  `json:"last"`
+	Quota            bQuota   `json:"quota"`
+	Models           []bModel `json:"models"`
+	Updated          int64    `json:"updated"`
+	RestUntil        int64    `json:"rest_until"`
+	TokenMovesUntil  int64    `json:"token_moves_until"`
+	OtherRestUntil   int64    `json:"other_rest_until"`
+	OtherLast        *bFault  `json:"other_last"`
+	OtherMovesUntil  int64    `json:"other_moves_until"`
+	ForcedUntil      int64    `json:"forced_until"`
+	QuotaForcedUntil int64    `json:"quota_forced_until"`
+	LimitForcedUntil int64    `json:"limit_forced_until"`
+	OtherUntil       int64    `json:"other_until"`
+	Recorded         uint64   `json:"recorded"`
+	Recovered        uint64   `json:"recovered"`
+	Reset            uint64   `json:"reset"`
+	Expired          uint64   `json:"expired"`
+}
+type bBlock struct {
+	Why   string `json:"why"`
+	Until int64  `json:"until"`
+}
+type bChange struct {
+	Op      string    `json:"op"`
+	Now     int64     `json:"now"`
+	Model   string    `json:"model"`
+	Fault   *bFault   `json:"fault"`
+	Retry   *int64    `json:"retry"`
+	Whole   bool      `json:"whole"`
+	Seq     uint64    `json:"seq"`
+	Clock   uint64    `json:"clock"`
+	Signals []bHeader `json:"signals"`
+	Never   bool      `json:"never"`
+	Seconds int       `json:"seconds"`
+	Until   int64     `json:"until"`
+	Next    int64     `json:"next"`
+	Ask     []string  `json:"ask"`
+	refused bool
+}
+type bStage struct {
+	Ok      bool     `json:"ok"`
+	Account bAccount `json:"account"`
+	Blocks  []bBlock `json:"blocks"`
+	Views   []bView  `json:"views"`
+}
+type bView struct {
+	Lost   bool      `json:"lost"`
+	Round  *int64    `json:"round"`
+	Limit  bool      `json:"limit"`
+	Busy   bool      `json:"busy"`
+	Reason string    `json:"reason"`
+	Claude []bHeader `json:"claude"`
+	None   bool      `json:"-"`
+}
+
+func bViewOf(a *Auth, model string, now time.Time) bView {
+	v := bView{Lost: isAuthBlockedByQuotaOrAuthForModel(a, model, now), Limit: hasLiveQuotaCooldown(a, model, now), Busy: hasTransientZeroWaitEligibility(a, model)}
+	if ok, next := retryRoundAvailabilityForAuth(a, model, now); ok {
+		n := bTime(next)
+		v.Round = &n
+	}
+	var c CredentialBlockingSummary
+	c.RecordCandidate(nil, a, model, now)
+	switch {
+	case c.TemporaryOverload > 0:
+		v.Reason = "overload"
+	case c.QuotaCooldown > 0:
+		v.Reason = "limit"
+	case c.Unauthorized > 0:
+		v.Reason = "signed out"
+	case c.Other > 0:
+		v.Reason = "other"
+	}
+	if model != "" {
+		if ok, signals := claudeUnifiedCooldownForAuth(a, model, now); ok {
+			v.Claude = append(bSignals(signals), bHeader{"some", "limit"})
+		}
+	}
+	return v
+}
+
+func bTime(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.UnixNano()
+}
+func bError(e *Error) *bFault {
+	if e == nil {
+		return nil
+	}
+	f := &bFault{Code: e.Code, Message: e.Message, Status: e.HTTPStatus, Retryable: e.Retryable}
+	if h, err := strconv.ParseInt(e.Metadata[antigravityCreditsRetryHintKey], 10, 64); err == nil {
+		f.Hint = &h
+	}
+	return f
+}
+func bSignals(m map[string]string) []bHeader {
+	out := []bHeader{}
+	for k, v := range m {
+		out = append(out, bHeader{k, v})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+func bQuotaOf(q QuotaState) bQuota {
+	return bQuota{q.Exceeded, q.Reason, bTime(q.NextRecoverAt), q.BackoffLevel, bSignals(q.cooldownSignals)}
+}
+func bStatus(s Status) string {
+	switch s {
+	case StatusError:
+		return "Failing"
+	case StatusDisabled:
+		return "Disabled"
+	}
+	return "Active"
+}
+func bModelOf(name string, s *ModelState) bModel {
+	m := bModel{Name: name, Status: bStatus(s.Status), Note: s.StatusMessage, Unavailable: s.Unavailable, Retry: bTime(s.NextRetryAfter), Last: bError(s.LastError), Quota: bQuotaOf(s.Quota), Updated: bTime(s.UpdatedAt),
+		ForcedUntil: bTime(effectiveModelForceUntil(s)), QuotaForcedUntil: bTime(s.quotaForceCooldownUntil), OtherUntil: bTime(s.nonQuotaCooldownUntil), SpareOtherUntil: bTime(s.nonAuthNonQuotaCooldownUntil),
+		LastingUntil: bTime(s.nonCapacityCooldownUntil), SpareLastingUntil: bTime(s.nonAuthNonCapacityCooldownUntil), Own: []bModel{}, Covered: s.credentialQuotaPropagated,
+		Recorded: s.cooldownRecordedSeq, Recovered: s.availabilityRecoveredSeq, Reset: s.quotaResetSeq, Expired: s.cooldownExpiredSeq}
+	if s.credentialQuotaShadow != nil {
+		m.Own = append(m.Own, bModelOf(name, s.credentialQuotaShadow))
+	}
+	if f := s.NonQuota; f != nil {
+		m.Failure = &bFailure{bTime(f.At), bTime(f.ForceUntil), bError(f.Error), bQuotaOf(f.Challenge)}
+	}
+	return m
+}
+func bAccountOf(a *Auth) bAccount {
+	exp, _ := a.ExpirationTime()
+	out := bAccount{ID: a.ID, Provider: a.Provider, Disabled: a.Disabled, CanRefresh: authHasRefreshCredential(a), TokenUntil: bTime(exp), Refreshed: bTime(a.LastRefreshedAt), RefreshAt: bTime(a.NextRefreshAfter), Rejected: hasRejectedActiveAccessToken(a), SignIn: a.RequiresSignIn, Refusals: a.RefreshFailures,
+		Status: bStatus(a.Status), Note: a.StatusMessage, Unavailable: a.Unavailable, Retry: bTime(a.NextRetryAfter), Last: bError(a.LastError), Quota: bQuotaOf(a.Quota), Models: []bModel{}, Updated: bTime(a.UpdatedAt),
+		RestUntil: bTime(a.credentialRetryAfter), TokenMovesUntil: bTime(a.authCredentialRebindUntil), OtherRestUntil: bTime(a.nonAuthCredentialRetryAfter), OtherLast: bError(a.nonAuthCredentialLastError), OtherMovesUntil: bTime(a.nonAuthCredentialRebindUntil),
+		ForcedUntil: bTime(effectiveAuthForceUntil(a)), QuotaForcedUntil: bTime(a.quotaForceCooldownUntil), LimitForcedUntil: bTime(effectiveCredQuotaForceUntil(a)), OtherUntil: bTime(a.nonQuotaCooldownUntil),
+		Recorded: a.cooldownRecordedSeq, Recovered: a.availabilityRecoveredSeq, Reset: a.quotaResetSeq, Expired: a.cooldownExpiredSeq}
+	for k, s := range a.ModelStates {
+		out.Models = append(out.Models, bModelOf(k, s))
+	}
+	sort.Slice(out.Models, func(i, j int) bool { return out.Models[i].Name < out.Models[j].Name })
+	return out
+}
+func bBlockOf(a *Auth, model string, now time.Time, fresh bool) bBlock {
+	blocked, why, until := isAuthBlockedForModelWithOptions(context.Background(), a, model, now, fresh)
+	if !blocked {
+		return bBlock{"Free", 0}
+	}
+	name := map[blockReason]string{blockReasonCooldown: "Cooldown", blockReasonDisabled: "Disabled", blockReasonOther: "Other"}[why]
+	return bBlock{name, bTime(until)}
+}
+
+func bNorm(v any) string {
+	b, _ := json.Marshal(v)
+	var x any
+	_ = json.Unmarshal(b, &x)
+	b, _ = json.Marshal(bBare(x))
+	return string(b)
+}
+
+// A shadow's name is not kept by Go, and an empty list and none are the same.
+func bBare(x any) any {
+	switch v := x.(type) {
+	case map[string]any:
+		for k, y := range v {
+			v[k] = bBare(y)
+			if v[k] == nil {
+				delete(v, k)
+			}
+		}
+	case []any:
+		if len(v) == 0 {
+			return nil
+		}
+		for i := range v {
+			v[i] = bBare(v[i])
+		}
+	}
+	return x
+}
+
+func bDiff(want, got any) string {
+	var w, g any
+	_ = json.Unmarshal([]byte(bNorm(want)), &w)
+	_ = json.Unmarshal([]byte(bNorm(got)), &g)
+	var out []string
+	var walk func(path string, a, b any)
+	walk = func(path string, a, b any) {
+		if reflect.DeepEqual(a, b) {
+			return
+		}
+		am, ok1 := a.(map[string]any)
+		bm, ok2 := b.(map[string]any)
+		if ok1 && ok2 {
+			keys := map[string]bool{}
+			for k := range am {
+				keys[k] = true
+			}
+			for k := range bm {
+				keys[k] = true
+			}
+			for k := range keys {
+				walk(path+"."+k, am[k], bm[k])
+			}
+			return
+		}
+		al, ok1 := a.([]any)
+		bl, ok2 := b.([]any)
+		if ok1 && ok2 && len(al) == len(bl) {
+			for i := range al {
+				walk(fmt.Sprintf("%s[%d]", path, i), al[i], bl[i])
+			}
+			return
+		}
+		out = append(out, fmt.Sprintf("  %s: go %v, blood %v", path, a, b))
+	}
+	walk("", w, g)
+	sort.Strings(out)
+	return strings.Join(out, "\n")
+}

@@ -1,0 +1,643 @@
+/// One request for a model, from the client's words to its answer: asks the router for an account, tries
+/// it, and does what the router says next.
+namespace gateway
+
+@derive(Copy, Eq) pub enum Kind { Messages, Count, Responses, Compact, Chat, Gemini, GeminiCount, Search }
+
+/// A request for a model. It has no `Show`: headers and body are the client's own.
+pub struct Job {
+    pub id: str
+    pub kind: Kind
+    pub model: str
+    pub stream: bool = false
+    pub body: Vec<u8>
+    pub headers: Vec<(str, str)>
+    pub alt: str = ""
+    /// The client's key, digested as Go does, and what a chat client's cache key is made from.
+    pub scope: str = ""
+    pub cache_name: str = ""
+    pub binding: settings.Binding = settings.Binding {}
+    /// The older `/v1/completions`, whose answers are chat answers in another shape.
+    pub legacy: bool = false
+}
+
+/// What the log says of a request.
+pub struct Note { pub model: str = "", pub account: str = "", pub provider: str = "", pub used: Usage = Usage {}, pub why: str = "", pub first_ns: i64 = 0 }
+
+/// Everything a turn needs around it.
+pub bundle Around = { Desk, Front, Log, pipe.Bridge, accounts.Wire, accounts.Power, std.sys.Fs, std.sys.Clock, std.sys.Random }
+
+fn Job.format(j: Job) -> str { match j.kind { .Messages | .Count => "claude", .Responses | .Compact | .Search => "openai-response", .Chat => "openai", .Gemini | .GeminiCount => "gemini" } }
+
+/// The providers whose answers this proxy can turn into what each kind of client expects.
+priv fn Kind.served_by(k: Kind) -> Vec<str> {
+    match k {
+        .Messages | .Count | .Responses => ["claude", "codex"], .Compact | .Search => ["codex"], .Chat => ["codex", "claude", "antigravity"], .Gemini | .GeminiCount => ["antigravity", "gemini"],
+    }
+}
+
+priv fn random(n: u64) -> u64 needs { std.sys.Random } {
+    if n == 0 { return 0 }
+    let b = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => return 0 }
+    let x: u64 = 0
+    for c in b { x = (x << 8) | c.to_u64() }
+    x % n
+}
+pub fn new_id() -> str needs { std.sys.Random } { let u = std.Uuid.v4() catch { std.os.Errno { .. } => return "00000000-0000-4000-8000-000000000000" }; u.text() }
+
+/// How one try ended. `left` is a client that has gone, or a proxy that is closing: nothing more to do.
+priv struct Tried { report: router.Report = router.Report {}, left: bool = false }
+priv fn failed(f: router.failure.Failure, begun: bool = false) -> Tried { Tried { report: router.Report { failure: .Some(f.clone()), begun } } }
+priv fn left() -> Tried { Tried { left: true } }
+
+/// The names of the images only OpenAI's image endpoints take.
+priv fn is_image_model(model: str) -> bool { let m = std.text.lower(router.model.base(model)); m.starts_with("gpt-image-") }
+
+/// Serves a request for a model to its end.
+pub fn serve_turn(job: Job, mut out: Out, k: accounts.Keeper, mut note: Note) needs { Around } {
+    let plan = Desk.plan()
+    note.model = job.model.clone()
+    if is_image_model(job.model) {
+        let why = "model ${router.model.base(job.model)} is only supported on /v1/images/generations and /v1/images/edits"
+        return write_refusal(job, mut out, plan, router.refusal.Refusal { kind: .Provider, failure: router.failure.Failure { status: 503, text: why, sent: false } }, mut note)
+    }
+    let offered = Desk.providers(job.model)
+    let can = job.kind.served_by()
+    let providers: Vec<str> = []
+    for p in offered { if can.contains(p) { providers.push(p.clone()) } }
+    if offered.len() > 0 && providers.len() == 0 {
+        let why = "this proxy can't serve ${job.model} here: it comes from ${std.text.join(offered, ", ")}, which this endpoint doesn't reach"
+        return write_refusal(job, mut out, plan, router.refusal.Refusal { kind: .Provider, failure: router.failure.Failure { status: 400, text: why, sent: false } }, mut note)
+    }
+    let ask = router.Ask {
+        request: router.session.Request { headers: gateway.seam.to_router(job.headers), body: job.body.clone(), format: job.format(), caller_scope: job.scope.clone() },
+        model: job.model.clone(), providers, count: job.kind is .Count | .GeminiCount, stream: job.stream, compact: job.kind is .Compact, profile: gateway.seam.profile(job.binding, Desk.stale(job.binding)),
+    }
+    let (run, step) = Desk.begin(ask, gateway.seam.now_ns())
+    loop {
+        match step {
+            .Send { send } => {
+                let t = attempt(job, send, mut out, plan, k, mut note)
+                if t.left { note.why = "client left"; return }
+                let now = gateway.seam.now_ns()
+                Desk.count(send.account, t.report.failure is .None, now)
+                step = Desk.report(mut run, t.report, now)
+                settle_file(k, send.account)
+                if t.report.failure is .Some(f) {
+                    Log.say("debug", job.id, "try on ${send.account} failed: status ${f.status}")
+                    // The client has part of this answer and its ending already.
+                    if t.report.begun { note.why = "broke off: status ${f.status}"; return }
+                }
+            },
+            .Refresh { account } => step = renew(mut run, account, k),
+            .Check { accounts } => {
+                let answers: Vec<router.Checked> = []
+                for id in accounts { answers.push(usage_again(id, k)) }
+                step = Desk.checked(mut run, answers, gateway.seam.now_ns())
+            },
+            .Wait { until, spread } => {
+                if !wait_until(until + random(std.num.max(spread, 0).to_u64() + 1).to_i64(), job, mut out, plan) { note.why = "client left"; return }
+                step = Desk.resume(mut run, gateway.seam.now_ns())
+            },
+            .Done => return,
+            .Fail { refusal } => return write_refusal(job, mut out, plan, refusal, mut note),
+        }
+    }
+}
+
+/// Waits for a moment while the client is still there.
+priv fn wait_until(at: i64, job: Job, mut out: Out, plan: Plan) -> bool needs { Around } {
+    let told = std.sys.Clock.now()
+    loop {
+        let now = gateway.seam.now_ns()
+        if now >= at { return true }
+        if pipe.Bridge.gone(out.fd) == 1 || Front.overtime(std.sys.Clock.now()) { out.cut(); return false }
+        keep_alive(job, mut out, plan, mut told)
+        std.sys.Clock.sleep(std.time.millis(std.num.clamp((at - now) / 1_000_000 + 1, 1, 200)))
+    }
+}
+
+/// Gets the router's account a new token, or says why there is none.
+priv fn renew(mut run: router.Run, id: str, k: accounts.Keeper) -> router.Step needs { Around } {
+    let before = k.get(id)
+    let old = match before { .Some(a) => a.access_token(), .None => "" }
+    match try k.refresh(id, old) {
+        .Ok(a) => {
+            let t = renewal_of(a)
+            Desk.refreshed(mut run, id, mark_of(a.access_token()), router.Token { until: t.until, next: t.next, rotated: t.rotated }, gateway.seam.now_ns())
+        },
+        .Err(f) => {
+            let provider = match before { .Some(a) => a.provider, .None => accounts.Provider.Claude }
+            let (why, quiet) = gateway.seam.from_fault(provider, f)
+            let next = match k.get(id) { .Some(a) => gateway.seam.ns_of_ms(a.standing.next_refresh), .None => 0 }
+            Desk.refreshed(mut run, id, "", router.Token { failure: .Some(why), quiet, next }, gateway.seam.now_ns())
+        },
+    }
+}
+
+const USAGE_URL: str = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1"
+
+/// Whether Claude says an account has usage again. Everyone who asks at once shares one question.
+pub fn usage_again(id: str, k: accounts.Keeper) -> router.Checked needs { Desk, pipe.Bridge, std.sys.Clock } {
+    let ticket = Desk.ask_first(id)
+    if ticket == 0 {
+        let out = match ask_usage(id, k) {
+            .Ok(yes) => Told { recovered: yes },
+            .Err(wait) => Told { failed: true, wait: if wait > 0 { .Some(wait) } else { .None } },
+        }
+        Desk.asked(id, out)
+        return checked_of(id, out)
+    }
+    let end = std.sys.Clock.now() + 6_000_000_000
+    while std.sys.Clock.now() < end {
+        if Desk.told(id, ticket) is .Some(c) { return checked_of(id, c) }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    router.Checked { account: id.clone(), failed: true }
+}
+priv fn checked_of(id: str, t: Told) -> router.Checked { router.Checked { account: id.clone(), recovered: t.recovered, failed: t.failed, retry_after: t.wait } }
+
+/// True or false from the provider, or how many nanoseconds it wants to be left alone.
+priv fn ask_usage(id: str, k: accounts.Keeper) -> Result<bool, i64> needs { Desk, pipe.Bridge, std.sys.Clock } {
+    let .Some(a) = k.get(id) else { return .Ok(false) }
+    let token = a.access_token()
+    let seat = Desk.seat(id) ?? return .Ok(false)
+    if !token.contains("sk-ant-oat") || (seat.base_url != "" && !upstream.is_anthropic(seat.base_url)) { return .Ok(false) }
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer $token"), ("Accept", "application/json"), ("anthropic-beta", "oauth-2025-04-20"), ("User-Agent", AGENT.clone())]
+    let .Some(r) = fetch("GET", USAGE_URL, headers, [], seat.proxy, 5_000) else { return .Err(0) }
+    if r.status != 200 { return .Err(router.failure.retry_after(gateway.seam.to_router(r.headers), gateway.seam.now_ns()) ?? 0) }
+    if !upstream.is_json(r.body) { return .Err(0) }
+    .Ok(has_usage(upstream.json(r.body)))
+}
+
+priv fn open_window(w: upstream.Json) -> bool {
+    let u = w.get("utilization")
+    u.is_number() && u.number() >= 0.0 && u.number() < 100.0 && w.get("locked_reason").text() == ""
+}
+/// Go's reading of Claude's usage page: every window there is has to have room.
+pub fn has_usage(u: upstream.Json) -> bool {
+    let five = u.member("five_hour")
+    let session = open_window(five)
+    if (!session && !(five.exists() && five.is_null())) || !open_window(u.member("seven_day")) { return false }
+    for m in u.members() { let n = m.name(); if n.starts_with("seven_day_") && m.value.has() && !open_window(m.value) { return false } }
+    let extra = u.member("cedar_ember")
+    if extra.has() && (!extra.get("at_limit").is_false() || extra.get("exhausted").count() > 0) { return false }
+    let weekly = false
+    for l in u.member("limits").items() {
+        let p = l.get("percent")
+        if !p.is_number() || p.number() < 0.0 || p.number() >= 100.0 { return false }
+        if l.get("kind").is("weekly_all") && l.get("is_active").is_true() { weekly = true }
+    }
+    session || weekly
+}
+
+// One try.
+
+/// A request ready for a provider.
+struct Made { url: str, headers: Vec<(str, str)>, body: Vec<u8>, lane: Lane, gather: bool = false, envelope: Vec<google.request.Envelope> = [], names: google.names.Names = google.names.Names {}, ran_as: str = "" }
+
+priv fn from_sending(s: upstream.Sending, lane: Lane) -> Made { Made { url: s.url.clone(), headers: s.headers.clone(), body: s.body.view_of().to_vec(), lane } }
+
+priv fn refused(status: u32, message: str) -> router.failure.Failure { router.failure.Failure { status, text: message.clone(), request: true, sent: false } }
+
+fn make(job: Job, send: router.Send, seat: Seat, token: str) -> Made needs { Desk, std.sys.Random } fails { router.failure.Failure } {
+    if seat.provider == "claude" {
+        let who = upstream.account(token, seat.base_url)
+        who.login = seat.key == ""
+        let counting = job.kind is .Count
+        let caller = if job.kind is .Messages | .Count { upstream.claude_caller(job.headers, job.body, counting) } else { upstream.Caller {} }
+        let shape = upstream.Shape { caller, counting, stream: job.stream || !(job.kind is .Messages | .Count), agent: AGENT }
+        return match job.kind {
+            .Chat => from_sending(upstream.claude_chat(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, .ClaudeChat),
+            .Responses => from_sending(upstream.claude_responses(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, .ClaudeResponses),
+            _ => from_sending(upstream.claude_native(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, .Claude),
+        }
+    }
+    if seat.provider == "codex" {
+        let who = upstream.codex_account(token, seat.account_id, seat.plan)
+        who.api_key = seat.key != ""
+        if seat.base_url != "" { who.base_url = seat.base_url.clone() }
+        let session = if job.kind is .Chat { upstream.chat_session(job.cache_name) } else { upstream.codex_session("session", send.session) }
+        let shape = upstream.CodexShape { stream: job.stream, compact: job.kind is .Compact, session, agent: AGENT }
+        return match job.kind {
+            .Chat => from_sending(upstream.codex_chat(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, .CodexChat),
+            .Messages => from_sending(upstream.codex_messages(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, .CodexMessages),
+            _ => from_sending(upstream.codex_native(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, .Codex),
+        }
+    }
+    make_google(job, send, seat, token)?
+}
+
+priv fn bad_google(e: google.request.BadRequest) -> router.failure.Failure { refused(e.status.to_u32(), e.message) }
+priv fn not_google(e: google.NotGoogle) -> router.failure.Failure { let f = refused(400, "${e.asked} isn't one of Google's models, and only those go to Google"); f.stop = true; f }
+
+/// A request to Google. Whatever the router or an alias says, only a model `google.choose` admits goes.
+priv fn make_google(job: Job, send: router.Send, seat: Seat, token: str) -> Made needs { Desk, std.sys.Random } fails { router.failure.Failure } {
+    let verb: google.request.Verb = if job.kind is .GeminiCount { .Count } else if job.stream { .Stream } else { .Generate }
+    let raw = upstream.text_of(job.body)
+    let body = google.json.parse(raw) catch { google.json.NotJson { .. } => fail refused(400, "request body must be a JSON object") }
+    if seat.provider == "gemini" {
+        let s = google.request.with_key(send.model, body, verb, job.alt, token, seat.base_url) catch { google.NotGoogle { asked } => fail not_google(google.NotGoogle { asked }), google.request.BadRequest { status, message } => fail bad_google(google.request.BadRequest { status, message }) }
+        return Made { url: s.url.clone(), headers: s.headers.clone(), body: std.bytes.of_str(s.body), lane: .Google }
+    }
+    let dialect: google.think.Dialect = if job.kind is .Chat { .OpenAi } else { .Gemini }
+    let suffix = google.split_suffix(send.model).suffix
+    let catalog = Desk.catalog(seat.id) ?? google.Catalog {}
+    let choice = google.choose(catalog, send.model, google.think.level_asked(body, dialect, suffix)) catch { google.NotGoogle { asked } => fail not_google(google.NotGoogle { asked }) }
+    let e = google.request.build(choice, body, dialect, suffix, verb) catch { google.request.BadRequest { status, message } => fail bad_google(google.request.BadRequest { status, message }) }
+    if dialect == .OpenAi {
+        let kept: Vec<google.chat.Kept> = []
+        for id in call_ids(job.body) { if Desk.signature_of(id) is .Some(s) { kept.push(google.chat.Kept { call: id.clone(), signature: s.clone() }) } }
+        if kept.len() > 0 { google.chat.give_back(mut e.json, kept) }
+    }
+    let strange = Desk.foreign(seat.id, google.request.replays(e))
+    if strange.len() > 0 { google.request.disown(mut e, strange) }
+    let who = google.request.Account { token: token.clone(), project: seat.project.clone(), base_url: seat.base_url.clone(), unified: seat.unified }
+    let s = google.request.seal(e, who, google.request.Ids { request: new_id(), account: seat.id.clone() }, job.alt, job.headers) catch { google.request.BadRequest { status, message } => fail bad_google(google.request.BadRequest { status, message }) }
+    let ran = e.model.name()
+    Made { url: s.url.clone(), headers: s.headers.clone(), body: std.bytes.of_str(s.body), lane: .Google, gather: s.gather, names: e.names.clone(), envelope: [e.clone()], ran_as: if ran == send.model { "" } else { ran } }
+}
+
+/// The ids of the tool calls a chat request brings back.
+priv fn call_ids(body: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in upstream.json(body).get("messages").items() { for c in m.get("tool_calls").items() { let id = c.get("id").text(); if id != "" { out.push(id) } } }
+    out
+}
+
+/// What went wrong on the way, in the words the router knows. `mid` is after the answer began.
+pub fn wire_words(code: i32, mid: bool, said: str) -> str {
+    match code {
+        5 | 6 => "dial tcp: lookup failed: no such host",
+        7 => "dial tcp: connect: connection refused",
+        18 => "unexpected EOF",
+        28 => "i/o timeout",
+        35 | 58 | 60 | 77 | 83 | 91 => "tls: failed to verify certificate or shake hands: $said",
+        42 | 52 => "EOF",
+        55 | 56 => if mid { "unexpected EOF" } else { "read: connection reset by peer" },
+        16 | 92 => if mid { "unexpected EOF" } else { "http2: server closed the stream" },
+        _ => "transport error $code: $said",
+    }
+}
+
+/// Sends the client a sign of life when the config asks for them. `told` is when it last heard anything.
+priv fn keep_alive(job: Job, mut out: Out, plan: Plan, mut told: u64) needs { pipe.Bridge, std.sys.Clock } {
+    let every = if job.stream { plan.keepalive_s } else { plan.nonstream_keepalive_s }
+    if every <= 0 || job.kind is .Count | .GeminiCount || (job.stream && !out.started && !plan.before_first) { return }
+    let now = std.sys.Clock.now()
+    if now - told < std.num.min(every, 1_000_000_000).to_u64() * 1_000_000_000 { return }
+    told = now
+    if !out.started { out.open(200, if job.stream { stream_headers(job, []) } else { [("Content-Type", "application/json")] }) }
+    let _ = out.write(if !job.stream { "\n" } else if job.kind is .Gemini { google.api.HEARTBEAT } else { upstream.KEEP_ALIVE })
+}
+
+priv fn stream_headers(job: Job, more: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = if job.kind is .Gemini { google.api.stream_headers(job.alt) } else { [("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache")] }
+    out.retain({ h => h.0 != "Connection" })
+    for h in more { if value_of(out, h.0) == "" { out.push((h.0.clone(), h.1.clone())) } }
+    out
+}
+
+/// The provider's headers the client may see, when the owner lets them through.
+priv fn passed(plan: Plan, headers: Vec<(str, str)>) -> Vec<(str, str)> { if plan.passthrough { upstream.visible_headers(headers) } else { [] } }
+
+priv enum Heard { Status(u32), Left, Broke(i32) }
+priv fn await_head(up: pipe.Upstream, job: Job, mut out: Out, plan: Plan, mut told: u64) -> Heard needs { Around } {
+    loop {
+        match up.head(out.fd, 250) {
+            .Status(s) => return .Status(s),
+            .Waiting => { if Front.overtime(std.sys.Clock.now()) { return .Left }; keep_alive(job, mut out, plan, mut told); if out.gone { return .Left } },
+            .ClientGone => return .Left,
+            .Failed(code) => return .Broke(code),
+        }
+    }
+}
+
+const LONGEST_WHOLE: u64 = 268_435_456
+priv enum Read { All(Vec<u8>), Gone, Cut(i32) }
+/// The whole body of an answer.
+priv fn read_all(up: pipe.Upstream, job: Job, mut out: Out, plan: Plan, mut told: u64) -> Read needs { Around } {
+    let buf: [u8; 65_536] = [0; 65_536]
+    let all = std.bytes.Bytes.new()
+    loop {
+        match up.pull(out.fd, 250, mut buf) {
+            .Bytes(n) => { all.push_bytes(buf[0..n]); if all.len() > LONGEST_WHOLE { return .Cut(27) } },
+            .Waiting => { if Front.overtime(std.sys.Clock.now()) { return .Gone }; keep_alive(job, mut out, plan, mut told); if out.gone { return .Gone } },
+            .End => return .All(std.bytes.Bytes.into_vec(move all)),
+            .ClientGone => return .Gone,
+            .Failed(code) => return .Cut(code),
+        }
+    }
+}
+
+const HOP: [str; 6] = ["connection", "accept-encoding", "content-length", "host", "transfer-encoding", "expect"]
+/// Headers for libcurl, which writes the ones about the connection itself.
+fn for_wire(h: Vec<(str, str)>, own: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for x in h { let n = std.text.lower(x.0); if !HOP.any({ y => y == n }) { out.push((x.0.clone(), x.1.clone())) } }
+    for x in own {
+        let n = x.0.clone()
+        if HOP.any({ y => y == std.text.lower(n) }) || n.trim() == "" { continue }
+        out.retain({ y => !std.text.eq_ignore_ascii_case(y.0, n) })
+        out.push((n, x.1.clone()))
+    }
+    out
+}
+
+/// One provider's refusal as the router wants it.
+fn read_refusal(provider: str, status: u32, headers: Vec<(str, str)>, body: Vec<u8>, now: i64) -> router.failure.Failure needs { std.sys.Random } {
+    let text = upstream.text_of(body)
+    let h = gateway.seam.to_router(headers)
+    match provider {
+        "claude" => router.failure.claude(status, h, text, (1 + random(30).to_i64()) * 1_000_000_000, now),
+        "codex" => router.failure.codex(status, h, text, now),
+        "antigravity" => gateway.seam.from_google(google.errors.read(status.to_u16(), headers, body, gateway.seam.seconds(now)), headers, false),
+        _ => router.failure.plain(status, h, text, now),
+    }
+}
+
+/// Tries one account.
+priv fn attempt(job: Job, send: router.Send, mut out: Out, plan: Plan, k: accounts.Keeper, mut note: Note) -> Tried needs { Around } {
+    let .Some(seat) = Desk.seat(send.account) else { return failed(router.failure.Failure { text: "the account was removed", sent: false }) }
+    note.account = seat.id.clone()
+    note.provider = seat.provider.clone()
+    let token = seat.key.clone()
+    if token == "" {
+        match try k.token(seat.id) {
+            .Ok(t) => token = t.clone(),
+            .Err(f) => { let provider = match k.get(seat.id) { .Some(a) => a.provider, .None => accounts.Provider.Claude }; return failed(gateway.seam.from_fault(provider, f).0) },
+        }
+        if mark_of(token) != seat.mark { if k.get(seat.id) is .Some(a) { Desk.token(seat.id, mark_of(token), renewal_of(a), gateway.seam.now_ns()) } }
+    }
+    out.trace = "${local_stamp(gateway.seam.now_ns(), true)}-${seat.index}-${job.id}"
+    if job.kind is .Count && seat.provider == "codex" { return count_here(job, send, mut out) }
+    let made = make(job, send, seat, token) catch { e => return failed(e) }
+    if plan.has_payload { made.body = apply_rules(Desk.settings().requests.payload, made.body, seat.provider, job, send.model) }
+    let mine = if job.kind is .Search { search_made(job, send, seat, token) } else { made }
+    let t: u64 = 0
+    loop {
+        t += 1
+        let r = carry(job, send, k, seat, mine, mut out, plan, mut note)
+        if r.left || r.report.begun || seat.provider != "antigravity" || t >= google.errors.MOST_TRIES { return r }
+        // Google often fails for a moment. The same account may ask again.
+        let again = match r.report.failure { .Some(f) => hiccup(f), .None => Option<i64>.None }
+        let .Some(asked) = again else { return r }
+        if !wait_until(gateway.seam.now_ns() + google.errors.pause(t, if asked > 0 { .Some(asked) } else { .None }), job, mut out, plan) { return left() }
+    }
+}
+
+/// Whether Google's failure is one that passes by itself, and how long it asked to wait.
+priv fn hiccup(f: router.failure.Failure) -> Option<i64> {
+    if f.status == 0 || !f.sent { return .None }
+    let read = google.errors.read(f.status.to_u16(), gateway.seam.from_router(f.headers), std.bytes.of_str(f.text), 0)
+    if read.hiccup || read.limit is .Again { .Some(read.retry_ns ?? 0) } else { .None }
+}
+
+/// Codex has no way to ask for a count, so it's worked out here.
+priv fn count_here(job: Job, send: router.Send, mut out: Out) -> Tried needs { Around } {
+    let n = upstream.codex_count_tokens(job.body, send.model) catch { upstream.Refused { status, message } => return failed(refused(status.to_u32(), message)) }
+    out.whole(200, [("Content-Type", "application/json")], n)
+    Tried {}
+}
+
+/// Sends a request that is made and brings its answer to the client.
+priv fn carry(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made: Made, mut out: Out, plan: Plan, mut note: Note) -> Tried needs { Around } {
+    let told = std.sys.Clock.now()
+    let .Some(up) = pipe.Upstream.ask("POST", made.url, for_wire(made.headers, seat.headers), made.body, way_for(seat.proxy)) else { return failed(router.failure.Failure { text: "the request couldn't be made", sent: false }) }
+    defer pipe.Upstream.close(move up)
+    let status: u32 = 0
+    match await_head(up, job, mut out, plan, mut told) {
+        .Status(s) => status = s,
+        .Left => { out.cut(); return left() },
+        .Broke(code) => return failed(router.failure.Failure { text: "Post \"${made.url.split("?")[0]}\": ${wire_words(code, false, up.error())}" }),
+    }
+    let headers = up.headers()
+    if status < 200 || status > 299 {
+        let body = match read_all(up, job, mut out, plan, mut told) { .All(b) => b.clone(), .Gone => { out.cut(); return left() }, .Cut(_) => [] }
+        return failed(read_refusal(seat.provider, status, headers, body, gateway.seam.now_ns()))
+    }
+    note.first_ns = gateway.seam.now_ns()
+    if job.stream { return stream(job, send, k, seat, made, up, headers, mut out, plan, mut note, mut told) }
+    let body: Vec<u8> = []
+    match read_all(up, job, mut out, plan, mut told) {
+        .All(b) => body = b.clone(),
+        .Gone => { out.cut(); return left() },
+        .Cut(code) => {
+            // Codex and the translated answers come as streams, which may still hold a reason.
+            if made.lane is .Claude | .Google { return failed(router.failure.Failure { text: wire_words(code, true, up.error()), headers: gateway.seam.to_router(headers), inside: true }) }
+        },
+    }
+    whole(job, send, k, seat, made, headers, body, mut out, plan, mut note)
+}
+
+/// Turns a whole answer into the client's.
+priv fn whole(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made: Made, headers: Vec<(str, str)>, given: Vec<u8>, mut out: Out, plan: Plan, mut note: Note) -> Tried needs { Around } {
+    let now = gateway.seam.now_ns()
+    let s = gateway.seam.seconds(now)
+    let body = given.clone()
+    // Claude has been seen to send gzip without saying so.
+    if body.len() > 2 && body[0] == 0x1f && body[1] == 0x8b { body = std.compress.gzip.decompress(body, LONGEST_WHOLE) catch { _ => given.clone() } }
+    let done: Vec<u8> = []
+    let ran = made.ran_as.clone()
+    let why: Option<upstream.Failure> = .None
+    match made.lane {
+        .Claude => { note.used = use_of(upstream.claude_message_usage(body)); done = body.clone() },
+        .ClaudeChat => { let w = upstream.claude_chat_whole(body, job.body, job.model, s) catch { f => return failed(gateway.seam.from_stream(seat.provider, f, headers, false, now)) }; note.used = use_of(w.usage); done = w.body.view_of().to_vec() },
+        .ClaudeResponses => { let w = upstream.claude_responses_whole(body, job.body, job.model, s) catch { f => return failed(gateway.seam.from_stream(seat.provider, f, headers, false, now)) }; note.used = use_of(w.usage); done = w.body.view_of().to_vec() },
+        .Codex => {
+            if job.kind is .Search { done = body.clone() }
+            else if job.kind is .Compact { let w = upstream.codex_compact(body); note.used = use_of(w.usage); done = w.body.view_of().to_vec() }
+            else { let w = upstream.codex_whole(body, s) catch { f => return failed(gateway.seam.from_stream(seat.provider, f, headers, false, now)) }; note.used = use_of(w.usage); done = w.body.view_of().to_vec() }
+        },
+        .CodexChat => { let w = upstream.codex_chat_whole(body, job.body, s) catch { f => return failed(gateway.seam.from_stream(seat.provider, f, headers, false, now)) }; note.used = use_of(w.usage); done = w.body.view_of().to_vec() },
+        .CodexMessages => { let w = upstream.codex_messages_whole(body, job.body, s) catch { f => return failed(gateway.seam.from_stream(seat.provider, f, headers, false, now)) }; note.used = use_of(w.usage); done = w.body.view_of().to_vec() },
+        .Google => {
+            if job.kind is .GeminiCount {
+                let .Some(n) = google.response.token_count(body) else { return failed(router.failure.Failure { status: 502, text: "Google's count couldn't be read", headers: gateway.seam.to_router(headers) }) }
+                done = std.bytes.of_str(n)
+            } else {
+                let dialect: google.think.Dialect = if job.kind is .Chat { .OpenAi } else { .Gemini }
+                let legs = if dialect == .OpenAi { more_legs(job, seat, made, body) } else { body.clone() }
+                let joined = legs != body
+                let r = if seat.provider == "gemini" { try google.response.answer_with_key(body) } else { try google.response.answer(legs, dialect, made.names, job.id, made.gather || joined) }
+                match r {
+                    .Ok(w) => { note.used = use_of_google(w.spent); Desk.remember(seat.id, w.signatures, pairs_of(w.kept)); done = std.bytes.of_str(w.body); own_pause(job, seat, body, now) },
+                    .Err(b) => return failed(broken_google(b, headers, true)),
+                }
+            }
+        },
+    }
+    let _ = why
+    if job.kind is .Messages && upstream.json(job.body).get("thread").is_object() { Desk.own_thread(job.scope, upstream.json(done).get("id").text(), seat.id, now) }
+    if send.shown != "" { done = std.bytes.of_str(shown_in(upstream.text_of(done), send.shown)) }
+    if job.legacy { done = std.bytes.of_str(to_completion(upstream.text_of(done))) }
+    let h: Vec<(str, str)> = [("Content-Type", "application/json")]
+    for x in passed(plan, headers) { if !std.text.eq_ignore_ascii_case(x.0, "content-type") { h.push((x.0.clone(), x.1.clone())) } }
+    settle_file(k, seat.id)
+    out.whole(200, h, done)
+    if out.gone { return left() }
+    Tried { report: router.Report { ran_as: ran } }
+}
+
+priv fn broken_google(b: google.response.Broken, headers: Vec<(str, str)>, inside: bool) -> router.failure.Failure {
+    router.failure.Failure { status: b.status.to_u32(), text: b.message.clone(), headers: gateway.seam.to_router(headers), inside, request: b.status == 400 }
+}
+
+/// Google's token for a paused answer works on this account alone.
+priv fn own_pause(job: Job, seat: Seat, body: [u8], now: i64) needs { Desk } {
+    let c = upstream.json(body)
+    for home in ["response.candidates.0", "candidates.0"] { let t = c.get("$home.continuationToken").text(); if t != "" { Desk.own_continuation(job.scope, t, seat.id, now) } }
+}
+
+/// Go stops a paused answer here too.
+const MOST_LEGS: u64 = 32
+
+/// The same request, going on from where Google paused.
+priv fn next_leg(made: Made, token: str) -> Vec<u8> needs { std.sys.Random } {
+    let d = upstream.doc(made.body)
+    let _ = d.delete("request.continuation_token")
+    let _ = d.put("request.continuationToken", token)
+    let kind = d.get("requestType").text()
+    let _ = d.put("requestId", "${if kind == "" { "agent" } else { kind }}/${new_id()}")
+    d.bytes().to_vec()
+}
+
+/// Asks on until a paused answer is complete, and gives all of its parts as one finished stream. An
+/// answer that wasn't paused comes back as it was.
+priv fn more_legs(job: Job, seat: Seat, made: Made, first: Vec<u8>) -> Vec<u8> needs { Around } {
+    let token = paused_at(first)
+    if token == "" { return first.clone() }
+    let all: str = if made.gather { upstream.text_of(first) } else { "data: ${upstream.text_of(first)}\n\n" }
+    for _n in 1..MOST_LEGS {
+        let .Some(r) = fetch("POST", made.url, for_wire(made.headers, seat.headers), next_leg(made, token), seat.proxy, 600_000) else { break }
+        if r.status != 200 { break }
+        all.push(if made.gather { upstream.text_of(r.body) } else { "data: ${upstream.text_of(r.body)}\n\n" })
+        token = paused_at(r.body)
+        if token == "" { break }
+    }
+    let _ = job
+    std.bytes.of_str(all)
+}
+/// The token of an answer that Google paused, or nothing.
+priv fn paused_at(body: [u8]) -> str {
+    let texts: Vec<str> = []
+    if upstream.is_json(body) { texts.push(upstream.text_of(body)) } else { for l in upstream.text_of(body).lines() { if l.starts_with("data:") { texts.push(l[5..l.len()].trim().clone()) } } }
+    let token: str = ""
+    for t in texts {
+        let j = upstream.json(t)
+        for home in ["response.candidates.0", "candidates.0"] {
+            let c = j.get(home)
+            if !c.exists() { continue }
+            let why = std.text.upper(c.get("finishReason").text().trim())
+            if why == "CONTINUATION" { token = c.get("continuationToken").text().trim().clone() } else if why != "" { token = "" }
+        }
+    }
+    token
+}
+
+/// How one connection of a stream ended.
+priv enum Ending { Over, Left, Broke(i32) }
+
+/// Passes on what comes until the answer or the connection is over.
+priv fn pump(up: pipe.Upstream, mut flow: Flow, job: Job, headers: Vec<(str, str)>, shown: str, mut out: Out, plan: Plan, mut told: u64) -> Ending needs { Around } {
+    let buf: [u8; 65_536] = [0; 65_536]
+    let text = std.bytes.Bytes.new()
+    loop {
+        match up.pull(out.fd, 250, mut buf) {
+            .Bytes(n) => {
+                text.clear()
+                let more = flow.feed(buf[0..n], gateway.seam.seconds(gateway.seam.now_ns()), mut text)
+                if text.len() > 0 { if !give(job, headers, shown, text, mut out, plan) { return .Left }; told = std.sys.Clock.now() }
+                if !more { finish_reading(up); return .Over }
+            },
+            .Waiting => { keep_alive(job, mut out, plan, mut told); if out.gone { return .Left } },
+            .End => return .Over,
+            .ClientGone => return .Left,
+            .Failed(code) => return .Broke(code),
+        }
+        if Front.overtime(std.sys.Clock.now()) { return .Left }
+    }
+}
+
+/// Reads the few bytes after an answer's last event, so that its connection can be used again.
+priv fn finish_reading(up: pipe.Upstream) needs { pipe.Bridge } {
+    let buf: [u8; 4_096] = [0; 4_096]
+    for _n in 0..4u64 { match up.pull(-1, 25, mut buf) { .Bytes(_) | .Waiting => {}, .End | .ClientGone | .Failed(_) => return } }
+}
+
+priv fn give(job: Job, headers: Vec<(str, str)>, shown: str, text: std.bytes.Bytes, mut out: Out, plan: Plan) -> bool needs { pipe.Bridge, std.sys.Clock } {
+    if !out.started { out.open(200, stream_headers(job, passed(plan, headers))) }
+    if job.legacy { return out.write(to_completion_events(text)) }
+    if shown != "" { out.write(shown_in_events(text, shown)) } else { out.write(text) }
+}
+
+/// Streams an answer to the client.
+priv fn stream(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made: Made, up: pipe.Upstream, headers: Vec<(str, str)>, mut out: Out, plan: Plan, mut note: Note, mut told: u64) -> Tried needs { Around } {
+    let flow = if made.lane is .Google {
+        Flow.of_google(if seat.provider == "gemini" { google.response.Relay.with_key(job.alt) } else { google.response.Relay.new(if job.kind is .Chat { .OpenAi } else { .Gemini }, made.names, job.alt, job.id) })
+    } else { Flow.new(made.lane, job.headers, job.body, job.model) }
+    let how = pump(up, mut flow, job, headers, send.shown, mut out, plan, mut told)
+    let token: str = ""
+    let legs: u64 = 1
+    // A chat client can't go on from a pause itself.
+    while how is .Over && job.kind is .Chat && legs < MOST_LEGS && flow.broken is .None {
+        let next = flow.continuation()
+        if next == "" || next == token { break }
+        token = next
+        legs += 1
+        let .Some(more) = pipe.Upstream.ask("POST", made.url, for_wire(made.headers, seat.headers), next_leg(made, token), way_for(seat.proxy)) else { break }
+        defer pipe.Upstream.close(move more)
+        match await_head(more, job, mut out, plan, mut told) {
+            .Status(s) => { if s != 200 { how = .Broke(56); break }; how = pump(more, mut flow, job, headers, send.shown, mut out, plan, mut told) },
+            .Left => how = .Left,
+            .Broke(code) => how = .Broke(code),
+        }
+    }
+    if how is .Left { out.cut(); return left() }
+    let broke: Option<str> = match how { .Broke(code) => .Some(wire_words(code, true, up.error())), _ => .None }
+    let text = std.bytes.Bytes.new()
+    let now = gateway.seam.now_ns()
+    flow.finish(broke, gateway.seam.seconds(now), mut text)
+    note.used = flow.used()
+    let google_failure: Option<router.failure.Failure> = match flow.broken { .Some(b) => .Some(broken_google(b, headers, !flow.started())), .None => .None }
+    if google_failure is .Some(f) { if flow.started() { text.push_str(if job.kind is .Chat { "data: ${upstream.openai_error(f.status.to_u16(), f.text)}\n\n" } else { google.api.error_frame(f.status.to_u16(), f.text, job.alt) }) } }
+    let begun = flow.started()
+    if text.len() > 0 && begun { if !give(job, headers, send.shown, text, mut out, plan) { return left() } }
+    if begun { settle_file(k, seat.id); out.end(); if out.gone { return left() } }
+    Desk.remember(seat.id, flow.signatures(), flow.kept())
+    if flow.continuation() != "" && job.kind is .Gemini { Desk.own_continuation(job.scope, flow.continuation(), seat.id, now) }
+    if google_failure is .Some(f) { return failed(f, begun) }
+    if flow.failure() is .Some(f) {
+        let r = gateway.seam.from_stream(seat.provider, f, headers, begun, now)
+        // A connection that broke says nothing about the account, whatever the client was told.
+        if broke is .Some(w) { if !begun || made.lane is .Claude | .ClaudeChat | .ClaudeResponses { r = router.failure.Failure { text: w.clone(), headers: gateway.seam.to_router(headers), inside: !begun } } }
+        return failed(r, begun)
+    }
+    if flow.message_id() != "" && upstream.json(job.body).get("thread").is_object() { Desk.own_thread(job.scope, flow.message_id(), seat.id, now) }
+    // An answer that said nothing at all, and nothing went wrong: Google may send none.
+    if !begun { if broke is .Some(w) { return failed(router.failure.Failure { text: w.clone(), headers: gateway.seam.to_router(headers), inside: true }) }; out.open(200, stream_headers(job, passed(plan, headers))); out.end() }
+    Tried { report: router.Report { ran_as: made.ran_as.clone() } }
+}
+
+/// Tells the client that its request failed, in its own dialect.
+priv fn write_refusal(job: Job, mut out: Out, plan: Plan, refusal: router.refusal.Refusal, mut note: Note) needs { Around } {
+    let now = gateway.seam.now_ns()
+    let format = job.format()
+    let r = refusal.reply(format, plan.cooldown_status, now)
+    note.why = "refused: ${if refusal.code() == "" { "status ${r.status}" } else { refusal.code() }}"
+    let body = r.body.clone()
+    if job.kind is .Responses | .Compact {
+        // Codex's clients get an error without anything that could be a secret in it.
+        let safe = upstream.safe_error(r.status.to_u16(), body)
+        if upstream.is_json(safe) { body = safe }
+    }
+    if out.started {
+        // Signs of life have gone out, so the status can't say it any more.
+        let _ = out.write(if !job.stream { body } else if format == "claude" { "event: error\ndata: $body\n\n" } else if format == "gemini" { google.api.error_frame(r.status.to_u16(), body, job.alt) } else if format == "openai" { "data: $body\n\n" } else { "event: error\ndata: $body\n\n" })
+        out.end()
+        return
+    }
+    let h = gateway.seam.from_router(r.headers)
+    if plan.passthrough { for x in r.extra { h.push((x.name.clone(), x.value.clone())) } }
+    out.whole(r.status, h, body)
+}

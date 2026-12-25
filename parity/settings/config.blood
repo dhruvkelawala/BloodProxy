@@ -1,0 +1,246 @@
+/// Reading, laying out and editing config files. The Go originals are in `internal/config` and
+/// `internal/api/handlers/management/config_v8.go`.
+namespace settings
+
+priv fn put_val(mut w: Wire, v: Val, mut raw: bool) {
+    match v {
+        .Null => w.b.push_byte('n'),
+        .Bool { value } => { w.b.push_byte('b'); w.flag(value) },
+        .Int { value } => { w.b.push_byte('i'); w.num(value) },
+        .Uint { value } => { w.b.push_byte('u'); w.text("$value") },
+        .Float { value } => { w.b.push_byte('f'); w.text(if value != value { "NaN" } else if value - value != 0.0 { if value > 0.0 { "+Inf" } else { "-Inf" } } else { std.json.encode(value) }) },
+        .Text { value } => { w.b.push_byte('t'); w.text(value) },
+        .Time { value } => { w.b.push_byte('d'); w.text(value) },
+        .List { items } => {
+            w.b.push_byte('l')
+            w.num(items.len().to_i64())
+            for i in items { put_val(mut w, i, mut raw) }
+        },
+        .Dict { keys, values } => {
+            w.b.push_byte('m')
+            w.num(keys.len().to_i64())
+            for i in 0..keys.len() { put_val(mut w, keys[i], mut raw); put_val(mut w, values[i], mut raw) }
+        },
+        .Struct { fields, .. } => {
+            w.b.push_byte('s')
+            w.num(fields.len().to_i64())
+            for f in fields { put_val(mut w, f, mut raw) }
+        },
+        .Raw { node } => { w.b.push_byte('r'); w.num(node.to_i64()); raw = true },
+    }
+}
+
+priv fn put_loaded(l: Loaded, mut out: [u8]) -> i64 {
+    let w = wire()
+    w.b.push_byte('O')
+    w.text(l.server_id)
+    w.num(l.oauth_only.len().to_i64())
+    for o in l.oauth_only { w.text(o) }
+    let raw = false
+    put_val(mut w, l.config, mut raw)
+    put_tree(mut w, if raw { l.stream.tree.clone() } else { settings.yml.Tree.new() }, [])
+    w.give(mut out)
+}
+
+/// A whole file. The flag asks for the clean-up too.
+@export("bp_set_config_load")
+pub fn go_load(src: [u8], mut out: [u8]) -> i64 {
+    let l = load(src[1..]) catch { e => return wire_error(e.message, mut out) }
+    if src[0] == '1' { clean(mut l.config) }
+    put_loaded(l, mut out)
+}
+
+/// The same through `Settings.parse`, which refuses flat files.
+@export("bp_set_config_named")
+pub fn go_named(src: [u8], mut out: [u8]) -> i64 {
+    let s = Settings.parse(src) catch { e => return wire_error(e.message, mut out) }
+    let w = wire()
+    w.b.push_byte('O')
+    w.text(s.server.host)
+    w.num(s.server.port)
+    w.num(s.api_keys.len().to_i64())
+    for k in s.api_keys { w.text(k.value) }
+    w.num(match s.routing.strategy { .RoundRobin => 0, .WeightedRoundRobin => 1, .FillFirst => 2 })
+    w.flag(s.routing.session_affinity)
+    w.num(s.routing.session_ttl_ns)
+    w.num(match s.routing.rebind_on { .Any => 0, .Quota => 1, .Never => 2 })
+    w.num(s.routing.cooldown_status)
+    w.num(s.codex.stream_bootstrap_timeout_ns)
+    w.num(s.claude_keys.len().to_i64())
+    w.num(s.codex_keys.len().to_i64())
+    w.num(s.gemini_keys.len().to_i64())
+    w.num(s.unknown.len().to_i64())
+    for u in s.unknown { w.text(u) }
+    w.give(mut out)
+}
+
+/// Decodes one node of a tree over a config that already has values.
+@export("bp_set_config_decode")
+pub fn go_decode(src: [u8], mut out: [u8]) -> i64 {
+    let r = unwire(src)
+    let c = get_val(mut r, 0)
+    let docs: Vec<u32> = []
+    let t = get_tree(mut r, mut docs)
+    let doc = t.add(settings.yml.Node { kind: .Document, content: [docs[0]] })
+    let s = Stream { tree: move t, docs: [doc] }
+    let l = decode_config(mut s, mut c) catch { e => return wire_error(e.message, mut out) }
+    put_loaded(l, mut out)
+}
+
+/// The clean-up alone, config to config.
+@export("bp_set_config_clean")
+pub fn go_clean(src: [u8], mut out: [u8]) -> i64 {
+    let r = unwire(src)
+    let c = get_val(mut r, 0)
+    clean(mut c)
+    let w = wire()
+    w.b.push_byte('O')
+    let raw = false
+    put_val(mut w, c, mut raw)
+    w.give(mut out)
+}
+
+/// Documents, or a failure with the documents before it.
+@export("bp_set_stream_read")
+pub fn go_stream(src: [u8], mut out: [u8]) -> i64 {
+    let s = read_stream(src) catch { e => return wire_error(e.message, mut out) }
+    let w = wire()
+    w.b.push_byte('O')
+    put_tree(mut w, s.tree, s.docs)
+    w.give(mut out)
+}
+
+/// Writes the first document over a file: the line of its second document, the file, the tree.
+@export("bp_set_stream_write")
+pub fn go_stream_write(src: [u8], mut out: [u8]) -> i64 {
+    let r = unwire(src)
+    let second = r.num()
+    let original = r.bytes()
+    let docs: Vec<u32> = []
+    let s = Stream { tree: get_tree(mut r, mut docs), docs: [] }
+    s.docs.push(docs[0])
+    if second >= 0 { s.docs.push(s.tree.add(settings.yml.Node { line: second })) }
+    let text = write_stream(s, original) catch { e => return wire_error(e.message, mut out) }
+    bytes_out(text, mut out)
+}
+
+priv fn bytes_out(text: Vec<u8>, mut out: [u8]) -> i64 {
+    let w = wire()
+    w.b.push_byte('O')
+    w.b.push_bytes(text)
+    w.give(mut out)
+}
+
+/// Tree to tree: which change, its two texts, the tree.
+@export("bp_set_tree_change")
+pub fn go_tree(src: [u8], mut out: [u8]) -> i64 {
+    let r = unwire(src)
+    let what = r.text()
+    let a = r.text()
+    let b = r.text()
+    let docs: Vec<u32> = []
+    let t = get_tree(mut r, mut docs)
+    let root = docs[0]
+    let w = wire()
+    w.b.push_byte('O')
+    let problem: Option<str> = .None
+    if what == "set" { set_scalar(mut t, root, a, b) }
+    else if what == "remove" { w.flag(remove_path(mut t, root, a, b == "empty")) }
+    else if what == "conflicts" { w.flag(remove_conflicts(mut t, root)) }
+    else if what == "is-v8" { w.flag(is_v8(mut t, root)) }
+    else if what == "project" { project_aliases(mut t, root, a) }
+    else if what == "aliases" { normalize_aliases(mut t, root) catch { e => { problem = .Some(e.message.clone()) } } }
+    else if what == "style" { plain_style(mut t, root) }
+    else if what == "flatten" { root = flatten(mut t, root) catch { e => { problem = .Some(e.message.clone()); root } } }
+    if problem is .Some(p) { return wire_error(p, mut out) }
+    put_tree(mut w, t, [root])
+    w.give(mut out)
+}
+
+priv fn put_archived(mut w: Wire, list: Vec<Archived>) {
+    w.num(list.len().to_i64())
+    for a in list { w.text(a.section); w.text(a.comment) }
+}
+
+@export("bp_set_layout")
+pub fn go_layout(src: [u8], mut out: [u8]) -> i64 {
+    let l = normalize_layout(src[1..], src[0] == '1') catch { e => return wire_error(e.message, mut out) }
+    let w = wire()
+    w.b.push_byte('O')
+    w.flag(l.changed)
+    put_archived(mut w, l.archived)
+    w.b.push_bytes(l.text)
+    w.give(mut out)
+}
+
+@export("bp_set_check_v8")
+pub fn go_check_v8(src: [u8], mut out: [u8]) -> i64 {
+    check_v8(src) catch { e => return wire_error(e.message, mut out) }
+    give("O", mut out)
+}
+
+/// The startup rewrite: id, hashed secret, whether to tidy, the file.
+@export("bp_set_rewrite")
+pub fn go_rewrite(src: [u8], mut out: [u8]) -> i64 {
+    let r = unwire(src)
+    let id = r.text()
+    let hashed = r.text()
+    let tidy = r.flag()
+    let text = rewrite(r.bytes(), id, hashed, tidy) catch { e => return wire_error(e.message, mut out) }
+    bytes_out(text, mut out)
+}
+
+/// Whether any document has a plain management secret, or a malformed one.
+@export("bp_set_secret_state")
+pub fn go_secrets(src: [u8], mut out: [u8]) -> i64 {
+    let r = unwire(src)
+    let docs: Vec<u32> = []
+    let t = get_tree(mut r, mut docs)
+    let state = secret_state(Stream { tree: move t, docs: move docs })
+    let w = wire()
+    w.b.push_byte('O')
+    w.flag(state.plain)
+    w.flag(state.malformed)
+    w.give(mut out)
+}
+
+/// One edit: the file, the path, what to do, the body, a new id.
+@export("bp_set_edit")
+pub fn go_edit(src: [u8], mut out: [u8]) -> i64 {
+    let r = unwire(src)
+    let file = r.bytes()
+    let path = r.texts()
+    let what = r.text()
+    let body = r.bytes()
+    let id = r.text()
+    let change: Edit = if what == "DELETE" { .Delete } else if what == "PUT" { .Replace { json: std.text.from_utf8_lossy(body) } }
+        else if what == "PATCH" { .Merge { json: std.text.from_utf8_lossy(body) } } else { .Whole { yaml: move body } }
+    let w = wire()
+    let e = edit(file, path, change, id) catch {
+        x => {
+            w.b.push_byte('E')
+            w.num(x.status.to_i64())
+            w.text(x.error)
+            w.text(x.message)
+            w.text(x.field)
+            return w.give(mut out)
+        }
+    }
+    w.b.push_byte('O')
+    w.text(e.server_id)
+    put_archived(mut w, e.archived)
+    w.b.push_bytes(e.text)
+    w.give(mut out)
+}
+
+/// The whole startup rewrite: a new id, 16 bytes of salt, the file.
+@export("bp_set_prepare")
+pub fn go_prepare(src: [u8], mut out: [u8]) -> i64 {
+    let r = unwire(src)
+    let id = r.text()
+    let raw = r.bytes()
+    let salt: [u8; 16] = [0; 16]
+    for i in 0..16 { salt[i] = raw[i] }
+    let p = prepare(r.bytes(), id, salt) catch { e => return wire_error(e.message, mut out) }
+    bytes_out(p.text, mut out)
+}

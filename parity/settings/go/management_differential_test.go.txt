@@ -1,0 +1,268 @@
+// Compares the management API's edits and key check with Blood's on random input.
+package management
+
+import (
+	"encoding/json"
+	"fmt"
+	"math/rand"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"golang.org/x/crypto/bcrypt"
+	"gopkg.in/yaml.v3"
+)
+
+type scores struct {
+	sync.Mutex
+	t        *testing.T
+	bad, did map[string]int
+}
+
+func (s *scores) seen(what string, in any, a, b string) {
+	s.Lock()
+	defer s.Unlock()
+	s.did[what]++
+	if a != b {
+		if s.bad[what]++; s.bad[what] <= 3 {
+			s.t.Errorf("%s(%q)\n   go    %s\n   blood %s", what, in, a, b)
+		}
+	}
+}
+
+func (s *scores) note(what string) { s.Lock(); s.bad["known: "+what]++; s.Unlock() }
+
+// seedBase moves every sequence, for runs on input not seen before.
+var seedBase = func() int64 { n, _ := strconv.ParseInt(os.Getenv("BP_SEED"), 10, 64); return n * 1000 }()
+
+var values = []string{"true", "false", "null", "0", "5", "8317", "\"x\"", "\"1h\"", "\"fill-first\"", "[]", "{}", "[\"a\",\"b\"]", "{\"a\":1}", "{\"retry\":{\"request-retry\":2}}", "{\"enabled\":true}", "[{\"keys\":[{\"api-key\":\"k\",\"auth_index\":\"9\"}],\"base-url\":\"https://a.example\"}]", "{bad", "", "\"two\\nlines\"", "1.5", "\"aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa\"", "\"with: colon # and hash\""}
+
+var redact = regexp.MustCompile("(?s)(cannot unmarshal \\S+) `.*?`( into )|(cannot decode \\S+) `.*?`( as a )")
+
+// jsonOf turns a random config into a JSON body.
+func jsonOf(text string) string {
+	var v any
+	if yaml.Unmarshal([]byte(text), &v) != nil {
+		return "{}"
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
+
+func TestDifferentialEdit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	config.SetV8MigrationWarnFunc(func(string, string) {})
+	example := config.BloodExample()
+	n, _ := strconv.Atoi(os.Getenv("BP_TRIALS"))
+	s := &scores{t: t, bad: map[string]int{}, did: map[string]int{}}
+	workers := min(4, runtime.NumCPU())
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		dir := t.TempDir()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := rand.New(rand.NewSource(seedBase + int64(w+1)))
+			for i := 0; i < (n+workers-1)/workers; i++ {
+				oneEdit(r, s, filepath.Join(dir, "config.yaml"), example)
+			}
+		}()
+	}
+	wg.Wait()
+	t.Logf("compared %v, differences: %v", s.did, s.bad)
+}
+
+func oneEdit(r *rand.Rand, s *scores, file, example string) {
+	text := config.BloodSample(r, example)
+	if r.Intn(4) > 0 {
+		// Most edits start from a file that loads.
+		for i := 0; i < 20; i++ {
+			if _, err := config.ParseConfigBytes([]byte(text)); err == nil {
+				break
+			}
+			text = config.BloodSample(r, example)
+		}
+	}
+	if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
+		s.t.Error(err)
+		return
+	}
+	path := strings.Split(config.BloodPath(r), ".")
+	if r.Intn(3) == 0 {
+		path = path[:1+r.Intn(len(path))]
+	}
+	if r.Intn(30) == 0 {
+		path = append(path, "extra")
+	}
+	what := []string{"PUT", "PUT", "PATCH", "PATCH", "DELETE", "YAML"}[r.Intn(6)]
+	body := values[r.Intn(len(values))]
+	switch {
+	case what == "YAML":
+		path, body = nil, config.BloodSample(r, example)
+	case r.Intn(3) == 0 && what != "DELETE":
+		path, body = nil, jsonOf(config.BloodSample(r, example))
+	case r.Intn(2) == 0 && what != "DELETE":
+		body = config.BloodValue(r, strings.Join(path, "."))
+	}
+	method, url, route := what, "/config/"+strings.Join(path, "/"), "/config/*path"
+	if what == "YAML" {
+		method, url, route = "PUT", "/config.yaml", "/config.yaml"
+	} else if len(path) == 0 {
+		url, route = "/config", "/config"
+	}
+	if strings.ContainsAny(url, " %?#") {
+		return
+	}
+	h := &Handler{configFilePath: file}
+	router := gin.New()
+	router.Handle(method, route, h.ConfigV8)
+	rec := httptest.NewRecorder()
+	panicked := func() (bad bool) {
+		defer func() {
+			if recover() != nil {
+				bad = true
+			}
+		}()
+		router.ServeHTTP(rec, httptest.NewRequest(method, url, strings.NewReader(body)))
+		return false
+	}()
+	if panicked {
+		s.note("go panics")
+		return
+	}
+	var said struct {
+		Error, Message, Field string
+		ID                    string `json:"server-id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &said)
+	id := said.ID
+	if id == "" {
+		id = uuid.NewString()
+	}
+	e := bloodEdit([]byte(text), path, what, []byte(body), id)
+	in := fmt.Sprintf("%s %s %s\n--- on ---\n%s", what, url, body, text)
+	clean := func(m string) string { return config.BloodErrText(redact.ReplaceAllString(m, "$1$2$3$4")) }
+	a := fmt.Sprintf("%d %s %s %s", rec.Code, said.Error, clean(said.Message), said.Field)
+	b := fmt.Sprintf("%d %s %s %s", e.status, e.code, clean(e.message), e.detail)
+	if e.status == 0 {
+		b = "200   "
+	}
+	s.seen("edit", in, a, b)
+	if rec.Code == 200 && e.status == 0 {
+		out, _ := os.ReadFile(file)
+		s.seen("edit.saved", in, string(out), string(e.text))
+	}
+}
+
+func TestDifferentialGate(t *testing.T) {
+	n, _ := strconv.Atoi(os.Getenv("BP_TRIALS"))
+	r := rand.New(rand.NewSource(seedBase + 1))
+	s := &scores{t: t, bad: map[string]int{}, did: map[string]int{}}
+	kinds := map[string]int{}
+	secrets := []string{"one", "two", "\u00a0three"}
+	hashes := map[string]string{"": ""}
+	for _, x := range secrets {
+		b, _ := bcrypt.GenerateFromPassword([]byte(x), bcrypt.MinCost)
+		hashes[x] = string(b)
+	}
+	for done := 0; done < n; {
+		synctest.Test(t, func(t *testing.T) {
+			secret, env := []string{"one", "two", "\u00a0three", ""}[r.Intn(9)%4], []string{"", "", "env"}[r.Intn(3)]
+			h := &Handler{failedAttempts: map[string]*attemptInfo{}, envSecret: env, allowRemoteOverride: env != ""}
+			var calls []gateCall
+			var said []gateSaid
+			for k := 5 + r.Intn(40); k > 0; k-- {
+				time.Sleep([]time.Duration{0, time.Second, 700 * time.Millisecond, 5 * time.Minute, 29 * time.Minute, 30 * time.Minute, time.Hour, 121 * time.Minute}[r.Intn(20)%8*r.Intn(2)])
+				if r.Intn(25) == 0 {
+					secret = secrets[r.Intn(3)]
+				}
+				c := gateCall{remote: r.Intn(3) == 0, env: env, purge: r.Intn(12) == 0, now: time.Now().UnixNano()}
+				// Go has always hashed the secret by now; Blood takes it either way.
+				c.secret = hashes[secret]
+				if r.Intn(3) == 0 {
+					c.secret = secret
+				}
+				c.ip = []string{"127.0.0.1", "127.0.0.1", "::1", "10.0.0.9"}[r.Intn(4)]
+				c.authorization = []string{"one", "two", "\u00a0three", "env", "wrong", "wrong", "wrong", ""}[r.Intn(8)]
+				if c.purge {
+					h.purgeStaleAttempts()
+				}
+				ok, status, message := h.authenticateManagementKey(managementAuthConfig{allowRemote: c.remote, secretHash: hashes[secret]}, c.ip, c.ip != "10.0.0.9", c.authorization)
+				if ok {
+					status = 0
+				}
+				calls = append(calls, c)
+				said = append(said, gateSaid{status, message})
+			}
+			for i, b := range bloodGate(calls) {
+				s.seen("gate", fmt.Sprintf("%d of %+v", i, calls), fmt.Sprint(said[i]), fmt.Sprint(b))
+				kinds[strings.Split(said[i].message, ".")[0]]++
+			}
+			done += len(calls)
+		})
+	}
+	t.Logf("compared %v, answers %v, differences: %v", s.did, kinds, s.bad)
+}
+
+func TestDifferentialManagementKey(t *testing.T) {
+	n, _ := strconv.Atoi(os.Getenv("BP_TRIALS"))
+	r := rand.New(rand.NewSource(seedBase + 1))
+	s := &scores{t: t, bad: map[string]int{}, did: map[string]int{}}
+	bits := []string{"Bearer", "bearer", "BEARER", " ", " ", "k", "Basic", "\t", "é", ""}
+	for i := 0; i < n; i++ {
+		a, x := "", ""
+		for k := r.Intn(4); k > 0; k-- {
+			a += bits[r.Intn(len(bits))]
+		}
+		if r.Intn(2) == 0 {
+			x = bits[r.Intn(len(bits))]
+		}
+		// The key is parsed inside Middleware, so watch which key it goes on to check.
+		h := &Handler{failedAttempts: map[string]*attemptInfo{}, envSecret: "never"}
+		w := &wireOut{}
+		w.text("management")
+		w.text(a)
+		w.text(x)
+		key := (&wireIn{b: bloodCall(bpText, w.b), at: 1}).text()
+		h.envSecret = key
+		if key == "" {
+			h.envSecret = "never"
+		}
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+		c.Request.RemoteAddr = "127.0.0.1:1"
+		if a != "" {
+			c.Request.Header["Authorization"] = []string{a}
+		}
+		if x != "" {
+			c.Request.Header["X-Management-Key"] = []string{x}
+		}
+		h.Middleware()(c)
+		want := "200"
+		if key == "" {
+			want = "401 missing"
+		}
+		got := fmt.Sprint(rec.Code)
+		if strings.Contains(rec.Body.String(), "missing management key") {
+			got += " missing"
+		}
+		s.seen("management key", a+"|"+x, got, want)
+	}
+	t.Logf("compared %v, differences: %v", s.did, s.bad)
+}

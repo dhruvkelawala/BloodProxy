@@ -1,0 +1,371 @@
+package session
+
+import (
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+)
+
+type bloodLine struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+type bloodWho struct {
+	Headers   []bloodLine `json:"headers"`
+	Format    string      `json:"format"`
+	Scope     string      `json:"scope"`
+	Execution string      `json:"execution"`
+}
+
+func bloodHeaders(h http.Header) []bloodLine {
+	out := []bloodLine{}
+	keys := make([]string, 0, len(h))
+	for k := range h {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		for _, v := range h[k] {
+			out = append(out, bloodLine{k, v})
+		}
+	}
+	return out
+}
+
+func bloodAsk(headers http.Header, metadata map[string]any) bloodWho {
+	w := bloodWho{Headers: bloodHeaders(headers)}
+	w.Scope, _ = metadata[cliproxyexecutor.CallerScopeMetadataKey].(string)
+	w.Execution, _ = metadata[cliproxyexecutor.ExecutionSessionMetadataKey].(string)
+	return w
+}
+
+func ExtractSessionInfo(headers http.Header, payload []byte, metadata map[string]any) (SessionInfo, bool) {
+	var r struct {
+		Found                                          bool
+		ID, Parent, Root, Agent, Client, Scope         string
+		Aliases                                        []string
+		Fork, Subagent                                 bool
+	}
+	bloodJSON("explicit", bloodAsk(headers, metadata), payload, &r)
+	if !r.Found {
+		// The prefix matcher's own answer travels in the metadata. It is no part of reading a request.
+		return goExtractSessionInfo(nil, nil, map[string]any{
+			cliproxyexecutor.CallerScopeMetadataKey:          metadata[cliproxyexecutor.CallerScopeMetadataKey],
+			cliproxyexecutor.LCPAffinitySessionIDMetadataKey: metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey],
+			cliproxyexecutor.ParentSessionIDMetadataKey:      metadata[cliproxyexecutor.ParentSessionIDMetadataKey],
+			cliproxyexecutor.IsCompactionMetadataKey:         metadata[cliproxyexecutor.IsCompactionMetadataKey],
+		})
+	}
+	if len(r.Aliases) == 0 {
+		r.Aliases = nil
+	}
+	return SessionInfo{SessionID: r.ID, ParentSessionID: r.Parent, RootSessionID: r.Root, AliasSessionIDs: r.Aliases, AgentName: r.Agent, ClientType: r.Client,
+		CallerScope: r.Scope, IsFork: r.Fork, IsSubagent: r.Subagent}, true
+}
+
+type bloodTexts struct {
+	S []string `json:"s"`
+}
+
+func DeriveID(format sdktranslator.Format, payload []byte, callerScope string) string {
+	return bloodCall("derive", bloodWho{Headers: []bloodLine{}, Format: format.String(), Scope: callerScope}, payload)
+}
+
+func BoundSessionIdentity(id string) string  { return bloodCall("bound", bloodTexts{[]string{id}}, nil) }
+func NormalizeExplicitID(raw string) string  { return bloodCall("clean", bloodTexts{[]string{raw}}, nil) }
+func ClaudeMetadataSessionID(p []byte) string { return bloodCall("claude_session", "", p) }
+
+func IsVerifiedAntigravityFNVAlias(canonicalSessionID, candidateSessionID string) bool {
+	return bloodCall("number_of", bloodTexts{[]string{canonicalSessionID, candidateSessionID}}, nil) == "yes"
+}
+
+type bloodPart struct {
+	Kind    string `json:"kind"`
+	Mime    string `json:"mime"`
+	Value   string `json:"value"`
+	Digest  string `json:"digest"`
+	Size    int    `json:"size"`
+	Sampled bool   `json:"sampled"`
+}
+type bloodTurn struct {
+	Role  string      `json:"role"`
+	Parts []bloodPart `json:"parts"`
+}
+
+func ExtractCanonicalTurns(format sdktranslator.Format, payload []byte) []CanonicalTurn {
+	var r []bloodTurn
+	bloodJSON("turns", bloodWho{Headers: []bloodLine{}, Format: string(format)}, payload, &r)
+	var out []CanonicalTurn
+	for _, t := range r {
+		turn := CanonicalTurn{Role: t.Role}
+		for _, p := range t.Parts {
+			turn.Parts = append(turn.Parts, CanonicalPart{Kind: p.Kind, MIME: p.Mime, Value: bloodUnhex(p.Value), Digest: p.Digest, OriginalSize: p.Size, Sampled: p.Sampled})
+		}
+		out = append(out, turn)
+	}
+	return out
+}
+
+func FastTurnFingerprint(turn CanonicalTurn) string {
+	t := bloodTurn{Role: turn.Role, Parts: []bloodPart{}}
+	for _, p := range turn.Parts {
+		t.Parts = append(t.Parts, bloodPart{p.Kind, p.MIME, bloodHex(p.Value), p.Digest, max(p.OriginalSize, 0), p.Sampled})
+	}
+	return bloodCall("fingerprint", t, nil)
+}
+
+const bloodDigits = "0123456789abcdef"
+
+func bloodHex(s string) string {
+	b := make([]byte, 0, len(s)*2)
+	for i := 0; i < len(s); i++ {
+		b = append(b, bloodDigits[s[i]>>4], bloodDigits[s[i]&15])
+	}
+	return string(b)
+}
+
+func bloodUnhex(s string) string {
+	b := make([]byte, 0, len(s)/2)
+	for i := 0; i+1 < len(s); i += 2 {
+		b = append(b, byte(strings.IndexByte(bloodDigits, s[i])<<4|strings.IndexByte(bloodDigits, s[i+1])))
+	}
+	return string(b)
+}
+
+// The matcher. Go's struct stays as it was, but its groups stay empty: the operations it was asked for
+// are kept here and all run again in Blood for every answer.
+type bloodTrail struct {
+	Marks   []string `json:"marks"`
+	Least   int      `json:"least"`
+	Tail    []string `json:"tail"`
+	Setting string   `json:"setting"`
+}
+type bloodOp struct {
+	Op       string     `json:"op"`
+	Now      int64      `json:"now"`
+	Space    string     `json:"space"`
+	Trail    bloodTrail `json:"trail"`
+	Account  string     `json:"account"`
+	Session  string     `json:"session"`
+	Since    uint64     `json:"since"`
+	Fenced   bool       `json:"fenced"`
+	Sessions []string   `json:"sessions"`
+}
+type bloodRun struct {
+	TTL    int64     `json:"ttl"`
+	Turns  int       `json:"turns"`
+	Groups int       `json:"groups"`
+	Marks  int       `json:"marks"`
+	All    bool      `json:"all"`
+	Ops    []bloodOp `json:"ops"`
+}
+type bloodAnswer struct {
+	OK                                                  bool
+	Account, Last, Session, Bound, Parent, Kind         string
+	Length                                              int
+	Fork, Compaction, Moved                             bool
+	Touched, Count                                      uint64
+	Accounts                                            []string
+}
+
+func bloodList(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+func trailOf(fingerprints, tail []string, env string, least int) bloodTrail {
+	return bloodTrail{Marks: bloodList(fingerprints), Tail: bloodList(tail), Setting: env, Least: max(least, 0)}
+}
+
+var bloodEpoch = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+func (m *MerklePrefixMatcher) ask(o bloodOp, keep bool) bloodAnswer {
+	o.Now = m.now().Sub(bloodEpoch).Nanoseconds() + 1<<40
+	o.Trail.Marks, o.Trail.Tail, o.Sessions = bloodList(o.Trail.Marks), bloodList(o.Trail.Tail), bloodList(o.Sessions)
+	run := bloodRun{TTL: int64(m.ttl), Turns: m.maxTurns, Groups: m.maxGroups, Marks: m.maxPrefixes, Ops: append(m.bloodOps[:len(m.bloodOps):len(m.bloodOps)], o)}
+	var r []bloodAnswer
+	bloodJSON("prefix", run, nil, &r)
+	if keep {
+		m.bloodOps = run.Ops
+	}
+	return r[len(r)-1]
+}
+
+func (a bloodAnswer) match() (MerklePrefixMatch, bool) {
+	if !a.OK {
+		return MerklePrefixMatch{}, false
+	}
+	return MerklePrefixMatch{AuthID: a.Account, PreviousAuthID: a.Last, SessionID: a.Session, BoundSessionID: a.Bound, ParentSessionID: a.Parent, PrefixLength: a.Length,
+		IsFork: a.Fork, IsCompaction: a.Compaction, CrossAccount: a.Moved, NodeKind: a.Kind, AccessNumber: a.Touched}, true
+}
+
+func (m *MerklePrefixMatcher) MatchFingerprintsWithContext(namespace string, fingerprints, tailFingerprints []string, envDigest string, minPrefixLength int) (MerklePrefixMatch, bool) {
+	if m == nil {
+		return MerklePrefixMatch{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ask(bloodOp{Op: "find", Space: namespace, Trail: trailOf(fingerprints, tailFingerprints, envDigest, minPrefixLength)}, true).match()
+}
+
+func (m *MerklePrefixMatcher) PeekFingerprintsWithContext(namespace string, fingerprints, tailFingerprints []string, envDigest string, minPrefixLength int) (MerklePrefixMatch, bool) {
+	if m == nil {
+		return MerklePrefixMatch{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ask(bloodOp{Op: "peek", Space: namespace, Trail: trailOf(fingerprints, tailFingerprints, envDigest, minPrefixLength)}, false).match()
+}
+
+func (m *MerklePrefixMatcher) MarkCrossAccountFingerprints(namespace string, fingerprints []string) bool {
+	if m == nil || strings.TrimSpace(namespace) == "" || len(fingerprints) == 0 {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ask(bloodOp{Op: "mark", Space: namespace, Trail: trailOf(fingerprints, nil, "", 1)}, true)
+	return true
+}
+
+func (m *MerklePrefixMatcher) MarkCrossAccountSession(namespace, sessionID string) bool {
+	if m == nil || strings.TrimSpace(namespace) == "" || strings.TrimSpace(sessionID) == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ask(bloodOp{Op: "mark_session", Space: namespace, Session: sessionID}, true)
+	return true
+}
+
+func (m *MerklePrefixMatcher) CurrentGeneration() uint64 {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ask(bloodOp{Op: "clock"}, false).Touched
+}
+
+func (m *MerklePrefixMatcher) bindFingerprintsWithSessionIDGuarded(namespace string, fingerprints, tailFingerprints []string, envDigest string, minPrefixLength int, authID, preferredSessionID string, minGeneration uint64, checkRelease bool) (MerklePrefixBindResult, bool) {
+	if m == nil {
+		return MerklePrefixBindResult{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a := m.ask(bloodOp{Op: "bind", Space: strings.TrimSpace(namespace), Trail: trailOf(fingerprints, tailFingerprints, envDigest, minPrefixLength), Account: strings.TrimSpace(authID),
+		Session: strings.TrimSpace(preferredSessionID), Since: minGeneration, Fenced: checkRelease}, true)
+	return MerklePrefixBindResult{SessionID: a.Session, ParentSessionID: a.Parent, IsFork: a.Fork, IsCompaction: a.Compaction, CrossAccount: a.Moved, NodeKind: a.Kind, AccessNumber: a.Touched}, a.OK
+}
+
+func (m *MerklePrefixMatcher) touchFingerprintsWithSessionIDGuarded(namespace string, fingerprints, tailFingerprints []string, envDigest string, minPrefixLength int, authID, preferredSessionID string, minGeneration uint64, checkRelease bool) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ask(bloodOp{Op: "touch", Space: strings.TrimSpace(namespace), Trail: trailOf(fingerprints, tailFingerprints, envDigest, minPrefixLength), Account: strings.TrimSpace(authID),
+		Session: strings.TrimSpace(preferredSessionID), Since: minGeneration, Fenced: checkRelease}, true).OK
+}
+
+func (m *MerklePrefixMatcher) RemoveFingerprintsBefore(namespace string, fingerprints []string, authID string, maxGeneration uint64) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ask(bloodOp{Op: "remove", Space: namespace, Trail: trailOf(fingerprints, nil, "", 1), Account: authID, Since: maxGeneration}, true).OK
+}
+
+func (m *MerklePrefixMatcher) UnbindSessionBefore(namespace, sessionID, authID string, maxGeneration uint64) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ask(bloodOp{Op: "unbind", Space: namespace, Session: sessionID, Account: authID, Since: maxGeneration}, true).OK
+}
+
+func (m *MerklePrefixMatcher) InvalidateAuthCount(authID string) int {
+	if m == nil || authID == "" {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return int(m.ask(bloodOp{Op: "release_account", Account: authID}, true).Count)
+}
+
+// The models kept back are told by asking about every namespace seen so far.
+func (m *MerklePrefixMatcher) InvalidateAuthWhere(authID string, shouldRemove func(namespace string) bool) int {
+	if m == nil || authID == "" {
+		return 0
+	}
+	if shouldRemove == nil {
+		return m.InvalidateAuthCount(authID)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var kept []string
+	for _, o := range m.bloodOps {
+		if o.Space != "" && !shouldRemove(o.Space) {
+			kept = append(kept, strings.Split(o.Space, "::")...)
+		}
+	}
+	return int(m.ask(bloodOp{Op: "release_account", Account: authID, Sessions: kept}, true).Count)
+}
+
+func (m *MerklePrefixMatcher) InvalidateSessions(sessionIDs []string) int {
+	if m == nil || len(sessionIDs) == 0 {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return int(m.ask(bloodOp{Op: "release_sessions", Sessions: sessionIDs}, true).Count)
+}
+
+func (m *MerklePrefixMatcher) ReleasedHistory(namespace string, fingerprints []string, minPrefixLength int) (string, bool, bool) {
+	if m == nil {
+		return "", false, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a := m.ask(bloodOp{Op: "past", Space: namespace, Trail: trailOf(fingerprints, nil, "", minPrefixLength)}, false)
+	return a.Account, a.Moved, a.OK
+}
+
+func (m *MerklePrefixMatcher) LookupSession(sessionID string) ([]string, string, bool) {
+	if m == nil || sessionID == "" {
+		return nil, "", false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a := m.ask(bloodOp{Op: "holders", Session: sessionID}, true)
+	if !a.OK {
+		return nil, "", false
+	}
+	return a.Accounts, a.Session, true
+}
+
+func (m *MerklePrefixMatcher) Clear() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.ask(bloodOp{Op: "clear"}, true)
+	m.mu.Unlock()
+}
+
+func (m *MerklePrefixMatcher) peekLatestSessionBinding(namespace, sessionID string) (MerkleSessionBinding, bool) {
+	if m == nil || sessionID == "" {
+		return MerkleSessionBinding{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a := m.ask(bloodOp{Op: "holder", Space: namespace, Session: sessionID}, false)
+	return MerkleSessionBinding{AuthID: a.Account, CrossAccount: a.Moved, Namespace: namespace}, a.OK
+}

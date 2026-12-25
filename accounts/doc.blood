@@ -1,0 +1,229 @@
+/// The JSON object an account file holds. Go reads and writes the same files, so every field this
+/// package doesn't know is kept as it was, numbers digit for digit.
+namespace accounts
+
+/// The object in `text`, or `.None` when it isn't one whole JSON object: empty, cut short, or
+/// another kind of value.
+pub fn parse_doc(text: str) -> Option<std.json.Value> {
+    let v = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .None }
+    if v.is_object() { .Some(v) } else { .None }
+}
+
+pub fn empty_doc() -> std.json.Value { std.json.object().finish() }
+
+/// Text under `key` exactly as stored; empty when it's absent or not text.
+pub fn field_raw(doc: std.json.Value, key: str) -> str {
+    match doc.get_view(key) { .Some(v) => v.as_str() ?? "", .None => "" }
+}
+
+/// Text under `key` without the space around it.
+pub fn field(doc: std.json.Value, key: str) -> str { field_raw(doc, key).bare() }
+
+/// The object under `key`, or an empty one.
+pub fn section(doc: std.json.Value, key: str) -> std.json.Value {
+    if doc.get_view(key) is .Some(v) { if v.is_object() { return v.to_owned() } }
+    empty_doc()
+}
+
+pub fn text_value(s: str) -> std.json.Value { .Str { value: s.clone() } }
+pub fn flag_value(b: bool) -> std.json.Value { .Bool { value: b } }
+
+/// Go's reading of a yes-or-no field: a boolean, a number, or text such as `"true"` or `"0"`.
+pub fn as_flag(v: Option<view std.json.Value>) -> Option<bool> {
+    let .Some(v) = v else { return .None }
+    match v {
+        .Bool { value } => .Some(value),
+        .Number { value: _ } => match v.as_f64() { .Some(n) => .Some(n != 0.0), .None => .None },
+        .Str { value } => flag_text(value),
+        _ => .None,
+    }
+}
+
+priv fn flag_text(s: str) -> Option<bool> {
+    let t = s.bare()
+    if t == "1" || t == "t" || t == "T" || t == "true" || t == "TRUE" || t == "True" { return .Some(true) }
+    if t == "0" || t == "f" || t == "F" || t == "false" || t == "FALSE" || t == "False" { return .Some(false) }
+    .None
+}
+
+/// Puts `value` under `key`, in place when the key is there already.
+pub fn put(mut doc: std.json.Value, key: str, value: std.json.Value) {
+    let out = std.json.object()
+    let done = false
+    if doc is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) != key { out.push(keys.get(i), values.get(i)) }
+            else if !done { out.push(key, value); done = true }
+        }
+    }
+    if !done { out.push(key, value) }
+    doc = out.finish()
+}
+
+pub fn put_text(mut doc: std.json.Value, key: str, value: str) { put(mut doc, key, text_value(value)) }
+
+/// Stores `value` unless it's blank, so a provider that leaves a field out never erases it.
+pub fn put_known(mut doc: std.json.Value, key: str, value: str) { if trimmed(value) != "" { put_text(mut doc, key, value) } }
+
+pub fn drop_key(mut doc: std.json.Value, key: str) {
+    let out = std.json.object()
+    if doc is .Object { keys, values } {
+        for i in 0..keys.len() { if keys.get(i) != key { out.push(keys.get(i), values.get(i)) } }
+    }
+    doc = out.finish()
+}
+
+pub fn has_key(doc: std.json.Value, key: str) -> bool { doc.get_view(key) is .Some(_) }
+
+pub fn keys_of(doc: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if doc is .Object { keys, .. } { for i in 0..keys.len() { if !out.contains(keys.get(i)) { out.push(keys.get(i).clone()) } } }
+    out
+}
+
+/// Whether two values say the same thing, whatever order their keys are in.
+pub fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Object { .. } => {
+            if !b.is_object() { return false }
+            let ka = keys_of(a)
+            if ka.len() != keys_of(b).len() { return false }
+            for k in ka {
+                let .Some(x) = a.get_view(k) else { return false }
+                let .Some(y) = b.get_view(k) else { return false }
+                if !same(x, y) { return false }
+            }
+            true
+        },
+        .List { items } => {
+            if !b.is_array() || b.len() != items.len() { return false }
+            for i in 0..items.len() {
+                let .Some(y) = b.at_view(i) else { return false }
+                if !same(items.get(i), y) { return false }
+            }
+            true
+        },
+        .Number { value } => match b { .Number { value: other } => value.text == other.text || a.as_f64() == b.as_f64(), _ => false },
+        _ => a == b,
+    }
+}
+
+/// Both absent, or both there and the same.
+pub fn same_field(a: std.json.Value, b: std.json.Value, key: str) -> bool {
+    match (a.get_view(key), b.get_view(key)) { (.Some(x), .Some(y)) => same(x, y), (.None, .None) => true, _ => false }
+}
+
+/// The file's text the way Go writes it: keys in byte order, no spaces, and `<`, `>`, `&` escaped.
+pub fn render(doc: std.json.Value) -> str {
+    let out: str = ""
+    render_into(mut out, doc)
+    out
+}
+
+priv fn render_into(mut out: str, v: std.json.Value) {
+    match v {
+        .Object { .. } => {
+            let keys = keys_of(v)
+            keys.sort_by({ (a: str, b: str) -> Ordering => std.text.cmp(a, b) })
+            out.push("{")
+            let first = true
+            for k in keys {
+                if !first { out.push(",") }
+                first = false
+                quote_into(mut out, k)
+                out.push(":")
+                if v.get_view(k) is .Some(x) { render_into(mut out, x) }
+            }
+            out.push("}")
+        },
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() { if i > 0 { out.push(",") }; render_into(mut out, items.get(i)) }
+            out.push("]")
+        },
+        .Str { value } => quote_into(mut out, value),
+        other => out.push(std.json.encode(other.clone())),
+    }
+}
+
+/// A JSON string as Go's encoder writes it.
+pub fn quote_into(mut out: str, s: str) {
+    let hex: str = "0123456789abcdef"
+    out.push("\"")
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        // U+2028 and U+2029 end a line in JavaScript.
+        let wide = c == 0xe2 && i + 2 < s.len() && s.byte(i + 1) == 0x80 && (s.byte(i + 2) == 0xa8 || s.byte(i + 2) == 0xa9)
+        let plain = c >= 32 && c != '"' && c != '\\' && c != '<' && c != '>' && c != '&' && !wide
+        if plain { i += 1; continue }
+        out.push(s[from..i])
+        if wide { out.push(if s.byte(i + 2) == 0xa8 { "\\u2028" } else { "\\u2029" }); i += 3 }
+        else {
+            if c == '"' { out.push("\\\"") } else if c == '\\' { out.push("\\\\") }
+            else if c == '\n' { out.push("\\n") } else if c == '\r' { out.push("\\r") } else if c == '\t' { out.push("\\t") }
+            else if c == 8 { out.push("\\b") } else if c == 12 { out.push("\\f") }
+            else { out.push("\\u00"); let h = (c / 16).to_u64(); let l = (c % 16).to_u64(); out.push(hex[h..h + 1]); out.push(hex[l..l + 1]) }
+            i += 1
+        }
+        from = i
+    }
+    out.push(s[from..s.len()])
+    out.push("\"")
+}
+
+/// Older files spell some settings with dashes. Go renames them when it reads a file, and so does this.
+pub fn canonical_key(key: str) -> str {
+    let dashed: [str; 12] = ["api-key", "base-url", "disable-cooling", "excluded-models", "fingerprint-profile", "http-to-websockets",
+        "using-api", "model-aliases", "openapi-location", "openapi-models", "proxy-url", "request-retry"]
+    for d in dashed { if d == key { return key.replace("-", "_") } }
+    if key == "request-scoped-errors" || key == "tool-prefix-disabled" { return key.replace("-", "_") }
+    key.clone()
+}
+
+pub fn canonical_keys(mut doc: std.json.Value) {
+    for k in keys_of(doc) {
+        let c = canonical_key(k)
+        if c == k { continue }
+        if !has_key(doc, c) { let moved = doc.get(k) ?? std.json.Value.Null; put(mut doc, c, moved) }
+        drop_key(mut doc, k)
+    }
+}
+
+/// `s` cut at any white space, without empty pieces.
+pub fn words_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: str = ""
+    for c in s.chars() {
+        if is_space(c) { if word != "" { out.push(std.mem.take(mut word)) } } else { word.push_scalar(c) }
+    }
+    if word != "" { out.push(word) }
+    out
+}
+
+/// Go's `unicode.IsSpace` and `unicode.IsControl`.
+pub fn is_space(c: u32) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+pub fn is_control(c: u32) -> bool { c < 32 || (c >= 127 && c < 160) }
+
+pub fn hash_hex(s: str) -> str { std.enc.hex_32(std.crypto.sha256(s)) }
+/// Eight hex digits that tell accounts apart in file names.
+pub fn short_hash(s: str) -> str { hash_hex(s)[0..8].clone() }
+
+/// Text without the white space around it, by Go's idea of white space: `trim` keeps a no-break space.
+pub trait Bare { fn bare(s: Self) -> str from {} }
+impl Bare for str { fn bare(s: Self) -> str { trimmed(s) } }
+
+/// The same as a function, for text borrowed out of a larger value.
+pub fn trimmed(s: str) -> str {
+    let (from, to) = (s.len(), 0u64)
+    let i: u64 = 0
+    for c in s.chars() {
+        let n: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        if !is_space(c) { if from == s.len() { from = i }; to = i + n }
+        i += n
+    }
+    if to <= from { "" } else { s[from..to].clone() }
+}

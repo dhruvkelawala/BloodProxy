@@ -1,0 +1,322 @@
+/// Every way a refresh can be interrupted, explored with `pkg/verify` on the code that ships.
+///
+/// Two callers, each a process of its own, race to refresh one account. At any step a disk write can
+/// fail, or land and be reported as failed; an answer can get lost before or after the provider acted on
+/// it; a process can die before or after what it was doing took effect; the tokens can run out; the owner
+/// can sign in again. The provider honours each refresh token once.
+namespace accounts.model
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Law {
+    /// A refresh token whose outcome nobody knows is never sent again.
+    NoReplay,
+    /// Nor one the provider has already used up.
+    NoReuse,
+    /// Once a refresh reports success, the new token is in the file.
+    SavedFirst,
+    /// The file is always a whole account with everything the owner put in it.
+    FileWhole,
+    /// Unless an answer died with the only process that saw it, an undisturbed refresh gets a live token.
+    NoneLost,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Fate {
+    Fine,
+    /// It didn't happen. For the wire: nothing was sent.
+    Fails,
+    /// It happened, and an error came back.
+    Half,
+    /// It happened, and the process died before hearing.
+    DiesAfter,
+    /// The request got lost on its way there, or the answer on its way back.
+    LostGoing, LostComing,
+    /// The provider answers 500 without acting.
+    Trouble,
+    /// The provider gives a new access token and the same refresh token.
+    KeepsToken,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Act { Arrive(u64), Enter(u64), Go(u64, Fate), Die(u64), Expire, SignIn }
+
+@derive(Eq, Hash)
+pub enum Caller {
+    Away,
+    /// Has read the token and waits for the lock.
+    Waiting { held: str },
+    Working { r: accounts.Rotation },
+    /// Holds a new token the disk wouldn't take.
+    Holding { r: accounts.Rotation },
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Memory { Nothing, JustHeard, Refused }
+
+@derive(Eq, Hash)
+pub struct Claim { pub key: str, pub receipt: str }
+
+@derive(Eq, Hash)
+pub struct World {
+    pub file: str
+    /// The refresh token last written to the file by a refresh. The owner may have signed in since.
+    pub saved: str = ""
+    pub claims: Vec<Claim> = []
+    /// The refresh token the provider would take now, for each time the owner signed in.
+    pub tips: Vec<str> = ["a0"]
+    pub spent: Vec<str> = []
+    pub doubtful: Vec<str> = []
+    pub late: bool = false
+    pub lock: Option<u64> = .None
+    pub callers: Vec<Caller> = [.Away, .Away]
+    pub arrivals: u8 = 0
+    pub deaths: u8 = 0
+    pub losses: u8 = 0
+    pub faults: u8 = 0
+    /// The one at work has a new token that isn't on disk: it has only just heard it, or the disk has
+    /// refused it. Dying then loses the token, and no ordering of steps could help.
+    pub memory: Memory = .Nothing
+    /// Nobody can know whether the file's token is still good, so refusing to use it is right.
+    pub in_doubt: bool = false
+    pub broken: Option<Law> = .None
+}
+
+@derive(Copy)
+pub struct Bounds { pub arrivals: u8 = 3, pub deaths: u8 = 1, pub losses: u8 = 1, pub faults: u8 = 1, pub sign_ins: u64 = 1, pub expires: bool = true }
+
+@derive(Copy)
+pub struct Machine { pub grant: accounts.Grant, pub slip: accounts.Slip = .None, pub bounds: Bounds = Bounds {} }
+
+const LATE: i64 = 36_000_000
+priv fn World.now(w: World) -> i64 { if w.late { LATE } else { 0 } }
+
+priv fn file_for(g: accounts.Grant, token: str) -> str {
+    let doc = accounts.empty_doc()
+    accounts.put_text(mut doc, "type", g.provider().label())
+    accounts.put_text(mut doc, "refresh_token", token)
+    accounts.put_text(mut doc, "access_token", "access-$token")
+    accounts.put_text(mut doc, "note", "kept")
+    accounts.render(doc)
+}
+
+pub fn start(g: accounts.Grant) -> World { World { file: file_for(g, "a0") } }
+
+priv fn World.token(w: World) -> str { accounts.field(accounts.parse_doc(w.file) ?? accounts.empty_doc(), "refresh_token") }
+priv fn World.find(w: World, key: str) -> Option<u64> { w.claims.find_index({ c => c.key == key }) }
+priv fn World.breaks(mut w: World, law: Law) { if w.broken is .None { w.broken = .Some(law) } }
+
+/// The provider gets a refresh token. `.None` when the answer never comes back.
+priv fn World.serve(mut w: World, token: str, fate: Fate) -> accounts.Response {
+    if w.spent.contains(token) { w.breaks(.NoReuse) }
+    let at = w.tips.find_index({ t => t == token })
+    let .Some(i) = at else { return accounts.Response { status: 400, body: "{\"error\":\"invalid_grant\"}" } }
+    let next = token.clone()
+    if !(fate is .KeepsToken) {
+        let n = accounts.parse_int(token[1..token.len()].clone()) ?? 0
+        next = "${token[0..1]}${n + 1}"
+        w.spent.push(token.clone())
+        w.tips[i] = next.clone()
+    }
+    accounts.Response { status: 200, body: "{\"access_token\":\"access-$next\",\"refresh_token\":\"$next\",\"expires_in\":3600}" }
+}
+
+/// Does what the caller's rotation asks, to the extent `fate` allows, and says what it hears.
+priv fn World.perform(mut w: World, r: accounts.Rotation, fate: Fate) -> accounts.Heard {
+    let lands = !(fate is .Fails)
+    match r.step {
+        .Read => return if lands { .Text(.Some(w.file.clone())) } else { .Failed },
+        .Look { key } => {
+            if !lands { return .Failed }
+            let .Some(i) = w.find(key) else { return .Text(.None) }
+            return .Text(.Some(if w.claims[i].receipt == "" { "{\"stage\":\"pending\"}" } else { w.claims[i].receipt.clone() }))
+        },
+        .Claim { key } => {
+            if w.find(key) is .Some(_) { return .Taken }
+            if !lands { return .Failed }
+            w.claims.push(Claim { key: key.clone(), receipt: "" })
+            if fate is .Half { w.in_doubt = true; return .Unsure }
+        },
+        .Ask { token } => {
+            if fate is .Fails { return .Cut(.NotSent) }
+            if w.doubtful.contains(token) { w.breaks(.NoReplay) }
+            if fate is .Trouble { return .Answer(accounts.Response { status: 500, body: "try later" }) }
+            if fate is .LostGoing { w.doubtful.push(token.clone()); w.in_doubt = true; return .Cut(.Unknown) }
+            let answer = w.serve(token, fate)
+            if fate == .LostComing || fate == .DiesAfter { w.doubtful.push(token.clone()); w.in_doubt = true; return .Cut(.Unknown) }
+            return .Answer(answer)
+        },
+        .Note { key, receipt } => if lands { if w.find(key) is .Some(i) { w.claims[i].receipt = receipt.clone() } },
+        .Drop { key } => { if lands { if w.find(key) is .Some(i) { let _ = try w.claims.swap_remove(i) } } else { w.in_doubt = true } },
+        .Forget { key } => { if lands { if w.find(key) is .Some(i) { let _ = try w.claims.swap_remove(i) } } },
+        .Save { text } => if lands { w.file = text.clone(); w.saved = w.token() },
+        .Rest { .. } | .Stop => {},
+    }
+    if fate == .Fails || fate == .Half { .Failed } else { .Done }
+}
+
+/// A process dies. The token's fate can die with it: it was about to send it, had sent it, or was about to
+/// say that it hadn't.
+priv fn World.die(mut w: World, i: u64) {
+    let (key, origin, mid) = match w.callers[i] {
+        .Working { r } => (r.key.clone(), r.origin.clone(), r.step is .Claim { .. } || r.step is .Ask { .. } || r.step is .Drop { .. } || !(w.memory is .Nothing)),
+        .Holding { r } => (r.key.clone(), r.origin.clone(), true), _ => ("", "", false),
+    }
+    let bare = match w.find(key) { .Some(at) => w.claims[at].receipt == "", .None => false }
+    if mid && bare && w.token() == origin { w.in_doubt = true }
+    if w.lock == .Some(i) { w.lock = .None; w.memory = .Nothing }
+    w.callers[i] = .Away
+}
+
+/// Hands the caller what it heard, and lets it leave if it's finished.
+priv fn World.tell(mut w: World, i: u64, move r: accounts.Rotation, move heard: accounts.Heard) {
+    r.hear(heard, w.now())
+    if !(r.step is .Stop) { w.callers[i] = .Working { r }; return }
+    w.lock = .None
+    w.memory = .Nothing
+    match r.end {
+        .Some(.Fresh) => { if w.saved != accounts.field(r.record(), "refresh_token") { w.breaks(.SavedFirst) }; w.callers[i] = .Away },
+        .Some(.Unsaved { noted, .. }) => w.callers[i] = if noted { .Away } else { .Holding { r } },
+        _ => w.callers[i] = .Away,
+    }
+}
+
+priv fn costs(f: Fate) -> (u8, u8, u8) {
+    match f { .Fine => (0, 0, 0), .DiesAfter => (1, 0, 0), .LostGoing | .LostComing => (0, 1, 0), _ => (0, 0, 1) }
+}
+
+pub fn step(m: Machine, s: World, a: Act) -> Option<World> {
+    let w = s.clone()
+    match a {
+        .Arrive(i) => { w.callers[i] = .Waiting { held: w.token() }; w.arrivals += 1 },
+        .Enter(i) => {
+            if !(w.lock is .None) { return .None }
+            w.lock = .Some(i)
+            match std.mem.replace(mut w.callers[i], Caller.Away) {
+                .Waiting { held } => w.callers[i] = .Working { r: accounts.Rotation.begin(m.grant, held, "", m.slip) },
+                .Holding { r } => { r.resume(); w.memory = .Refused; w.callers[i] = .Working { r } },
+                _ => return .None,
+            }
+        },
+        .Go(i, fate) => {
+            let .Working { r } = std.mem.replace(mut w.callers[i], Caller.Away) else { return .None }
+            let (d, l, f) = costs(fate)
+            w.deaths += d; w.losses += l; w.faults += f
+            let heard = w.perform(r, fate)
+            let (asked, wrote) = (r.step is .Ask { .. }, r.step is .Note { .. } || r.step is .Save { .. })
+            if asked { w.memory = if heard is .Answer(_) { .JustHeard } else { .Nothing } }
+            else if wrote && !(heard is .Done) && !(w.memory is .Nothing) { w.memory = .Refused }
+            else if wrote || w.memory is .JustHeard { w.memory = .Nothing }
+            if fate is .DiesAfter { w.callers[i] = .Working { r }; w.die(i) } else { w.tell(i, move r, move heard) }
+        },
+        .Die(i) => { w.deaths += 1; w.die(i) },
+        .Expire => w.late = true,
+        // The owner's new tokens replace the file, and whatever the old ones were up to no longer matters.
+        .SignIn => { w.tips.push("b0"); w.file = file_for(m.grant, "b0"); w.in_doubt = false },
+    }
+    .Some(w)
+}
+
+/// The law broken by a refresh that nothing disturbs, if it doesn't end with a token the provider takes.
+priv fn undisturbed(m: Machine, s: World) -> Option<Law> {
+    let w = s.clone()
+    for i in 0..2u64 {
+        if w.callers[i] is .Holding { .. } {
+            let .Holding { r } = std.mem.replace(mut w.callers[i], Caller.Away) else { return .Some(.NoneLost) }
+            r.resume()
+            finish(mut w, i, move r)
+        }
+    }
+    let r = accounts.Rotation.begin(m.grant, "", "", m.slip)
+    finish(mut w, 0, move r)
+    if w.broken is .Some(_) { w.broken } else if w.token() != w.tips[w.tips.len() - 1] { .Some(.NoneLost) } else { .None }
+}
+
+priv fn finish(mut w: World, i: u64, move r: accounts.Rotation) {
+    let left: u64 = 60
+    w.callers[i] = .Working { r }
+    while left > 0 {
+        let .Working { r: now } = std.mem.replace(mut w.callers[i], Caller.Away) else { return }
+        let heard = w.perform(now, .Fine)
+        w.tell(i, move now, move heard)
+        left -= 1
+    }
+}
+
+impl verify.Model<World, Act> for Machine {
+    fn init(m: Self, mut out: Vec<World>) { out.push(start(m.grant)) }
+
+    fn actions(m: Self, s: World, mut out: Vec<Act>) {
+        let b = m.bounds
+        if s.broken is .Some(_) { return }
+        let saving = false
+        for i in 0..2u64 {
+            match s.callers[i] {
+                .Away => if s.arrivals < b.arrivals { out.push(.Arrive(i)) },
+                .Waiting { .. } | .Holding { .. } => if s.lock is .None { out.push(.Enter(i)) },
+                .Working { r } => {
+                    let step = r.step.clone()
+                    out.push(.Go(i, .Fine))
+                    let (reads, asks, rests) = (step is .Read || step is .Look { .. }, step is .Ask { .. }, step is .Rest { .. })
+                    saving = saving || step is .Save { .. }
+                    if s.faults < b.faults && !rests {
+                        out.push(.Go(i, .Fails))
+                        if asks { out.push(.Go(i, .Trouble)); out.push(.Go(i, .KeepsToken)) } else if !reads { out.push(.Go(i, .Half)) }
+                    }
+                    if s.losses < b.losses && asks { out.push(.Go(i, .LostGoing)); out.push(.Go(i, .LostComing)) }
+                    if s.deaths < b.deaths { out.push(.Die(i)); if !reads && !rests { out.push(.Go(i, .DiesAfter)) } }
+                },
+            }
+        }
+        if b.expires && !s.late { out.push(.Expire) }
+        // Whoever signs in through this proxy takes the lock. Go's Claude sign-in doesn't, so it may come
+        // at any moment but the one between the last look at the file and its replacement.
+        if s.tips.len() <= b.sign_ins && !saving { out.push(.SignIn) }
+    }
+
+    fn step(m: Self, s: World, a: Act) -> Option<World> { step(m, s, a) }
+
+    fn check(m: Self, s: World, mut broken: Vec<verify.FailureId>) {
+        if s.broken is .Some(law) { broken.push(broke(law)); return }
+        let whole = match accounts.parse_doc(s.file) { .Some(d) => accounts.field(d, "refresh_token") != "" && accounts.field(d, "note") == "kept", .None => false }
+        if !whole { broken.push(broke(.FileWhole)) }
+        else if s.lock is .None && !s.in_doubt { if undisturbed(m, s) is .Some(law) { broken.push(broke(law)) } }
+    }
+}
+impl verify.Named<Act> for Machine {
+    fn action_name(_m: Self, a: Act) -> str { match a { .Arrive(_) => "arrive", .Enter(_) => "enter", .Go(_, _) => "go", .Die(_) => "die", .Expire => "expire", .SignIn => "sign-in" } }
+}
+
+pub fn broke(law: Law) -> verify.FailureId { verify.FailureId.invariant("refresh", .Custom("$law")) }
+
+pub fn explore(m: Machine, name: str, max: u64) -> verify.Proof<Act> {
+    verify.spec<Machine, World, Act>(m).try_explore(.{ name: name.clone(), max_states: .Some(max) }).verdict
+}
+
+priv fn prove(name: str, m: Machine) needs { std.test.Asserts, std.sys.Stdio } {
+    let proof = explore(m, name, 3_000_000)
+    if proof is .Proved { stats: .Graph { states, edges, depth, .. } } { std.sys.Stdio.eprintln("  $name: proved over $states states, $edges edges, depth $depth") }
+    if proof is .Violated { witness: .Trace { steps, .. }, .. } { for a in steps { std.sys.Stdio.eprintln("    $a") } }
+    proof.assert_proved()
+}
+
+test "claude: two callers, two crashes, a lost answer and a failing disk never replay a token or lose a login" {
+    provide { std.sys.Host } { prove("claude", Machine { grant: .Claude, bounds: Bounds { deaths: 2 } }) }
+}
+test "claude: nor do two disk failures at once" { provide { std.sys.Host } { prove("claude, bad disk", Machine { grant: .Claude, bounds: Bounds { faults: 2, arrivals: 2 } }) } }
+test "codex: the same, where a 500 counts as an answer lost" { provide { std.sys.Host } { prove("codex", Machine { grant: .Codex, bounds: Bounds { deaths: 2 } }) } }
+
+/// Each planted mistake is found, and as the law it breaks.
+priv fn caught(slip: accounts.Slip, law: Law, bounds: Bounds = Bounds {}) -> verify.BreakVerdict {
+    let proof = explore(Machine { grant: .Claude, slip, bounds }, "slip", 3_000_000)
+    verify.breaks("$slip", proof, op: .Some("refresh"), kind: .Some(.Custom("$law")))
+}
+
+test "every planted mistake is caught" {
+    verify.assert_all_break([
+        caught(.ReplaysUnknown, .NoReplay),
+        caught(.SkipsClaim, .NoReplay, Bounds { deaths: 0, faults: 0 }),
+        caught(.SkipsReceipt, .NoneLost),
+        caught(.UsesBeforeSaving, .SavedFirst),
+        caught(.SavesBlindly, .NoneLost),
+    ])
+}

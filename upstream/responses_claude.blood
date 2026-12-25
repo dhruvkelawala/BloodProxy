@@ -1,0 +1,659 @@
+/// `/v1/responses` answered by a Claude model: the request as Claude takes it.
+namespace upstream
+
+const REDACTED: str = "claude-redacted-thinking:"
+
+/// Messages between Codex's agents become ordinary user messages.
+priv fn open_agent_messages(mut d: Doc) {
+    if !d.get("input").is_array() { return }
+    let items = d.get("input").items()
+    let edits: Vec<(u64, str)> = []
+    for i in 0..items.len() {
+        if trim(items[i].get("type").text()) != "agent_message" { continue }
+        let n = doc(items[i].raw)
+        if items[i].get("content").is_array() {
+            let parts = items[i].get("content").items()
+            for j in 0..parts.len() {
+                let sealed = parts[j].get("encrypted_content")
+                if trim(parts[j].get("type").text()) != "encrypted_content" || !sealed.is_text() { continue }
+                let _ = n.put("content.$j.type", "input_text")
+                let _ = n.put("content.$j.text", sealed.text())
+                let _ = n.delete("content.$j.encrypted_content")
+            }
+        }
+        let _ = n.put("role", "user")
+        let _ = n.put("type", "message")
+        edits.push((i, n.str()))
+    }
+    for e in edits { let _ = Doc.put_raw(mut d, "input.${e.0}", e.1) }
+}
+
+/// A file as a document Claude reads: a PDF, plain text, or an address.
+priv fn file_for_claude(p: Json) -> Option<str> {
+    let name = either_text(p, "filename")
+    let data = either_text(p, "file_data")
+    let url = either_text(p, "file_url")
+    if data == "" && std.text.lower(url).starts_with("data:") { data = url.clone(); url = "" }
+    if data == "" {
+        if !is_web_address(url) { return .None }
+        return .Some(built("{\"type\":\"document\",\"source\":{\"type\":\"url\",\"url\":\"\"}}", [("source.url", url)]))
+    }
+    let guess = file_type(p, name)
+    let kind: str = guess.clone()
+    if std.text.lower(data).starts_with("data:") {
+        let comma = data.find(",") catch { NotFound => return .None }
+        let head = data[5..comma].clone()
+        data = trim(data[comma + 1..])
+        let fields = head.split(";")
+        let packed = false
+        for i in 1..fields.len() { if low(fields[i]) == "base64" { packed = true } }
+        if data == "" || !packed { return .None }
+        kind = trim(fields[0])
+    }
+    if is_vague_type(kind) { kind = if guess != "" { guess } else if data.starts_with("JVBERi0") { "application/pdf" } else { kind } }
+    let plain = low(kind)
+    if plain == "text/plain" {
+        let bare_text = data.trim_matches("=").clone()
+        let pad = data.len() - bare_text.len()
+        if bare_text.contains("=") || pad > 2 || (pad > 0 && data.len() % 4 != 0) { return .None }
+        let bytes = std.enc.base64_decode_vec_with(bare_text, .StandardNoPad, .Lenient) catch { std.Malformed { .. } => return .None }
+        if bytes.len() == 0 || !std.bytes.is_valid_utf8(bytes) { return .None }
+        return .Some(built("{\"type\":\"document\",\"source\":{\"type\":\"text\",\"media_type\":\"text/plain\",\"data\":\"\"}}", [("source.data", text_of(bytes))]))
+    }
+    if plain != "application/pdf" { return .None }
+    .Some(built("{\"type\":\"document\",\"source\":{\"type\":\"base64\",\"media_type\":\"\",\"data\":\"\"}}", [("source.media_type", plain), ("source.data", data)]))
+}
+
+priv fn either_text(p: Json, name: str) -> str { let v = trim(p.get(name).text()); if v == "" { trim(p.get("file.$name").text()) } else { v } }
+priv fn is_vague_type(t: str) -> bool { let l = low(t); l == "" || l == "application/octet-stream" || l == "binary/octet-stream" }
+
+/// The type an ending stands for, or "" when it says nothing.
+priv fn type_of_ending(ending: str) -> str {
+    let e = std.text.lower(ending)
+    if e == "pdf" { "application/pdf" } else if e == "txt" { "text/plain" } else if e != "" && !e.contains(" ") && OTHER_ENDINGS.contains(" $e ") { "other" } else { "" }
+}
+
+/// What kind of file this is, going by what the client says and then by its name.
+priv fn file_type(p: Json, name: str) -> str {
+    for f in ["mime_type", "file.mime_type", "format", "file.format"] {
+        let v = trim(p.get(f).text())
+        if is_vague_type(v) { continue }
+        if v.contains("/") { return v }
+        let t = type_of_ending(if v.starts_with(".") { v[1..].clone() } else { v })
+        if t != "" { return t }
+    }
+    let i = name.len()
+    while i > 0 && name.byte(i - 1) != '.' && name.byte(i - 1) != '/' { i -= 1 }
+    if i == 0 || name.byte(i - 1) != '.' { "" } else { type_of_ending(name[i..]) }
+}
+
+/// An image, taking only data addresses that say they are base64.
+priv fn response_image(p: Json) -> Option<str> {
+    let url = p.get("image_url").text()
+    if url == "" { url = p.get("url").text() }
+    if !url.starts_with("data:") { return image_block(url) }
+    let cut = url.find(";base64,") catch { NotFound => return .None }
+    if cut + 8 >= url.len() { return .None }
+    let kind = url[5..cut].clone()
+    .Some(built("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"\",\"data\":\"\"}}", [("source.media_type", if kind == "" { "application/octet-stream" } else { kind }), ("source.data", url[cut + 8..].clone())]))
+}
+
+/// One part of a tool's output, or `.None` when Claude can't take it.
+priv fn output_block(p: Json) -> Option<str> {
+    match p.get("type").text() {
+        "input_text" | "output_text" | "text" => if p.get("text").exists() { .Some(text_block(p.get("text").text())) } else { .None },
+        "input_image" => response_image(p),
+        "input_file" | "file" => file_for_claude(p),
+        _ => .None,
+    }
+}
+
+priv fn is_output_part(p: Json) -> bool {
+    if !p.is_object() { return false }
+    let k = low(p.get("type").text())
+    one_of(k, ["input_text", "output_text", "input_image", "input_file", "file", "input_audio", "audio", "input_video", "video"]) || (k == "text" && p.get("text").is_text())
+}
+
+priv fn cant_send(p: Json) -> str { let k = trim(p.get("type").text()); if one_of(std.text.lower(k), ["input_file", "file", "input_audio", "audio", "input_video", "video", "input_image"]) { k } else { "" } }
+
+priv fn output_parts(v: Json) -> Vec<Json> from { v } { if v.is_array() { v.items() } else if is_output_part(v) { [v] } else { [] } }
+
+priv fn shows(block: str) -> bool { let b = json(block); !b.get("type").is("text") || !blank(b.get("text")) }
+
+/// Fills a `tool_result` from an output. Answers the part whose cache mark counts.
+priv fn put_output(mut d: Doc, v: Json) -> str fails { Refused } {
+    if !v.is_array() && !is_output_part(v) { let _ = Doc.put(mut d, "content", v.text()); return "" }
+    let blocks: Vec<str> = []
+    let empty = false
+    let rich = false
+    let bad: str = ""
+    let mark: str = ""
+    for p in output_parts(v) {
+        let .Some(b) = output_block(p) else { if bad == "" { bad = cant_send(p) }; continue }
+        if is_mark(p.get("cache_control")) { mark = text_of(p.raw) }
+        if !shows(b) { empty = true; continue }
+        if !json(b).get("type").is("text") { rich = true }
+        blocks.push(b)
+    }
+    if bad != "" { fail unsupported(bad) }
+    if blocks.len() == 0 { let _ = Doc.put(mut d, "content", if empty { "" } else { v.text() }) }
+    else if blocks.len() == 1 && !rich { let _ = Doc.put(mut d, "content", json(blocks[0]).get("text").text()) }
+    else { let _ = Doc.put_raw(mut d, "content", joined(blocks)) }
+    mark
+}
+
+/// An output whose call isn't in the conversation, as text of the user's.
+priv fn loose_output(item: Json) -> Vec<str> fails { Refused } {
+    let v = item.get("output")
+    let blocks: Vec<str> = []
+    let bad: str = ""
+    let mark = json("")
+    for p in output_parts(v) {
+        let .Some(b) = output_block(p) else { if bad == "" { bad = cant_send(p) }; continue }
+        if shows(b) { blocks.push(with_mark(b, p)); continue }
+        if blocks.len() > 0 { let last = blocks.len() - 1; mark_block(mut blocks, last, p) } else if is_mark(p.get("cache_control")) { mark = p }
+    }
+    if bad != "" { fail unsupported(bad) }
+    if blocks.len() > 0 { let last = blocks.len() - 1; mark_block(mut blocks, last, item); return blocks }
+    if v.is_array() || is_output_part(v) || blank(v) {
+        let b: str = "{\"type\":\"text\",\"text\":\"Tool result was empty.\"}"
+        return [if mark.exists() { with_mark(b, mark) } else { with_mark(b, item) }]
+    }
+    [with_mark(text_block(v.text()), item)]
+}
+
+/// The search blocks Claude's own history had for a `web_search_call`.
+priv fn search_blocks(item: Json, asked: str, answered: bool) -> Vec<str> {
+    let id = trim(item.get("id").text())
+    if id.starts_with("ws_") { id = id[3..].clone() }
+    if id.starts_with("srvtoolu_") { id = id[9..].clone() }
+    id = plain_word(id, NOWHERE).replace("-", "_")
+    if id == "" { return [] }
+    id = "srvtoolu_$id"
+    let query = call_query(item)
+    if query == "" { query = asked.clone() }
+    let fields: Vec<(str, str)> = [("id", id.clone())]
+    if query != "" { fields.push(("input.query", query)) }
+    let made: Vec<str> = [built("{\"type\":\"server_tool_use\",\"id\":\"\",\"name\":\"web_search\",\"input\":{}}", fields)]
+    if !answered { return made }
+    let r = doc(built("{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"\",\"content\":[]}", [("tool_use_id", id)]))
+    let found = item.get("results")
+    if found.is_object() { let _ = r.put_raw("content", found.raw) }
+    else if found.is_array() {
+        let pages: Vec<str> = []
+        for x in found.items() {
+            if x.get("type").is("web_search_tool_result_error") { pages.push(text_of(x.raw)) }
+            else if !blank(x.get("encrypted_content")) { pages.push(built(text_of(x.raw), [("type", "web_search_result")])) }
+        }
+        if pages.len() > 0 { let _ = r.put_raw("content", joined(pages)) }
+    }
+    made.push(r.str())
+    made
+}
+
+priv fn call_query(item: Json) -> str { for p in ["action.query", "action.queries.0", "action.url"] { let q = trim(item.get(p).text()); if q != "" { return q } }; "" }
+
+priv fn is_paused(item: Json) -> bool { item.get("type").is("web_search_call") && low(item.get("status").text()) == "in_progress" && !item.get("results").exists() }
+priv fn starts_turn(item: Json) -> bool { let t = item.get("type").text(); (t == "message" || (t == "" && item.get("role").text() != "")) && !item.get("role").is("assistant") }
+
+/// Joins a search Claude paused with the one that finished it. For each item: what the paused one
+/// asked, whether to leave it out, and whether a new turn follows.
+priv struct Searches { asked: Vec<str>, skip: Vec<bool>, over: Vec<bool> }
+
+priv fn searches_in(items: Vec<Json>) -> Searches {
+    let s = Searches { asked: [], skip: [], over: [] }
+    for _i in items { s.asked.push(""); s.skip.push(false); s.over.push(false) }
+    let over = false
+    for k in 0..items.len() { let i = items.len() - 1 - k; s.over[i] = over; if starts_turn(items[i]) { over = true } }
+    for i in 0..items.len() {
+        let id = trim(items[i].get("id").text())
+        if !is_paused(items[i]) || id == "" { continue }
+        for n in i + 1..items.len() {
+            if starts_turn(items[n]) { break }
+            if !items[n].get("type").is("web_search_call") || trim(items[n].get("id").text()) != id { continue }
+            s.skip[i] = true
+            let q = call_query(items[i])
+            s.asked[n] = if q == "" { s.asked[i].clone() } else { q }
+            break
+        }
+    }
+    s
+}
+
+/// A search result with nothing in it, which citations can't point into.
+priv fn is_empty_search(block: str) -> bool { let b = json(block); let c = b.get("content"); b.get("type").is("web_search_tool_result") && (c.is_null() || (c.is_array() && c.count() == 0)) }
+
+priv fn without_search_citations(block: str) -> str {
+    let c = json(block).get("citations")
+    if !json(block).get("type").is("text") || !c.is_array() { return block.clone() }
+    let kept: Vec<str> = []
+    for x in c.items() { if !x.get("type").is("web_search_result_location") { kept.push(text_of(x.raw)) } }
+    if kept.len() == c.count() { return block.clone() }
+    let d = doc(block)
+    if kept.len() == 0 { let _ = d.delete("citations") } else { let _ = d.put_raw("citations", joined(kept)) }
+    d.str()
+}
+
+/// The conversation as Claude's turns.
+priv struct Talk {
+    made: Vec<str>, role: str = "", parts: Vec<str>, calls: Vec<str>,
+    /// The answer and block the last thinking came from.
+    source: str = "", block: i64 = -1,
+    hollow: bool = false,
+}
+
+/// A turn, with a lone plain text as a string.
+priv fn one_turn(role: str, parts: Vec<str>) -> str {
+    let d = doc(built("{\"role\":\"\",\"content\":[]}", [("role", role.clone())]))
+    let p = json(parts[0])
+    if parts.len() == 1 && p.get("type").is("text") && !p.get("cache_control").exists() && !p.get("citations").exists() { let _ = d.put("content", p.get("text").text()) }
+    else { let _ = d.put_raw("content", joined(parts)) }
+    d.str()
+}
+
+priv fn end_talk(mut t: Talk) {
+    if t.role == "" { return }
+    let parts: Vec<str> = std.mem.replace(mut t.parts, [])
+    let calls: Vec<str> = std.mem.replace(mut t.calls, [])
+    if calls.len() > 0 && parts.len() > 0 && json(parts[parts.len() - 1]).get("type").is("web_search_tool_result") {
+        // Claude wants its thinking right before the call it led to.
+        for k in 0..parts.len() { let i = parts.len() - 1 - k; if json(parts[i]).get("type").is("thinking") { parts.push(parts[i].clone()); break } }
+    }
+    for c in calls { parts.push(c.clone()) }
+    if t.role == "assistant" {
+        let hollow = t.hollow
+        for p in parts { if is_empty_search(p) { hollow = true } }
+        if hollow { for i in 0..parts.len() { parts[i] = without_search_citations(parts[i]) } }
+    }
+    if parts.len() > 0 { t.made.push(one_turn(t.role, parts)) }
+    t.role = ""
+    t.source = ""
+    t.block = -1
+}
+
+priv fn as_role(mut t: Talk, role: str) { if t.role != role { end_talk(mut t) }; t.role = role.clone() }
+
+priv fn say(mut t: Talk, role: str, parts: Vec<str>) {
+    if parts.len() == 0 { return }
+    as_role(mut t, role)
+    for p in parts { t.parts.push(p.clone()) }
+    t.source = ""
+    t.block = -1
+}
+
+/// The answer and block number in an id such as `rs_msg_1_0`.
+priv fn thinking_source(id: str) -> Option<(str, i64)> {
+    if !id.starts_with("rs_") { return .None }
+    let at = id.len()
+    while at > 3 && id.byte(at - 1) != '_' { at -= 1 }
+    if at <= 4 || !digits(id[at..], false) || id.len() - at > 18 || trim(id[3..at - 1]) == "" { return .None }
+    .Some((id[3..at - 1].clone(), wrapped(id[at..])))
+}
+
+priv fn is_thinking(block: str) -> bool { json(block).get("type").is("thinking") }
+
+/// Adds sealed thinking. Only the last run of it before other content may stay.
+priv fn think_back(mut t: Talk, item: Json) {
+    let sealed = item.get("encrypted_content").text()
+    let block: str = ""
+    if trim(sealed).starts_with(REDACTED) {
+        let data = trim(trim(sealed)[REDACTED.len()..])
+        if data == "" { return }
+        block = built("{\"type\":\"redacted_thinking\",\"data\":\"\"}", [("data", data)])
+    } else {
+        let .Some(sig) = claude_signature(sealed) else { return }
+        let words: str = ""
+        for p in ["summary", "content"] {
+            if words != "" || !item.get(p).is_array() { continue }
+            for x in item.get(p).items() { if x.get("text").exists() { words.push(x.get("text").text()) } else if x.is_text() { words.push(x.text()) } }
+        }
+        block = built("{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}", [("thinking", words), ("signature", sig)])
+    }
+    as_role(mut t, "assistant")
+    if t.calls.len() > 0 {
+        for c in std.mem.replace(mut t.calls, []) { t.parts.push(c.clone()) }
+        t.source = ""
+        t.block = -1
+    }
+    let from = thinking_source(item.get("id").text())
+    if is_thinking(block) {
+        let same = if from is .Some(f) { f.0 == t.source } else { false }
+        let index = if from is .Some(f) { f.1 } else { -1 }
+        let last = t.parts.len()
+        if same && index == t.block && last > 0 && is_thinking(t.parts[last - 1]) { t.parts[last - 1] = block; return }
+        if !(same && index > t.block) { while t.parts.len() > 0 && is_thinking(t.parts[t.parts.len() - 1]) { let _ = t.parts.pop() catch { NotFound => "" } } }
+        t.parts.push(block)
+        if from is .Some(f) { t.source = f.0.clone(); t.block = f.1; return }
+    } else { t.parts.push(block) }
+    t.source = ""
+    t.block = -1
+}
+
+/// Gives calls ids Claude accepts, no two alike.
+priv struct CallIds { kept: Set<str>, used: Set<str>, given: Map<str, str> }
+
+priv fn claim_id(mut c: CallIds, raw: str, turn: u64) -> str {
+    let base = claude_call_id(raw, turn, 0)
+    let made = base.clone()
+    let n: u64 = 1
+    while c.used.contains(made) || (made != raw && c.kept.contains(made)) { n += 1; made = "${base}_$n" }
+    let _ = c.used.insert(made.clone())
+    if raw != "" { c.given.insert(raw.clone(), made.clone()) }
+    made
+}
+
+priv fn said_by(item: Json) -> str { let r = item.get("role").text(); if r == "assistant" { r } else { "user" } }
+
+priv fn message_parts(item: Json, mut role: str, mut lost: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let c = item.get("content")
+    if c.is_text() { if !blank(c) { out.push(text_block(c.text())) }; return out }
+    if !c.is_array() { return out }
+    for p in c.items() {
+        let kind = p.get("type").text()
+        if kind == "input_text" || kind == "output_text" || kind == "refusal" {
+            let t = p.get(if kind == "refusal" { "refusal" } else { "text" })
+            if t.exists() && !blank(t) {
+                let b = doc(text_block(t.text()))
+                let cites: Vec<str> = []
+                if kind != "refusal" && p.get("annotations").is_array() { for a in p.get("annotations").items() { if !blank(a.get("encrypted_index")) { cites.push(text_of(a.raw)) } } }
+                if cites.len() > 0 { let _ = b.put_raw("citations", joined(cites)) }
+                out.push(with_mark(b.str(), p))
+            } else if t.exists() && p.get("cache_control").exists() && out.len() > 0 { let last = out.len() - 1; mark_block(mut out, last, p) }
+            role = if kind == "input_text" { "user" } else { "assistant" }
+        } else if kind == "input_image" || kind == "input_file" {
+            if (if kind == "input_image" { response_image(p) } else { file_for_claude(p) }) is .Some(b) { out.push(with_mark(b, p)); if role == "" { role = "user" } }
+            else if kind == "input_file" && lost == "" { lost = kind }
+        } else if kind == "input_audio" && lost == "" { lost = kind }
+    }
+    out
+}
+
+/// A system message's text, for Claude's system field.
+priv fn system_parts(item: Json) -> Vec<str> {
+    let out: Vec<str> = []
+    let c = item.get("content")
+    if c.is_text() { if !blank(c) { out.push(text_block(c.text())) } }
+    else if c.is_array() {
+        for p in c.items() {
+            let kind = p.get("type").text()
+            if kind == "input_text" || kind == "output_text" || kind == "text" {
+                if !blank(p.get("text")) { out.push(with_mark(text_block(p.get("text").text()), p)) }
+                else if p.get("cache_control").exists() && out.len() > 0 { let last = out.len() - 1; mark_block(mut out, last, p) }
+            } else if trim(kind) != "" { out.push(built("{\"type\":\"\"}", [("type", trim(kind))])) }
+        }
+    }
+    if item.get("cache_control").exists() && out.len() > 0 { let last = out.len() - 1; mark_block(mut out, last, item) }
+    out
+}
+
+/// Drops thinking an unfinished last turn ends in, which Claude refuses.
+priv fn cut_thinking(mut turns: Vec<str>) {
+    if turns.len() == 0 { return }
+    let last = turns.len() - 1
+    let m = json(turns[last])
+    if !m.get("role").is("assistant") || !m.get("content").is_array() { return }
+    let parts: Vec<str> = raws(text_of(m.get("content").raw))
+    let all = parts.len()
+    while parts.len() > 0 && (is_thinking(parts[parts.len() - 1]) || json(parts[parts.len() - 1]).get("type").is("redacted_thinking")) { let _ = parts.pop() catch { NotFound => "" } }
+    if parts.len() == all { return }
+    if parts.len() == 0 { let _ = turns.pop() catch { NotFound => "" } } else { turns[last] = one_turn("assistant", parts) }
+}
+
+priv fn ids_of(turn: str, kind: str, field: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if json(turn).get("content").is_array() { for b in json(turn).get("content").items() { if b.get("type").is(kind) { out.push(b.get(field).text()) } } }
+    out
+}
+
+/// Makes every result follow its call and every call have a result, as Claude insists.
+priv fn pair_calls(turns: Vec<str>) -> Vec<str> {
+    let all = turns.clone()
+    let out: Vec<str> = []
+    let open: Vec<str> = []
+    for i in 0..all.len() {
+        let m = json(all[i])
+        if m.get("role").is("user") { all[i] = results_first(all[i], open) }
+        out.push(all[i].clone())
+        open = []
+        if !json(all[i]).get("role").is("assistant") { continue }
+        for id in ids_of(all[i], "tool_use", "id") { if id != "" { open.push(id.clone()) } }
+        if open.len() == 0 { continue }
+        let next = i + 1 < all.len() && json(all[i + 1]).get("role").is("user")
+        let answered: Vec<str> = if next { ids_of(all[i + 1], "tool_result", "tool_use_id") } else { [] }
+        let parts: Vec<str> = []
+        for id in open { if !answered.contains(id) { parts.push(built("{\"type\":\"tool_result\",\"tool_use_id\":\"\",\"is_error\":true,\"content\":\"Tool call was interrupted before any output was recorded.\"}", [("tool_use_id", id.clone())])) } }
+        if parts.len() == 0 { continue }
+        if !next { out.push("{\"role\":\"user\",\"content\":${joined(parts)}}"); continue }
+        let c = json(all[i + 1]).get("content")
+        if c.is_array() { for b in c.items() { parts.push(text_of(b.raw)) } } else if c.is_text() { parts.push(text_block(c.text())) }
+        all[i + 1] = "{\"role\":\"user\",\"content\":${joined(parts)}}"
+    }
+    out
+}
+
+/// Moves the results of `calls` to the front of a turn, and turns any others into text.
+priv fn results_first(turn: str, calls: Vec<str>) -> str {
+    let c = json(turn).get("content")
+    if !c.is_array() { return turn.clone() }
+    let results: Vec<str> = []
+    let others: Vec<str> = []
+    let changed = false
+    for b in c.items() {
+        let raw = text_of(b.raw)
+        if !b.get("type").is("tool_result") { others.push(raw); continue }
+        if calls.contains(b.get("tool_use_id").text()) { if others.len() > 0 { changed = true }; results.push(raw); continue }
+        changed = true
+        let parts: Vec<str> = []
+        let r = b.get("content")
+        if r.is_array() { for p in r.items() { let q: str = if p.get("type").text() == "" { built(text_of(p.raw), [("type", "text")]) } else { text_of(p.raw) }; if shows(q) { parts.push(q) } } }
+        else if !blank(r) { parts.push(text_block(r.text())) }
+        if parts.len() == 0 { parts.push("{\"type\":\"text\",\"text\":\"Tool result was empty.\"}") }
+        if b.get("cache_control").exists() { let last = parts.len() - 1; mark_block(mut parts, last, b) }
+        for p in parts { others.push(p.clone()) }
+    }
+    if !changed { return turn.clone() }
+    for o in others { results.push(o.clone()) }
+    "{\"role\":\"user\",\"content\":${joined(results)}}"
+}
+
+/// Models that refuse to continue an assistant turn the client started.
+priv fn needs_user_last(model: str) -> bool {
+    let m = canonical(model).replace(".", "-")
+    if m.starts_with("claude-") { m = m[7..].clone() }
+    let w = m.split("-")
+    if w[0] == "fable" { return true }
+    if w.len() < 2 || !one_of(w[0], ["opus", "sonnet", "haiku"]) { return false }
+    let major = version_of(w[1])
+    major >= 5 || (w[0] == "sonnet" && major == 4 && w.len() > 2 && version_of(w[2]) >= 6)
+}
+
+priv fn version_of(s: str) -> i64 { if s == "" || s.len() >= 8 || !digits(s, false) { -1 } else { wrapped(s) } }
+
+priv fn responses_choice(mut d: Doc, b: Json, o: Offers, allowed: Vec<u64>, sent: Vec<str>, limited: bool, any: bool) {
+    let c = b.get("tool_choice")
+    let kind: str = if c.is_text() { c.text() } else if c.is_object() { trim(c.get("type").text()) } else { "" }
+    let choice: str = ""
+    let off = false
+    if kind == "auto" { choice = "auto" }
+    else if kind == "none" { choice = "none"; off = true }
+    else if kind == "required" && c.is_text() { if sent.len() > 0 { let _ = Doc.put_raw(mut d, "tool_choice", "{\"type\":\"any\"}") } else { off = true } }
+    else if c.is_object() && kind == "allowed_tools" {
+        let mode = low(c.get("mode").text())
+        if mode == "" { mode = low(c.get("allowed_tools.mode").text()) }
+        if !limited || !any { off = true } else { choice = if mode == "none" { "none" } else if mode == "required" || mode == "any" { "any" } else { "auto" }; off = mode == "none" }
+    } else if c.is_object() && call_tool(kind) {
+        let name: str = ""
+        for p in ["function.name", "custom.name", "name"] { name = c.get(p).text(); if name != "" { break } }
+        let space: str = ""
+        for p in ["namespace", "function.namespace", "custom.namespace"] { space = c.get(p).text(); if space != "" { break } }
+        if space != "" { name = spaced_name(space, name) }
+        let known: Vec<u64> = []
+        for i in allowed { if sent.contains(o.all[i].name) { known.push(i) } }
+        name = choice_names(o, known).lookup(name) ?? name
+        if sent.contains(name) { let _ = Doc.put_raw(mut d, "tool_choice", built("{\"name\":\"\",\"type\":\"tool\"}", [("name", shown_name(o, name))])) } else { off = true }
+    } else if c.is_object() && kind != "" && !sent.contains(kind) { off = true }
+    if choice != "" && any { let _ = Doc.put_raw(mut d, "tool_choice", "{\"type\":\"$choice\"}") }
+    if !off && any { one_call_at_a_time(mut d, b.get("parallel_tool_calls")) }
+}
+
+/// A Responses request as a request for Claude.
+pub fn responses_to_claude(body: [u8], model: str, stream: bool) -> Doc fails { Refused } {
+    let source = doc(body)
+    open_agent_messages(mut source)
+    let b = source.view()
+    let d = doc("{\"model\":\"\",\"max_tokens\":32000,\"messages\":[]}")
+    put_user(mut d, b)
+    let _ = d.put_int("max_tokens", room_for(model))
+    let effort = low(b.get("reasoning.effort").text())
+    if effort != "" { put_chat_effort(mut d, model, effort) }
+    let _ = d.put("model", model)
+    if b.get("max_output_tokens").has() {
+        let n = b.get("max_output_tokens").int()
+        if find("claude", model) is .Some(m) && m.max_tokens > 0 && n > m.max_tokens { n = m.max_tokens }
+        let _ = d.put_int("max_tokens", n)
+    }
+    let _ = d.put_bool("stream", stream)
+    if b.get("service_tier").is_text() && b.get("service_tier").is("priority") { let _ = d.put("speed", "fast") }
+    let system: Vec<str> = []
+    if b.get("instructions").is_text() && !blank(b.get("instructions")) { system.push(text_block(b.get("instructions").text())) }
+    let offers = offers_of(b)
+    let talk = Talk { made: [], parts: [], calls: [] }
+    let drops = Drops {}
+    let refused: str = ""
+    let input = b.get("input")
+    if input.is_text() { if !blank(input) { say(mut talk, "user", [text_block(input.text())]) } }
+    else if input.is_array() {
+        let items = input.items()
+        let given = match_outputs(items)
+        let ids: Vec<str> = []
+        let last: Map<str, u64> = Map.new()
+        let calls = CallIds { kept: Set.new(), used: Set.new(), given: Map.new() }
+        for i in 0..items.len() {
+            let id: str = if given[i] == "" { call_id(items[i]) } else { given[i].clone() }
+            ids.push(id.clone())
+            if id == "" { continue }
+            if is_output(items[i]) { last.insert(id, i) } else if is_call(items[i]) && claude_call_id(id, 0, 0) == id { let _ = calls.kept.insert(id) }
+        }
+        let searches = searches_in(items)
+        let answered: Set<str> = Set.new()
+        for i in 0..items.len() {
+            let it = items[i]
+            let role = low(it.get("role").text())
+            if it.get("type").is("additional_tools") { continue }
+            if role == "system" || role == "developer" { for x in system_parts(it) { system.push(x.clone()) }; continue }
+            let kind = it.get("type").text()
+            if kind == "message" || (kind == "" && it.get("role").text() != "") {
+                let who: str = ""
+                let lost: str = ""
+                let parts = message_parts(it, mut who, mut lost)
+                if who == "" { who = said_by(it) }
+                if who == "user" { if lost != "" { drop_part(mut drops, lost) }; end_turn(mut drops, parts.len()) }
+                if parts.len() == 0 { continue }
+                let end = parts.len() - 1
+                mark_block(mut parts, end, it)
+                say(mut talk, who, parts)
+                if who == "user" { talk.hollow = false }
+            } else if kind == "web_search_call" {
+                if searches.skip[i] { continue }
+                let blocks = search_blocks(it, searches.asked[i], !(is_paused(it) && !searches.over[i]))
+                for x in blocks { if is_empty_search(x) { talk.hollow = true } }
+                say(mut talk, "assistant", blocks)
+            } else if kind == "reasoning" { think_back(mut talk, it) }
+            else if is_call(it) {
+                let id = claim_id(mut calls, ids[i], i)
+                let name = it.get("name").text()
+                let space = trim(it.get("namespace").text())
+                if space != "" { name = spaced_name(space, name) } else if only_child(offers, name) is .Some(w) { name = offers.all[w].name.clone() }
+                as_role(mut talk, "assistant")
+                let u = doc(built("{\"type\":\"tool_use\",\"id\":\"\",\"name\":\"\",\"input\":{}}", [("id", id), ("name", shown_name(offers, name))]))
+                if kind == "custom_tool_call" { let _ = u.put("input.input", it.get("input").text()) } else { let _ = u.put_raw("input", arguments_of(it.get("arguments"))) }
+                talk.calls.push(u.str())
+            } else if is_output(it) {
+                let id = ids[i].clone()
+                if id != "" && !answered.insert(id.clone()) { continue }
+                // An output sent twice counts as it was sent last.
+                let own = items[last.lookup(id) ?? i]
+                let bad: str = ""
+                if id != "" && calls.given.lookup(id) is .Some(mine) {
+                    let r = doc(built("{\"type\":\"tool_result\",\"tool_use_id\":\"\",\"content\":\"\"}", [("tool_use_id", mine)]))
+                    if low(own.get("status").text()) == "incomplete" { let _ = r.put_bool("is_error", true) }
+                    let mark: str = put_output(mut r, own.get("output")) catch { Refused { message, .. } => { bad = message; "" } }
+                    let from = if mark != "" { json(mark).get("cache_control") } else { own.get("cache_control") }
+                    if is_mark(from) { let _ = r.put_raw("cache_control", from.raw) }
+                    say(mut talk, "user", [r.str()])
+                } else {
+                    let parts: Vec<str> = loose_output(own) catch { Refused { message, .. } => { bad = message; [] } }
+                    say(mut talk, "user", parts)
+                    talk.hollow = false
+                }
+                if refused == "" { refused = bad }
+            }
+        }
+        end_talk(mut talk)
+    }
+    end_talk(mut talk)
+    let format = b.get("text.format")
+    if !format.exists() { format = b.get("response_format") }
+    let ask = claude_format(mut d, model, format)
+    if ask != "" { system.push(text_block(ask)) }
+    let turns = talk.made.clone()
+    let spoke = turns.len() > 0
+    cut_thinking(mut turns)
+    turns = pair_calls(turns)
+    if turns.len() > 0 && needs_user_last(model) {
+        let m = json(turns[turns.len() - 1])
+        let c = m.get("content").items()
+        let kind: str = if m.get("content").is_array() && c.len() > 0 { c[c.len() - 1].get("type").text() } else { "" }
+        if m.get("role").is("assistant") && kind != "server_tool_use" && kind != "web_search_tool_result" { let _ = turns.pop() catch { NotFound => "" } }
+    }
+    if turns.len() == 0 && (system.len() > 0 || spoke) { turns.push("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"\"}]}") }
+    if turns.len() > 0 { let _ = d.put_raw("messages", joined(turns)) }
+    if system.len() > 0 { let _ = d.put_raw("system", joined(system)) }
+    put_offers(mut d, b, offers)
+    if drops.first != "" { fail unsupported(drops.first) }
+    if refused != "" { fail Refused { message: refused } }
+    d
+}
+
+priv fn put_offers(mut d: Doc, b: Json, o: Offers) {
+    let c = b.get("tool_choice")
+    let limited = (c.is_object() || c.is_array()) && trim(c.get("type").text()) == "allowed_tools"
+    let winners: Vec<u64> = []
+    for i in 0..o.all.len() { if (o.won.lookup(o.all[i].name) ?? NOWHERE) == i { winners.push(i) } }
+    let allowed = winners.clone()
+    let known = true
+    if limited {
+        let mode = low(c.get("mode").text())
+        if mode == "" { mode = low(c.get("allowed_tools.mode").text()) }
+        known = one_of(mode, ["", "auto", "required", "any", "none"])
+        let list = c.get("tools")
+        if !list.is_array() { list = c.get("allowed_tools.tools") }
+        let short = choice_names(o, winners)
+        allowed = []
+        if known { for i in winners { for e in list_of(list) { if is_allowed(o.all[i], e, short) { allowed.push(i); break } } } }
+    }
+    let tools: Vec<str> = []
+    let sent: Vec<str> = []
+    for i in allowed {
+        let .Some(t) = offer_for_claude(o.all[i], shown_name(o, o.all[i].name)) else { continue }
+        let n = json(t).get("name").text()
+        if n != "" { sent.push(o.all[i].name.clone()); sent.push(n) }
+        tools.push(t)
+    }
+    if tools.len() > 0 { let _ = Doc.put_raw(mut d, "tools", joined(tools)) }
+    responses_choice(mut d, b, o, allowed, sent, limited && known, tools.len() > 0)
+}
+
+/// What a `/v1/responses` request for a Claude model becomes. Claude is always asked for a stream;
+/// `claude_responses_whole` makes one body of it for a client that wasn't.
+pub fn claude_responses(client: Vec<(str, str)>, body: [u8], model: str, who: Account, shape: Shape) -> Sending fails { Refused } {
+    let base = split_model(model).0
+    let given = doc(body)
+    adopt_orphans(mut given)
+    let source = given.take()
+    let d = responses_to_claude(source, base, true)?
+    carry_summary(mut d, source, "openai-response", "claude", base)
+    claude_body(mut d, source, "openai-response", model, client, who, shape)?
+    claude_send(move d, client, who, shape)
+}

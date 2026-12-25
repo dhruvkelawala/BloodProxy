@@ -1,0 +1,215 @@
+/// An account and what is known about it. Times are nanoseconds on one clock, with 0 for "not set".
+namespace router.account
+
+pub const SECOND: i64 = 1_000_000_000
+pub const MINUTE: i64 = 60 * SECOND
+pub const HOUR: i64 = 60 * MINUTE
+
+@derive(Copy, Eq, Hash, std.Json)
+pub enum Status { Active, Failing, Disabled }
+
+/// A usage limit. `reason` is `quota`, `credential_quota` when the whole account is out, or a challenge.
+@derive(Eq, Hash, std.Json)
+pub struct Quota {
+    pub exceeded: bool = false
+    pub reason: str = ""
+    pub recover: i64 = 0
+    /// How many times the wait has doubled.
+    pub level: u32 = 0
+    /// Claude's rate-limit headers from the answer that set this limit.
+    pub signals: Vec<router.text.Header> = []
+}
+
+/// The last thing that made a model rest other than a usage limit, kept so that clearing the limit can
+/// bring it back.
+@derive(Eq, Hash, std.Json)
+pub struct Failure { pub at: i64, pub forced_until: i64, pub fault: Option<router.fault.Fault>, pub challenge: Quota = Quota {} }
+
+/// One model on one account.
+///
+/// The `*_until` times each say how long one kind of cause keeps it resting, so that when another cause
+/// ends early the rest still counts: `other` is anything but a usage limit, `lasting` leaves out Google's
+/// "model is full" too, and the `spare_` pair leaves out what a new token clears.
+@derive(Eq, Hash, std.Json)
+pub struct Model {
+    pub name: str = ""
+    pub status: Status = .Active
+    pub note: str = ""
+    pub unavailable: bool = false
+    pub retry: i64 = 0
+    pub last: Option<router.fault.Fault> = .None
+    pub quota: Quota = Quota {}
+    pub updated: i64 = 0
+    pub forced_until: i64 = 0
+    pub quota_forced_until: i64 = 0
+    pub other_until: i64 = 0
+    pub spare_other_until: i64 = 0
+    pub lasting_until: i64 = 0
+    pub spare_lasting_until: i64 = 0
+    pub failure: Option<Failure> = .None
+    /// The model's own cooldown while the account's limit covers it: none or one.
+    pub own: Vec<Model> = []
+    /// The account's limit is laid over this model.
+    pub covered: bool = false
+    pub recorded: u64 = 0
+    pub recovered: u64 = 0
+    pub reset: u64 = 0
+    pub expired: u64 = 0
+}
+
+@derive(Eq, Hash, std.Json)
+pub struct Account {
+    pub id: str
+    pub provider: str
+    /// Higher goes first.
+    pub priority: i64 = 0
+    pub weight: u64 = 1
+    pub disabled: bool = false
+    /// What it can serve, by the names clients use.
+    pub offers: Vec<str> = []
+    /// `team/` in `team/claude-opus-5` when the owner gave the account a prefix.
+    pub prefix: str = ""
+    pub aliases: Vec<router.model.Alias> = []
+    /// The name a client profile pins it by.
+    pub account_ref: str = ""
+    /// The account's own say on whether it ever cools down, and on how many rounds to retry.
+    pub never_cools: Option<bool> = .None
+    pub rounds: Option<i64> = .None
+    pub rules: Vec<router.rule.Rule> = []
+    pub can_refresh: bool = true
+    /// When the access token ends; 0 when unknown.
+    pub token_until: i64 = 0
+    /// Goes up with each new token, so a late answer to an old one can be told apart.
+    pub version: u64 = 1
+    /// Goes up when the refresh token changes too.
+    pub grant: u64 = 1
+    /// The provider shut the account out, rather than the owner turning it off.
+    pub shut: bool = false
+    pub refreshed: i64 = 0
+    pub refresh_at: i64 = 0
+    /// The provider refused the current token, and the refresh token is dead: the owner must sign in.
+    pub rejected: bool = false
+    pub sign_in: bool = false
+    /// Refused refreshes in a row.
+    pub refusals: u32 = 0
+    /// What the provider said when it last refused a refresh.
+    pub refusal: Option<router.fault.Fault> = .None
+
+    pub status: Status = .Active
+    pub note: str = ""
+    pub unavailable: bool = false
+    pub retry: i64 = 0
+    pub last: Option<router.fault.Fault> = .None
+    pub quota: Quota = Quota {}
+    pub models: Vec<Model> = []
+    pub updated: i64 = 0
+    /// Rest of the whole account for something other than a usage limit, and its parts: what a new token
+    /// would clear, and what it wouldn't.
+    pub rest_until: i64 = 0
+    pub token_moves_until: i64 = 0
+    pub other_rest_until: i64 = 0
+    pub other_last: Option<router.fault.Fault> = .None
+    pub other_moves_until: i64 = 0
+    pub forced_until: i64 = 0
+    pub quota_forced_until: i64 = 0
+    pub limit_forced_until: i64 = 0
+    pub other_until: i64 = 0
+    pub recorded: u64 = 0
+    pub recovered: u64 = 0
+    pub reset: u64 = 0
+    pub expired: u64 = 0
+}
+
+pub fn later(a: i64, b: i64) -> i64 { if b > a { b } else { a } }
+
+pub fn Account.off(a: Account) -> bool { a.disabled || a.status is .Disabled }
+
+/// The provider the account runs on, spelled one way.
+pub fn Account.runs_on(a: Account) -> str { router.text.key(a.provider) }
+
+/// The whole account is out of usage.
+pub fn Account.limited(a: Account, now: i64) -> bool { a.quota.exceeded && a.quota.reason == "credential_quota" && a.quota.recover > now }
+
+/// A 401 that neither time nor a refresh will clear: the owner must sign in again.
+pub fn Account.signed_out(a: Account) -> bool {
+    let .Some(f) = a.last else { return false }
+    a.unavailable && a.status is .Failing && a.refresh_at == 0 && a.retry == 0 && (f.status == 401 || router.text.same(f.code, "unauthorized"))
+}
+
+pub fn Model.limit(m: Model) -> bool { m.covered || m.quota.reason == "credential_quota" }
+
+pub fn Account.find(a: Account, model: str) -> Option<u64> {
+    let k = router.model.key(model)
+    if k == "" { .None } else { a.models.find_index({ m => std.text.lower(m.name) == k }) }
+}
+
+/// The place of a model's record, made when missing.
+pub fn Account.record(mut a: Account, model: str) -> u64 {
+    if a.find(model) is .Some(i) { return i }
+    a.models.push(Model { name: router.model.base(model) })
+    a.models.len() - 1
+}
+
+/// Resting now, for whatever reason.
+pub fn Model.resting(m: Model, now: i64) -> bool {
+    m.status is .Disabled || m.retry > now || m.quota.recover > now || (m.quota.exceeded && m.quota.recover == 0)
+}
+pub fn Account.resting(a: Account, now: i64) -> bool {
+    !a.off() && (a.retry > now || a.quota.recover > now || (a.quota.exceeded && a.quota.recover == 0))
+}
+
+@derive(Copy, Eq, Hash, std.Json)
+pub enum Why { Free, Cooldown, Disabled, Other }
+
+/// Whether an account can serve a model, and when it can next if it can't; 0 when nobody knows.
+@derive(Copy, Eq, Hash, std.Json)
+pub struct Block { pub why: Why = .Free, pub until: i64 = 0 }
+pub fn Block.blocked(b: Block) -> bool { !(b.why is .Free) }
+
+pub fn held(unavailable: bool, exceeded: bool, retry: i64, recover: i64, now: i64) -> Block {
+    if !unavailable && !exceeded { return Block {} }
+    let until = later(if retry > now { retry } else { 0 }, if recover > now { recover } else { 0 })
+    if until != 0 { return Block { why: if exceeded { .Cooldown } else { .Other }, until } }
+    if retry != 0 || recover != 0 { Block {} } else { Block { why: .Other } }
+}
+pub fn Model.held(m: Model, now: i64) -> Block { held(m.unavailable, m.quota.exceeded, m.retry, m.quota.recover, now) }
+
+/// The answer for `model`, or for the account as a whole when it is `""`. A token that has run out
+/// doesn't count when `fresh` says one can be fetched first.
+pub fn Account.block(a: Account, model: str, fresh: bool, now: i64) -> Block {
+    if a.off() { return Block { why: .Disabled } }
+    if a.signed_out() { return Block { why: .Other } }
+    if !fresh && a.stale_token(now) { return Block { why: .Other } }
+    let own: Option<Model> = match a.find(model) { .Some(i) => .Some(a.models[i].clone()), .None => .None }
+    let whole: Option<Block> = if a.forced_until > now && a.retry > now {
+        .Some(Block { why: .Cooldown, until: if a.limited(now) { later(a.forced_until, a.quota.recover) } else { a.forced_until } })
+    } else if a.limited(now) { .Some(Block { why: .Cooldown, until: a.quota.recover })
+    } else if a.rest_until > now { .Some(Block { why: .Other, until: a.rest_until }) } else { Option<Block>.None }
+    if whole is .Some(w) {
+        if own is .Some(m) {
+            if m.status is .Disabled { return Block { why: .Disabled } }
+            return Block { why: w.why, until: later(w.until, m.held(now).until) }
+        }
+        return w
+    }
+    let out = a.unavailable && !a.stranded(now)
+    if model != "" && !a.models.is_empty() {
+        let .Some(m) = own else { return Block {} }
+        return if m.status is .Disabled { Block { why: .Disabled } } else { m.held(now) }
+    }
+    let exceeded = a.quota.exceeded && (a.models.is_empty() || a.quota.reason == "credential_quota" || out || model != "")
+    held(out, exceeded, a.retry, a.quota.recover, now)
+}
+
+/// The access token has run out, or the provider refused it.
+pub fn Account.stale_token(a: Account, now: i64) -> bool { a.rejected || (a.token_until != 0 && a.token_until <= now) }
+
+pub fn Account.has_fault(a: Account, now: i64) -> bool {
+    a.models.find_index({ m => m.last is .Some(_) || (m.status is .Failing && m.unavailable && (m.retry == 0 || m.retry > now)) }) is .Some(_)
+}
+
+/// Marked unavailable with nothing left that says why.
+pub fn Account.stranded(a: Account, now: i64) -> bool {
+    a.unavailable && !a.off() && a.status is .Active && router.text.trim(a.note) == "" && a.last is .None && !a.quota.exceeded && a.quota.recover == 0 && a.retry == 0
+        && a.rest_until <= now && a.forced_until <= now && !a.stale_token(now) && !a.has_fault(now)
+}

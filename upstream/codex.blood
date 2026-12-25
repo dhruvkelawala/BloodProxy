@@ -1,0 +1,722 @@
+/// A request to Codex, from any client dialect, as Go would send it for a genuine Codex user.
+///
+/// Left out on purpose: the User-Agent and Originator Go puts on every request so that it looks like
+/// Codex's terminal app. A client that names itself keeps its name; one that doesn't gets the proxy's.
+namespace upstream
+
+const CODEX_URL: str = "https://chatgpt.com/backend-api/codex"
+
+/// A ChatGPT login for Codex, or an OpenAI key.
+pub struct CodexAccount {
+    priv token: str
+    pub account_id: str = ""
+    /// `free` accounts can't make images.
+    pub plan: str = ""
+    pub api_key: bool = false
+    pub base_url: str = CODEX_URL
+}
+
+pub fn codex_account(token: str, account_id: str, plan: str) -> CodexAccount {
+    CodexAccount { token: token.clone(), account_id: account_id.clone(), plan: plan.clone() }
+}
+
+/// How the client asked.
+pub struct CodexShape {
+    pub stream: bool = false
+    /// `/v1/responses/compact`.
+    pub compact: bool = false
+    /// The conversation's id, when the client gave no `prompt_cache_key`.
+    pub session: str = ""
+    /// The proxy's own name and version, sent when the client gave none.
+    pub agent: str = ""
+}
+
+priv fn says_true(v: Json) -> bool { v.is_true() || (v.is_text() && low(v.text()) == "true") }
+
+/// Codex CLI's lighter request form, which has no hosted tools.
+priv fn is_lite(headers: Vec<(str, str)>, b: Json) -> bool {
+    low(header(headers, "X-OpenAI-Internal-Codex-Responses-Lite")) == "true" || says_true(b.get("client_metadata.ws_request_header_x_openai_internal_codex_responses_lite"))
+}
+
+priv fn delete_all(mut d: Doc, names: Vec<str>) { for n in names { let _ = Doc.delete(mut d, n) } }
+
+priv fn put_bool_if_other(mut d: Doc, path: str, value: bool) {
+    let v = d.get(path)
+    if !(if value { v.is_true() } else { v.is_false() }) { let _ = Doc.put_bool(mut d, path, value) }
+}
+
+const OPTIONAL_INCLUDES: [str; 3] = ["web_search_call.action.sources", "web_search_call.results", "output.encrypted_content"]
+
+/// Always asks for encrypted reasoning, which a stateless conversation needs, and keeps only the other
+/// extras Codex knows.
+priv fn fix_include(mut d: Doc) {
+    let want: str = "[\"reasoning.encrypted_content\""
+    let have = d.get("include")
+    let same: Vec<str> = ["reasoning.encrypted_content"]
+    for name in OPTIONAL_INCLUDES {
+        if lists(have, name) { want.push(",\"$name\""); same.push(name.clone()) }
+    }
+    want.push("]")
+    let now = have.items()
+    let equal = have.is_array() && now.len() == same.len()
+    for i in 0..now.len() { if equal && !(now[i].is_text() && now[i].is(same[i])) { equal = false } }
+    if !equal { let _ = Doc.put_raw(mut d, "include", want) }
+}
+
+const PLATFORM_INCLUDES: [str; 5] = ["file_search_call.results", "message.input_image.image_url", "computer_call_output.output.image_url", "code_interpreter_call.outputs", "message.output_text.logprobs"]
+
+priv fn lists(v: Json, name: str) -> bool { if v.is_array() { for x in v.items() { if x.is_text() && x.is(name) { return true } } }; false }
+
+/// OpenAI's own API knows more extras than Codex, so an API key keeps those the client asked for.
+priv fn keep_includes(mut d: Doc, asked: Json) {
+    let more = false
+    for name in PLATFORM_INCLUDES { if lists(asked, name) { more = true } }
+    if !asked.is_array() || !more { return }
+    let want: str = "[\"reasoning.encrypted_content\""
+    for name in ["web_search_call.action.sources", "web_search_call.results"] { if lists(asked, name) { want.push(",\"$name\"") } }
+    for name in PLATFORM_INCLUDES { if lists(asked, name) { want.push(",\"$name\"") } }
+    if lists(asked, "output.encrypted_content") { want.push(",\"output.encrypted_content\"") }
+    want.push("]")
+    let _ = Doc.put_raw(mut d, "include", want)
+}
+
+/// Whether an account reaches ChatGPT's Codex service rather than OpenAI's API or something like it.
+priv fn is_codex_service(who: CodexAccount) -> bool {
+    let u = low(who.base_url)
+    !who.api_key || u == "" || u == "https://chatgpt.com/backend-api/codex" || u.starts_with("https://chatgpt.com/backend-api/codex/")
+}
+
+priv fn without_breakpoints(v: Json) -> Option<std.bytes.Bytes> {
+    let hit = false
+    for p in v.items() { if p.get("prompt_cache_breakpoint").exists() { hit = true } }
+    if !v.is_array() || !hit { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let items = v.items()
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        let p = doc(items[i].raw)
+        let _ = p.delete("prompt_cache_breakpoint")
+        out.push_bytes(p.bytes())
+    }
+    out.push_byte(']')
+    .Some(out)
+}
+
+/// Cache breakpoints are OpenAI's platform API's; Codex refuses them.
+priv fn drop_breakpoints(mut d: Doc) {
+    let input = d.get("input")
+    if !input.is_array() || std.bytes.find(input.raw, 0, input.raw.len(), "prompt_cache_breakpoint") == input.raw.len() { return }
+    let out = std.bytes.Bytes.new()
+    let any = false
+    out.push_byte('[')
+    let items = input.items()
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        let item = doc(items[i].raw)
+        for f in ["content", "output"] { if without_breakpoints(items[i].get(f)) is .Some(b) { let _ = item.put_raw(f, b); any = true } }
+        if item.delete("prompt_cache_breakpoint") { any = true }
+        out.push_bytes(item.bytes())
+    }
+    out.push_byte(']')
+    if any { let _ = Doc.put_raw(mut d, "input", out) }
+}
+
+priv fn call_id(item: Json) -> str {
+    for k in ["call_id", "tool_call_id", "callId"] { let t = trim(item.get(k).text()); if t != "" { return t } }
+    let id = trim(item.get("id").text())
+    if id.starts_with("fco_") { "" } else { id }
+}
+
+/// Codex's own way of handing work to another thread, whose output has no call of its own.
+priv fn is_handover(item: Json) -> bool {
+    let n = trim(item.get("name").text())
+    trim(item.get("type").text()) == "function_call_output" && trim(item.get("namespace").text()) == "codex_app" && (n == "create_thread" || n == "send_message_to_thread")
+}
+
+priv fn is_output(item: Json) -> bool { let t = item.get("type"); t.is("function_call_output") || t.is("custom_tool_call_output") }
+
+/// Works out which call each output without an id belongs to: by id, then by name, then in order.
+/// Answers an id per item, empty where nothing changes.
+priv fn match_outputs(items: Vec<Json>) -> Vec<str> {
+    let ids: Vec<str> = []
+    let found: Vec<str> = []
+    let left: Map<str, i64> = Map.new()
+    for it in items {
+        let id = call_id(it)
+        ids.push(id.clone())
+        found.push("")
+        if is_output(it) && id != "" { let n = left.get(id) catch { NotFound => 0 }; left.insert(id, n + 1) }
+    }
+    let waiting: Vec<str> = []
+    // Two calls with one id share the later one's name.
+    let names: Map<str, str> = Map.new()
+    let i: u64 = 0
+    while i < items.len() {
+        let t = items[i].get("type")
+        if t.is("function_call") || t.is("custom_tool_call") {
+            if ids[i] != "" { waiting.push(ids[i].clone()); names.insert(ids[i].clone(), items[i].get("name").text()) }
+            i += 1
+            continue
+        }
+        if !is_output(items[i]) { i += 1; continue }
+        let start = i
+        while i < items.len() && is_output(items[i]) { i += 1 }
+        let used: Vec<bool> = []
+        for _k in start..i { used.push(false) }
+        let got: Vec<u64> = []
+        for w in waiting {
+            let hit = NOWHERE
+            for k in start..i { if !used[k - start] && ids[k] == w { hit = k; break } }
+            if hit != NOWHERE { used[hit - start] = true; let n = left.get(w) catch { NotFound => 0 }; left.insert(w.clone(), n - 1) }
+            got.push(hit)
+        }
+        for named in [true, false] {
+            for p in 0..waiting.len() {
+                let name = names.lookup(waiting[p]) ?? ""
+                if got[p] != NOWHERE || (left.get(waiting[p]) catch { NotFound => 0 }) > 0 || (named && name == "") { continue }
+                for k in start..i {
+                    if used[k - start] || ids[k] != "" || is_handover(items[k]) { continue }
+                    let own = trim(items[k].get("name").text())
+                    if own == name && own != "" || (!named && (own == "" || name == "")) { used[k - start] = true; got[p] = k; break }
+                }
+            }
+        }
+        let rest: Vec<str> = []
+        for p in 0..waiting.len() {
+            if got[p] == NOWHERE { rest.push(waiting[p].clone()) }
+            else if items[got[p]].get("call_id").text() != waiting[p] { found[got[p]] = waiting[p].clone() }
+        }
+        waiting = move rest
+    }
+    found
+}
+
+/// An output nobody asked for, as an ordinary message.
+priv fn orphan_message(item: Json) -> std.bytes.Bytes {
+    let name = trim(item.get("name").text())
+    let output = item.get("output")
+    let words: Vec<str> = []
+    let extra: Vec<Json> = []
+    if output.is_array() {
+        for p in output.items() {
+            if p.is_text() { if trim(p.text()) != "" { words.push(trim(p.text())) }; continue }
+            if !p.is_object() { continue }
+            let hit = false
+            for k in ["text", "input_text", "output_text"] {
+                if !p.get(k).is_text() { continue }
+                hit = true
+                if trim(p.get(k).text()) != "" { words.push(trim(p.get(k).text())) }
+                break
+            }
+            if !hit { extra.push(p.clone()) }
+        }
+    }
+    let said: str = if output.is_text() { trim(output.text()) } else if words.len() > 0 || extra.len() > 0 { std.text.join(words, "\n") } else if output.has() { trim(text_of(output.raw)) } else { "" }
+    let d = doc("{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"\"}]}")
+    let _ = d.put("content.0.text", "Tool output from ${if name == "" { "tool" } else { name }}:\n${if said == "" { "(empty)" } else { said }}")
+    for i in 0..extra.len() { let _ = d.put_raw("content.${i + 1}", extra[i].raw) }
+    d.take()
+}
+
+/// Codex refuses a tool output without its call. Such outputs get their call's id back, or become
+/// messages.
+priv fn adopt_orphans(mut d: Doc) {
+    if !d.get("input").is_array() { return }
+    let items = d.get("input").items()
+    let any = false
+    for it in items { let t = trim(it.get("type").text()); if it.is_object() && (t == "function_call_output" || t == "custom_tool_call_output") { any = true } }
+    if !any { return }
+    let given = match_outputs(items)
+    let edits: Vec<(str, std.bytes.Bytes)> = []
+    let ids: Vec<(str, str)> = []
+    let nameless: str = ""
+    for i in 0..items.len() {
+        let it = items[i]
+        let t = trim(it.get("type").text())
+        if !it.is_object() { nameless = ""; continue }
+        if t == "function_call" || t == "custom_tool_call" { nameless = if call_id(it) == "" { "${t}_output" } else { "" }; continue }
+        let before = nameless.clone()
+        nameless = ""
+        if (t != "function_call_output" && t != "custom_tool_call_output") || is_handover(it) { continue }
+        let own = given[i].clone()
+        if own == "" { for k in ["call_id", "tool_call_id", "callId"] { let v = it.get(k); if v.is_text() && trim(v.text()) != "" { own = trim(v.text()); break } } }
+        if own != "" {
+            if trim(it.get("call_id").text()) != own { ids.push(("input.$i.call_id", own)) }
+            continue
+        }
+        if before == t && trim(it.get("name").text()) == "" && trim(it.get("id").text()) == "" { continue }
+        edits.push(("input.$i", orphan_message(it)))
+    }
+    for e in ids { let _ = Doc.put(mut d, e.0, e.1) }
+    for e in edits { let _ = Doc.put_raw(mut d, e.0, e.1) }
+}
+
+priv fn is_preview_search(t: Json) -> bool { t.is("web_search_preview") || t.is("web_search_preview_2025_03_11") }
+
+priv fn rename_search_tools(mut d: Doc, path: str) {
+    if !d.get(path).is_array() { return }
+    let items = d.get(path).items()
+    let any = false
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        if is_preview_search(items[i].get("type")) {
+            let t = doc(items[i].raw)
+            let _ = t.put("type", "web_search")
+            out.push_bytes(t.bytes())
+            any = true
+        } else { out.push_bytes(items[i].raw) }
+    }
+    out.push_byte(']')
+    if any { let _ = Doc.put_raw(mut d, path, out) }
+}
+
+/// The Responses API as Codex accepts it: always a stream, never stored, no sampling settings.
+priv fn responses_to_codex(mut d: Doc) {
+    if d.get("input").is_text() {
+        let m = doc("[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"\"}]}]")
+        let _ = m.put("0.content.0.text", d.get("input").text())
+        let _ = Doc.put_raw(mut d, "input", m.bytes())
+    }
+    put_bool_if_other(mut d, "stream", true)
+    put_bool_if_other(mut d, "store", false)
+    if !d.get("parallel_tool_calls").is_false() { put_bool_if_other(mut d, "parallel_tool_calls", true) }
+    fix_include(mut d)
+    if !d.get("max_output_tokens").has() {
+        for p in ["max_completion_tokens", "max_tokens"] {
+            let v = d.get(p)
+            if v.is_number() { let n = v.int(); let _ = Doc.put_int(mut d, "max_output_tokens", n); break }
+        }
+    }
+    delete_all(mut d, ["max_completion_tokens", "max_tokens", "temperature", "top_p"])
+    let tier = d.get("service_tier")
+    if tier.exists() {
+        let t: str = if tier.is_text() { low(tier.text()) } else { "" }
+        if t == "fast" || t == "priority" { put_if_other(mut d, "service_tier", "priority") }
+        else if t == "ultrafast" { put_if_other(mut d, "service_tier", "ultrafast") }
+        else { let _ = Doc.delete(mut d, "service_tier") }
+    }
+    delete_all(mut d, ["truncation", "prompt_cache_options", "prompt_cache_retention"])
+    drop_breakpoints(mut d)
+    delete_all(mut d, ["context_management", "user"])
+    let roles: Vec<u64> = []
+    let empty: Vec<u64> = []
+    if d.get("input").is_array() {
+        let items = d.get("input").items()
+        for i in 0..items.len() {
+            if items[i].is_object() && items[i].get("role").is("system") { roles.push(i) }
+            let a = items[i].get("arguments")
+            if items[i].is_object() && items[i].get("type").is("function_call") && a.is_text() && trim(a.text()) == "" { empty.push(i) }
+        }
+    }
+    for i in roles { let _ = Doc.put(mut d, "input.$i.role", "developer") }
+    rename_search_tools(mut d, "tools")
+    if is_preview_search(d.get("tool_choice.type")) { let _ = Doc.put(mut d, "tool_choice.type", "web_search") }
+    rename_search_tools(mut d, "tool_choice.tools")
+    for i in empty { let _ = Doc.put(mut d, "input.$i.arguments", "{}") }
+    adopt_orphans(mut d)
+}
+
+priv fn audio_type(format: str) -> str {
+    let f = low(format)
+    if f.contains("/") { return f }
+    match f {
+        "" | "wav" => "audio/wav", "mp3" | "mpeg" => "audio/mpeg", "m4a" | "mp4" => "audio/mp4", "pcm16" | "pcm" => "audio/pcm",
+        "g711_ulaw" | "g711_alaw" => "audio/basic", _ => "audio/$f",
+    }
+}
+
+/// Codex takes sound as a data URL, not as OpenAI's separate data and format.
+priv fn fix_audio(mut d: Doc) {
+    if !d.get("input").is_array() { return }
+    let edits: Vec<(str, str)> = []
+    let items = d.get("input").items()
+    for i in 0..items.len() {
+        if !items[i].get("content").is_array() { continue }
+        let parts = items[i].get("content").items()
+        for j in 0..parts.len() {
+            let p = parts[j]
+            if !p.is_object() || !p.get("type").is("input_audio") || (p.get("audio_url").is_text() && trim(p.get("audio_url").text()) != "") { continue }
+            let data = trim(p.get("input_audio.data").text())
+            if data == "" { data = trim(p.get("data").text()) }
+            if data == "" { continue }
+            let format: str = ""
+            for k in ["input_audio.format", "input_audio.mime_type", "format", "mime_type"] { if trim(p.get(k).text()) != "" { format = trim(p.get(k).text()); break } }
+            let url: str = if data.len() >= 5 && std.text.eq_ignore_ascii_case(data[0..5].clone(), "data:") { data } else { "data:${audio_type(format)};base64,$data" }
+            edits.push(("input.$i.content.$j", url))
+        }
+    }
+    for e in edits {
+        let part = doc("{\"type\":\"input_audio\",\"audio_url\":\"\"}")
+        let _ = part.put("audio_url", e.1)
+        let _ = Doc.put_raw(mut d, e.0, part.bytes())
+    }
+}
+
+/// History that used web search needs the tool declared, or, in the lite form, the calls dropped.
+priv fn cover_searches(mut d: Doc, headers: Vec<(str, str)>) {
+    if !d.get("input").is_array() { return }
+    let calls: Vec<u64> = []
+    let items = d.get("input").items()
+    for i in 0..items.len() { if trim(items[i].get("type").text()) == "web_search_call" { calls.push(i) } }
+    if calls.len() == 0 { return }
+    let tools = d.get("tools")
+    if tools.is_array() { for t in tools.items() { let k = trim(t.get("type").text()); if k == "web_search" || k == "web_search_preview" || k == "web_search_preview_2025_03_11" { return } } }
+    if is_lite(headers, d.view()) { for k in 0..calls.len() { let _ = Doc.delete(mut d, "input.${calls[calls.len() - 1 - k]}") }; return }
+    if tools.is_array() { let _ = Doc.put_raw(mut d, "tools.-1", "{\"type\":\"web_search\"}") } else { let _ = Doc.put_raw(mut d, "tools", "[{\"type\":\"web_search\"}]") }
+}
+
+/// Models whose client template uses the lite form.
+priv fn is_lite_model(model: str) -> bool {
+    let m = low(split_model(model).0)
+    let cut = m.rfind("/") catch { NotFound => NOWHERE }
+    if cut != NOWHERE { m = trim(m[cut + 1..]) }
+    if m == "" { return false }
+    m.starts_with("gpt-6") || json(codex_client_text(m)).get("use_responses_lite").bool()
+}
+
+priv fn asks_effort(d: Json, model: str) -> bool {
+    if split_model(model).1 is .Some(s) && is_set(effort_of_suffix(s)) { return true }
+    let r = d.get("reasoning")
+    if r.has() && (if r.is_object() { r.get("effort").has() && trim(r.get("effort").text()) != "" } else { trim(r.text()) != "" }) { return true }
+    if d.get("input").is_array() { for it in d.get("input").items() { if trim(it.get("type").text()) == "configuration_update" && it.get("reasoning.effort").has() && trim(it.get("reasoning.effort").text()) != "" { return true } } }
+    false
+}
+
+const IMAGE_TOOL: str = "{\"type\":\"image_generation\",\"output_format\":\"png\"}"
+
+priv fn makes_images(t: Json) -> bool {
+    let k = t.get("type")
+    if k.is("image_generation") { return true }
+    if k.is("function") { return t.get("name").is("image_gen.imagegen") }
+    if !k.is("namespace") || !t.get("name").is("image_gen") || !t.get("tools").is_array() { return false }
+    for n in t.get("tools").items() { if n.get("type").is("function") && n.get("name").is("imagegen") { return true } }
+    false
+}
+
+/// Offers the hosted image tool wherever the account and the request form allow it.
+priv fn offer_images(mut d: Doc, headers: Vec<(str, str)>, model: str, who: CodexAccount) {
+    let b = d.view()
+    let tools = b.get("tools")
+    let there = false
+    if tools.is_array() { for t in tools.items() { if makes_images(t) { there = true } } }
+    let blocked = low(who.plan) == "free" || there || is_lite(headers, b) || (is_lite_model(model) && asks_effort(b, model))
+    if !blocked { if tools.is_array() { let _ = Doc.put_raw(mut d, "tools.-1", IMAGE_TOOL) } else { let _ = Doc.put_raw(mut d, "tools", "[$IMAGE_TOOL]") } }
+    if who.api_key { return }
+    let gone: Vec<str> = []
+    let lists: Vec<str> = ["tools"]
+    let items = d.get("input").items()
+    if d.get("input").is_array() { for i in 0..items.len() { if trim(items[i].get("type").text()) == "additional_tools" { lists.push("input.$i.tools") } } }
+    for l in lists {
+        if !d.get(l).is_array() { continue }
+        let list = d.get(l).items()
+        for i in 0..list.len() { if trim(list[i].get("type").text()) == "image_generation" && list[i].get("complexity").exists() { gone.push("$l.$i.complexity") } }
+    }
+    delete_all(mut d, gone)
+}
+
+/// Whether the request insists on the hosted image tool, which the lite form doesn't have.
+priv fn forces_images(b: Json) -> bool {
+    let image = false
+    let other = false
+    let lists: Vec<Json> = [b.get("tools")]
+    if b.get("input").is_array() { for it in b.get("input").items() { if trim(it.get("type").text()) == "additional_tools" { lists.push(it.get("tools")) } } }
+    for l in lists { if l.is_array() { for t in l.items() { if trim(t.get("type").text()) == "image_generation" { image = true } else { other = true } } } }
+    if !image { return false }
+    let c = b.get("tool_choice")
+    if c.is_text() { return low(c.text()) == "required" && !other }
+    let kind = trim(c.get("type").text())
+    if kind == "image_generation" { return true }
+    if kind != "allowed_tools" || low(c.get("mode").text()) != "required" || !c.get("tools").is_array() || c.get("tools").count() == 0 { return false }
+    for t in c.get("tools").items() { if trim(t.get("type").text()) != "image_generation" { return false } }
+    true
+}
+
+/// Repairs replayed reasoning: moves plain text into the summary, and drops content another provider
+/// sealed, together with ids Codex would look up and not find.
+priv fn fix_reasoning(mut d: Doc) {
+    if !d.get("input").is_array() { return }
+    let stateless = !d.get("store").bool()
+    let edits: Vec<(str, std.bytes.Bytes)> = []
+    let items = d.get("input").items()
+    for i in 0..items.len() {
+        let it = items[i]
+        if trim(it.get("type").text()) != "reasoning" { continue }
+        let n = doc(it.raw)
+        let touched = false
+        let content = it.get("content")
+        if content.is_array() && content.count() > 0 {
+            let s = it.get("summary")
+            if !s.has() || (s.is_array() && s.count() == 0) {
+                let made: str = ""
+                for p in content.items() {
+                    let t = p.get("text").text()
+                    if trim(p.get("type").text()) != "reasoning_text" || t == "" { continue }
+                    let part = doc("{\"type\":\"summary_text\"}")
+                    let _ = part.put("text", t)
+                    if made != "" { made.push(",") }
+                    made.push(part.str())
+                }
+                if made != "" { let _ = n.put_raw("summary", "[$made]") }
+            }
+            let _ = n.put_raw("content", "[]")
+            touched = true
+        }
+        let sealed = it.get("encrypted_content")
+        let keep = false
+        if sealed.is_text() {
+            let raw = sealed.text()
+            let cut = raw.find("#") catch { NotFound => NOWHERE }
+            let ours = cut != NOWHERE && cache_prefix_family(raw[..cut]) == "gpt"
+            let bare: str = if ours { trim(raw[cut + 1..]) } else { raw.clone() }
+            keep = raw == trim(raw) && is_gpt_signature(bare)
+            if keep {
+                let dot = bare.find(".") catch { NotFound => bare.len() }
+                let clean = bare[..dot].clone()
+                if clean != raw { let _ = n.put("encrypted_content", clean); touched = true }
+            }
+        }
+        if !keep {
+            if n.delete("encrypted_content") { touched = true }
+            if stateless && n.delete("id") { touched = true }
+        }
+        if touched { edits.push(("input.$i", n.take())) }
+    }
+    for e in edits { let _ = Doc.put_raw(mut d, e.0, e.1) }
+}
+
+const ID_LIMIT: u64 = 64
+
+priv fn clean_id(id: str) -> str {
+    let out: str = ""
+    for c in id.chars() {
+        let ok = c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '_' || c == '-')
+        if ok { out.push_byte(c.to_u8()) } else { out.push("_") }
+    }
+    out
+}
+
+/// An item id with the prefix its kind must have.
+priv fn prefixed(item: Json, id: str) -> str {
+    let p: str = match item.get("type").text() {
+        "message" => "msg", "reasoning" => "rs", "function_call" => "fc", "custom_tool_call" => "ctc", "custom_tool_call_output" => "ctco", "tool_search_call" => "tsc",
+        _ => return id.clone(),
+    }
+    if p == "tsc" && id.starts_with("ts_") && id.len() > 3 { return "tsc_${id[3..]}" }
+    if id == "" || id.starts_with(p) { id.clone() } else { "${p}_$id" }
+}
+
+priv fn normal_id(item: Json, id: str) -> str { let p = prefixed(item, id); if p.char_count() > ID_LIMIT { p } else { clean_id(p) } }
+
+priv fn hashed_id(id: str, attempt: u64) -> str {
+    let input = std.bytes.Bytes.new()
+    input.push_str(id)
+    if attempt > 0 { input.push_byte(0); input.push_u64(attempt) }
+    let sum = std.crypto.sha256(input)
+    let tail: str = "_${std.enc.hex_str(sum[0..8])}"
+    let head: str = ""
+    let n: u64 = 0
+    for c in id.chars() { if n + tail.len() >= ID_LIMIT { break }; std.text.push_scalar(mut head, c); n += 1 }
+    "${clean_id(head)}$tail"
+}
+
+const OCCUPIED: u8 = 1
+const KEPT: u8 = 2
+const SEEN: u8 = 4
+const TWICE: u8 = 8
+
+/// Gives every input item an id Codex accepts: the right prefix, safe characters, at most 64 of them,
+/// and no two alike by accident. A sealed reasoning item can't be renamed, so one too long goes.
+priv fn fix_ids(mut d: Doc) {
+    if !d.get("input").is_array() { return }
+    let items = d.get("input").items()
+    let state: Map<str, u8> = Map.new()
+    let gone: Vec<u64> = []
+    for i in 0..items.len() {
+        let v = items[i].get("id")
+        if !v.is_text() { continue }
+        let old = v.text()
+        let e = items[i].get("encrypted_content")
+        if items[i].get("type").is("reasoning") && old.char_count() > ID_LIMIT && e.is_text() && !e.is("") { gone.push(i); continue }
+        let id = normal_id(items[i], old)
+        let s = state.get(id) catch { NotFound => 0 }
+        if s & SEEN != 0 { s |= TWICE }
+        s |= SEEN
+        if id == old { s |= KEPT }
+        if id.char_count() <= ID_LIMIT { s |= OCCUPIED }
+        state.insert(id, s)
+    }
+    let split: Map<str, str> = Map.new()
+    let short: Map<str, str> = Map.new()
+    let edits: Vec<(u64, str)> = []
+    for i in 0..items.len() {
+        let v = items[i].get("id")
+        if !v.is_text() || gone.contains(i) { continue }
+        let old = v.text()
+        let id = normal_id(items[i], old)
+        let s = state.get(id) catch { NotFound => 0 }
+        if id != old && s & (KEPT | TWICE) != 0 {
+            let key: str = "$id\0$old"
+            if split.lookup(key) is .Some(x) { id = x }
+            else if s & KEPT == 0 { split.insert(key, id.clone()); state.insert(id.clone(), s | KEPT) }
+            else {
+                let base = prefixed(items[i], old)
+                let n: u64 = 0
+                while (state.get(hashed_id(base, n)) catch { NotFound => 0 }) & OCCUPIED != 0 { n += 1 }
+                id = hashed_id(base, n)
+                let before = state.get(id) catch { NotFound => 0 }
+                state.insert(id.clone(), before | OCCUPIED | KEPT)
+                split.insert(key, id.clone())
+            }
+        }
+        if id.char_count() > ID_LIMIT {
+            if short.lookup(id) is .Some(x) { id = x }
+            else {
+                let n: u64 = 0
+                while (state.get(hashed_id(id, n)) catch { NotFound => 0 }) & OCCUPIED != 0 { n += 1 }
+                let made = hashed_id(id, n)
+                let before = state.get(made) catch { NotFound => 0 }
+                state.insert(made.clone(), before | OCCUPIED)
+                short.insert(id, made.clone())
+                id = made
+            }
+        }
+        if id != old { edits.push((i, id)) }
+    }
+    for e in edits { let _ = Doc.put(mut d, "input.${e.0}.id", e.1) }
+    for k in 0..gone.len() { let _ = Doc.delete(mut d, "input.${gone[gone.len() - 1 - k]}") }
+}
+
+/// The same id for the same text, always: a version 5 UUID.
+pub fn stable_id(text: str) -> str {
+    let named = std.bytes.Bytes.new()
+    // The name space for ISO object ids, 6ba7b812-9dad-11d1-80b4-00c04fd430c8.
+    let space: [u8; 16] = [0x6b, 0xa7, 0xb8, 0x12, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8]
+    for b in space { named.push_byte(b) }
+    named.push_str(text)
+    let sum = std.crypto.sha1(named)
+    sum[6] = (sum[6] & 0x0f) | 0x50
+    sum[8] = (sum[8] & 0x3f) | 0x80
+    let h = std.enc.hex_str(sum[0..16])
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+/// The `session` to use for a chat client that names no cache key of its own.
+pub fn chat_session(api_key: str) -> str { if trim(api_key) == "" { "" } else { stable_id("cli-proxy-api:codex:prompt-cache:${trim(api_key)}") } }
+
+/// The `session` to use for a conversation the router recognised, by the `kind` of id it went by.
+pub fn codex_session(kind: str, id: str) -> str { if trim(id) == "" { "" } else { stable_id("cli-proxy-api\0codex\0$kind\0${trim(id)}") } }
+
+/// One cache key per Claude Code agent and model, or "" for another client.
+priv fn claude_cache_key(headers: Vec<(str, str)>, b: Json, model: str) -> str {
+    let session = trim(header(headers, "X-Claude-Code-Session-Id"))
+    let user = b.get("metadata.user_id").text()
+    if session == "" {
+        let at = NOWHERE
+        let i: u64 = 0
+        while i + 9 < user.len() && at == NOWHERE {
+            if user[i..].starts_with("_session_") {
+                let all = true
+                for k in i + 9..user.len() { let c = user.byte(k); if !((c >= 'a' && c <= 'f') || (c >= '0' && c <= '9') || c == '-') { all = false } }
+                if all { at = i + 9 }
+            }
+            i += 1
+            while i < user.len() && !user.is_char_boundary(i) { i += 1 }
+        }
+        session = if at != NOWHERE { user[at..].clone() } else if user.starts_with("{") { trim(json(user).get("session_id").text()) } else { "" }
+    }
+    if session == "" || trim(model) == "" { return "" }
+    let agent = trim(header(headers, "X-Claude-Code-Agent-Id"))
+    stable_id("cli-proxy-api:codex:claude-code\0${trim(model)}\0claude:$session:agent:${if agent == "" { "main" } else { agent }}")
+}
+
+/// Rewrites a body already in the Responses dialect the way Go does before sending it to Codex.
+/// `source` is what the client sent, in the dialect `from`.
+pub fn codex_body(mut d: Doc, source: [u8], from: str, model: str, headers: Vec<(str, str)>, who: CodexAccount, shape: CodexShape) fails { Refused } {
+    let base = split_model(model).0
+    let responses = from == "openai-response"
+    let native = responses && is_lite(headers, json(source))
+    if is_codex_service(who) { fix_audio(mut d) }
+    else if responses && !shape.compact { keep_includes(mut d, json(source).get("include")) }
+    if !shape.compact {
+        let room = d.get("max_output_tokens")
+        if room.is_number() && room.number() >= 1.0 && room.number() < 16.0 && room.number() == room.number().to_i64().to_f64() { let _ = Doc.put_int(mut d, "max_output_tokens", 16) }
+        put_if_other(mut d, "model", base)
+    }
+    apply_thinking(mut d, source, model, from, "codex", if who.api_key { find("codex", base) } else { find_for_plan(who.plan, base) })?
+    put_if_other(mut d, "model", base)
+    if shape.compact { let _ = Doc.delete(mut d, "stream") }
+    else {
+        put_bool_if_other(mut d, "stream", true)
+        delete_all(mut d, ["previous_response_id", "generate", "prompt_cache_retention", "safety_identifier"])
+        let delivery = text_of(d.get("stream_options.reasoning_summary_delivery").raw)
+        let _ = Doc.delete(mut d, "stream_options")
+        if shape.stream && delivery != "" { let _ = Doc.put_raw(mut d, "stream_options.reasoning_summary_delivery", delivery) }
+        cover_searches(mut d, headers)
+    }
+    if !native && !d.get("instructions").has() { let _ = Doc.put(mut d, "instructions", "") }
+    if shape.compact { cover_searches(mut d, headers) } else { offer_images(mut d, headers, model, who) }
+    if is_lite(headers, d.view()) { put_bool_if_other(mut d, "parallel_tool_calls", false) }
+    else if !(d.get("tools").is_array() && d.get("tools").count() > 0) { let _ = Doc.delete(mut d, "parallel_tool_calls") }
+    if d.get("tools").is_array() { fix_schemas(mut d, "tools") }
+    fix_reasoning(mut d)
+    let key = json(source).get("prompt_cache_key").text()
+    if !responses { key = trim(key) }
+    if from == "claude" { let own = claude_cache_key(headers, json(source), d.get("model").text()); if own != "" { key = own } }
+    if key == "" { key = shape.session.clone() }
+    if key != "" { put_if_other(mut d, "prompt_cache_key", key) }
+    fix_ids(mut d)
+    if !shape.compact && !who.api_key && (is_lite_model(d.get("model").text()) || is_lite(headers, d.view())) && forces_images(d.view()) {
+        fail Refused { message: "request_scoped: Hosted image_generation cannot be forced on this Codex Responses-Lite route. Use /v1/images/generations or /v1/images/edits instead." }
+    }
+}
+
+const CODEX_HEADERS: str = " x-codex-beta-features version x-codex-turn-metadata x-codex-turn-state x-client-request-id x-codex-window-id thread-id session-id x-codex-exclude x-codex-exclude-stream-fields x-openai-internal-codex-responses-lite user-agent originator "
+
+/// The headers of a request to Codex.
+pub fn codex_headers(client: Vec<(str, str)>, b: Json, who: CodexAccount, shape: CodexShape) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if trim(who.token) != "" { out.push(("Authorization", "Bearer ${who.token}")) }
+    out.push(("Content-Type", "application/json"))
+    out.push(("Accept", if shape.compact { "application/json" } else { "text/event-stream" }))
+    out.push(("Accept-Encoding", "gzip, deflate, br, zstd"))
+    out.push(("Connection", "Keep-Alive"))
+    for h in client {
+        let name = std.text.ascii_lower_str(trim(h.0))
+        let many = name == "x-codex-exclude" || name == "x-codex-exclude-stream-fields"
+        if CODEX_HEADERS.contains(" $name ") && trim(h.1) != "" && (many || header(out, name) == "") { out.push((h.0.clone(), trim(h.1))) }
+    }
+    let key = b.get("prompt_cache_key").text()
+    if header(out, "Session-Id") == "" && key != "" { out.push(("Session-Id", key)) }
+    if header(out, "User-Agent") == "" && shape.agent != "" { out.push(("User-Agent", shape.agent.clone())) }
+    if !who.api_key {
+        if who.account_id != "" { out.push(("Chatgpt-Account-Id", who.account_id.clone())) }
+        let model = trim(b.get("model").text())
+        let tier: str = if b.get("service_tier").is_text() { trim(b.get("service_tier").text()) } else { "" }
+        if model != "" { out.push(("X-Codex-Routing-Hint", if tier == "" { "model=$model" } else { "model=$model;tier=$tier" })) }
+    }
+    out
+}
+
+/// The last step: addresses the request. Anything that edits the body on the operator's behalf goes
+/// between `codex_body` and this.
+pub fn codex_send(move d: Doc, client: Vec<(str, str)>, who: CodexAccount, shape: CodexShape) -> Sending {
+    let headers = codex_headers(client, d.view(), who, shape)
+    let url: str = who.base_url.clone()
+    if url.ends_with("/") { url = url[..url.len() - 1].clone() }
+    Sending { url: "$url/responses${if shape.compact { "/compact" } else { "" }}", headers, body: Doc.take(move d) }
+}
+
+/// What Codex CLI's own `/v1/responses` request becomes.
+pub fn codex_native(client: Vec<(str, str)>, body: [u8], model: str, who: CodexAccount, shape: CodexShape) -> Sending fails { Refused } {
+    let d = doc(body)
+    adopt_orphans(mut d)
+    if shape.compact { let _ = Doc.delete(mut d, "stream") }
+    let source = Doc.take(move d)
+    let e = doc(source)
+    if !shape.compact { responses_to_codex(mut e) }
+    codex_body(mut e, source, "openai-response", model, client, who, shape)?
+    codex_send(move e, client, who, shape)
+}

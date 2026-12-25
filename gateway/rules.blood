@@ -1,0 +1,168 @@
+/// The owner's rules for changing request bodies on their way out (`requests.payload`), and Codex's
+/// web search, which goes out as it came.
+namespace gateway
+
+/// A value from the config as JSON. In the raw lists it's a string that already holds JSON.
+priv fn raw_of(v: std.json.Value, raw: bool) -> str {
+    if raw { if v.as_str() is .Some(t) { return if upstream.is_json(t) { t.clone() } else { "" } } }
+    accounts.render(v)
+}
+
+priv fn at_root(root: str, path: str) -> str { let p = path.trim().clone(); if p.starts_with(".") { p = p[1..p.len()].clone() }; if root == "" { p } else { "$root.$p" } }
+
+/// `path[*]` and queries inside lists aren't followed; the log says so at the start.
+pub fn is_plain_path(path: str) -> bool { !path.contains("#") && path.trim() != "" }
+
+/// Go's patterns for models and headers: `*` is any text, and case counts.
+priv fn fits(pattern: str, text: str) -> bool { matches(pattern.trim(), text.trim()) }
+
+priv fn protocol_name(p: str) -> str { let t = std.text.lower(p.trim()); if t == "openai-response" || t == "openai-responses" || t == "response" { "responses" } else { t } }
+
+priv struct Case { names: Vec<str>, protocol: str, from: str, headers: Vec<(str, str)>, root: str }
+
+priv fn same_value(d: upstream.Doc, path: str, v: std.json.Value) -> bool {
+    let have = d.get(path)
+    if !have.exists() { return false }
+    let doc = accounts.parse_doc("{\"v\":${upstream.text_of(have.raw)}}") ?? return false
+    let .Some(x) = doc.get_view("v") else { return false }
+    accounts.same(x, v)
+}
+
+priv fn applies(models: Vec<settings.PayloadModel>, c: Case, d: upstream.Doc) -> bool {
+    for m in models {
+        if m.name.trim() == "" || !c.names.any({ n => fits(m.name, n) }) { continue }
+        if m.protocol.trim() != "" && !std.text.eq_ignore_ascii_case(m.protocol.trim(), c.protocol) { continue }
+        if m.from_protocol.trim() != "" && protocol_name(m.from_protocol) != protocol_name(c.from) { continue }
+        let fine = true
+        for h in m.headers { if h.name.trim() != "" && !c.headers.any({ x => std.text.eq_ignore_ascii_case(x.0, h.name.trim()) && fits(h.value, x.1) }) { fine = false } }
+        for all in m.matches { for p in all { if p.path.trim() != "" && !same_value(d, at_root(c.root, p.path), p.value) { fine = false } } }
+        for all in m.not_matches { for p in all { if p.path.trim() != "" && same_value(d, at_root(c.root, p.path), p.value) { fine = false } } }
+        for p in m.exist { if p.trim() != "" && !d.get(at_root(c.root, p)).has() { fine = false } }
+        for p in m.not_exist { if p.trim() != "" && d.get(at_root(c.root, p)).has() { fine = false } }
+        if fine { return true }
+    }
+    false
+}
+
+/// Applies the rules to a body that is about to go out, in Go's order: defaults, overrides, filters.
+pub fn apply_rules(p: settings.Payload, body: Vec<u8>, provider: str, job: Job, model: str) -> Vec<u8> {
+    let c = Case { names: [router.model.base(model), router.model.base(job.model), job.model.clone()], protocol: provider.clone(), from: job.format(), headers: job.headers.clone(), root: if provider == "antigravity" { "request" } else { "" } }
+    let d = upstream.doc(body)
+    let source = upstream.json(job.body)
+    let set: Vec<str> = []
+    for (list, raw) in [(p.defaults.clone(), false), (p.default_raw.clone(), true)] {
+        for r in list {
+            if !applies(r.models, c, d) { continue }
+            for x in r.params {
+                let at = at_root(c.root, x.path)
+                let value = raw_of(x.value, raw)
+                if !is_plain_path(x.path) || value == "" || source.get(x.path.trim()).exists() || set.contains(at) || (c.root != "" && d.get(at).exists()) { continue }
+                if d.put_raw(at, value) { set.push(at) }
+            }
+        }
+    }
+    for (list, raw) in [(p.overrides.clone(), false), (p.override_raw.clone(), true)] {
+        for r in list {
+            if !applies(r.models, c, d) { continue }
+            for x in r.params { let value = raw_of(x.value, raw); if is_plain_path(x.path) && value != "" { let _ = d.put_raw(at_root(c.root, x.path), value) } }
+        }
+    }
+    for f in p.filters { if applies(f.models, c, d) { for x in f.paths { if is_plain_path(x) { let _ = d.delete(at_root(c.root, x)) } } } }
+    // The model was chosen by the router, and no rule may send another one to Google.
+    if provider == "antigravity" { let was = upstream.json(body).get("model").text(); if d.get("model").text() != was { let _ = d.put("model", was) } }
+    d.bytes().to_vec()
+}
+
+/// What of the config this proxy reads and doesn't act on, for the log.
+pub fn unheeded(s: settings.Settings) -> Vec<str> {
+    let out = s.ignored.clone()
+    for u in s.unknown { out.push(u.clone()) }
+    if s.requests.payload.replacements.len() > 0 { out.push("requests.payload.replace") }
+    let odd = false
+    for list in [s.requests.payload.defaults.clone(), s.requests.payload.default_raw.clone(), s.requests.payload.overrides.clone(), s.requests.payload.override_raw.clone()] { for r in list { for x in r.params { if !is_plain_path(x.path) { odd = true } } } }
+    for f in s.requests.payload.filters { for x in f.paths { if !is_plain_path(x) { odd = true } } }
+    if odd { out.push("requests.payload rules whose path has a # in it") }
+    if s.claude.model_level_cooling || s.codex.model_level_cooling { out.push("model-level-cooling") }
+    if s.claude.compress_requests || s.codex.compress_requests { out.push("upstream-request-compression") }
+    if s.model_catalog != "" || s.codex_catalog != "" { out.push("models.catalog and models.codex-catalog (the built-in lists are used)") }
+    if s.oauth.model_limits.len() > 0 { out.push("oauth.settings max-context-length") }
+    if s.server.discovery.enabled { out.push("server.discovery") }
+    if s.observability.pprof { out.push("observability.pprof") }
+    if s.plugins_enabled { out.push("plugins") }
+    if s.observability.request_log { out.push("observability.request-log (bodies are never written down)") }
+    out
+}
+
+/// Codex's web search: the body as it came, apart from two fields its server refuses.
+fn search_made(job: Job, send: router.Send, seat: Seat, token: str) -> Made {
+    let d = upstream.doc(job.body)
+    if d.view().is_object() { for f in ["prompt_cache_key", "prompt_cache_retention"] { let _ = d.delete(f) }; if seat.key != "" && d.get("model").exists() { let _ = d.put("model", send.model) } }
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer $token"), ("Content-Type", "application/json"), ("Accept", "application/json")]
+    for n in ["Originator", "Version", "User-Agent", "Session_id", "X-Client-Request-Id"] { let v = value_of(job.headers, n); if v.trim() != "" { headers.push((n.clone(), v.trim().clone())) } }
+    if value_of(headers, "User-Agent") == "" { headers.push(("User-Agent", AGENT.clone())) }
+    if seat.account_id != "" { headers.push(("Chatgpt-Account-Id", seat.account_id.clone())) }
+    let base = if seat.base_url == "" { "https://chatgpt.com/backend-api/codex" } else { seat.base_url.clone() }
+    if base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    Made { url: "$base/alpha/search", headers, body: d.bytes().to_vec(), lane: .Codex }
+}
+
+// The older completions endpoint is chat in another shape.
+
+pub fn from_completion(body: [u8]) -> Vec<u8> {
+    let b = upstream.json(body)
+    let p = b.get("prompt")
+    let words: str = ""
+    if p.is_text() { words = p.text() } else if p.is_array() { let all: Vec<str> = []; for x in p.items() { if x.is_text() && x.text() != "" { all.push(x.text()) } }; words = std.text.join(all, "\n") }
+    if words == "" { words = "Complete this:" }
+    let d = upstream.doc("{\"model\":\"\",\"messages\":[{\"role\":\"user\",\"content\":\"\"}]}")
+    if b.get("model").is_text() { let _ = d.put("model", b.get("model").text()) }
+    let _ = d.put("messages.0.content", words)
+    if b.get("max_tokens").is_number() { let _ = d.put_int("max_tokens", b.get("max_tokens").int()) }
+    for n in ["temperature", "top_p", "frequency_penalty", "presence_penalty"] { if b.get(n).is_number() { let _ = d.put_number(n, b.get(n).number()) } }
+    if b.get("stop").has() { let _ = d.put_raw("stop", b.get("stop").raw) }
+    if b.get("stream").is_bool() { let _ = d.put_bool("stream", b.get("stream").is_true()) }
+    let l = b.get("logprobs")
+    if l.is_bool() { let _ = d.put_bool("logprobs", l.is_true()) } else if l.is_number() { let _ = d.put_bool("logprobs", l.int() > 0); if l.int() > 0 { let _ = d.put_int("top_logprobs", l.int()) } }
+    if b.get("top_logprobs").is_number() { let _ = d.put_int("top_logprobs", b.get("top_logprobs").int()) }
+    if b.get("echo").is_bool() { let _ = d.put_bool("echo", b.get("echo").is_true()) }
+    d.bytes().to_vec()
+}
+
+/// A chat answer, or one chunk of one, as a completion.
+pub fn to_completion(json: str) -> str {
+    let c = upstream.json(json)
+    if !c.is_object() || (!c.get("choices").exists() && c.get("error").exists()) { return json.clone() }
+    let d = upstream.doc("{\"id\":\"\",\"object\":\"text_completion\",\"created\":0,\"model\":\"\",\"choices\":[]}")
+    if c.get("id").exists() { let _ = d.put("id", c.get("id").text()) }
+    if c.get("created").exists() { let _ = d.put_int("created", c.get("created").int()) }
+    if c.get("model").exists() { let _ = d.put("model", c.get("model").text()) }
+    if c.get("usage").is_object() { let _ = d.put_raw("usage", c.get("usage").raw) }
+    let list: str = ""
+    for x in c.get("choices").items() {
+        let said = if x.get("message").exists() { x.get("message.content") } else { x.get("delta.content") }
+        let why = x.get("finish_reason")
+        if list != "" { list.push(",") }
+        list.push("{\"finish_reason\":${if why.is_text() && why.text() != "" { upstream.quoted(why.text(), true) } else { "null" }},\"index\":${x.get("index").int()}")
+        if x.get("logprobs").exists() { list.push(",\"logprobs\":${upstream.text_of(x.get("logprobs").raw)}") }
+        list.push(",\"text\":${upstream.quoted(said.text(), true)}}")
+    }
+    let _ = d.put_raw("choices", "[$list]")
+    d.str()
+}
+/// The same for the events of a stream. Chunks that say nothing are left out.
+pub fn to_completion_events(text: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for line in upstream.text_of(text).lines() {
+        if !line.starts_with("data: ") { continue }
+        let data = line[6..line.len()].clone()
+        let c = upstream.json(data)
+        if c.is_object() && c.get("choices").exists() {
+            let says = c.get("usage").is_object()
+            for x in c.get("choices").items() { if x.get("delta.content").text() != "" || x.get("finish_reason").text() != "" { says = true } }
+            if !says { continue }
+            data = to_completion(data)
+        }
+        out.push_str("data: $data\n\n")
+    }
+    out
+}

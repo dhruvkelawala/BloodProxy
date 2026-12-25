@@ -1,0 +1,163 @@
+// Calls Blood's client profiles.
+package PKG
+
+import (
+	"sort"
+	"strconv"
+	CPIMPORT
+)
+
+func writePolicies(w *wireOut, m map[string]CP Policy) {
+	names := make([]string, 0, len(m))
+	for name := range m {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	w.num(int64(len(m)))
+	for _, name := range names {
+		w.text(name)
+		w.text(m[name].Mode)
+		w.text(m[name].AccountRef)
+	}
+}
+
+func readPolicies(r *wireIn) map[string]CP Policy {
+	n := r.num()
+	m := make(map[string]CP Policy, n)
+	for ; n > 0; n-- {
+		name := r.text()
+		m[name] = CP Policy{Mode: r.text(), AccountRef: r.text()}
+	}
+	return m
+}
+
+func writeProfiles(w *wireOut, profiles []CP Profile) {
+	w.num(int64(len(profiles)))
+	for _, p := range profiles {
+		w.text(p.Ref)
+		w.text(p.Label)
+		w.text(strconv.FormatUint(p.Revision, 10))
+		writePolicies(w, p.Policies)
+	}
+}
+
+func writeKeys(w *wireOut, keys []CP Key) {
+	w.num(int64(len(keys)))
+	for _, k := range keys {
+		w.text(k.Ref)
+		w.text(k.Label)
+		w.text(k.ProfileRef)
+		w.text(k.Fingerprint)
+		w.text(strconv.FormatUint(k.Revision, 10))
+	}
+}
+
+func writeSnapshot(w *wireOut, s CP Snapshot) {
+	w.flag(s.Bound)
+	w.text(s.ProfileRef)
+	w.text(s.KeyRef)
+	w.text(strconv.FormatUint(s.ProfileRevision, 10))
+	w.text(s.KeyFingerprint)
+	w.text(strconv.FormatUint(s.KeyRevision, 10))
+	writePolicies(w, s.Policies)
+}
+
+func readSnapshot(r *wireIn) CP Snapshot {
+	s := CP Snapshot{Bound: r.flag(), ProfileRef: r.text(), KeyRef: r.text()}
+	s.ProfileRevision, _ = strconv.ParseUint(r.text(), 10, 64)
+	s.KeyFingerprint = r.text()
+	s.KeyRevision, _ = strconv.ParseUint(r.text(), 10, 64)
+	s.Policies = readPolicies(r)
+	return s
+}
+
+func bloodProfiles(what string, fill func(*wireOut)) (*wireIn, error) {
+	w := &wireOut{}
+	w.text(what)
+	fill(w)
+	out := bloodCall(bpProfiles, w.b)
+	r := &wireIn{b: out, at: 1}
+	if out[0] == 'E' {
+		return nil, CP Invalid(r.text(), r.text())
+	}
+	return r, nil
+}
+
+func bloodValidate(profiles []CP Profile, keys []CP Key, apiKeys []string) error {
+	_, err := bloodProfiles("check", func(w *wireOut) {
+		writeProfiles(w, profiles)
+		writeKeys(w, keys)
+		w.texts(apiKeys)
+	})
+	return err
+}
+
+func bloodRevocations(keys []CP Key, revoked []string) error {
+	_, err := bloodProfiles("revocations", func(w *wireOut) {
+		writeKeys(w, keys)
+		w.texts(revoked)
+	})
+	return err
+}
+
+func bloodCheckBinding(s CP Snapshot, profiles []CP Profile, keys []CP Key, apiKeys []string) error {
+	_, err := bloodProfiles("binding", func(w *wireOut) {
+		writeSnapshot(w, s)
+		writeProfiles(w, profiles)
+		writeKeys(w, keys)
+		w.texts(apiKeys)
+	})
+	return err
+}
+
+// bloodBinding also returns the JSON form and whether any provider is pinned.
+func bloodBinding(profiles []CP Profile, keys []CP Key, principal string) (CP Snapshot, error, string, bool) {
+	r, _ := bloodProfiles("bind", func(w *wireOut) {
+		writeProfiles(w, profiles)
+		writeKeys(w, keys)
+		w.text(principal)
+	})
+	s := readSnapshot(r)
+	var err error
+	r.at++
+	if r.b[r.at-1] == 'E' {
+		err = CP Invalid(r.text(), r.text())
+	}
+	return s, err, r.text(), r.flag()
+}
+
+func bloodDefaults(m map[string]CP Policy) map[string]CP Policy {
+	r, _ := bloodProfiles("default", func(w *wireOut) { writePolicies(w, m) })
+	return readPolicies(r)
+}
+
+func bloodSaved(update, saved map[string]CP Policy) map[string]CP Policy {
+	r, _ := bloodProfiles("saved", func(w *wireOut) { writePolicies(w, update); writePolicies(w, saved) })
+	return readPolicies(r)
+}
+
+func bloodResolve(provider string, policy CP Policy, accounts []CP Account) string {
+	r, _ := bloodProfiles("resolve", func(w *wireOut) {
+		w.text(provider)
+		w.text(policy.Mode)
+		w.text(policy.AccountRef)
+		w.num(int64(len(accounts)))
+		for _, a := range accounts {
+			w.text(a.AccountRef)
+			w.text(a.Provider)
+			w.flag(a.Available)
+			w.flag(a.TargetSupported)
+		}
+	})
+	return r.text()
+}
+
+func bloodFingerprint(key string) string {
+	r, _ := bloodProfiles("fingerprint", func(w *wireOut) { w.text(key) })
+	return r.text()
+}
+
+func bloodValidRef(ref string) bool {
+	r, _ := bloodProfiles("ref", func(w *wireOut) { w.text(ref) })
+	return r.flag()
+}

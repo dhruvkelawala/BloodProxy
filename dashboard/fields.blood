@@ -1,0 +1,134 @@
+/// Changing single fields of an account file.
+namespace dashboard
+
+/// A change to an account file that has been checked in full before any of it is made.
+priv struct Patch { fields: Vec<(str, std.json.Value)> }
+
+/// Checks the fields the page sends. The first complaint is Go's, which goes through them by name.
+priv fn read_patch(body: std.json.Value) -> Patch fails { Unweighed } {
+    let raw: Vec<(str, std.json.Value)> = []
+    for k in accounts.keys_of(body) { if k != "name" { raw.push((k.clone(), body.get(k) ?? std.json.Value.Null)) } }
+    if raw.len() == 0 { fail Unweighed { why: "no fields to update" } }
+    raw.sort_by({ (a: (str, std.json.Value), b: (str, std.json.Value)) -> Ordering => std.text.cmp(a.0, b.0) })
+    let seen: Vec<str> = []
+    let fields: Vec<(str, std.json.Value)> = []
+    for f in raw {
+        if accounts.trimmed(f.0) == "" { fail Unweighed { why: "field name is required" } }
+        let parts: Vec<str> = []
+        for p in f.0.split(".") {
+            let t = accounts.trimmed(p)
+            if t == "" { fail Unweighed { why: "invalid field path: ${f.0}" } }
+            parts.push(t)
+        }
+        let spelling = std.text.join(parts, ".")
+        if seen.contains(spelling) { fail Unweighed { why: "duplicate auth file field ${go_quote(spelling)}" } }
+        seen.push(spelling.clone())
+        parts[0] = accounts.canonical_key(parts[0])
+        let path = std.text.join(parts, ".")
+        // Between an old spelling and the current one, the current one counts.
+        match fields.find_index({ x => x.0 == path }) { .Some(i) => if path == spelling { fields[i] = (path, f.1.clone()) }, .None => fields.push((path, f.1.clone())) }
+    }
+    fields.sort_by({ (a: (str, std.json.Value), b: (str, std.json.Value)) -> Ordering => std.text.cmp(a.0, b.0) })
+    let out: Vec<(str, std.json.Value)> = []
+    for f in fields {
+        let path = f.0.clone()
+        let parts = path.split(".")
+        for n in 1..parts.len() {
+            let above = std.text.join(parts.slice(0, n), ".")
+            if fields.any({ x => x.0 == above }) { fail Unweighed { why: "fields $above and $path overlap" } }
+        }
+        let root = parts[0].clone()
+        if parts.len() > 1 { for w in ["weight", "request_retry", "excluded_models", "model_aliases", "auth_kind"] { if root == w { fail Unweighed { why: "$root does not support nested fields" } } } }
+        out.push((path.clone(), checked_field(path, f.1)?))
+    }
+    Patch { fields: out }
+}
+
+priv fn go_quote(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+priv fn checked_field(path: str, v: std.json.Value) -> std.json.Value fails { Unweighed } {
+    if v.is_null() { return .Null }
+    match path.clone() {
+        "weight" => num(weight_in(v)?),
+        "request_retry" => {
+            let n: Option<i64> = match v { .Number { value } => go_atoi(value.text), _ => .None }
+            let .Some(times) = n else { fail Unweighed { why: "request_retry must be an integer or null" } }
+            if times < 0 { .Null } else { num(times) }
+        },
+        "excluded_models" => {
+            let .List { items } = v else { fail Unweighed { why: "excluded_models must be a string array or null" } }
+            for i in 0..items.len() { if !items.get(i).is_str() { fail Unweighed { why: "excluded_models must be a string array or null" } } }
+            v.clone()
+        },
+        "model_aliases" => { if alias_fault(v) is .Some(why) { fail Unweighed { why: why.clone() } }; v.clone() },
+        "auth_kind" => { if !v.is_str() { fail Unweighed { why: "auth_kind must be a string or null" } }; v.clone() },
+        _ => v.clone(),
+    }
+}
+
+/// Makes the change in an account's fields.
+priv fn apply_patch(p: Patch, mut doc: std.json.Value) {
+    accounts.canonical_keys(mut doc)
+    for f in p.fields {
+        let (path, v) = (f.0.clone(), f.1.clone())
+        if v.is_null() && (path == "weight" || path == "request_retry" || path == "auth_kind") { accounts.drop_key(mut doc, path); continue }
+        if path == "headers" { if merge_headers(mut doc, v) { continue } }
+        put_deep(mut doc, path.split("."), v)
+    }
+    // Go keeps this one a plain yes or no, whatever way it was said.
+    let off = yes_no(doc.get_view("disabled")) ?? false
+    accounts.put(mut doc, "disabled", flag(off))
+}
+
+priv fn put_deep(mut doc: std.json.Value, parts: Vec<str>, v: std.json.Value) {
+    if parts.len() == 1 { accounts.put(mut doc, parts[0], v); return }
+    let inner = accounts.section(doc, parts[0])
+    put_deep(mut inner, parts.slice(1, parts.len()), v)
+    accounts.put(mut doc, parts[0], inner)
+}
+
+/// Headers are added to those there are; an empty one is taken away. False when they aren't all text.
+priv fn merge_headers(mut doc: std.json.Value, v: std.json.Value) -> bool {
+    let .Object { keys, values } = v else { return false }
+    let all: Vec<(str, std.json.Value)> = []
+    let old = accounts.section(doc, "headers")
+    for k in accounts.keys_of(old) { let t = accounts.field(old, k); if t != "" && accounts.trimmed(k) != "" { all.push((accounts.trimmed(k), text(t))) } }
+    for i in 0..keys.len() {
+        let .Some(raw) = values.get(i).as_str() else { return false }
+        let (k, t) = (accounts.trimmed(keys.get(i)), accounts.trimmed(raw))
+        if k == "" { continue }
+        all.retain({ x => x.0 != k })
+        if t != "" { all.push((k, text(t))) }
+    }
+    if all.len() == 0 { accounts.drop_key(mut doc, "headers") } else { accounts.put(mut doc, "headers", obj(all)) }
+    true
+}
+
+/// Rewrites one account file with a change, while nobody else can refresh it.
+priv fn patch_file(path: str, p: Patch) -> bool needs { std.sys.Fs } {
+    try { accounts.with_file_lock(path) { patch_locked(path, p) }? } catch { std.sys.IoError { .. } => false }
+}
+priv fn patch_locked(path: str, p: Patch) -> bool needs { std.sys.Fs } {
+    let .Text(.Some(raw)) = accounts.read_whole(path) else { return false }
+    let .Some(doc) = accounts.parse_doc(raw) else { return false }
+    let was = accounts.render(doc)
+    apply_patch(p, mut doc)
+    // A change that changes nothing leaves the file as it is, spacing and all.
+    if accounts.render(doc) == was { return true }
+    accounts.write_or_fail(path, accounts.render(doc)) is .Done
+}
+
+priv fn set_fields(d: Dashboard, k: accounts.Keeper, r: Request) -> Response needs { Traffic, std.sys.Fs, std.sys.Clock } {
+    let .Some(v) = first_value(r.body) else { return refusal(400, "invalid request body") }
+    if !v.is_object() && !v.is_null() { return refusal(400, "invalid request body") }
+    let name = accounts.field(v, "name")
+    if name == "" { return refusal(400, "name is required") }
+    let p = read_patch(v) catch { Unweighed { why } => return refusal(400, why) }
+    let .Some(a) = find_account(k, name, "") else { return refusal(404, "auth file not found") }
+    let written = d.filing.with_mutex({ mut n => n += 1; patch_file(k.folder.real(a.id), p) })
+    if !written { return refusal(500, "failed to update auth") }
+    // Turning the account on this way also forgives what had turned it off.
+    if a.is_disabled() && p.fields.any({ f => f.0 == "disabled" && yes_no(.Some(f.1)) == .Some(false) }) { let _ = k.set_disabled(a.id, false) }
+    settle(k)
+    ok_reply()
+}

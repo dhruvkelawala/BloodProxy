@@ -1,0 +1,512 @@
+/// Regular expressions with Go's meaning: leftmost match, first alternative wins, and time linear in the
+/// text. It covers the syntax the proxy's own patterns and the owner's `match-regexr` rules use.
+namespace router.pattern
+
+@derive(Copy)
+priv struct Range { lo: u32, hi: u32 }
+
+priv struct Class { ranges: Vec<Range>, negated: bool = false, fold: bool = false }
+
+priv enum Tree {
+    Nothing
+    One { set: Class }
+    Row { of: Vec<Tree> }
+    Either { of: Vec<Tree> }
+    Many { of: Vec<Tree>, least: u32, most: u32, lazy: bool }
+    Group { of: Vec<Tree>, index: u32 }
+    Look { at: Place }
+}
+
+@derive(Copy, Eq)
+priv enum Place { Start, End, LineStart, LineEnd, Edge, NoEdge }
+
+@derive(Copy)
+priv enum Op {
+    Take { set: u32 }
+    Fork { first: u32, then: u32 }
+    Go { to: u32 }
+    Save { slot: u32 }
+    Hold { at: Place }
+    Done
+}
+
+pub struct Pattern { priv ops: Vec<Op>, priv sets: Vec<Class>, priv slots: u32 }
+
+pub struct Bad { pub why: str }
+
+const FOREVER: u32 = 0xFFFF_FFFF
+
+struct Reader { text: Vec<u32>, at: u64 = 0, fold: bool = false, dot_all: bool = false, multi: bool = false, groups: u32 = 0 }
+
+priv fn peek(r: Reader) -> u32 { if r.at < r.text.len() { r.text[r.at] } else { 0 } }
+priv fn more(r: Reader) -> bool { r.at < r.text.len() }
+priv fn eat(mut r: Reader, c: u32) -> bool { if more(r) && peek(r) == c { r.at += 1; true } else { false } }
+
+priv fn runes(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() { let n: u32 = c; out.push(n) }
+    out
+}
+
+pub fn compile(source: str) -> Pattern fails { Bad } {
+    let r = Reader { text: runes(source) }
+    let tree = either(mut r)?
+    if more(r) { fail Bad { why: "unexpected )" } }
+    let p = Pattern { ops: [], sets: [], slots: (r.groups + 1) * 2 }
+    p.ops.push(.Save(0))
+    emit(mut p, tree)
+    p.ops.push(.Save(1))
+    p.ops.push(.Done)
+    if p.ops.len() > 100_000 { fail Bad { why: "pattern too large" } }
+    p
+}
+
+priv fn either(mut r: Reader) -> Tree fails { Bad } {
+    let of: Vec<Tree> = [row(mut r)?]
+    while eat(mut r, '|') { of.push(row(mut r)?) }
+    if of.len() == 1 { return of.pop() catch { NotFound {} => .Nothing } }
+    .Either(of)
+}
+
+priv fn row(mut r: Reader) -> Tree fails { Bad } {
+    let of: Vec<Tree> = []
+    while more(r) && peek(r) != '|' && peek(r) != ')' {
+        let item = atom(mut r)?
+        loop {
+            let least: u32 = 0
+            let most: u32 = FOREVER
+            let c = peek(r)
+            if !more(r) { break }
+            if c == '*' { r.at += 1 }
+            else if c == '+' { r.at += 1; least = 1 }
+            else if c == '?' { r.at += 1; most = 1 }
+            else if c == '{' {
+                let saved = r.at
+                r.at += 1
+                let .Some(lo) = count(mut r) else { r.at = saved; break }
+                let hi = lo
+                if eat(mut r, ',') { hi = count(mut r) ?? FOREVER }
+                if !eat(mut r, '}') { r.at = saved; break }
+                if lo > 1000 || (hi != FOREVER && (hi > 1000 || hi < lo)) { fail Bad { why: "bad repeat" } }
+                least = lo
+                most = hi
+            } else { break }
+            let lazy = eat(mut r, '?')
+            item = .Many { of: [move item], least, most, lazy }
+        }
+        of.push(move item)
+    }
+    .Row(of)
+}
+
+priv fn count(mut r: Reader) -> Option<u32> {
+    let from = r.at
+    let n: u32 = 0
+    while more(r) && peek(r) >= '0' && peek(r) <= '9' {
+        if n < 100_000 { n = n * 10 + (peek(r) - '0') }
+        r.at += 1
+    }
+    if r.at == from { .None } else { .Some(n) }
+}
+
+priv fn one(r: Reader, c: u32) -> Tree { .One(Class { ranges: [Range { lo: c, hi: c }], fold: r.fold }) }
+
+priv fn atom(mut r: Reader) -> Tree fails { Bad } {
+    let c = peek(r)
+    r.at += 1
+    if c == '(' {
+        if eat(mut r, '?') {
+            let (fold, dot_all, multi) = (r.fold, r.dot_all, r.multi)
+            if eat(mut r, 'P') || peek(r) == '<' {
+                if !eat(mut r, '<') { fail Bad { why: "bad group" } }
+                while more(r) && peek(r) != '>' { r.at += 1 }
+                if !eat(mut r, '>') { fail Bad { why: "bad group" } }
+                return group(mut r)?
+            }
+            let on = true
+            loop {
+                let f = peek(r)
+                if !more(r) { fail Bad { why: "missing )" } }
+                r.at += 1
+                if f == 'i' { r.fold = on } else if f == 's' { r.dot_all = on } else if f == 'm' { r.multi = on }
+                else if f == '-' { on = false }
+                else if f == ')' { return .Nothing }
+                else if f == ':' { break }
+                else { fail Bad { why: "bad flag" } }
+            }
+            let inner = either(mut r)?
+            if !eat(mut r, ')') { fail Bad { why: "missing )" } }
+            r.fold = fold
+            r.dot_all = dot_all
+            r.multi = multi
+            return inner
+        }
+        return group(mut r)?
+    }
+    if c == '[' { return .One(class(mut r)?) }
+    if c == '.' {
+        return .One(if r.dot_all { Class { ranges: [], negated: true } } else { Class { ranges: [Range { lo: '\n', hi: '\n' }], negated: true } })
+    }
+    if c == '^' { return .Look(if r.multi { .LineStart } else { .Start }) }
+    if c == '$' { return .Look(if r.multi { .LineEnd } else { .End }) }
+    if c == '*' || c == '+' || c == '?' { fail Bad { why: "nothing to repeat" } }
+    if c != '\\' { return one(r, c) }
+    if !more(r) { fail Bad { why: "trailing backslash" } }
+    let e = peek(r)
+    if e == 'b' { r.at += 1; return .Look(.Edge) }
+    if e == 'B' { r.at += 1; return .Look(.NoEdge) }
+    if e == 'A' { r.at += 1; return .Look(.Start) }
+    if e == 'z' { r.at += 1; return .Look(.End) }
+    let set = Class { ranges: [], fold: r.fold }
+    if named(e, mut set) { r.at += 1; return .One(set) }
+    let lit = escape(mut r)?
+    one(r, lit)
+}
+
+priv fn group(mut r: Reader) -> Tree fails { Bad } {
+    r.groups += 1
+    let index = r.groups
+    let (fold, dot_all, multi) = (r.fold, r.dot_all, r.multi)
+    let inner = either(mut r)?
+    if !eat(mut r, ')') { fail Bad { why: "missing )" } }
+    r.fold = fold
+    r.dot_all = dot_all
+    r.multi = multi
+    .Group { of: [move inner], index }
+}
+
+const DIGIT: [Range; 1] = [Range { lo: 48, hi: 57 }]
+const WORD: [Range; 4] = [Range { lo: 48, hi: 57 }, Range { lo: 65, hi: 90 }, Range { lo: 95, hi: 95 }, Range { lo: 97, hi: 122 }]
+const SPACE: [Range; 3] = [Range { lo: 9, hi: 10 }, Range { lo: 12, hi: 13 }, Range { lo: 32, hi: 32 }]
+
+/// Everything `of`, which is sorted, leaves out.
+priv fn outside(of: [Range], mut out: Vec<Range>) {
+    let from: u32 = 0
+    for x in of {
+        if x.lo > from { out.push(Range { lo: from, hi: x.lo - 1 }) }
+        from = x.hi + 1
+    }
+    out.push(Range { lo: from, hi: 0x10FFFF })
+}
+
+/// `\d`, `\w`, `\s` and their opposites.
+priv fn named(e: u32, mut set: Class) -> bool {
+    if e == 'd' { for x in DIGIT { set.ranges.push(x) } }
+    else if e == 'w' { for x in WORD { set.ranges.push(x) } }
+    else if e == 's' { for x in SPACE { set.ranges.push(x) } }
+    else if e == 'D' { outside(DIGIT, mut set.ranges) }
+    else if e == 'W' { outside(WORD, mut set.ranges) }
+    else if e == 'S' { outside(SPACE, mut set.ranges) }
+    else { return false }
+    true
+}
+
+priv fn hex_digit(c: u32) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// The character an escape stands for; the reader is at the byte after the backslash.
+priv fn escape(mut r: Reader) -> u32 fails { Bad } {
+    let e = peek(r)
+    if !more(r) { fail Bad { why: "trailing backslash" } }
+    r.at += 1
+    if e == 'n' { return '\n' }
+    if e == 't' { return '\t' }
+    if e == 'r' { return '\r' }
+    if e == 'f' { return 12 }
+    if e == 'v' { return 11 }
+    if e == 'a' { return 7 }
+    if e == 'x' {
+        let wide = eat(mut r, '{')
+        let n: u32 = 0
+        let took: u32 = 0
+        while more(r) && (wide || took < 2) {
+            let .Some(d) = hex_digit(peek(r)) else { break }
+            if n > 0x10FFFF { fail Bad { why: "bad escape" } }
+            n = n * 16 + d
+            took += 1
+            r.at += 1
+        }
+        if took == 0 || (!wide && took != 2) || (wide && !eat(mut r, '}')) { fail Bad { why: "bad escape" } }
+        return n
+    }
+    let word = (e >= '0' && e <= '9') || (e >= 'a' && e <= 'z') || (e >= 'A' && e <= 'Z')
+    if word || e >= 0x80 { fail Bad { why: "unsupported escape" } }
+    e
+}
+
+const POSIX: [str; 12] = ["alpha", "digit", "alnum", "upper", "lower", "space", "punct", "xdigit", "word", "blank", "cntrl", "print"]
+
+priv fn posix(name: str, mut set: Class) -> bool {
+    let add: Vec<Range> = match name {
+        "alpha" => [Range { lo: 65, hi: 90 }, Range { lo: 97, hi: 122 }],
+        "digit" => [Range { lo: 48, hi: 57 }],
+        "alnum" => [Range { lo: 48, hi: 57 }, Range { lo: 65, hi: 90 }, Range { lo: 97, hi: 122 }],
+        "upper" => [Range { lo: 65, hi: 90 }],
+        "lower" => [Range { lo: 97, hi: 122 }],
+        "space" => [Range { lo: 9, hi: 13 }, Range { lo: 32, hi: 32 }],
+        "punct" => [Range { lo: 33, hi: 47 }, Range { lo: 58, hi: 64 }, Range { lo: 91, hi: 96 }, Range { lo: 123, hi: 126 }],
+        "xdigit" => [Range { lo: 48, hi: 57 }, Range { lo: 65, hi: 70 }, Range { lo: 97, hi: 102 }],
+        "word" => [Range { lo: 48, hi: 57 }, Range { lo: 65, hi: 90 }, Range { lo: 95, hi: 95 }, Range { lo: 97, hi: 122 }],
+        "blank" => [Range { lo: 9, hi: 9 }, Range { lo: 32, hi: 32 }],
+        "cntrl" => [Range { lo: 0, hi: 31 }, Range { lo: 127, hi: 127 }],
+        "print" => [Range { lo: 32, hi: 126 }],
+        _ => return false,
+    }
+    for x in add { set.ranges.push(x) }
+    true
+}
+
+priv fn class(mut r: Reader) -> Class fails { Bad } {
+    let set = Class { ranges: [], fold: r.fold }
+    set.negated = eat(mut r, '^')
+    let begun = false
+    loop {
+        if !more(r) { fail Bad { why: "missing ]" } }
+        let c = peek(r)
+        if c == ']' && begun { r.at += 1; return set }
+        begun = true
+        if c == '[' && r.at + 1 < r.text.len() && r.text[r.at + 1] == ':' {
+            let matched = false
+            for name in POSIX {
+                let from = r.at + 2
+                let fits = from + name.len() + 2 <= r.text.len()
+                if !fits { continue }
+                let same = true
+                for i in 0..name.len() { if r.text[from + i] != name.byte(i).to_u32() { same = false } }
+                let end = from + name.len()
+                if same && r.text[end] == ':' && r.text[end + 1] == ']' {
+                    let _known = posix(name, mut set)
+                    r.at = end + 2
+                    matched = true
+                    break
+                }
+            }
+            if matched { continue }
+        }
+        r.at += 1
+        let lo = c
+        if c == '\\' {
+            if named(peek(r), mut set) { r.at += 1; continue }
+            lo = escape(mut r)?
+        }
+        let hi = lo
+        if peek(r) == '-' && r.at + 1 < r.text.len() && r.text[r.at + 1] != ']' {
+            r.at += 1
+            hi = peek(r)
+            r.at += 1
+            if hi == '\\' { hi = escape(mut r)? }
+            if hi < lo { fail Bad { why: "bad range" } }
+        }
+        set.ranges.push(Range { lo, hi })
+    }
+}
+
+priv fn emit(mut p: Pattern, t: Tree) {
+    match t {
+        .Nothing => {},
+        .One(set) => {
+            p.sets.push(set.clone())
+            p.ops.push(.Take((p.sets.len() - 1).to_u32()))
+        },
+        .Row(of) => for x in of { emit(mut p, x) },
+        .Either(of) => {
+            let exits: Vec<u64> = []
+            for i in 0..of.len() {
+                if i + 1 == of.len() { emit(mut p, of[i]); break }
+                let fork = p.ops.len()
+                p.ops.push(.Done)
+                emit(mut p, of[i])
+                exits.push(p.ops.len())
+                p.ops.push(.Done)
+                p.ops[fork] = .Fork { first: fork.to_u32() + 1, then: p.ops.len().to_u32() }
+            }
+            for x in exits { p.ops[x] = .Go(p.ops.len().to_u32()) }
+        },
+        .Many { of, least, most, lazy } => {
+            for _i in 0..least { emit(mut p, of[0]) }
+            if most == FOREVER {
+                let fork = p.ops.len()
+                p.ops.push(.Done)
+                emit(mut p, of[0])
+                p.ops.push(.Go(fork.to_u32()))
+                p.ops[fork] = branch(fork.to_u32() + 1, p.ops.len().to_u32(), lazy)
+                return
+            }
+            let forks: Vec<u64> = []
+            for _i in least..most {
+                forks.push(p.ops.len())
+                p.ops.push(.Done)
+                emit(mut p, of[0])
+            }
+            for f in forks { p.ops[f] = branch(f.to_u32() + 1, p.ops.len().to_u32(), lazy) }
+        },
+        .Group { of, index } => {
+            p.ops.push(.Save(index * 2))
+            emit(mut p, of[0])
+            p.ops.push(.Save(index * 2 + 1))
+        },
+        .Look(at) => p.ops.push(.Hold(at)),
+    }
+}
+
+priv fn branch(body: u32, exit: u32, lazy: bool) -> Op {
+    if lazy { .Fork { first: exit, then: body } } else { .Fork { first: body, then: exit } }
+}
+
+priv fn within(set: Class, c: u32) -> bool {
+    for x in set.ranges { if c >= x.lo && c <= x.hi { return true } }
+    false
+}
+
+priv fn takes(set: Class, c: u32) -> bool {
+    let hit = within(set, c)
+    if !hit && set.fold {
+        if c >= 'a' && c <= 'z' { hit = within(set, c - 32) } else if c >= 'A' && c <= 'Z' { hit = within(set, c + 32) }
+        if !hit && (c == 'k' || c == 'K') { hit = within(set, 0x212A) }
+        if !hit && (c == 's' || c == 'S') { hit = within(set, 0x17F) }
+        if !hit && c == 0x212A { hit = within(set, 'k') || within(set, 'K') }
+        if !hit && c == 0x17F { hit = within(set, 's') || within(set, 'S') }
+        if !hit && c >= 0x80 && std.text.Char.check(c) is .Some(u) { hit = within(set, std.text.lower_char(u)) || within(set, std.text.upper_char(u)) }
+    }
+    hit != set.negated
+}
+
+const UNSET: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+struct Threads { ops: Vec<u32>, saves: Vec<u64>, seen: Vec<u64> }
+
+priv fn wordy(c: u32) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+priv fn holds(place: Place, t: [u32], at: u64) -> bool {
+    match place {
+        .Start => at == 0,
+        .End => at == t.len(),
+        .LineStart => at == 0 || t[at - 1] == '\n',
+        .LineEnd => at == t.len() || t[at] == '\n',
+        .Edge | .NoEdge => {
+            let before = at > 0 && wordy(t[at - 1])
+            let after = at < t.len() && wordy(t[at])
+            (before != after) == (place is .Edge)
+        },
+    }
+}
+
+/// Follows every op that takes no character, best first, so the thread list stays in order of preference.
+priv fn spread(p: Pattern, t: [u32], at: u64, op: u32, mut saves: [u64], mut into: Threads) {
+    let i = op.to_u64()
+    if into.seen[i] == at + 1 { return }
+    into.seen[i] = at + 1
+    match p.ops[i] {
+        .Go(to) => spread(p, t, at, to, mut saves, mut into),
+        .Fork { first, then } => {
+            spread(p, t, at, first, mut saves, mut into)
+            spread(p, t, at, then, mut saves, mut into)
+        },
+        .Save(slot) => {
+            let old = saves[slot.to_u64()]
+            saves[slot.to_u64()] = at
+            spread(p, t, at, op + 1, mut saves, mut into)
+            saves[slot.to_u64()] = old
+        },
+        .Hold(place) => if holds(place, t, at) { spread(p, t, at, op + 1, mut saves, mut into) },
+        .Take(_) | .Done => {
+            into.ops.push(op)
+            for s in saves { into.saves.push(s) }
+        },
+    }
+}
+
+/// The first match at or after `from`: where each group begins and ends, the whole match first.
+priv fn seek(p: Pattern, t: [u32], from: u64) -> Option<Vec<u64>> {
+    let n = p.slots.to_u64()
+    let now = Threads { ops: [], saves: [], seen: Vec.filled(p.ops.len(), 0) }
+    let next = Threads { ops: [], saves: [], seen: Vec.filled(p.ops.len(), 0) }
+    let found: Option<Vec<u64>> = .None
+    let blank: Vec<u64> = Vec.filled(n, UNSET)
+    let work: Vec<u64> = Vec.filled(n, UNSET)
+    let at = from
+    loop {
+        if found is .None {
+            for i in 0..n { work[i] = blank[i] }
+            spread(p, t, at, 0, mut work, mut now)
+        }
+        if now.ops.is_empty() { if found is .Some(_) || at >= t.len() { return found } }
+        for k in 0..now.ops.len() {
+            match p.ops[now.ops[k].to_u64()] {
+                .Take(set) => {
+                    if at < t.len() && takes(p.sets[set.to_u64()], t[at]) {
+                        for i in 0..n { work[i] = now.saves[k * n + i] }
+                        spread(p, t, at + 1, now.ops[k] + 1, mut work, mut next)
+                    }
+                },
+                _ => {
+                    let best: Vec<u64> = []
+                    for i in 0..n { best.push(now.saves[k * n + i]) }
+                    found = .Some(best)
+                    break
+                },
+            }
+        }
+        if at >= t.len() { return found }
+        std.mem.swap(mut now, mut next)
+        next.ops.clear()
+        next.saves.clear()
+        at += 1
+    }
+}
+
+pub fn matches(p: Pattern, s: str) -> bool { seek(p, runes(s), 0) is .Some(_) }
+
+priv fn push_runes(mut out: Vec<u8>, t: [u32], from: u64, to: u64) { for i in from..to { router.json.push_scalar(mut out, t[i]) } }
+
+/// Go's `ReplaceAllString`; `with` names a group as `${1}`.
+pub fn replace(p: Pattern, s: str, with: str) -> str {
+    let t = runes(s)
+    let out: Vec<u8> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at <= t.len() {
+        let .Some(m) = seek(p, t, at) else { break }
+        push_runes(mut out, t, from, m[0])
+        expand(mut out, t, m, with)
+        from = m[1]
+        at = if m[1] > m[0] { m[1] } else { m[1] + 1 }
+    }
+    push_runes(mut out, t, from, t.len())
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn expand(mut out: Vec<u8>, t: [u32], m: [u64], with: str) {
+    let i: u64 = 0
+    while i < with.len() {
+        if i + 3 < with.len() && with.byte(i) == '$' && with.byte(i + 1) == '{' && with.byte(i + 3) == '}' {
+            let g = (with.byte(i + 2) - '0').to_u64()
+            if g * 2 + 1 < m.len() && m[g * 2] != UNSET && m[g * 2 + 1] != UNSET { push_runes(mut out, t, m[g * 2], m[g * 2 + 1]) }
+            i += 4
+            continue
+        }
+        out.push(with.byte(i))
+        i += 1
+    }
+}
+
+/// The first match as the text before it, each group's text, and the text after it.
+pub fn split(p: Pattern, s: str) -> Option<(str, Vec<str>, str)> {
+    let t = runes(s)
+    let m = seek(p, t, 0)?
+    let part = Vec.new<str>()
+    for g in 0..m.len() / 2 {
+        let b: Vec<u8> = []
+        if m[g * 2] != UNSET && m[g * 2 + 1] != UNSET { push_runes(mut b, t, m[g * 2], m[g * 2 + 1]) }
+        part.push(std.text.from_utf8_lossy(b))
+    }
+    let before: Vec<u8> = []
+    push_runes(mut before, t, 0, m[0])
+    let after: Vec<u8> = []
+    push_runes(mut after, t, m[1], t.len())
+    .Some((std.text.from_utf8_lossy(before), part, std.text.from_utf8_lossy(after)))
+}

@@ -1,0 +1,344 @@
+/// `/v1/chat/completions` answered by a Claude model: the request as Claude takes it.
+namespace upstream
+
+/// A tool name or id with the characters Claude refuses replaced.
+priv fn plain_word(s: str, most: u64) -> str {
+    let out: str = ""
+    for c in s.chars() { let ok = c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '_' || c == '-'); if ok { out.push_byte(c.to_u8()) } else { out.push("_") } }
+    if out.len() > most { out[..most].clone() } else { out }
+}
+
+priv fn claude_name(name: str) -> str { plain_word(name, 64) }
+
+/// A call's id as Claude takes it. A call without one gets an id from its place in the conversation.
+priv fn claude_call_id(id: str, turn: u64, at: u64) -> str { if id == "" { "toolu_missing_${turn}_$at" } else { plain_word(id, NOWHERE) } }
+
+priv fn may_hold_mark(block: Json) -> bool {
+    if !block.is_object() { return false }
+    let k = block.get("type").text()
+    if k == "thinking" || k == "redacted_thinking" { false } else if k == "text" { !blank(block.get("text")) } else { true }
+}
+
+/// The block with the cache mark of `from`, where it has one and the block can carry it.
+priv fn with_mark(block: str, from: Json) -> str {
+    let m = from.get("cache_control")
+    if !is_mark(m) || !may_hold_mark(json(block)) { return block.clone() }
+    let d = doc(block)
+    let _ = d.put_raw("cache_control", m.raw)
+    d.str()
+}
+
+priv fn mark_block(mut blocks: Vec<str>, at: u64, from: Json) { if !json(blocks[at]).get("cache_control").exists() { blocks[at] = with_mark(blocks[at], from) } }
+
+priv fn text_block(text: str) -> str { built("{\"type\":\"text\",\"text\":\"\"}", [("text", text.clone())]) }
+
+/// An image as Claude takes it: its bytes, or its address.
+priv fn image_block(url: str) -> Option<str> {
+    if url == "" { return .None }
+    if !url.starts_with("data:") { return .Some(built("{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"\"}}", [("source.url", url.clone())])) }
+    let comma = url.find(",") catch { NotFound => return .None }
+    let head = url[5..comma].clone()
+    let semi = head.find(";") catch { NotFound => head.len() }
+    let kind = head[..semi].clone()
+    .Some(built("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"\",\"data\":\"\"}}", [("source.media_type", if kind == "" { "application/octet-stream" } else { kind }), ("source.data", url[comma + 1..].clone())]))
+}
+
+priv fn chat_block(p: Json) -> Option<str> {
+    match p.get("type").text() {
+        "text" => { if blank(p.get("text")) { .None } else { .Some(text_block(p.get("text").text())) } }
+        "image_url" => image_block(p.get("image_url.url").text()),
+        "file" => {
+            let data = p.get("file.file_data").text()
+            if !data.starts_with("data:") { return .None }
+            let semi = data.find(";") catch { NotFound => return .None }
+            let comma = data.find(",") catch { NotFound => return .None }
+            if comma < semi { return .None }
+            .Some(built("{\"type\":\"document\",\"source\":{\"type\":\"base64\",\"media_type\":\"\",\"data\":\"\"}}", [("source.media_type", data[5..semi].clone()), ("source.data", data[comma + 1..].clone())]))
+        }
+        _ => .None,
+    }
+}
+
+/// Merges turns of one role, keeping an assistant's calls after its text.
+priv struct Turns { made: Vec<str>, role: str = "", parts: Vec<str>, calls: Vec<str> }
+
+priv fn new_turns() -> Turns { Turns { made: [], parts: [], calls: [] } }
+
+priv fn end_role(mut t: Turns) {
+    if t.role == "" { return }
+    let parts: Vec<str> = std.mem.replace(mut t.parts, [])
+    for c in std.mem.replace(mut t.calls, []) { parts.push(c.clone()) }
+    if parts.len() > 0 {
+        let d = doc(built("{\"role\":\"\",\"content\":[]}", [("role", t.role.clone())]))
+        let _ = d.put_raw("content", joined(parts))
+        t.made.push(d.str())
+    }
+    t.role = ""
+}
+
+priv fn add_turn(mut t: Turns, role: str, blocks: Vec<str>) {
+    let kept: Vec<str> = []
+    for b in blocks { if json(b).is_object() { kept.push(b.clone()) } }
+    if kept.len() == 0 { return }
+    if t.role != "" && t.role != role { end_role(mut t) }
+    t.role = role.clone()
+    for b in kept { if role == "assistant" && json(b).get("type").is("tool_use") { t.calls.push(b.clone()) } else { t.parts.push(b.clone()) } }
+}
+
+/// Adds a system message's text to Claude's system field.
+priv fn add_system(mut system: Vec<str>, m: Json) {
+    let c = m.get("content")
+    if c.is_text() { if !blank(c) { system.push(with_mark(text_block(c.text()), m)) }; return }
+    if !c.is_array() { return }
+    let start = system.len()
+    for p in c.items() {
+        if !p.get("type").is("text") { continue }
+        if !blank(p.get("text")) { system.push(with_mark(text_block(p.get("text").text()), p)) }
+        else if p.get("cache_control").exists() && system.len() > start { let last = system.len() - 1; mark_block(mut system, last, p) }
+    }
+    if m.get("cache_control").exists() && system.len() > start { let last = system.len() - 1; mark_block(mut system, last, m) }
+}
+
+priv fn arguments_of(v: Json) -> str {
+    let raw = v.text()
+    if raw != "" && is_json(raw) && json(raw).is_object() { text_of(json(raw).raw) } else { "{}" }
+}
+
+/// The result of a tool as the content of a `tool_result` block.
+priv fn put_claude_result(mut d: Doc, path: str, c: Json) {
+    if c.is_text() || !c.exists() { let _ = Doc.put(mut d, path, c.text()); return }
+    let blocks: Vec<str> = []
+    let empty = false
+    if c.is_array() {
+        for p in c.items() {
+            if p.is_text() { if blank(p) { empty = true } else { blocks.push(text_block(p.text())) } }
+            else if chat_block(p) is .Some(b) { blocks.push(b) }
+            else if p.get("type").is("text") { empty = true }
+        }
+        if blocks.len() == 0 && c.count() > 0 { let _ = Doc.put(mut d, path, if empty { "" } else { text_of(c.raw) }); return }
+    } else if c.is_object() && chat_block(c) is .Some(b) { blocks.push(b) }
+    else { let _ = Doc.put(mut d, path, text_of(c.raw)); return }
+    let _ = Doc.put_raw(mut d, path, joined(blocks))
+}
+
+const JSON_ONLY: str = "You must format your entire response as a valid JSON object. Do not include any explanations, markdown code blocks (such as ```json), or any text outside of the JSON object."
+
+const NO_FORMATS: str = " claude-opus-4 claude-opus-4-0 claude-opus-4-20250514 claude-opus-4-latest claude-opus-4-1 claude-opus-4-1-20250805 claude-opus-4-1-latest claude-sonnet-4 claude-sonnet-4-0 claude-sonnet-4-20250514 claude-sonnet-4-latest "
+
+priv fn before(s: str, mark: str) -> str { let i = s.find(mark) catch { NotFound => s.len() }; s[..i].clone() }
+
+/// Whether the model can't be held to a schema, and has to be asked.
+priv fn lacks_formats(model: str) -> bool {
+    let parts = low(split_model(model).0).split("/")
+    let m = trim(before(before(parts[parts.len() - 1], "["), "@"))
+    if m.ends_with("-thinking") { m = m[..m.len() - 9].clone() }
+    if m == "" { return false }
+    NO_FORMATS.contains(" $m ") || m.starts_with("claude-3") || m.starts_with("claude-2") || m.starts_with("claude-instant")
+}
+
+/// Applies a `response_format`, and answers what still has to be said in the system prompt.
+priv fn claude_format(mut d: Doc, model: str, f: Json) -> str {
+    let kind = low(f.get("type").text())
+    if kind == "json_object" { return JSON_ONLY.clone() }
+    if kind != "json_schema" { return "" }
+    let schema = f.get("json_schema.schema")
+    if !schema.exists() { schema = f.get("schema") }
+    let name = trim(f.get("json_schema.name").text())
+    if name == "" { name = trim(f.get("name").text()) }
+    let about = trim(f.get("json_schema.description").text())
+    if about == "" { about = trim(f.get("description").text()) }
+    let titles: str = "${if name == "" { "" } else { "Schema Name: $name\n" }}${if about == "" { "" } else { "Schema Description: $about" }}"
+    if schema.is_object() && !lacks_formats(model) {
+        let _ = Doc.put(mut d, "output_config.format.type", "json_schema")
+        let _ = Doc.put_raw(mut d, "output_config.format.schema", schema.raw)
+        return if about == "" { "" } else { "Your response must follow the JSON schema given as the output format.\n$titles" }
+    }
+    if !schema.exists() { return JSON_ONLY.clone() }
+    "You must format your entire response as valid JSON that conforms strictly to the following JSON schema:\n$titles${if about == "" { "" } else { "\n" }}JSON Schema:\n${text_of(schema.raw)}\nDo not include any explanations, markdown code blocks (such as ```json), or any text outside of the JSON object."
+}
+
+/// How many tokens an answer may have when the client doesn't say.
+priv fn room_for(model: str) -> i64 {
+    let fable = low(model).contains("fable")
+    let most: i64 = if fable { 64000 } else { 32000 }
+    let .Some(m) = find("claude", model) else { return most }
+    if m.max_tokens <= 0 || (fable && m.max_tokens >= most) { most } else { m.max_tokens }
+}
+
+priv fn put_chat_effort(mut d: Doc, model: str, effort: str) {
+    let known = find("claude", model)
+    let levels = if known is .Some(m) { m.levels.len() > 0 } else { false }
+    if levels && known is .Some(m) {
+        if effort == "none" { let _ = Doc.put(mut d, "thinking.type", "disabled"); return }
+        let _ = Doc.put(mut d, "thinking.type", "adaptive")
+        if effort == "auto" { return }
+        let word: str = if has_level(m, effort) { effort.clone() } else {
+            match effort { "minimal" => "low", "xhigh" | "max" => if has_level(m, "max") { "max" } else { "high" }, _ => effort.clone() }
+        }
+        let _ = Doc.put(mut d, "output_config.effort", word)
+        return
+    }
+    let .Some(n) = budget_of(effort) else { return }
+    let _ = Doc.put(mut d, "thinking.type", if n == 0 { "disabled" } else { "enabled" })
+    if n > 0 { let _ = Doc.put_int(mut d, "thinking.budget_tokens", n) }
+}
+
+priv fn stop_words(v: Json) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.is_text() || v.is_array() { for s in v.items() { if s.is_text() && !s.is("") { out.push(quoted(s.text(), true)) } } }
+    out
+}
+
+/// Who the client says its user is. One is never made up.
+priv fn put_user(mut d: Doc, b: Json) { for p in ["metadata.user_id", "user"] { if b.get(p).is_text() && !blank(b.get(p)) { let _ = Doc.put(mut d, "metadata.user_id", b.get(p).text()); return } } }
+
+/// A chat request as a request for Claude.
+pub fn chat_to_claude(body: [u8], model: str, stream: bool) -> Doc fails { Refused } {
+    let b = json(body)
+    let d = doc("{\"model\":\"\",\"max_tokens\":32000,\"messages\":[]}")
+    put_user(mut d, b)
+    let _ = d.put_int("max_tokens", room_for(model))
+    let effort = low(b.get("reasoning_effort").text())
+    if effort != "" { put_chat_effort(mut d, model, effort) }
+    let _ = d.put("model", model)
+    for p in ["max_tokens", "max_completion_tokens"] { if b.get(p).is_number() && b.get(p).int() > 0 { let _ = d.put_int("max_tokens", b.get(p).int()); break } }
+    if b.get("top_p").is_number() { let _ = d.put_number("top_p", b.get("top_p").number()) }
+    let stops = stop_words(b.get("stop"))
+    if stops.len() > 0 { let _ = d.put_raw("stop_sequences", joined(stops)) }
+    let _ = d.put_bool("stream", stream)
+    let system: Vec<str> = []
+    let turns = new_turns()
+    let drops = Drops {}
+    if b.get("messages").is_array() {
+        let list = b.get("messages").items()
+        let answered: Vec<str> = []
+        for i in 0..list.len() {
+            let m = list[i]
+            let role = m.get("role").text()
+            if role == "system" || role == "developer" { add_system(mut system, m) }
+            else if role == "user" || role == "assistant" {
+                let blocks = chat_blocks(m, role == "user", mut drops)
+                if role == "assistant" && m.get("tool_calls").is_array() {
+                    let calls = m.get("tool_calls").items()
+                    for j in 0..calls.len() {
+                        if !calls[j].get("type").is("function") { continue }
+                        let c = doc(built("{\"type\":\"tool_use\",\"id\":\"\",\"name\":\"\",\"input\":{}}", [("id", claude_call_id(calls[j].get("id").text(), i, j)), ("name", claude_name(calls[j].get("function.name").text()))]))
+                        let _ = c.put_raw("input", arguments_of(calls[j].get("function.arguments")))
+                        blocks.push(c.str())
+                    }
+                }
+                if is_mark(m.get("cache_control")) {
+                    for k in 0..blocks.len() { let at = blocks.len() - 1 - k; if may_hold_mark(json(blocks[at])) { mark_block(mut blocks, at, m); break } }
+                }
+                add_turn(mut turns, role, blocks)
+            } else if role == "tool" {
+                let id = m.get("tool_call_id").text()
+                if id != "" { if answered.contains(id) { continue }; answered.push(id.clone()) }
+                // A result sent twice counts as it was sent last.
+                let said = m
+                if id != "" { for x in list { if x.get("role").is("tool") && x.get("tool_call_id").text() == id { said = x } } }
+                add_turn(mut turns, "user", [chat_result(said, claude_call_id(id, i, 0))])
+            }
+        }
+        end_role(mut turns)
+    }
+    let ask = claude_format(mut d, model, b.get("response_format"))
+    if ask != "" { system.push(text_block(ask)) }
+    if turns.made.len() == 0 && system.len() > 0 { turns.made.push("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"\"}]}") }
+    if system.len() > 0 { let _ = d.put_raw("system", joined(system)) }
+    if turns.made.len() > 0 { let _ = d.put_raw("messages", joined(turns.made)) }
+    put_chat_tools(mut d, b)
+    if drops.first != "" { fail unsupported(drops.first) }
+    d
+}
+
+priv fn chat_result(m: Json, id: str) -> str {
+    let c = m.get("content")
+    let r = doc(built("{\"type\":\"tool_result\",\"tool_use_id\":\"\",\"content\":\"\"}", [("tool_use_id", id.clone())]))
+    put_claude_result(mut r, "content", c)
+    let mark = json("")
+    if c.is_array() { for p in c.items() { if is_mark(p.get("cache_control")) { mark = p.get("cache_control"); break } } }
+    else if c.is_object() && is_mark(c.get("cache_control")) { mark = c.get("cache_control") }
+    else if !c.exists() && is_mark(m.get("cache_control")) { mark = m.get("cache_control") }
+    if !mark.exists() && is_mark(m.get("cache_control")) { mark = m.get("cache_control") }
+    if mark.exists() { let _ = r.put_raw("cache_control", mark.raw) }
+    r.str()
+}
+
+priv fn chat_blocks(m: Json, user: bool, mut drops: Drops) -> Vec<str> {
+    let blocks: Vec<str> = []
+    let c = m.get("content")
+    if c.is_text() { if !blank(c) { blocks.push(text_block(c.text())) } }
+    else if c.is_array() {
+        for p in c.items() {
+            let kind = p.get("type").text()
+            if chat_block(p) is .Some(x) { blocks.push(with_mark(x, p)) }
+            else if kind == "text" { if p.get("cache_control").exists() && blocks.len() > 0 { let last = blocks.len() - 1; mark_block(mut blocks, last, p) } }
+            else if user && (kind == "file" || kind == "input_audio") { drop_part(mut drops, kind) }
+        }
+    }
+    if user { end_turn(mut drops, blocks.len()) }
+    blocks
+}
+
+priv fn chosen_name(t: Json) -> str { let n = t.get("function.name").text(); if n == "" { t.get("name").text() } else { n } }
+
+priv fn put_chat_tools(mut d: Doc, b: Json) {
+    let c = b.get("tool_choice")
+    let limited = c.is_object() && c.get("type").is("allowed_tools")
+    let allowed: Vec<str> = []
+    let mode: str = "auto"
+    if limited {
+        let list = list_of(c.get("allowed_tools.tools"))
+        if list.len() == 0 { list = list_of(c.get("tools")) }
+        for t in list { let n = trim(t.get("function.name").text()); if n == "" { n = trim(t.get("name").text()) }; if n != "" { allowed.push(claude_name(n)); allowed.push(n) } }
+        let said = low(c.get("allowed_tools.mode").text())
+        if said == "" { said = low(c.get("mode").text()) }
+        if said != "" { mode = said }
+    }
+    let tools: Vec<str> = []
+    if b.get("tools").is_array() {
+        for t in b.get("tools").items() {
+            if !t.get("type").is("function") { continue }
+            let f = t.get("function")
+            let own = f.get("name").text()
+            let name = claude_name(own)
+            if limited && !allowed.contains(own) && !allowed.contains(name) { continue }
+            let x = doc(built("{\"name\":\"\",\"description\":\"\"}", [("name", name), ("description", f.get("description").text())]))
+            let schema = f.get("parameters")
+            if !schema.exists() { schema = f.get("parametersJsonSchema") }
+            let _ = x.put_raw("input_schema", claude_schema(text_of(schema.raw)))
+            let strict = f.get("strict")
+            if !strict.exists() { strict = t.get("strict") }
+            if strict.is_bool() { let _ = x.put_bool("strict", strict.is_true()) }
+            let marked = with_mark(x.str(), t)
+            tools.push(if json(marked).get("cache_control").exists() { marked } else { with_mark(marked, f) })
+        }
+    }
+    if tools.len() > 0 { let _ = Doc.put_raw(mut d, "tools", joined(tools)) }
+    let choice: str = ""
+    if limited { choice = if tools.len() == 0 { "none" } else if mode == "required" { "any" } else { "auto" } }
+    else if c.is_text() || c.is_object() {
+        let k: str = if c.is_text() { c.text() } else { c.get("type").text() }
+        if k == "none" || k == "auto" { choice = k } else if k == "required" || (k == "any" && c.is_object()) { choice = "any" }
+        else if k == "function" && c.is_object() { let n = chosen_name(c); if n == "" { choice = "none" } else { let _ = Doc.put_raw(mut d, "tool_choice", built("{\"type\":\"tool\",\"name\":\"\"}", [("name", claude_name(n))])) } }
+    }
+    if choice != "" { let _ = Doc.put_raw(mut d, "tool_choice", "{\"type\":\"$choice\"}") }
+    one_call_at_a_time(mut d, b.get("parallel_tool_calls"))
+}
+
+priv fn one_call_at_a_time(mut d: Doc, parallel: Json) {
+    if !parallel.is_false() { return }
+    if d.get("tool_choice").exists() { if !d.get("tool_choice.type").is("none") { let _ = Doc.put_bool(mut d, "tool_choice.disable_parallel_tool_use", true) } }
+    else if d.get("tools").exists() { let _ = Doc.put_raw(mut d, "tool_choice", "{\"type\":\"auto\",\"disable_parallel_tool_use\":true}") }
+}
+
+/// What a `/v1/chat/completions` request for a Claude model becomes. Claude is always asked for a
+/// stream; `claude_chat_whole` makes one body of it for a client that wasn't.
+pub fn claude_chat(client: Vec<(str, str)>, body: [u8], model: str, who: Account, shape: Shape) -> Sending fails { Refused } {
+    let base = split_model(model).0
+    let d = chat_to_claude(body, base, true)?
+    carry_summary(mut d, body, "openai", "claude", base)
+    claude_body(mut d, body, "openai", model, client, who, shape)?
+    claude_send(move d, client, who, shape)
+}

@@ -1,0 +1,94 @@
+package buildinfo
+
+import (
+	"encoding/json"
+	"fmt"
+	"math/rand"
+	"testing"
+
+	"github.com/MoeForge/moego/ojson"
+)
+
+func noHTML(s string) string {
+	var b jsonBuf
+	e := json.NewEncoder(&b)
+	e.SetEscapeHTML(false)
+	_ = e.Encode(s)
+	return string(b[:len(b)-1])
+}
+
+type jsonBuf []byte
+
+func (b *jsonBuf) Write(p []byte) (int, error) { *b = append(*b, p...); return len(p), nil }
+
+func TestJSON(t *testing.T) {
+	d := NewDiff(t)
+	r := rand.New(rand.NewSource(7))
+	keys := []string{"a", "b", "c", "0", "1", "type", "é", "a.b", "x\"y"}
+	paths := []string{"a", "b.a", "a.0", "a.1.b", "c.c.c", "0", "a\\.b", "type", "b.0.a", "a.b.c", "1.a"}
+	for i := 0; i < N(); i++ {
+		doc := gap(r) + Value(r, 4, keys) + gap(r)
+		p := Pick(r, paths...)
+		if ojson.Parse(doc).Type != ojson.JSON {
+			doc = `{"a":` + doc + `}`
+		}
+		g := ojson.Get(doc, p)
+		got := Call("json.get", []byte(doc), []byte(p))
+		in := doc + "  @ " + p
+		d.Same("get.raw", in, g.Raw, string(got[0]))
+		d.Same("get.text", in, g.String(), string(got[1]))
+		d.Same("get.int", in, fmt.Sprint(g.Int()), string(got[2]))
+		d.Same("get.bool", in, fmt.Sprint(g.Bool()), string(got[3]))
+		root := ojson.Parse(doc)
+		if root.IsArray() {
+			a, b := "", ""
+			for _, v := range root.Array() {
+				a += v.Raw + "|"
+			}
+			for _, v := range Call("json.items", []byte(doc)) {
+				b += string(v) + "|"
+			}
+			d.Same("items", doc, a, b)
+		}
+		if root.IsObject() {
+			a, b := "", ""
+			root.ForEach(func(k, v ojson.Result) bool { a += k.Str + "|" + v.Raw + "|"; return true })
+			for _, v := range Call("json.members", []byte(doc)) {
+				b += string(v) + "|"
+			}
+			d.Same("members", doc, a, b)
+		}
+		var s string
+		_ = json.Unmarshal([]byte(`"`+Soup(r, 6)+`"`), &s)
+		if r.Intn(3) == 0 {
+			p += ".-1"
+		}
+		o, err := ojson.Set(doc, p, s)
+		q := Call("json.put", []byte(doc), []byte(p), []byte(s))
+		in = doc + "  @ " + p + " = " + s
+		if err == nil {
+			d.Same("put", in, o, string(q[0]))
+		} else {
+			d.Same("put.refused", in, "", string(q[1]))
+		}
+		v := Value(r, 2, keys)
+		o, err = ojson.SetRaw(doc, p, v)
+		q = Call("json.put_raw", []byte(doc), []byte(p), []byte(v))
+		if err == nil {
+			d.Same("put_raw", in+v, o, string(q[0]))
+		}
+		o, _ = ojson.Delete(doc, p)
+		d.Same("delete", in, o, Text("json.delete", doc, p))
+		h, _ := json.Marshal(s)
+		q = Call("json.quoted", []byte(s))
+		d.Same("quoted.html", s, string(h), string(q[0]))
+		d.Same("quoted.plain", s, noHTML(s), string(q[1]))
+		w := doc
+		if r.Intn(2) == 0 && len(w) > 0 {
+			k := r.Intn(len(w))
+			w = w[:k] + Pick(r, "", ",", "]", "}", "\"", "x", "0", ".", "-") + w[k:]
+		}
+		d.Same("valid", w, fmt.Sprint(ojson.Valid(w)), map[string]string{"1": "true", "0": "false"}[Text("json.valid", w)])
+	}
+	d.Done()
+}

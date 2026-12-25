@@ -1,0 +1,143 @@
+/// The same refresh on a disk that loses power, or fails, at every single write, and with real threads.
+namespace accounts.crash_tests
+
+const DIR: str = "/auth"
+const FILE: str = "/auth/claude-me.json"
+const SOON: str = "2026-12-24T13:00:00Z"
+
+priv fn setup() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(DIR)?
+    std.sys.Fs.write(FILE, std.bytes.of_str(accounts.fakes.file(.Claude, "r0", SOON)))?
+}
+priv fn token_on_disk() -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(FILE) catch { std.sys.IoError { .. } => return "no file", std.Malformed { .. } => return "not text" }
+    let .Some(doc) = accounts.parse_doc(text) else { return "damaged" }
+    if !accounts.has_key(doc, "mystery") { return "stripped" }
+    accounts.field(doc, "refresh_token")
+}
+
+/// One refresh by a proxy that starts, tries and stops.
+priv fn once() needs { std.sys.Fs, accounts.Wire, std.sys.Clock, accounts.Power } {
+    let k = accounts.Keeper.open(DIR, accounts.Policy {}) catch { std.sys.IoError { .. } => return }
+    defer accounts.Keeper.close(move k)
+    let _ = k.force("claude-me.json") catch { accounts.Fault { .. } => return }
+}
+
+/// What must hold once the power is back: the file is whole; nothing was sent twice; and if the provider's
+/// newest token is not in the file or a receipt, the claim says so and no refresh is sent.
+priv fn judge(p: accounts.fakes.Provider, before: str) -> str needs { std.sys.Fs, accounts.Wire, std.sys.Clock, accounts.Power, accounts.fakes.Control } {
+    if before != "r0" && before != "r0+" { return "the file is $before" }
+    once()
+    let after = accounts.fakes.Control.look()
+    for i in 0..after.sent.len() { for j in 0..i { if after.sent[i] == after.sent[j] { return "sent ${after.sent[i]} twice" } } }
+    let now = token_on_disk()
+    if after.live.contains(now) { return "" }
+    if p.sent.len() == 1 && after.sent.len() == 1 && now == "r0" { return "stuck" }
+    "lost: the file has $now"
+}
+
+/// Cuts the power just before or just after the `n`th change to the disk, and says whether there was one.
+priv fn cut(n: u64, before: bool, seed: u64) -> (str, bool) {
+    provide { std.sim.SimDisk, std.sys.SimFs, accounts.fakes.Control.Fake(accounts.fakes.Provider { live: ["r0"], profile_fails: true }), accounts.fakes.Wired, accounts.keeper_tests.Dial.At(1_798_113_600_000), accounts.keeper_tests.Dialled, accounts.Power.Always } {
+        setup() catch { std.sys.IoError { .. } => return ("setup failed", false) }
+        let _ = std.sim.Disk.run(.Cut { at: n, before }) catch { std.sys.IoError { .. } => return ("no cut", false) }
+        once()
+        let hit = match std.sim.Disk.run(.CutState) catch { std.sys.IoError { .. } => .Done } { .Cut { hit, .. } => hit, _ => false }
+        let _ = std.sim.Disk.run(.CutCrash { seed }) catch { std.sys.IoError { .. } => return ("no crash", false) }
+        (judge(accounts.fakes.Control.look(), token_on_disk()), hit)
+    }
+}
+
+test "power lost at any write: whole file, nothing sent twice, and only the unseen answer is ever lost" {
+    let stuck: Vec<u64> = []
+    let cuts: u64 = 0
+    for n in 1..60u64 {
+        for before in [true, false] {
+            for seed in 0..4u64 {
+                let (verdict, hit) = cut(n, before, seed)
+                if hit { cuts += 1 }
+                if verdict == "stuck" { if !stuck.contains(n) { stuck.push(n) } }
+                else if verdict != "" { provide { std.sys.Host } { std.sys.Stdio.eprintln("cut at $n (before: $before, seed $seed): $verdict") }; assert false }
+            }
+        }
+    }
+    provide { std.sys.Host } { std.sys.Stdio.eprintln("  $cuts power cuts; sign-in needed only for cuts at writes $stuck") }
+    assert stuck.len() > 0 && cuts > 100
+}
+
+/// The `n`th write or flush fails, once. The process lives on, so whatever the provider gave it isn't lost.
+priv fn hiccup(n: u64) -> str {
+    provide { std.sim.SimDisk, std.sys.SimFs, accounts.fakes.Control.Fake(accounts.fakes.Provider { live: ["r0"], profile_fails: true }), accounts.fakes.Wired, accounts.keeper_tests.Dial.At(1_798_113_600_000), accounts.keeper_tests.Dialled, accounts.Power.Always } {
+        setup() catch { std.sys.IoError { .. } => return "setup failed" }
+        let k = accounts.Keeper.open(DIR, accounts.Policy {}) catch { std.sys.IoError { .. } => return "not opened" }
+        defer accounts.Keeper.close(move k)
+        let base = std.sim.SimFsFaults { eio_at: 0, space: 0 }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: n, ..base })
+        let first: Result<accounts.Account, accounts.Fault> = try k.force("claude-me.json")
+        // Nobody gets a token that isn't on disk.
+        if first is .Ok(a) { if a.refresh_token() != token_on_disk() { return "used before it was saved" } }
+        std.sim.Disk.faults(base)
+        accounts.keeper_tests.Dial.turn(accounts.HOUR)
+        let _ = k.force("claude-me.json") catch { accounts.Fault { code, .. } => return "still failing: $code" }
+        let p = accounts.fakes.Control.look()
+        for i in 0..p.sent.len() { for j in 0..i { if p.sent[i] == p.sent[j] { return "sent ${p.sent[i]} twice" } } }
+        if p.live.contains(token_on_disk()) { "" } else { "lost: ${token_on_disk()}" }
+    }
+}
+
+test "one failed write, wherever it falls, costs nothing but another try" {
+    for n in 1..40u64 { let v = hiccup(n); if v != "" { provide { std.sys.Host } { std.sys.Stdio.eprintln("failure at $n: $v") }; assert false } }
+}
+
+test "many threads and three proxies at once send one refresh, and the files are private" {
+    let control = accounts.fakes.Provider { live: ["r0"], slow_ms: 5 }
+    provide { std.sys.Host, std.tasks.PoolTasks, accounts.fakes.Control.Fake(control), accounts.fakes.Wired, accounts.Power.Always } {
+        let t = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        std.sys.write_text("$dir/codex-me.json", accounts.fakes.file(.Codex, "r0", "2020-01-01T00:00:00Z"))?
+        let a = accounts.Keeper.open(dir, accounts.Policy {})?
+        defer accounts.Keeper.close(move a)
+        let b = accounts.Keeper.open(dir, accounts.Policy {})?
+        defer accounts.Keeper.close(move b)
+        let c = accounts.Keeper.open(dir, accounts.Policy {})?
+        defer accounts.Keeper.close(move c)
+        let good = std.sync.Atomic.new(0u64)
+        let turns: Vec<u64> = [i for i in 0..24u64]
+        std.tasks.par_for(turns) { i =>
+            let got: Result<accounts.Account, accounts.Fault> = if i % 3 == 0 { try a.refresh("codex-me.json", "access-0") } else if i % 3 == 1 { try b.refresh("codex-me.json", "access-0") } else { try c.refresh("codex-me.json") }
+            if got is .Ok(x) { if x.refresh_token() == "r0+" { let _ = good.fetch_add(1, .Relaxed) } }
+        }
+        assert good.load(.Relaxed) == 24
+        assert accounts.fakes.Control.look().sent == ["r0"]
+        let key = accounts.claim_key(accounts.codex.CLIENT, "r0")
+        assert std.sys.Fs.stat("$dir/codex-me.json")?.mode & 511 == 384 && std.sys.Fs.stat("$dir/.codex-refresh/$key/receipt")?.mode & 511 == 384
+        assert std.sys.Fs.stat("$dir/.codex-refresh")?.mode & 511 == 448 && std.sys.Fs.stat("$dir/.codex-refresh/$key")?.mode & 511 == 448
+    }
+}
+
+/// Asleep, and slow to say so, which gives others time to join.
+pub layer SlowlyDozing: accounts.Power needs { std.sys.Clock } { fn hold_off() -> Option<str> { std.sys.Clock.sleep(std.time.millis(20)); .Some("asleep") } }
+
+/// Go's `TestRefreshSingleFlight_StaggeredForcedWaitersShareSingleFollowUp`: those who insist and find
+/// themselves waiting on a refresh that puts itself off share one refresh between them.
+test "forced callers who joined a refresh that was put off send one between them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, accounts.fakes.Control.Fake(accounts.fakes.Provider { live: ["r0"] }), accounts.fakes.Wired, SlowlyDozing } {
+        let t = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        std.sys.write_text("$dir/claude-me.json", accounts.fakes.file(.Claude, "r0", "2020-01-01T00:00:00Z"))?
+        let k = accounts.Keeper.open(dir, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        let (fresh, off) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+        let turns: Vec<u64> = [i for i in 0..12u64]
+        std.tasks.par_for(turns) { i =>
+            // Two who don't insist come first.
+            if i > 1 { std.sys.Clock.sleep(std.time.millis(5 + i.to_i64())) }
+            let got: Result<accounts.Account, accounts.Fault> = if i > 1 { try k.force("claude-me.json") } else { try k.refresh("claude-me.json") }
+            if got is .Ok(a) { if a.refresh_token() == "r0+" { let _ = fresh.fetch_add(1, .Relaxed) } } else { let _ = off.fetch_add(1, .Relaxed) }
+        }
+        assert fresh.load(.Relaxed) >= 10 && off.load(.Relaxed) <= 2
+        assert accounts.fakes.Control.look().sent == ["r0"]
+    }
+}

@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Checks the connection under sign-in and refresh against servers that fail at each awkward moment.
+
+A refresh token works once, so a request must leave once, and only "not one byte left" may be called
+"not sent". Everything here is on 127.0.0.1.
+"""
+import gzip, pathlib, socket, ssl, subprocess, sys, tempfile, threading, time
+
+BIN = pathlib.Path(__file__).resolve().parent.parent / "build/blood-proxy"
+bad = 0
+
+
+def serve(act, tls=None):
+    s = socket.create_server(("127.0.0.1", 0))
+    hits = []
+
+    def loop():
+        while True:
+            try: c, _ = s.accept()
+            except OSError: return
+            def one(c=c):
+                got = b""
+                try:
+                    if tls: c = tls.wrap_socket(c, server_side=True)
+                    act(c, hits)
+                except (OSError, ssl.SSLError): pass
+                finally: c.close()
+            threading.Thread(target=one, daemon=True).start()
+    threading.Thread(target=loop, daemon=True).start()
+    return s, s.getsockname()[1], hits
+
+
+def read(c, hits):
+    b = b""
+    while b"\r\n\r\n" not in b or (b"ontent-Length: 14" in b and not b.endswith(b"}")):
+        d = c.recv(65536)
+        if not d: break
+        b += d
+    hits.append(b)
+    return b
+
+
+def answer(c, body=b"{}", head=b"", status=b"200 OK"):
+    c.sendall(b"HTTP/1.1 " + status + b"\r\nContent-Length: %d\r\n" % len(body) + head + b"\r\n" + body)
+
+
+def check(name, url, want, hits=None, count=1, extra=(), method="POST"):
+    global bad
+    t = time.time()
+    r = subprocess.run([BIN, "fetch", url, "--once", method, *extra], capture_output=True, text=True, timeout=30).stdout.strip()
+    ok = want in r and (hits is None or len(hits) == count)
+    bad += not ok
+    print(f"  {'ok  ' if ok else 'FAIL'} {name}: {r!r}" + ("" if hits is None else f", request seen {len(hits)}x") + f", {time.time() - t:.1f}s")
+
+
+def case(name, act, want, count=1, **k):
+    s, port, hits = serve(act)
+    check(name, f"http://127.0.0.1:{port}/token", want, hits, count, **k)
+    s.close()
+    return hits
+
+
+h = case("a normal answer", lambda c, h: (read(c, h), answer(c, b'{"a":1}', b"X-One: 1\r\nX-Two: 2\r\n")), 'status 200, 3 headers, body {"a":1}')
+assert h[0].startswith(b"POST /token HTTP/1.1") and h[0].endswith(b'{"probe":true}') and b"User-Agent: blood-proxy" in h[0]
+case("a compressed answer", lambda c, h: (read(c, h), answer(c, gzip.compress(b'{"zip":1}'), b"Content-Encoding: gzip\r\n")), 'body {"zip":1}')
+case("a refusal keeps its body", lambda c, h: (read(c, h), answer(c, b'{"error":"invalid_grant"}', status=b"400 Bad Request")), 'status 400, 1 headers, body {"error":"invalid_grant"}')
+s, port, _ = serve(lambda c, h: None); s.close(); time.sleep(0.1)
+check("nothing is listening", f"http://127.0.0.1:{port}/token", "not sent")
+check("no such host", "http://nowhere.invalid/token", "not sent")
+case("closed after reading the request", lambda c, h: read(c, h), "outcome unknown")
+case("closed in the middle of the answer", lambda c, h: (read(c, h), c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n{")), "outcome unknown")
+case("never answers", lambda c, h: (read(c, h), time.sleep(8)), "outcome unknown", extra=("--ms", "1000"))
+case("answer stalls half way", lambda c, h: (read(c, h), c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n{"), time.sleep(8)), "outcome unknown", extra=("--ms", "1000"))
+target = case("a redirect isn't followed", lambda c, h: (read(c, h), answer(c, b"", b"Location: /elsewhere\r\n", b"307 Temporary Redirect")), "status 307")
+with tempfile.TemporaryDirectory() as d:
+    d = pathlib.Path(d)
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                    "-keyout", d / "k.pem", "-out", d / "c.pem"], check=True, capture_output=True)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(d / "c.pem", d / "k.pem")
+    s, port, hits = serve(lambda c, h: (read(c, h), answer(c)), ctx)
+    check("a certificate nobody vouches for", f"https://localhost:{port}/token", "not sent", hits, 0)
+    check("the same one, trusted", f"https://localhost:{port}/token", "status 200", hits, 1, ("--ca", str(d / "c.pem")))
+print("PASS" if not bad else f"{bad} FAILED")
+sys.exit(bool(bad))

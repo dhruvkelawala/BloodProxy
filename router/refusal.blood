@@ -1,0 +1,342 @@
+/// Why a request failed, and the answer its client gets: status, body and how long to wait.
+namespace router.refusal
+
+/// `Ours` is the router's own refusal, `Provider` a provider's answer, `Cooling` that every account for the
+/// model rests on a usage limit, and `Profile` that the client's profile forbids the only way on.
+@derive(Copy, Eq, Hash)
+pub enum Kind { Ours, Provider, Cooling, Profile }
+
+/// `Limit` says the whole pool rests on a usage limit until `pool_until`; `Wait` replaces the provider's own
+/// advice on when to come back with when the pool can serve again, 0 for at once.
+@derive(Copy, Eq, Hash)
+pub enum Pool { None, Limit, Wait }
+
+@derive(Eq, Hash)
+pub struct Refusal {
+    pub kind: Kind = .Ours
+    pub fault: router.fault.Fault = router.fault.Fault {}
+    pub failure: router.failure.Failure = router.failure.Failure {}
+    /// The provider's last error on the accounts that are resting now.
+    pub cause: Option<router.fault.Fault> = .None
+    /// Why each account is resting, counted, when the reasons differ.
+    pub blocked: str = ""
+    /// How long until some account is back, 0 when unknown.
+    pub wait: i64 = 0
+    /// When the provider said to come back.
+    pub until: i64 = 0
+    pub signed_out: bool = false
+    pub model: str = ""
+    pub claude: bool = false
+    pub signals: Vec<router.text.Header> = []
+    pub pool: Pool = .None
+    pub pool_until: i64 = 0
+    pub provider: str = ""
+    pub stop: bool = false
+    pub go_on: bool = false
+    /// The failure counts as inside a stream that never began.
+    pub bare: bool = false
+    /// The request is tied to an account that can't take it again.
+    pub replay: bool = false
+}
+
+pub fn ours(f: router.fault.Fault) -> Refusal { Refusal { fault: f.clone() } }
+pub fn error(code: str, message: str, status: u32) -> Refusal { Refusal { fault: router.fault.Fault { code: code.clone(), message: message.clone(), status } } }
+pub fn profile(code: str, field: str) -> Refusal { Refusal { kind: .Profile, fault: router.fault.Fault { code: code.clone(), message: field.clone(), status: 503 }, stop: true } }
+
+pub fn Refusal.code(r: Refusal) -> str { if r.kind is .Provider { router.text.trim(r.failure.code) } else { r.fault.code.clone() } }
+pub fn Refusal.status(r: Refusal) -> u32 { if r.kind is .Provider { r.failure.status } else if r.kind is .Cooling { 429 } else { r.fault.status } }
+pub fn Refusal.whole(r: Refusal) -> bool { r.kind is .Provider && (r.failure.whole || router.text.same(r.code(), router.fault.QUOTA)) }
+pub fn Refusal.stops(r: Refusal) -> bool { r.stop || (r.kind is .Provider && r.failure.stop && !r.go_on) }
+/// The fault to judge by: what would be kept on an account.
+pub fn Refusal.kept(r: Refusal) -> router.fault.Fault {
+    match r.kind { .Provider => r.failure.fault(), .Cooling => router.fault.Fault { code: "model_cooldown", status: 429 }, _ => r.fault.clone() }
+}
+pub fn Refusal.cools(r: Refusal) -> bool { r.kind is .Cooling || (r.pool is .Limit && r.pool_until != 0) || r.fault.code == "model_cooldown" }
+
+/// Go's way of writing a duration of whole seconds.
+pub fn span(seconds: i64) -> str {
+    let (h, m, s) = (seconds / 3600, seconds % 3600 / 60, seconds % 60)
+    if h > 0 { "${h}h${m}m${s}s" } else if m > 0 { "${m}m${s}s" } else { "${s}s" }
+}
+const SECOND: i64 = 1_000_000_000
+priv fn up(d: i64) -> i64 { if d <= 0 { 0 } else { (d - 1) / SECOND + 1 } }
+
+priv fn last_words(r: Refusal) -> str { match r.cause { .Some(f) => router.words.summary(f.shown()), .None => "" } }
+
+priv fn cooling(r: Refusal) -> str {
+    let said = "All credentials for model ${if r.model == "" { "requested model" } else { r.model.clone() }} are cooling down"
+    if r.provider != "" { said = "$said via provider ${r.provider}" }
+    let on = if r.provider == "" { "" } else { ",\"provider\":${router.json.quoted(r.provider)}" }
+    let last = last_words(r)
+    let shown = if r.wait > 0 && r.wait < SECOND { 1 } else { (r.wait + SECOND / 2) / SECOND }
+    let out = "{\"error\":{\"code\":\"model_cooldown\","
+    if last != "" { said = "$said (last error: $last)"; out = "${out}\"last_upstream_error\":${router.json.quoted(last)}," }
+    "$out\"message\":${router.json.quoted(said)},\"model\":${router.json.quoted(r.model)}$on,\"reset_seconds\":${up(r.wait)},\"reset_time\":\"${span(shown)}\"}}"
+}
+
+/// The refusal in words.
+pub fn Refusal.text(r: Refusal) -> str {
+    match r.kind {
+        .Provider => r.failure.shown(),
+        .Cooling => cooling(r),
+        .Profile => "{\"error\":{\"code\":${router.json.quoted(r.fault.code)}${if r.fault.message == "" { "" } else { ",\"field\":${router.json.quoted(r.fault.message)}" }}}}",
+        .Ours => {
+            let base = r.fault.shown()
+            let parts: Vec<str> = []
+            if r.blocked != "" && !base.contains(r.blocked) { parts.push("blocked: ${r.blocked}") }
+            let last = last_words(r)
+            if last != "" && !base.contains(last) { parts.push("last upstream error: $last") }
+            if parts.is_empty() { base } else { "$base (${std.text.join(parts, "; ")})" }
+        },
+    }
+}
+
+/// Tells the client which providers and model were asked for.
+pub fn Refusal.explained(r: Refusal, providers: Vec<str>, model: str) -> Refusal {
+    if !(r.kind is .Ours) || r.pool is .Limit || (r.fault.code != "auth_not_found" && r.fault.code != "auth_unavailable") { return r.clone() }
+    let names = std.text.join(providers, ",")
+    let asked = router.text.trim(model)
+    let base = router.text.trim(r.fault.message)
+    if base == "" { base = "no auth available" }
+    let parts: Vec<str> = ["providers=${if names == "" { "unknown" } else { names.clone() }}, model=${if asked == "" { "unknown" } else { asked }}"]
+    if r.blocked != "" && !base.contains(r.blocked) { parts.push("blocked: ${r.blocked}") }
+    let last = last_words(r)
+    if last != "" && !base.contains(last) { parts.push("last upstream error: $last") }
+    let out = r.clone()
+    out.fault.message = "$base (${std.text.join(parts, "; ")})"
+    if ",$names,".contains(",claude,") { out.fault.message = "${out.fault.message}; check Claude auth/key session and cooldown state via /v0/management/auth-files" }
+    if out.fault.status == 0 { out.fault.status = 503 }
+    out
+}
+
+/// How long the client should wait, in seconds; none when nobody knows.
+pub fn Refusal.retry_after(r: Refusal, now: i64) -> Option<i64> {
+    if !(r.pool is .None) { return if r.pool_until > now { .Some(up(r.pool_until - now)) } else { .None } }
+    if r.kind is .Cooling { return .Some(up(r.wait)) }
+    let left = if r.until != 0 { r.until - now } else if r.kind is .Ours { r.wait } else { 0 }
+    if left > 0 { .Some(up(left)) } else { .None }
+}
+
+pub struct Reply {
+    pub status: u32
+    pub headers: Vec<router.text.Header>
+    /// The provider's limit headers, for an owner who passes provider headers on.
+    pub extra: Vec<router.text.Header>
+    pub body: str
+}
+
+/// The HTTP answer. `format` is the wire format the client spoke, and `cooldown_status` replaces 429 when
+/// every account is resting, 0 to leave it.
+pub fn Refusal.reply(r: Refusal, format: str, cooldown_status: u32, now: i64) -> Reply {
+    let raw = if r.status() == 0 { 500 } else { r.status() }
+    let status = if raw == 429 && r.cools() && cooldown_status >= 400 && cooldown_status <= 599 { cooldown_status } else { raw }
+    let headers: Vec<router.text.Header> = [router.text.Header { name: "Content-Type", value: "application/json" }]
+    let wait = r.retry_after(now)
+    if wait is .Some(n) { headers.push(router.text.Header { name: "Retry-After", value: "$n" }) }
+    Reply { status, headers, extra: r.extra(now), body: if format == "claude" { claude(r, status, raw, wait) } else { generic(r, status, status != raw) } }
+}
+
+priv fn Refusal.extra(r: Refusal, now: i64) -> Vec<router.text.Header> {
+    if r.kind is .Cooling { return if r.claude && r.wait > 0 { claude_limits(r.signals, r.wait, now) } else { [] } }
+    let out: Vec<router.text.Header> = []
+    if r.kind is .Provider && (if r.bare { r.failure.status == 429 && r.pool is .Limit } else { r.failure.status == 429 || r.failure.inside }) { for h in r.failure.headers { if std.text.lower(router.text.trim(h.name)).starts_with("anthropic-ratelimit-") { out.push(router.text.Header { name: router.text.canonical(router.text.trim(h.name)), value: h.value.clone() }) } } }
+    out
+}
+
+/// The error message inside a JSON body, or nothing.
+priv fn inner(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    let root = router.json.parse(b)
+    for p in ["error.message", "message"] { let m = router.text.trim(router.json.text(b, router.json.get(b, root, p))); if m != "" { return m } }
+    ""
+}
+
+priv fn envelope(message: str, kind: str, code: str, more: str) -> str {
+    "{\"error\":{\"message\":${router.json.quoted(message)},\"type\":\"$kind\"${if code == "" { "" } else { ",\"code\":\"$code\"" }}$more}}"
+}
+
+priv fn generic(r: Refusal, status: u32, changed: bool) -> str {
+    let text = router.text.trim(r.text())
+    if text == "" { text = router.text.status(status); if text == "" { text = "HTTP $status" } }
+    let b = std.bytes.of_str(text)
+    let json = router.json.valid(b)
+    if r.signed_out && r.kind is .Ours {
+        let said = if json { inner(text) } else { "" }
+        return envelope(if said == "" { text } else { said }, "authentication_error", "upstream_authentication_required", ",\"retryable\":false")
+    }
+    if json {
+        if !changed { return squeezed(b) }
+        let said = inner(text)
+        text = if said != "" { said } else { router.text.status(status) }
+        if text == "" { text = "HTTP $status" }
+    }
+    if r.kind is .Provider && r.failure.fault().terms() { return envelope(router.words.safe(text), "permission_error", router.fault.TERMS, ",\"retryable\":false") }
+    if r.fault.code == "session_auth_unavailable" { return envelope(text, "server_error", "session_auth_unavailable", ",\"retryable\":${r.fault.retryable}") }
+    match status {
+        401 => envelope(text, "authentication_error", "invalid_api_key", ""),
+        403 => envelope(text, "permission_error", if router.text.key(text) == "error code: 1010" { "unauthorized_client" } else { "insufficient_quota" }, ""),
+        429 => envelope(text, "rate_limit_error", "rate_limit_exceeded", ""),
+        404 => envelope(text, "invalid_request_error", "model_not_found", ""),
+        408 => envelope(text, "server_error", "request_timeout", ""),
+        _ => if status >= 500 { envelope(text, "server_error", "internal_server_error", "") } else { envelope(text, "invalid_request_error", "", "") },
+    }
+}
+
+/// JSON without the space between its tokens.
+priv fn squeezed(b: [u8]) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' {
+            let end = router.json.string_end(b, i) ?? b.len()
+            for k in i..end { out.push(b[k]) }
+            i = end
+            continue
+        }
+        if c != ' ' && c != '\n' && c != '\t' && c != '\r' { out.push(c) }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn claude_kind(status: u32) -> str {
+    match status {
+        401 => "authentication_error", 402 => "billing_error", 403 => "permission_error", 404 => "not_found_error", 409 => "conflict_error"
+        413 => "request_too_large", 429 => "rate_limit_error", 408 => "timeout_error", 504 => "timeout_error", 529 => "overloaded_error"
+        _ => if status >= 500 { "api_error" } else { "invalid_request_error" },
+    }
+}
+
+/// Anthropic's error object, made from whatever shape of error there is.
+priv fn claude(r: Refusal, status: u32, raw: u32, wait: Option<i64>) -> str {
+    let whole = router.text.trim(r.text())
+    if whole == "" { whole = router.text.status(raw) }
+    let kind = claude_kind(status)
+    let message = whole.clone()
+    let b = std.bytes.of_str(whole)
+    let root = router.json.parse(b)
+    if router.json.valid(b) && root.is_object() && !router.json.overflows(b) {
+        let e = router.json.last(b, root, "error")
+        let from = if e.is_object() { e } else { root }
+        let k = string(b, from, "type")
+        if k != "" && (e.is_object() || k != "error") { kind = k }
+        let said = string(b, from, "message")
+        if said == "" && e.is_object() { said = string(b, from, "code") }
+        if said != "" { message = said }
+    }
+    if kind == "invalid_request_error" && too_long(message) { message = "prompt is too long: $message" }
+    if status != raw { kind = claude_kind(status) }
+    if raw == 429 && r.cools() { if wait is .Some(n) { if n > 0 { message = "$message (retry after ${span(n)})" } } }
+    let more = ""
+    if r.kind is .Profile {
+        message = r.fault.code.clone()
+        more = ",\"code\":${router.json.quoted(r.fault.code)}${if r.fault.message == "" { "" } else { ",\"field\":${router.json.quoted(r.fault.message)}" }}"
+    }
+    if router.fault.lost_thread(status, whole) { more = "$more,\"details\":{\"error_code\":\"thread_not_found\"}" }
+    "{\"type\":\"error\",\"error\":{\"type\":${router.json.quoted(kind)},\"message\":${router.json.quoted(message)}$more}}"
+}
+priv fn string(b: [u8], n: router.json.Node, name: str) -> str { let v = router.json.last(b, n, name); if v.is_text() { router.text.trim(router.json.decoded(b, v)) } else { "" } }
+
+/// Google's words for a prompt over the limit. Claude Code compacts when it reads "prompt is too long".
+priv fn too_long(message: str) -> bool {
+    let rest = std.text.lower(message)
+    if rest.starts_with("prompt is too long") { return false }
+    loop {
+        let at = rest.find("input token count") catch { NotFound {} => return false }
+        rest = router.text.part(rest, at + 17, rest.len())
+        let next = router.text.trim(rest)
+        if next.starts_with("(") { let end = next.find(")") catch { NotFound {} => std.u64.MAX }; if end != std.u64.MAX { next = router.text.trim(router.text.part(next, end + 1, next.len())) } }
+        if next.starts_with("exceeds the maximum") { return true }
+    }
+}
+
+priv fn limit_header(window: str, field: str) -> str { router.text.canonical("Anthropic-Ratelimit-Unified-$window-$field") }
+priv fn open(status: str) -> bool { let s = router.text.key(status); s == "allowed" || s == "allowed_warning" }
+priv fn is_no(status: str) -> bool { router.text.key(status) == "rejected" }
+
+/// Claude's limit headers for a pool that rests, from the ones of the account that is back first, so that
+/// Claude Code shows the right window and time.
+pub fn claude_limits(signals: Vec<router.text.Header>, wait: i64, now: i64) -> Vec<router.text.Header> {
+    let at = "${now / SECOND + up(wait)}"
+    let h: Vec<router.text.Header> = []
+    let long = wait > 5 * 3600 * SECOND
+    router.text.set_header(mut h, "Anthropic-Ratelimit-Unified-Status", "rejected")
+    let known = router.failure.rejected_signals("claude", signals)
+    if known.is_empty() {
+        let w = if long { "7d" } else { "5h" }
+        router.text.set_header(mut h, "Anthropic-Ratelimit-Unified-Reset", at)
+        router.text.set_header(mut h, "Anthropic-Ratelimit-Unified-Representative-Claim", if long { "seven_day" } else { "five_hour" })
+        router.text.set_header(mut h, "Anthropic-Ratelimit-Unified-Overage-Status", "rejected")
+        router.text.set_header(mut h, limit_header(w, "Status"), "rejected")
+        router.text.set_header(mut h, limit_header(w, "Reset"), at)
+        return h
+    }
+    for s in known { if std.text.lower(s.name).starts_with("anthropic-ratelimit-unified-") { router.text.set_header(mut h, s.name, s.value) } }
+    router.text.set_header(mut h, "Anthropic-Ratelimit-Unified-Status", "rejected")
+    router.text.set_header(mut h, "Anthropic-Ratelimit-Unified-Reset", at)
+    let windows: Vec<str> = []
+    for x in h { let w = router.failure.window(x.name); if w != "" && is_no(x.value) { windows.push(w) } }
+    windows.sort()
+    let claim = router.text.key(router.text.header(h, "Anthropic-Ratelimit-Unified-Representative-Claim"))
+    if windows.is_empty() && claim == "" && only_extra(h) {
+        claim = "overage"
+        router.text.set_header(mut h, "Anthropic-Ratelimit-Unified-Representative-Claim", claim)
+    }
+    if windows.is_empty() && claim != "overage" {
+        let w = window_of(h, claim, long)
+        if w != "" && router.text.trim(router.text.header(h, limit_header(w, "Status"))) == "" {
+            router.text.set_header(mut h, limit_header(w, "Status"), "rejected")
+            windows.push(w)
+        }
+    }
+    if windows.len() == 1 { router.text.set_header(mut h, limit_header(windows[0], "Reset"), at) } else {
+        let last = ""
+        let most: i64 = 0
+        for w in windows {
+            let name = limit_header(w, "Reset")
+            let old = router.text.trim(router.text.header(h, name))
+            if old == "" { router.text.set_header(mut h, name, at); continue }
+            let n = std.num.parse_i64(old) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+            if last == "" || n >= most { last = name; most = n }
+        }
+        if last != "" { router.text.set_header(mut h, last, at) }
+    }
+    if claim == "" { let c = claim_of(h, windows, long); if c != "" { router.text.set_header(mut h, "Anthropic-Ratelimit-Unified-Representative-Claim", c) } }
+    if router.text.trim(router.text.header(h, "Anthropic-Ratelimit-Unified-Overage-Status")) == "" { router.text.set_header(mut h, "Anthropic-Ratelimit-Unified-Overage-Status", "rejected") }
+    h
+}
+
+priv fn window_status(h: Vec<router.text.Header>, w: str) -> str { router.text.trim(router.text.header(h, limit_header(w, "Status"))) }
+priv fn extra_refused(h: Vec<router.text.Header>) -> bool { is_no(window_status(h, "Overage")) || router.text.trim(router.text.header(h, "Anthropic-Ratelimit-Unified-Overage-Disabled-Reason")) != "" }
+priv fn below(raw: str) -> bool { let x = std.num.parse_f64(router.text.trim(raw)) catch { std.Malformed { .. } => return false }; x >= 0.0 && x < 1.0 }
+
+priv fn only_extra(h: Vec<router.text.Header>) -> bool {
+    if !extra_refused(h) { return false }
+    let (five, seven) = (window_status(h, "5h"), window_status(h, "7d"))
+    if open(five) && open(seven) { return true }
+    let used = router.text.trim(router.text.header(h, limit_header("5h", "Utilization")))
+    if open(seven) && five == "" && (used == "" || below(used)) { return true }
+    open(five) && seven == "" && below(router.text.header(h, limit_header("7d", "Utilization")))
+}
+
+/// The window a claim is about, or the one that isn't known to be open.
+priv fn window_of(h: Vec<router.text.Header>, claim: str, long: bool) -> str {
+    if claim == "seven_day_overage_included" { return "7d_oi" }
+    if router.text.without_prefix(claim, "seven_day_") is .Some(x) { return if x == "" { "" } else { "7d_$x" } }
+    if claim == "seven_day" { return "7d" }
+    if claim == "five_hour" { return "5h" }
+    if claim != "" { return "" }
+    let (five, seven) = (open(window_status(h, "5h")), open(window_status(h, "7d")))
+    if five && seven { "" } else if five { "7d" } else if seven { "5h" } else if long { "7d" } else { "5h" }
+}
+
+priv fn claim_of(h: Vec<router.text.Header>, windows: Vec<str>, long: bool) -> str {
+    if windows.contains("7d_oi") { return "seven_day_overage_included" }
+    for w in windows { if router.text.without_prefix(w, "7d_") is .Some(x) { return "seven_day_$x" } }
+    if windows.contains("7d") { return "seven_day" }
+    if windows.contains("5h") { return "five_hour" }
+    if !windows.is_empty() { return windows[0].clone() }
+    if extra_refused(h) { return "overage" }
+    match window_of(h, "", long) { "7d" => "seven_day", "5h" => "five_hour", _ => "" }
+}

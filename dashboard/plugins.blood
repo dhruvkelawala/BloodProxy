@@ -1,0 +1,201 @@
+/// Plugins, which this proxy doesn't run. The page still asks after them, so these answer as Go does
+/// where plugins are turned off.
+namespace dashboard
+
+/// What the config says about plugins.
+priv struct PluginConf { enabled: bool = false, dir: str = "plugins", sources: Vec<str> = [], insecure: Vec<str> = [], configured: Vec<(str, bool)> = [] }
+
+priv fn plugin_conf(file: Vec<u8>) -> PluginConf {
+    let out = PluginConf {}
+    let layout = settings.normalize_layout(file, true) catch { settings.Refused { .. } => return out }
+    let s = settings.read_stream(layout.text) catch { settings.Refused { .. } => return out }
+    if s.docs.len() == 0 { return out }
+    let p = lookup(s.tree, s.tree.child(s.docs[0], 0), ["plugins"])
+    if p == settings.yml.NONE { return out }
+    out.enabled = bare_text(s.tree, value_at(s.tree, p, "enabled")) == "true"
+    let dir = bare_text(s.tree, value_at(s.tree, p, "dir"))
+    if dir != "" { out.dir = std.path.normalize(dir) }
+    let sources = value_at(s.tree, p, "store-sources")
+    if sources != settings.yml.NONE && s.tree.kind(sources) == .Sequence { for i in 0..s.tree.len(sources) { out.sources.push(bare_text(s.tree, s.tree.child(sources, i))) } }
+    let rules = value_at(s.tree, p, "store-auth")
+    if rules != settings.yml.NONE && s.tree.kind(rules) == .Sequence {
+        for i in 0..s.tree.len(rules) { let one = s.tree.child(rules, i); if bare_text(s.tree, value_at(s.tree, one, "allow-insecure")) == "true" { out.insecure.push(bare_text(s.tree, value_at(s.tree, one, "match"))) } }
+    }
+    let all = value_at(s.tree, p, "configs")
+    if all != settings.yml.NONE && s.tree.kind(all) == .Mapping {
+        let i: u64 = 0
+        while i + 1 < s.tree.len(all) { out.configured.push((s.tree.text(s.tree.child(all, i)), bare_text(s.tree, value_at(s.tree, s.tree.child(all, i + 1), "enabled")) == "true")); i += 2 }
+    }
+    out.configured.sort_by({ (a: (str, bool), b: (str, bool)) -> Ordering => std.text.cmp(a.0, b.0) })
+    out
+}
+
+priv fn plugins() -> Response needs { ConfigFile } {
+    let c = plugin_conf(ConfigFile.read() catch { std.sys.IoError { .. } => return refusal(500, "read_failed") })
+    let out: Vec<std.json.Value> = []
+    for p in c.configured {
+        out.push(obj([
+            ("id", text(escape_html(p.0))), ("path", text("")), ("configured", flag(true)), ("registered", flag(false)), ("enabled", flag(p.1)), ("effective_enabled", flag(false)), ("supports_oauth", flag(false)),
+            ("oauth_provider", text("")), ("supports_quota", flag(false)), ("logo", text("")), ("config_fields", list([])), ("menus", list([])), ("metadata", .Null),
+        ]))
+    }
+    reply(200, obj([("plugins_enabled", flag(c.enabled)), ("plugins_dir", text(escape_html(c.dir))), ("plugins", list(out))]))
+}
+
+priv fn plugin_id_ok(id: str) -> bool {
+    if id == "" || id.len() > 128 || !std.text.is_ascii_alnum(id.byte(0)) { return false }
+    for i in 0..id.len() { let c = id.byte(i); if !std.text.is_ascii_alnum(c) && c != '.' && c != '_' && c != '-' { return false } }
+    true
+}
+priv fn bad_plugin_id() -> Response { explained(400, "invalid_plugin_id", "invalid plugin id") }
+
+/// Plugin routes, whose ids sit in the middle of the path.
+priv fn plugin_route(method: str, below: str) -> Option<Place> {
+    let parts = below.split("/")
+    if parts[0] == "plugin-routes" && parts.len() >= 3 && parts[1] != "" && method != "OPTIONS" && method != "HEAD" { return .Some(Place { op: .PluginRoute, rest: parts[1].clone() }) }
+    if parts[0] != "plugins" { return .None }
+    if parts.len() == 2 && parts[1] != "" && method == "DELETE" { return .Some(Place { op: .PluginDelete, rest: parts[1].clone() }) }
+    if parts.len() == 4 && parts[1] == "store" && parts[2] != "" && parts[3] == "install" && method == "POST" { return .Some(Place { op: .PluginInstall, rest: parts[2].clone() }) }
+    if parts.len() == 3 && parts[1] != "" && parts[2] == "quota" && (method == "GET" || method == "POST" || method == "DELETE") { return .Some(Place { op: .PluginQuota, rest: parts[1].clone() }) }
+    .None
+}
+
+/// Takes a plugin's settings out of the config. There is no file of its to delete.
+priv fn plugin_delete(d: Dashboard, id: str, s: Seat) -> Response needs { ConfigFile, Traffic, Notes, std.sys.Random } {
+    if !plugin_id_ok(id) { return bad_plugin_id() }
+    let c = plugin_conf(ConfigFile.read() catch { std.sys.IoError { .. } => return refusal(500, "read_failed") })
+    if !c.configured.any({ p => p.0 == id }) { return explained(404, "plugin_not_found", "plugin not found") }
+    let r = Request { method: "DELETE", path: "", client: "" }
+    let done = d.editing.with_mutex({ mut n => n += 1; change_config(d, r, ["plugins", "configs", id.clone()], false, s) })
+    if done.status != 200 { return explained(500, "config_save_failed", "the config file can't be written") }
+    reply(200, obj([("status", text("deleted")), ("id", text(id)), ("path", text("")), ("file_deleted", flag(false)), ("configured", flag(true)), ("registered", flag(false)), ("restart_required", flag(false))]))
+}
+
+priv fn plugin_install(id: str) -> Response {
+    if !plugin_id_ok(id) { return bad_plugin_id() }
+    explained(501, "plugins_unsupported", "this proxy doesn't run plugins")
+}
+
+priv fn plugin_quota(k: accounts.Keeper, r: Request, s: Seat) -> Response {
+    let index = r.asked_bare("auth_index")
+    if index == "" { index = r.asked_bare("authIndex") }
+    if r.method == "POST" || (index == "" && r.body.len() > 0) {
+        let v = body_object(r.body) catch { Unfit {} => return if r.method == "POST" { refusal(400, "invalid request body") } else { refusal(400, "auth_index is required") } }
+        for name in ["auth_index", "authIndex"] { if index == "" { index = accounts.trimmed(text_field(v, name) catch { Unfit {} => return refusal(400, "invalid request body") } ?? "") } }
+    }
+    if index == "" { return refusal(400, "auth_index is required") }
+    if caller_by(k, s, index) is .Nobody { return refusal(404, "auth not found") }
+    refusal(404, "quota provider not found for plugin")
+}
+
+priv fn plugin_call(id: str, r: Request) -> Response {
+    if !plugin_id_ok(id) { return bad_plugin_id() }
+    let marks = every_header(r, "X-CPA-Plugin-Generation")
+    let sums = every_header(r, "X-CPA-Plugin-SHA256")
+    if marks.len() == 0 { return explained(400, "missing_plugin_generation", "X-CPA-Plugin-Generation header is required") }
+    if marks.len() > 1 { return explained(400, "invalid_plugin_generation", "duplicate X-CPA-Plugin-Generation header") }
+    if (settings.yml.go_uint(marks[0], 10) ?? 0) == 0 { return explained(400, "invalid_plugin_generation", "invalid X-CPA-Plugin-Generation header") }
+    if sums.len() > 1 { return explained(400, "invalid_plugin_sha256", "duplicate X-CPA-Plugin-SHA256 header") }
+    if sums.len() == 1 && !(sums[0].len() == 64 && std.enc.is_lower_hex(std.text.lower(sums[0]))) { return explained(400, "invalid_plugin_sha256", "X-CPA-Plugin-SHA256 header must be a 64-character hex SHA-256 digest") }
+    explained(404, "plugin_route_not_found", "plugin management route not found")
+}
+priv fn every_header(r: Request, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in r.headers { if std.text.eq_ignore_ascii_case(h.name, name) { out.push(accounts.trimmed(h.value)) } }
+    out
+}
+
+const REGISTRY: str = "https://raw.githubusercontent.com/router-for-me/CLIProxyAPI-Plugins-Store/main/registry.json"
+
+priv struct Source { id: str, name: str, url: str }
+/// Why a registry was refused.
+priv struct BadRegistry { why: str }
+
+/// The plugins on offer, from the official registry and any the config adds.
+priv fn plugin_store(s: Seat) -> Response needs { ConfigFile, Outbound } {
+    let c = plugin_conf(ConfigFile.read() catch { std.sys.IoError { .. } => return refusal(500, "read_failed") })
+    let sources: Vec<Source> = [Source { id: "official", name: "Official", url: REGISTRY }]
+    for u in c.sources {
+        if u == "" || sources.any({ x => x.url == u }) { continue }
+        let host = match read_address(u) { .Some(a) => if a.host == "" { u.clone() } else { a.host.clone() }, .None => u.clone() }
+        sources.push(Source { id: "source-${accounts.hash_hex(u)[0..12]}", name: host, url: u.clone() })
+    }
+    let found: Vec<std.json.Value> = []
+    let failed: Vec<std.json.Value> = []
+    let first: str = ""
+    let shown_sources: Vec<std.json.Value> = []
+    for x in sources {
+        shown_sources.push(obj([("id", text(x.id)), ("name", text(escape_html(x.name))), ("url", text(escape_html(x.url)))]))
+        match try registry(x, c, s) {
+            .Ok(all) => found.append_cloned(all),
+            .Err(e) => { if first == "" { first = e.why.clone() }; failed.push(obj([("source_id", text(x.id)), ("source_name", text(escape_html(x.name))), ("source_url", text(escape_html(x.url))), ("message", text(escape_html(e.why)))])) },
+        }
+    }
+    if found.len() == 0 && failed.len() > 0 { return explained(502, "plugin_store_registry_failed", first) }
+    let out: Vec<(str, std.json.Value)> = [("plugins_enabled", flag(c.enabled)), ("plugins_dir", text(escape_html(c.dir))), ("sources", list(shown_sources)), ("plugins", list(found))]
+    if failed.len() > 0 { out.push(("source_errors", list(failed))) }
+    reply(200, obj(out))
+}
+
+priv fn need(v: std.json.Value, name: str) -> str fails { BadRegistry } { accounts.trimmed(text_field(v, name) catch { Unfit {} => fail BadRegistry { why: "decode registry: $name isn't text" } } ?? "") }
+
+priv fn registry(x: Source, c: PluginConf, s: Seat) -> Vec<std.json.Value> needs { Outbound } fails { BadRegistry } {
+    let .Some(at) = read_address(x.url) else { fail BadRegistry { why: "invalid plugin store url" } }
+    if at.scheme == "" || at.host == "" { fail BadRegistry { why: "invalid plugin store url" } }
+    if at.user { fail BadRegistry { why: "plugin store url must not contain credentials" } }
+    if at.scheme == "http" && !c.insecure.any({ m => m != "" && x.url.starts_with(m) }) { fail BadRegistry { why: "insecure plugin store url requires matching allow-insecure auth rule" } }
+    let call = Call { method: "GET", url: x.url.clone(), proxy: proxy_address(s.settings.requests.proxy_url.value) ?? "", headers: [accounts.head("Accept", "application/json"), accounts.head("User-Agent", accounts.USER_AGENT)] }
+    let a = Outbound.call(call) catch { Unreached { .. } => fail BadRegistry { why: "request ${x.url} failed" } }
+    if a.status != 200 { fail BadRegistry { why: "request ${x.url} returned status ${a.status}" } }
+    let v = first_value(a.body) ?? fail BadRegistry { why: "decode registry: it isn't JSON" }
+    let version = match pick(v, "schema_version") { .Some(n) => n.as_i64() ?? 0, .None => 0 }
+    if version != 1 && version != 2 { fail BadRegistry { why: "unsupported schema_version $version" } }
+    let out: Vec<std.json.Value> = []
+    let seen: Vec<str> = []
+    let all = pick(v, "plugins") ?? list([])
+    let .List { items } = all else { fail BadRegistry { why: "decode registry: plugins isn't a list" } }
+    for i in 0..items.len() {
+        let p = items.get(i)
+        let id = need(p, "id")?
+        for name in ["id", "name", "description", "author"] { if need(p, name)? == "" { fail BadRegistry { why: "plugins[$i]: missing required field $name" } } }
+        if !plugin_id_ok(id) { fail BadRegistry { why: "plugins[$i]: invalid plugin id ${go_quote(id)}" } }
+        if seen.contains(id) { fail BadRegistry { why: "plugins[$i]: duplicate plugin id ${go_quote(id)}" } }
+        seen.push(id.clone())
+        out.push(offer(x, c, p, id, i, version)?)
+    }
+    out
+}
+
+/// One plugin as the page lists it. Everything a registry says is escaped, because it ends up in HTML.
+priv fn offer(x: Source, c: PluginConf, p: std.json.Value, id: str, i: u64, version: i64) -> std.json.Value fails { BadRegistry } {
+    let plan = pick(p, "install") ?? obj([])
+    let kind = std.text.lower(need(plan, "type")?)
+    if kind == "" { kind = "github-release" }
+    if kind != "github-release" && kind != "direct" { fail BadRegistry { why: "plugins[$i]: unsupported install type ${go_quote(kind)}" } }
+    if kind == "direct" && version == 1 { fail BadRegistry { why: "plugins[$i]: direct install requires schema_version 2" } }
+    if kind == "github-release" && need(p, "repository")? == "" { fail BadRegistry { why: "plugins[$i]: missing required field repository" } }
+    if kind == "direct" && need(p, "version")? == "" { fail BadRegistry { why: "plugins[$i]: missing required field version" } }
+    let mine = c.configured.find_index({ q => q.0 == id })
+    let out: Vec<(str, std.json.Value)> = [
+        ("store_id", text("${x.id}/${escape_html(id)}")), ("source_id", text(x.id)), ("source_name", text(escape_html(x.name))), ("source_url", text(escape_html(x.url))), ("id", text(escape_html(id))),
+        ("install_type", text(kind)), ("auth_required", flag(flag_field(p, "auth_required") catch { Unfit {} => Option<bool>.None } ?? false)), ("auth_configured", flag(false)),
+        ("installed", flag(false)), ("installed_version", text("")), ("path", text("")), ("configured", flag(mine is .Some(_))), ("registered", flag(false)),
+        ("enabled", flag(match mine { .Some(j) => c.configured[j].1, .None => false })), ("effective_enabled", flag(false)), ("update_available", flag(false)),
+    ]
+    for name in ["name", "description", "author", "version", "repository"] { out.push((name.clone(), text(escape_html(need(p, name)?)))) }
+    for name in ["logo", "homepage", "license"] { let t = need(p, name)?; if t != "" { out.push((name.clone(), text(escape_html(t)))) } }
+    let tags: Vec<str> = []
+    let said: Vec<str> = texts_field(p, "tags") catch { Unfit {} => [] }
+    for t in said { tags.push(escape_html(accounts.trimmed(t))) }
+    if tags.len() > 0 { out.push(("tags", texts(tags))) }
+    if kind == "direct" {
+        let places: Vec<std.json.Value> = []
+        if pick(plan, "artifacts") is .Some(all) { if all is .List { items } { for j in 0..items.len() {
+            let one = obj([("goos", text(escape_html(std.text.lower(need(items.get(j), "goos")?)))), ("goarch", text(escape_html(std.text.lower(need(items.get(j), "goarch")?))))])
+            if !places.contains(one) { places.push(one) }
+        } } }
+        if places.len() > 0 { out.push(("platforms", list(places))) }
+    }
+    if mine is .Some(_) { out.push(("install_source_status", text("assumed"))) }
+    obj(out)
+}

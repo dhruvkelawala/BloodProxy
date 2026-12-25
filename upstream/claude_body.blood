@@ -1,0 +1,629 @@
+/// What Go changes in a request body before it goes to Claude. Each function is one step, named for
+/// what it does, and `claude.blood` runs them in Go's order.
+namespace upstream
+
+priv fn canonical(model: str) -> str {
+    let m = low(model)
+    let cut = m.rfind("/") catch { NotFound => return m }
+    m[cut + 1..].clone()
+}
+
+priv fn in_family(m: str, name: str) -> bool { m == name || m.starts_with("$name-") || m.starts_with("$name[") }
+
+priv fn is_opus55(m: str) -> bool { m == "claude-opus-5-5" || m.starts_with("claude-opus-5-5[") }
+priv fn is_haiku55(m: str) -> bool { in_family(m, "claude-haiku-5-5") || in_family(m, "claude-haiku-5.5") }
+
+priv fn is_fable51(m: str) -> bool {
+    for t in ["fable-5-1", "fable-5.1"] {
+        let at = m.find(t) catch { NotFound => continue }
+        let next = at + t.len()
+        if next >= m.len() || !std.text.is_ascii_digit(m.byte(next)) { return true }
+    }
+    false
+}
+
+/// Models that check a signed thinking block against the conversation it was made in.
+priv fn binds_thinking(model: str) -> bool {
+    let m = canonical(model)
+    is_opus55(m) || in_family(m, "claude-sonnet-5-5") || in_family(m, "claude-opus-5-6") || in_family(m, "claude-sonnet-5-6")
+        || is_haiku55(m) || is_fable51(m) || in_family(m, "claude-fable-5-2") || in_family(m, "claude-fable-5.2")
+}
+
+const NO_SYSTEM_TURNS: str = " claude-3-5-haiku-20241022 claude-3-5-haiku-latest claude-3-7-sonnet-20250219 claude-3-7-sonnet-latest claude-haiku-4-5 claude-haiku-4-5-20251001 claude-opus-4 claude-opus-4-20250514 claude-opus-4-1 claude-opus-4-1-20250805 claude-opus-4-5 claude-opus-4-5-20251101 claude-opus-4-6 claude-opus-4-7 claude-sonnet-4 claude-sonnet-4-20250514 claude-sonnet-4-5 claude-sonnet-4-5-20250929 claude-sonnet-4-6 "
+
+/// Older models refuse a `system` turn in the middle of a conversation.
+priv fn lacks_system_turns(model: str) -> bool { let m = canonical(model); m != "" && !m.contains(" ") && NO_SYSTEM_TURNS.contains(" $m ") }
+
+priv fn put_if_other(mut d: Doc, path: str, value: str) {
+    let v = d.get(path)
+    if !(v.is_text() && v.is(value)) { let _ = Doc.put(mut d, path, value) }
+}
+
+/// Opus and Sonnet 5.5 and 5.6 can't be told to use a tool, only allowed to.
+priv fn soften_tool_choice(mut d: Doc, model: str) {
+    let m = low(split_model(low(model)).0)
+    let cut = m.rfind("/") catch { NotFound => NOWHERE }
+    if cut != NOWHERE && cut + 1 < m.len() { m = m[cut + 1..].clone() }
+    if !is_no_force_model(m) { return }
+    let t = d.get("tool_choice.type")
+    if !(t.is("any") || t.is("tool")) { return }
+    let _ = Doc.put(mut d, "tool_choice.type", "auto")
+    let _ = Doc.delete(mut d, "tool_choice.name")
+}
+
+/// `claude-(opus|sonnet)-5-(5|6)`, then optionally `-high` or `-reasoning`, `-DATE` and `[...]`.
+priv fn is_no_force_model(m: str) -> bool {
+    let rest: str = ""
+    for name in ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5", "claude-sonnet-5-6"] { if m.starts_with(name) { rest = m[name.len()..].clone(); if rest == "" { return true } } }
+    if rest == "" { return false }
+    if rest.starts_with("-high") { rest = rest[5..].clone() } else if rest.starts_with("-reasoning") { rest = rest[10..].clone() }
+    if rest.len() >= 9 && rest.byte(0) == '-' && digits(rest[1..9], false) { rest = rest[9..].clone() }
+    if rest == "" { return true }
+    let n = rest.len()
+    n > 2 && rest.byte(0) == '[' && rest.byte(n - 1) == ']' && !rest[1..n - 1].contains("[") && !rest[1..n - 1].contains("]")
+}
+
+priv fn forces_tool(b: Json) -> bool { let t = b.get("tool_choice.type"); t.is("any") || t.is("tool") }
+
+/// Claude refuses thinking together with a forced tool.
+priv fn no_thinking_when_forced(mut d: Doc) {
+    if !forces_tool(d.view()) { return }
+    let _ = Doc.delete(mut d, "thinking")
+    drop_effort(mut d)
+}
+
+/// Fills in `max_tokens`, which Claude requires, from the catalogue.
+priv fn need_max_tokens(mut d: Doc, known: Option<Model>) {
+    if d.get("max_tokens").exists() || known is .None { return }
+    let n = if known is .Some(m) && m.max_tokens > 0 { m.max_tokens } else { 1024 }
+    let _ = Doc.put_int(mut d, "max_tokens", n)
+}
+
+/// Drops the sampling settings Claude refuses. A native client's own valid ones stay; a translated
+/// request loses `temperature` and `top_p` altogether.
+priv fn fix_sampling(mut d: Doc, native: bool) {
+    let t = low(d.get("thinking.type").text())
+    let thinking = t == "enabled" || t == "adaptive" || t == "auto"
+    if !native {
+        let _ = Doc.delete(mut d, "temperature")
+        let _ = Doc.delete(mut d, "top_p")
+        if thinking { let _ = Doc.delete(mut d, "top_k") }
+        return
+    }
+    if thinking {
+        let hot = d.get("temperature")
+        if hot.exists() && number_of(hot) != 1.0 { let _ = Doc.delete(mut d, "temperature") }
+        let top = d.get("top_p")
+        if top.exists() && number_of(top) < 0.95 { let _ = Doc.delete(mut d, "top_p") }
+        let _ = Doc.delete(mut d, "top_k")
+        return
+    }
+    if d.get("temperature").exists() && d.get("top_p").exists() { let _ = Doc.delete(mut d, "top_p") }
+}
+
+/// The value of a JSON number; anything else counts as 0.
+priv fn number_of(v: Json) -> f64 { if v.is_number() { v.number() } else { 0.0 } }
+
+/// One `cache_control` in the order Claude reads them, with the path of the block that has it.
+@derive(Copy)
+priv struct Mark { part: u8, i: u64, j: u64, value: Json }
+
+const TOOLS: u8 = 0
+const SYSTEM: u8 = 1
+const MESSAGES: u8 = 2
+const WHOLE: u8 = 3
+
+priv fn mark_path(part: u8, i: u64, j: u64) -> str {
+    if part == TOOLS { "tools.$i.cache_control" } else if part == SYSTEM { "system.$i.cache_control" }
+        else if part == MESSAGES { "messages.$i.content.$j.cache_control" } else { "cache_control" }
+}
+
+priv fn marks(b: Json) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    for part in [TOOLS, SYSTEM] {
+        let list = if part == TOOLS { b.member("tools") } else { b.member("system") }
+        if !list.is_array() { continue }
+        let items = list.items()
+        for i in 0..items.len() { let v = items[i].member("cache_control"); if v.exists() { out.push(Mark { part, i, j: 0, value: v }) } }
+    }
+    let turns = b.member("messages")
+    if turns.is_array() {
+        let items = turns.items()
+        for i in 0..items.len() {
+            let content = items[i].member("content")
+            if !content.is_array() { continue }
+            let blocks = content.items()
+            for j in 0..blocks.len() { let v = blocks[j].member("cache_control"); if v.exists() { out.push(Mark { part: MESSAGES, i, j, value: v }) } }
+        }
+    }
+    let top = b.member("cache_control")
+    if top.exists() { out.push(Mark { part: WHOLE, i: 0, j: 0, value: top }) }
+    out
+}
+
+priv fn is_mark(v: Json) -> bool { v.is_object() && v.get("type").is_text() && v.get("type").is("ephemeral") }
+
+/// Paths of the valid marks, and of those with something to remove, worked out before any edit.
+priv struct Spots { paths: Vec<str>, parts: Vec<u8> }
+
+/// Claude allows four cache marks, one fewer when continuing a thread. The least useful go first:
+/// system ones but the last, tools but the last, messages from the oldest, then the rest.
+priv fn limit_marks(mut d: Doc, most: u64) {
+    let room = if d.get("thread").has() && most > 0 { most - 1 } else { most }
+    let lists: Vec<Vec<str>> = [[], [], [], []]
+    let total: u64 = 0
+    for m in marks(d.view()) { if is_mark(m.value) { lists[m.part.to_u64()].push(mark_path(m.part, m.i, m.j)); total += 1 } }
+    if total <= room { return }
+    let excess = total - room
+    let doomed: Vec<str> = []
+    for part in [SYSTEM, TOOLS] { let l = lists[part.to_u64()].len(); if l > 1 { for i in 0..l - 1 { doomed.push(lists[part.to_u64()][i].clone()) } } }
+    for p in lists[2] { doomed.push(p.clone()) }
+    for part in [SYSTEM, TOOLS] { let l = lists[part.to_u64()].len(); if l > 0 { doomed.push(lists[part.to_u64()][l - 1].clone()) } }
+    for p in lists[3] { doomed.push(p.clone()) }
+    for i in 0..excess { let _ = Doc.delete(mut d, doomed[i]) }
+}
+
+priv fn drop_ttls(mut d: Doc) {
+    let gone: Vec<str> = []
+    for m in marks(d.view()) { if m.value.is_object() && m.value.get("ttl").exists() { gone.push("${mark_path(m.part, m.i, m.j)}.ttl") } }
+    for p in gone { let _ = Doc.delete(mut d, p) }
+}
+
+/// Which lifetimes the marks name out loud: five minutes, one hour.
+priv fn named_ttls(b: Json) -> (bool, bool) {
+    let five = false
+    let hour = false
+    for m in marks(b) {
+        let t = m.value.get("ttl")
+        if !is_mark(m.value) || !t.is_text() { continue }
+        let s = trim(t.text())
+        if s == "5m" { five = true }
+        if s == "1h" { hour = true }
+    }
+    (five, hour)
+}
+
+/// Gives marks that name no lifetime a one-hour one: all of them, or only those before the last mark
+/// that already says an hour.
+priv fn hour_ttls(mut d: Doc, all: bool) {
+    let last: u64 = 0
+    let n: u64 = 0
+    for m in marks(d.view()) {
+        if !is_mark(m.value) { continue }
+        let t = m.value.get("ttl")
+        if t.is_text() && trim(t.text()) == "1h" { last = n }
+        n += 1
+    }
+    n = 0
+    let edits: Vec<(str, str)> = []
+    for m in marks(d.view()) {
+        if !all {
+            if !is_mark(m.value) { continue }
+            if n >= last { break }
+            n += 1
+        }
+        let v = m.value
+        if !v.is_object() || v.get("ttl").exists() || !v.get("type").is_text() { continue }
+        let made: str = "{\"type\":${quoted(v.get("type").text(), false)},\"ttl\":\"1h\""
+        if v.get("scope").exists() { made.push(",\"scope\":"); made.push(text_of(v.get("scope").raw)) }
+        made.push("}")
+        edits.push((mark_path(m.part, m.i, m.j), made))
+    }
+    for e in edits { let _ = Doc.put_raw(mut d, e.0, e.1) }
+}
+
+/// After a five-minute mark Claude refuses a one-hour one, so later ones fall back to the default.
+priv fn order_ttls(mut d: Doc) {
+    let five = false
+    let gone: Vec<str> = []
+    for m in marks(d.view()) {
+        if !is_mark(m.value) { continue }
+        let t = m.value.get("ttl")
+        if !(t.is_text() && t.is("1h")) { five = true; continue }
+        if five { gone.push("${mark_path(m.part, m.i, m.j)}.ttl") }
+    }
+    for p in gone { let _ = Doc.delete(mut d, p) }
+}
+
+/// A `global` scope is only valid when every earlier mark is global too.
+priv fn order_scopes(mut d: Doc) {
+    let narrower = false
+    let gone: Vec<str> = []
+    for m in marks(d.view()) {
+        if !is_mark(m.value) { continue }
+        if !m.value.get("scope").is("global") { narrower = true; continue }
+        if narrower { gone.push("${mark_path(m.part, m.i, m.j)}.scope") }
+    }
+    for p in gone { let _ = Doc.delete(mut d, p) }
+}
+
+priv fn blank(v: Json) -> bool { trim(v.text()) == "" }
+
+/// Whether a content block can carry a cache mark.
+priv fn can_mark(block: Json) -> bool {
+    if !block.is_object() { return false }
+    let t = block.get("type").text()
+    if t == "" || t == "thinking" || t == "redacted_thinking" { return false }
+    t != "text" || !blank(block.get("text"))
+}
+
+/// The block of a turn that would carry its mark: the last that can, unless an assistant turn ends in
+/// thinking.
+priv fn markable_block(turn: Json) -> Option<u64> {
+    let blocks = turn.get("content").items()
+    if !turn.get("content").is_array() { return .None }
+    let assistant = turn.get("role").is("assistant")
+    for k in 0..blocks.len() {
+        let i = blocks.len() - 1 - k
+        let b = blocks[i]
+        let t = b.get("type").text()
+        if b.is_object() && t == "text" && blank(b.get("text")) { continue }
+        if assistant && (t == "thinking" || t == "redacted_thinking") { return .None }
+        if can_mark(b) { return .Some(i) }
+    }
+    .None
+}
+
+/// The turn a rolling cache mark belongs on.
+priv fn markable_turn(turns: Vec<Json>) -> Option<u64> {
+    for k in 0..turns.len() {
+        let i = turns.len() - 1 - k
+        let role = turns[i].get("role")
+        if !(role.is("user") || role.is("assistant")) { continue }
+        let c = turns[i].get("content")
+        if if c.is_text() { !blank(c) } else { markable_block(turns[i]) is .Some(_) } { return .Some(i) }
+    }
+    .None
+}
+
+priv fn can_mark_system(v: Json) -> bool {
+    let t = v.get("type").text()
+    v.is_object() && (t == "" || t == "text") && !blank(v.get("text"))
+}
+
+priv fn last_system(system: Json) -> Option<u64> {
+    let found: Option<u64> = .None
+    let items = system.items()
+    for i in 0..items.len() { if can_mark_system(items[i]) { found = .Some(i) } }
+    found
+}
+
+priv fn last_tool(tools: Json) -> Option<u64> {
+    let found: Option<u64> = .None
+    let items = tools.items()
+    for i in 0..items.len() { if !items[i].get("defer_loading").bool() { found = .Some(i) } }
+    found
+}
+
+const EPHEMERAL: str = "{\"type\":\"ephemeral\"}"
+
+priv fn marked_text(text: str, mark: [u8]) -> str { "[{\"type\":\"text\",\"text\":${quoted(text, false)},\"cache_control\":${text_of(mark)}}]" }
+
+/// Moves a mark on the whole request onto the last block that can carry it. Answers whether it landed
+/// in a message.
+priv fn place_whole_mark(mut d: Doc) -> bool {
+    if !is_mark(d.get("cache_control")) { return false }
+    let mark = text_of(d.get("cache_control").raw)
+    let turns = d.get("messages").items()
+    let path: str = ""
+    let made: str = ""
+    let in_message = false
+    if d.get("messages").is_array() && turns.len() > 0 {
+        if markable_turn(turns) is .Some(i) {
+            let last = turns[turns.len() - 1]
+            if last.get("role").is("system") && last.get("content").is_text() && !blank(last.get("content")) {
+                path = "messages.${turns.len() - 1}.content"
+                made = marked_text(last.get("content").text(), mark)
+            } else if turns[i].get("content").is_text() {
+                path = "messages.$i.content"
+                made = marked_text(turns[i].get("content").text(), mark)
+            } else { path = "messages.$i.content.${markable_block(turns[i]) ?? 0}.cache_control" }
+            in_message = true
+        }
+    }
+    if path == "" {
+        let system = d.get("system")
+        if system.is_array() && last_system(system) is .Some(i) { path = "system.$i.cache_control" }
+        else if system.is_text() && !blank(system) { path = "system"; made = marked_text(system.text(), mark) }
+        else if d.get("tools").is_array() && last_tool(d.get("tools")) is .Some(i) { path = "tools.$i.cache_control" }
+        else { return false }
+    }
+    if made != "" { let _ = Doc.put_raw(mut d, path, made) }
+    else {
+        let old = d.get(path)
+        let bare = json(mark).count() == 1
+        if !is_mark(old) || (old.count() == 1 && !bare) { let _ = Doc.put_raw(mut d, path, mark) }
+    }
+    let _ = Doc.delete(mut d, "cache_control")
+    in_message
+}
+
+/// Adds cache marks for a caller that sent none: on the last tool when no system prompt covers it, on
+/// the system prompt, and on the newest turn.
+priv fn add_marks(mut d: Doc) {
+    let placed = place_whole_mark(mut d)
+    let system = d.get("system")
+    let covered = if system.is_array() { last_system(system) is .Some(_) } else { system.is_text() && !blank(system) }
+    let tools = d.get("tools")
+    let edits: Vec<(str, str)> = []
+    let free = true
+    if !covered && tools.is_array() {
+        for t in tools.items() { if is_mark(t.get("cache_control")) { free = false } }
+        if free && last_tool(tools) is .Some(i) { edits.push(("tools.$i.cache_control", EPHEMERAL)) }
+    }
+    if system.is_array() {
+        free = true
+        for s in system.items() { if is_mark(s.get("cache_control")) { free = false } }
+        if free && last_system(system) is .Some(i) { edits.push(("system.$i.cache_control", EPHEMERAL)) }
+    } else if covered { edits.push(("system", marked_text(system.text(), EPHEMERAL))) }
+    let turns = d.get("messages").items()
+    if !placed && d.get("messages").is_array() && turns.len() > 0 && markable_turn(turns) is .Some(i) {
+        let last = turns[turns.len() - 1]
+        let c = turns[i].get("content")
+        if last.get("role").is("system") && last.get("content").is_text() && !blank(last.get("content")) {
+            edits.push(("messages.${turns.len() - 1}.content", marked_text(last.get("content").text(), EPHEMERAL)))
+        } else if c.is_text() { edits.push(("messages.$i.content", marked_text(c.text(), EPHEMERAL))) }
+        else {
+            free = true
+            for b in c.items() { if is_mark(b.get("cache_control")) { free = false } }
+            if free && markable_block(turns[i]) is .Some(j) { edits.push(("messages.$i.content.$j.cache_control", EPHEMERAL)) }
+        }
+    }
+    for e in edits { let _ = Doc.put_raw(mut d, e.0, e.1) }
+}
+
+const SERVER_TOOLS: [str; 10] = ["advisor_", "agent_toolset_", "bash_", "code_execution_", "computer_", "memory_", "text_editor_", "tool_search_tool_", "web_fetch_", "web_search_"]
+
+priv fn is_server_tool(kind: str) -> bool {
+    let t = low(kind)
+    for p in SERVER_TOOLS { if t.starts_with(p) { return true } }
+    false
+}
+
+priv fn good_property(name: str) -> bool {
+    if name.len() == 0 || name.len() > 64 { return false }
+    for i in 0..name.len() { let c = name.byte(i); if !(std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == '-') { return false } }
+    true
+}
+
+/// Whether a tool's schema names a property Claude won't take, at any depth it looks.
+priv fn has_bad_property(schema: Json, depth: u64) -> bool {
+    if !schema.is_object() { return false }
+    if depth > 256 { return true }
+    for m in schema.members() {
+        let v = m.value
+        match m.name() {
+            "properties" => { for p in v.members() { if !good_property(p.name()) || has_bad_property(p.value, depth + 1) { return true } } }
+            "$$defs" | "definitions" | "patternProperties" | "dependentSchemas" | "dependencies" => { for p in v.members() { if has_bad_property(p.value, depth + 1) { return true } } }
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" => { if v.is_array() { for p in v.items() { if has_bad_property(p, depth + 1) { return true } } } }
+            "items" => { if v.is_array() { for p in v.items() { if has_bad_property(p, depth + 1) { return true } } } else if has_bad_property(v, depth + 1) { return true } }
+            "additionalProperties" | "unevaluatedProperties" | "additionalItems" | "unevaluatedItems" | "contains" | "propertyNames" | "not" | "if" | "then" | "else" | "contentSchema" => { if has_bad_property(v, depth + 1) { return true } }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn needs_loose_schema(tool: Json) -> bool { !is_server_tool(tool.get("type").text()) && has_bad_property(tool.get("input_schema"), 0) }
+
+const SCHEMA_NOTE: str = "The input object must conform to the following JSON Schema. Use its property names exactly as written, including any characters such as brackets:\n"
+
+/// Claude refuses some property names. Such a tool gets an open schema, and its real one goes into the
+/// description.
+priv fn loosen_schemas(mut d: Doc) {
+    let paths: Vec<str> = []
+    let tools = d.get("tools").items()
+    for i in 0..tools.len() { if needs_loose_schema(tools[i]) { paths.push("tools.$i") } }
+    let turns = d.get("messages").items()
+    for i in 0..turns.len() {
+        let blocks = turns[i].get("content").items()
+        for j in 0..blocks.len() {
+            let b = blocks[j]
+            if b.get("type").is("tool_addition") && b.get("tool.type").is("tool_definition") && needs_loose_schema(b.get("tool.definition")) { paths.push("messages.$i.content.$j.tool.definition") }
+        }
+    }
+    for p in paths {
+        let tool = d.get(p)
+        let said = tool.get("description").text()
+        let note: str = if trim(said) == "" { "" } else { "$said\n\n" }
+        note.push(SCHEMA_NOTE)
+        note.push(text_of(tool.get("input_schema").raw))
+        let _ = Doc.put(mut d, "$p.description", note)
+        let _ = Doc.put_raw(mut d, "$p.input_schema", "{\"type\":\"object\"}")
+        let _ = Doc.delete(mut d, "$p.strict")
+    }
+}
+
+const COMMENTARY: str = "cpa:commentary:v1"
+
+/// Whether replayed thinking is checked: only models Claude itself serves do that.
+priv fn is_claude_name(model: str) -> bool {
+    let m = low(model)
+    let tail = m.clone()
+    let cut = m.rfind("/") catch { NotFound => NOWHERE }
+    if cut != NOWHERE && cut + 1 < m.len() { tail = m[cut + 1..].clone() }
+    let names = tail.split(":")
+    for k in 0..names.len() {
+        let n = names[names.len() - 1 - k]
+        if n == "" { continue }
+        if claude_like(n) { return true }
+        if other_like(n) { return false }
+    }
+    tail != m && claude_like(m)
+}
+
+priv fn claude_like(n: str) -> bool {
+    n.contains("claude") || n.starts_with("anthropic/") || n.contains("/anthropic/") || n.starts_with("fable-") || n.starts_with("opus-") || n.starts_with("sonnet-") || n.starts_with("haiku-")
+}
+
+priv fn other_like(n: str) -> bool {
+    for w in ["gemini", "gpt", "openai", "codex", "kimi", "moonshot", "grok", "swe-", "meta-muse", "meta_muse"] { if n.contains(w) { return true } }
+    for w in ["o1", "o3", "o4", "k2", "k3", "muse-", "muse_"] { if n.starts_with(w) { return true } }
+    n == "muse"
+}
+
+priv fn drop_blocks(mut d: Doc, gone: Vec<(u64, u64)>, whole: Vec<u64>) {
+    for k in 0..gone.len() { let g = gone[gone.len() - 1 - k]; let _ = Doc.delete(mut d, "messages.${g.0}.content.${g.1}") }
+    for k in 0..whole.len() { let _ = Doc.delete(mut d, "messages.${whole[whole.len() - 1 - k]}") }
+}
+
+/// Turns commentary that a Codex model's answer was relayed as back into plain text. The marker is the
+/// proxy's own and no provider may see it.
+priv fn restore_commentary(mut d: Doc) {
+    let text_paths: Vec<(str, str)> = []
+    let gone: Vec<(u64, u64)> = []
+    let whole: Vec<u64> = []
+    if !d.get("messages").is_array() { return }
+    let turns = d.get("messages").items()
+    for i in 0..turns.len() {
+        if !turns[i].get("content").is_array() { continue }
+        let blocks = turns[i].get("content").items()
+        let lost: Vec<(u64, u64)> = []
+        for j in 0..blocks.len() {
+            let b = blocks[j]
+            if !b.get("type").is("thinking") || trim(b.get("signature").text()) != COMMENTARY { continue }
+            let t = b.get("thinking").text()
+            if t == "" { lost.push((i, j)) } else { text_paths.push(("messages.$i.content.$j", t)) }
+        }
+        if lost.len() > 0 && lost.len() == blocks.len() { whole.push(i) } else { for l in lost { gone.push(l) } }
+    }
+    for p in text_paths {
+        let _ = Doc.put(mut d, "${p.0}.type", "text")
+        let _ = Doc.delete(mut d, "${p.0}.thinking")
+        let _ = Doc.delete(mut d, "${p.0}.signature")
+        let _ = Doc.put(mut d, "${p.0}.text", p.1)
+    }
+    drop_blocks(mut d, gone, whole)
+}
+
+/// Removes replayed thinking that Claude didn't sign, and the notes other providers leave on tool
+/// calls. Claude refuses the whole request otherwise.
+priv fn drop_foreign_thinking(mut d: Doc) {
+    if !d.get("messages").is_array() { return }
+    let notes: Vec<str> = []
+    let resign: Vec<(str, str)> = []
+    let gone: Vec<(u64, u64)> = []
+    let whole: Vec<u64> = []
+    let turns = d.get("messages").items()
+    for i in 0..turns.len() {
+        if !turns[i].get("content").is_array() { continue }
+        let blocks = turns[i].get("content").items()
+        let lost: Vec<(u64, u64)> = []
+        for j in 0..blocks.len() {
+            let b = blocks[j]
+            let t = b.get("type")
+            if t.is("tool_use") {
+                for m in b.members() { if m.key.eq("signature") || m.key.eq("thoughtSignature") || m.key.eq("thought_signature") || m.key.eq("model") || m.key.eq("extra_content") { notes.push("messages.$i.content.$j"); break } }
+                continue
+            }
+            if !t.is("thinking") { continue }
+            let raw = b.get("signature").text()
+            if claude_signature(raw) is .Some(s) { if s != raw { resign.push(("messages.$i.content.$j.signature", s)) } } else { lost.push((i, j)) }
+        }
+        if lost.len() > 0 && lost.len() == blocks.len() { whole.push(i) } else { for l in lost { gone.push(l) } }
+    }
+    for p in notes {
+        for f in ["signature", "thoughtSignature", "thought_signature", "extra_content.google.thought_signature", "model"] { let _ = Doc.delete(mut d, "$p.$f") }
+        drop_empty(mut d, "$p.extra_content.google")
+        drop_empty(mut d, "$p.extra_content")
+    }
+    for r in resign { let _ = Doc.put(mut d, r.0, r.1) }
+    drop_blocks(mut d, gone, whole)
+}
+
+/// Small repairs to declared tools: an empty domain list means "none given", and an advisor's model
+/// can't have a thinking suffix.
+priv fn fix_tools(mut d: Doc) {
+    if !d.get("tools").is_array() { return }
+    let gone: Vec<str> = []
+    let renamed: Vec<(str, str)> = []
+    let tools = d.get("tools").items()
+    for i in 0..tools.len() {
+        let kind = tools[i].get("type").text()
+        if kind.starts_with("web_search_") {
+            for f in ["allowed_domains", "blocked_domains"] { let v = tools[i].get(f); if v.is_array() && v.count() == 0 { gone.push("tools.$i.$f") } }
+        }
+        if low(kind).starts_with("advisor_") && tools[i].get("model").is_text() {
+            let (name, suffix) = split_model(trim(tools[i].get("model").text()))
+            if suffix is .Some(_) && trim(name) != "" { renamed.push(("tools.$i.model", trim(name))) }
+        }
+    }
+    for p in gone { let _ = Doc.delete(mut d, p) }
+    for r in renamed { let _ = Doc.put(mut d, r.0, r.1) }
+}
+
+priv fn portable_id(id: str) -> bool {
+    for i in 0..id.len() { let c = id.byte(i); if !(std.text.is_ascii_alnum(c) || c == '_' || c == '-') { return false } }
+    id != ""
+}
+
+/// Rewrites tool call ids with characters Claude refuses, the same way in the call and its result.
+priv fn fix_call_ids(mut d: Doc) {
+    let used: Vec<str> = []
+    let odd: Vec<(str, str)> = []
+    let turns = d.get("messages").items()
+    for i in 0..turns.len() {
+        let blocks = turns[i].get("content").items()
+        for j in 0..blocks.len() {
+            let t = blocks[j].get("type").text()
+            let f: str = if t == "tool_use" { "id" } else if t == "tool_result" { "tool_use_id" } else { continue }
+            let v = blocks[j].get(f)
+            if !v.is_text() || v.is("") { continue }
+            let id = v.text()
+            if portable_id(id) { used.push(id) } else { odd.push(("messages.$i.content.$j.$f", id)) }
+        }
+    }
+    let made: Vec<(str, str)> = []
+    for o in odd {
+        let id: str = ""
+        for m in made { if m.0 == o.1 { id = m.1.clone() } }
+        if id == "" {
+            id = "cpa_tid_v1_${std.enc.base64_str(std.bytes.of_str(o.1), .UrlNoPad)}"
+            while used.contains(id) { id = "_$id" }
+            made.push((o.1.clone(), id.clone()))
+            used.push(id.clone())
+        }
+        let _ = Doc.put(mut d, o.0, id)
+    }
+}
+
+/// On models that check signed thinking against its conversation, asks them to drop a block that no
+/// longer fits instead of refusing the request.
+priv fn allow_dropping_thinking(mut d: Doc) {
+    let model = d.get("model").text()
+    if !binds_thinking(model) || forces_tool(d.view()) { return }
+    let t = d.get("thinking")
+    let there = t.exists()
+    if there {
+        let kind = low(t.get("type").text())
+        let m = canonical(model)
+        let manual = kind == "enabled" && !(is_haiku55(m) || in_family(m, "claude-sonnet-5-5") || in_family(m, "claude-opus-5-6") || in_family(m, "claude-sonnet-5-6"))
+        if !(kind == "adaptive" || manual) || t.get("block_binding.prefix_mismatch_behavior").exists() { return }
+    }
+    let signed = false
+    for turn in d.get("messages").items() {
+        for b in turn.get("content").items() {
+            let kind = trim(b.get("type").text())
+            if (kind == "thinking" && !blank(b.get("signature"))) || (kind == "redacted_thinking" && !blank(b.get("data"))) { signed = true }
+        }
+    }
+    if !signed { return }
+    if !there { let _ = Doc.put(mut d, "thinking.type", "adaptive") }
+    let _ = Doc.put(mut d, "thinking.block_binding.prefix_mismatch_behavior", "drop_block")
+}
+
+/// Claude refuses an empty text block. An assistant turn made of nothing else goes too.
+priv fn drop_empty_text(mut d: Doc) {
+    if !d.get("messages").is_array() { return }
+    let gone: Vec<(u64, u64)> = []
+    let whole: Vec<u64> = []
+    let turns = d.get("messages").items()
+    for i in 0..turns.len() {
+        if !turns[i].get("content").is_array() { continue }
+        let blocks = turns[i].get("content").items()
+        let lost: Vec<(u64, u64)> = []
+        for j in 0..blocks.len() { if blocks[j].get("type").is("text") && blocks[j].get("text").raw.eq("\"\"") { lost.push((i, j)) } }
+        if lost.len() > 0 && lost.len() == blocks.len() && turns[i].get("role").is("assistant") { whole.push(i) } else { for l in lost { gone.push(l) } }
+    }
+    drop_blocks(mut d, gone, whole)
+}

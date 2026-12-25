@@ -1,0 +1,178 @@
+/// OpenAI's sign-in for Codex, and the second one ("Sign in with ChatGPT", `siwc`) a Codex account may
+/// also hold.
+namespace accounts.codex
+
+pub const AUTHORIZE: str = "https://auth.openai.com/oauth/authorize"
+pub const TOKEN: str = "https://auth.openai.com/oauth/token"
+pub const CLIENT: str = "app_EMoamEEZ73f0CkXaXp7hrann"
+pub const REDIRECT: str = "http://localhost:1455/auth/callback"
+pub const PORT: u32 = 1455
+pub const SIWC_TOKEN: str = "https://auth.openai.com/api/accounts/oauth/token"
+pub const SIWC_RESOURCE: str = "https://api.openai.com/v1"
+const SIWC_SCOPE: str = "chatgpt.tokens.use.direct"
+/// The second sign-in's token counts as expired this long before it is.
+const SIWC_MARGIN: i64 = 180
+
+pub fn authorize_url(state: str, challenge: str) -> str {
+    "$AUTHORIZE?${accounts.form([("client_id", CLIENT), ("response_type", "code"), ("redirect_uri", REDIRECT), ("scope", "openid email profile offline_access"), ("state", state.clone()),
+        ("code_challenge", challenge.clone()), ("code_challenge_method", "S256"), ("prompt", "login"), ("id_token_add_organizations", "true"), ("codex_cli_simplified_flow", "true")])}"
+}
+
+pub fn exchange(code: str, verifier: str) -> accounts.Request {
+    accounts.post_form(TOKEN, [("grant_type", "authorization_code"), ("client_id", CLIENT), ("code", code.clone()), ("redirect_uri", REDIRECT), ("code_verifier", verifier.clone())])
+}
+
+pub fn refresh(token: str) -> accounts.Request {
+    accounts.post_form(TOKEN, [("client_id", CLIENT), ("grant_type", "refresh_token"), ("refresh_token", token.clone()), ("scope", "openid profile email")])
+}
+
+pub fn refresh_siwc(token: str, client: str) -> accounts.Request {
+    accounts.post_form(SIWC_TOKEN, [("grant_type", "refresh_token"), ("client_id", client.clone()), ("refresh_token", token.clone()), ("resource", SIWC_RESOURCE)])
+}
+
+/// The token answer as the record a receipt keeps, with the owner read from the ID token. `.None` unless
+/// it holds both tokens and a lifetime.
+pub fn read_tokens(body: str, now: i64) -> Option<std.json.Value> {
+    let v = std.json.Value.parse(body) catch { std.json.Bad { .. } => return .None }
+    let .Some(access) = first_str(v, "access_token") else { return .None }
+    let .Some(refresh) = first_str(v, "refresh_token") else { return .None }
+    let lasts: i64 = match v.get_first_view("expires_in") { .Some(n) => match n { .Number { .. } => (n.as_f64() ?? 0.0).to_i64(), _ => 0 }, .None => 0 }
+    if access.bare() == "" || refresh.bare() == "" || lasts <= 0 { return .None }
+    let id = match v.get_first_view("id_token") { .Some(x) => match x { .Str { value } => value.clone(), .Null => "", _ => std.json.encode(x.to_owned()) }, .None => "" }
+    let who = accounts.read_claims(id) ?? accounts.Claims {}
+    let out = accounts.empty_doc()
+    accounts.put_text(mut out, "id_token", id)
+    accounts.put_text(mut out, "access_token", access)
+    accounts.put_text(mut out, "refresh_token", refresh)
+    accounts.put_text(mut out, "account_id", who.account_id)
+    accounts.put_text(mut out, "email", who.email)
+    accounts.put_text(mut out, "expired", accounts.stamp(accounts.later(now, std.num.min(lasts, 4_000_000_000) * accounts.SECOND)))
+    accounts.put_text(mut out, "plan_type", who.plan_or_free())
+    .Some(out)
+}
+
+priv fn first_str(v: std.json.Value, key: str) -> Option<str> { match v.get_first_view(key) { .Some(x) => x.as_str(), .None => .None } }
+
+const FINAL: [str; 6] = ["refresh_token_reused", "refresh_token_expired", "refresh_token_invalidated", "token_revoked", "invalid_grant", "invalid_client"]
+
+/// The name a refusal is remembered by, or `.None` when the answer doesn't settle what became of the token.
+pub fn rejection(status: u32, body: str) -> Option<str> {
+    let t = std.text.lower(body)
+    for w in FINAL { if t.contains(w) { return .Some(w.clone()) } }
+    if status == 401 || t.contains("status 401") || t.contains("401 unauthorized") || t.contains("request failed (401)") { .Some("401 unauthorized") } else { .None }
+}
+
+/// OpenAI's other errors, a 500 say, don't prove the token went unused, so they count as unknown.
+priv fn refused(r: accounts.Response, siwc: bool) -> accounts.Reply {
+    if rejection(r.status, r.body) is .Some(code) {
+        let f = accounts.Failure.refused(r.status, code, if siwc { "OpenAI OAuth token request failed (${r.status}): ${r.body.bare()}" } else { "token refresh failed with status ${r.status}: ${r.body}" })
+        f.siwc = siwc
+        return .No(accounts.Refusal { failure: f, rejected: code })
+    }
+    let f = accounts.Failure.unknown("response-status")
+    f.siwc = siwc
+    .No(accounts.Refusal { failure: f })
+}
+
+pub fn read_refresh(r: accounts.Response, now: i64) -> accounts.Reply {
+    if r.status != 200 { return refused(r, false) }
+    match read_tokens(r.body, now) { .Some(value) => .Fresh { value }, .None => .No(accounts.Refusal { failure: accounts.Failure.unknown("response-decode") }) }
+}
+
+priv fn siwc_lifetime(v: Option<view std.json.Value>) -> Option<i64> {
+    let .Some(v) = v else { return .None }
+    let f = match v {
+        .Number { .. } => v.as_f64() ?? 0.0,
+        .Str { value } => { if accounts.parse_int(accounts.trimmed(value)) is .Some(n) { return if n > 0 && n <= 9_223_372_036 { .Some(n) } else { .None } }; std.num.parse_f64(accounts.trimmed(value)) ?? 0.0 },
+        _ => return .None,
+    }
+    if f > 0.0 && f <= 9_223_372_036.0 && f.to_i64().to_f64() == f { .Some(f.to_i64()) } else { .None }
+}
+
+/// The second sign-in's answer, or `.None` when it isn't one to trust.
+pub fn read_siwc_tokens(body: str, client: str, device: str, now: i64) -> Option<std.json.Value> {
+    let .Some(v) = accounts.parse_doc(body) else { return .None }
+    let access = first_str(v, "access_token") ?? ""
+    let refresh = first_str(v, "refresh_token") ?? ""
+    if access.bare() == "" || refresh.bare() == "" { return .None }
+    if v.get_first_view("id_token") is .Some(x) { if !x.is_null() && !x.is_str() { return .None } }
+    let scope: str = ""
+    if v.get_first_view("scope") is .Some(x) {
+        scope = x.as_str() ?? ""
+        if !accounts.words_of(scope).contains(SIWC_SCOPE) { return .None }
+    }
+    let .Some(lasts) = siwc_lifetime(v.get_first_view("expires_in")) else { return .None }
+    let out = accounts.empty_doc()
+    accounts.put_text(mut out, "access_token", access)
+    accounts.put_text(mut out, "refresh_token", refresh)
+    let id = first_str(v, "id_token") ?? ""
+    if id != "" { accounts.put_text(mut out, "id_token", id) }
+    accounts.put_text(mut out, "client_id", client.bare())
+    if scope.bare() != "" {
+        accounts.put_text(mut out, "scope", scope.bare())
+        let list = std.buf.new<std.json.Value>()
+        for w in accounts.words_of(scope) { list.push(accounts.text_value(w)) }
+        accounts.put(mut out, "scopes", .List { items: list })
+    }
+    let life = if lasts > SIWC_MARGIN { lasts - SIWC_MARGIN } else { lasts }
+    accounts.put_text(mut out, "expired", accounts.stamp(accounts.later(now, life * accounts.SECOND)))
+    accounts.put_text(mut out, "expires_at", accounts.stamp(accounts.later(now, lasts * accounts.SECOND)))
+    if v.get_first_view("earliest_refresh_at") is .Some(x) { if !x.is_null() { accounts.put(mut out, "earliest_refresh_at", x) } }
+    accounts.put_text(mut out, "last_refresh", accounts.stamp(now))
+    accounts.put_known(mut out, "device_id", device.bare())
+    .Some(out)
+}
+
+pub fn read_siwc_refresh(r: accounts.Response, client: str, device: str, now: i64) -> accounts.Reply {
+    if r.status != 200 { return refused(r, true) }
+    if read_siwc_tokens(r.body, client, device, now) is .Some(value) { return .Fresh { value } }
+    let f = accounts.Failure.unknown("response-decode")
+    f.siwc = true
+    .No(accounts.Refusal { failure: f })
+}
+
+/// Writes a refresh into the account file's fields. An answer without an ID token says nothing about the
+/// owner, so what's known of them stays.
+pub fn apply(mut doc: std.json.Value, value: std.json.Value, now: i64) {
+    accounts.put_text(mut doc, "access_token", accounts.field_raw(value, "access_token"))
+    for k in ["id_token", "refresh_token", "account_id", "email"] { accounts.put_known(mut doc, k, accounts.field_raw(value, k)) }
+    if accounts.field(value, "id_token") != "" || !accounts.has_key(doc, "plan_type") {
+        let plan = accounts.field(value, "plan_type")
+        accounts.put_text(mut doc, "plan_type", if plan == "" { accounts.DEFAULT_PLAN } else { plan })
+    }
+    accounts.put_text(mut doc, "expired", accounts.field_raw(value, "expired"))
+    accounts.put_text(mut doc, "type", "codex")
+    accounts.put_text(mut doc, "last_refresh", accounts.stamp(now))
+}
+
+pub fn apply_siwc(mut doc: std.json.Value, value: std.json.Value) {
+    let nested = accounts.section(doc, "siwc")
+    accounts.drop_key(mut nested, "expires_at")
+    accounts.drop_key(mut nested, "earliest_refresh_at")
+    for k in accounts.keys_of(value) { accounts.put(mut nested, k, value.get(k) ?? std.json.Value.Null) }
+    accounts.put(mut doc, "siwc", nested)
+}
+
+/// `Plus Plan` becomes `plus-plan`. Letters and digits of any script count.
+pub fn plan_slug(plan: str) -> str {
+    let out: str = ""
+    let gap = false
+    for c in plan.bare().chars() {
+        if std.text.is_alphanumeric(c) {
+            if gap && out != "" { out.push("-") }
+            gap = false
+            out.push_scalar(c)
+        } else { gap = true }
+    }
+    std.text.lower(out)
+}
+
+pub fn file_name(email: str, plan: str, account_hash: str) -> str {
+    let out: str = "codex-"
+    if account_hash.bare() != "" { out.push(account_hash.bare()); out.push("-") }
+    out.push(email.bare())
+    let slug = plan_slug(plan)
+    if slug != "" { out.push("-"); out.push(slug) }
+    out.push(".json")
+    out
+}

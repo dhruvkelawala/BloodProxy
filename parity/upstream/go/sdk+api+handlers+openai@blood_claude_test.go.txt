@@ -1,0 +1,226 @@
+package openai
+
+import (
+	"context"
+	"fmt"
+	"math/rand"
+	"net/http"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+	blood "github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+)
+
+// messageStream is a random Claude answer.
+func messageStream(r *rand.Rand) string {
+	var b strings.Builder
+	add := func(p int, data string) {
+		if r.Intn(100) < p {
+			b.WriteString(event(r, data))
+		}
+	}
+	text := func() string { return blood.Pick(r, `"hi "`, `"é🙂"`, `""`, `"a <b>\n"`, `"`+blood.Soup(r, 4)+`"`) }
+	usage := func() string {
+		var f []string
+		for _, n := range []string{"input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"} {
+			if r.Intn(4) > 0 {
+				f = append(f, fmt.Sprintf(`"%s":%d`, n, r.Intn(50)))
+			}
+		}
+		if r.Intn(4) == 0 {
+			f = append(f, `"output_tokens_details":{"thinking_tokens":3}`)
+		}
+		if r.Intn(10) == 0 {
+			f = append(f, `"iterations":[{"type":"message","model":"claude-opus-5-6"},{"type":"fallback_message","model":"claude-sonnet-5-5"}]`)
+		}
+		return "{" + strings.Join(f, ",") + "}"
+	}
+	model := blood.Pick(r, "claude-opus-5-6", "claude-opus-5-6", "claude-opus-5-6-20261101", "claude-sonnet-5-5")
+	add(97, `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"`+model+`","content":[],"stop_reason":null,"usage":`+usage()+`}}`)
+	add(20, `{"type":"ping"}`)
+	for i, n := 0, r.Intn(5); i < n; i++ {
+		start := func(block string) {
+			add(97, fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":%s}`, i, block))
+		}
+		delta := func(d string) {
+			add(97, fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":%s}`, i, d))
+		}
+		switch r.Intn(9) {
+		case 0, 1, 2:
+			start(`{"type":"text","text":""}`)
+			for k := r.Intn(4); k > 0; k-- {
+				delta(`{"type":"text_delta","text":` + text() + `}`)
+			}
+			if r.Intn(4) == 0 {
+				delta(`{"type":"citations_delta","citation":` + blood.Pick(r, `{"type":"web_search_result_location","url":"https://a","title":"t","cited_text":"c"}`, `{"type":"char_location","cited_text":"c","document_index":0,"document_title":"d","start_char_index":0,"end_char_index":3}`) + `}`)
+			}
+		case 3, 4:
+			start(blood.Pick(r, `{"type":"thinking","thinking":"","signature":""}`, `{"type":"thinking","thinking":""}`, `{"type":"redacted_thinking","data":"abc"}`))
+			for k := r.Intn(3); k > 0; k-- {
+				delta(`{"type":"thinking_delta","thinking":` + text() + `}`)
+			}
+			delta(`{"type":"signature_delta","signature":"` + blood.Pick(r, "EpwCsig", "", "x") + `"}`)
+		case 5, 6:
+			start(fmt.Sprintf(`{"type":"tool_use","id":"toolu_%d","name":"%s","input":{}}`, i, blood.Pick(r, "", "shell", "apply_patch", "with_space", "mcp__server__very_long_namevery_long_namevery_long_namevery_long", "mcp__x__y")))
+			// The same block announced again, with an input, no name yet or another identity.
+			for k := r.Intn(12) - 9; k > 0; k-- {
+				start(fmt.Sprintf(`{"type":"tool_use","id":"%s","name":"%s","input":%s}`, blood.Pick(r, "", fmt.Sprintf("toolu_%d", i), "toolu_other"), blood.Pick(r, "", "apply_patch", "shell"), blood.Pick(r, `{}`, `null`, `{"input":"a"}`, `{ "input" : "\u0061" }`, `{"input":"b"}`, `{"input":42}`, `{"input":"a","extra":1}`)))
+			}
+			for k := r.Intn(3); k > 0; k-- {
+				delta(`{"type":"input_json_delta","partial_json":` + blood.Pick(r, `"{\"input\":"`, `"\"*** Begin Patch\\n\"}"`, `""`, `"{\"a\":1}"`, `"{\"cmd\":\"é<\"}"`) + `}`)
+			}
+		case 7:
+			start(`{"type":"fallback","from":{"model":"claude-opus-5-6"},"to":{"model":"claude-sonnet-5-5"}` + maybeField(r, 5, `,"trigger":{"type":"overloaded"}`) + `}`)
+		case 8:
+			start(blood.Pick(r, `{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{}}`, `{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"q"}}`, `{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[{"type":"web_search_result","url":"https://a","title":"t","encrypted_content":"e","page_age":"1d"}]}`, `{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":{"type":"web_search_tool_result_error","error_code":"max_uses_exceeded"}}`))
+			if r.Intn(2) == 0 {
+				delta(`{"type":"input_json_delta","partial_json":"{\"query\":\"cats\"}"}`)
+			}
+		}
+		add(96, fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, i))
+	}
+	stop := blood.Pick(r, `"end_turn"`, `"end_turn"`, `"tool_use"`, `"max_tokens"`, `"stop_sequence"`, `"pause_turn"`, `"model_context_window_exceeded"`, `"refusal"`, `null`)
+	extra := ""
+	if stop == `"refusal"` {
+		extra = blood.Pick(r, `,"stop_details":{"type":"refusal","category":"cyber","explanation":"no"}`, "")
+	}
+	add(3, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`)
+	add(97, `{"type":"message_delta","delta":{"stop_reason":`+stop+`,"stop_sequence":null`+extra+`}`+maybeField(r, 9, `,"usage":`+usage())+`}`)
+	add(96, `{"type":"message_stop"}`)
+	s := b.String()
+	if r.Intn(20) == 0 {
+		s = s[:r.Intn(len(s)+1)]
+	}
+	return s
+}
+
+func claudeAuth() *cliproxyauth.Auth {
+	return &cliproxyauth.Auth{ID: "a", Provider: "claude", Attributes: map[string]string{"api_key": "sk-ant-api-test"}}
+}
+
+var clock = regexp.MustCompile(`"(created|created_at|completed_at)":[1-9]\d{9}\b`)
+
+func noClock(s string) string { return clock.ReplaceAllString(s, `"$1":1`) }
+
+func TestBloodClaudeChat(t *testing.T) {
+	gin.SetMode(gin.ReleaseMode)
+	d := blood.NewDiff(t)
+	r := rand.New(rand.NewSource(32))
+	ex := executor.NewClaudeExecutor(&config.Config{DisableClaudeCloakMode: true})
+	h := NewOpenAIAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
+	for i := 0; i < blood.N(); i++ {
+		asked := blood.Pick(r, "claude-opus-5-6", "claude-opus-5-6(high)")
+		body := []byte(`{"model":"` + asked + `","stream":true,"messages":[{"role":"user","content":"hi"}],"tools":` + toolsFor(r, false) + maybeField(r, 1, `,"fallbacks":["x"]`) + `}`)
+		s := messageStream(r)
+		wire := &fakeWire{status: 200, chunks: cut(r, s)}
+		args := append([][]byte{body, []byte(asked)}, wire.chunks...)
+		got := blood.Call("claude.chat.stream", args...)
+		in := fmt.Sprintf("%s\n%s", body, s)
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(wire))
+		opts := cliproxyexecutor.Options{Stream: true, SourceFormat: sdktranslator.FormatOpenAI, OriginalRequest: body, Headers: http.Header{}}
+		res, err := ex.ExecuteStream(ctx, claudeAuth(), cliproxyexecutor.Request{Model: asked, Payload: body}, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunks, failed := collect(res)
+		want, first := chatHandlerOutput(h, chunks, failed)
+		learnt(d, "claude.chat.status", in, failed, string(got[1]))
+		d.Same("claude.chat.stream", in, noClock(want), noClock(string(got[0])))
+		if first != nil {
+			d.Same("claude.chat.first", in, fmt.Sprintf("%d %s", first.StatusCode, first.Error), string(got[1]))
+		}
+		wire = &fakeWire{status: 200, chunks: cut(r, s)}
+		ctx = context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(wire))
+		opts.Stream = false
+		whole, err := ex.Execute(ctx, claudeAuth(), cliproxyexecutor.Request{Model: asked, Payload: body}, opts)
+		got = blood.Call("claude.chat.whole", []byte(s), body, []byte(asked))
+		msg := ""
+		if err != nil {
+			status, text := statusAndText(err)
+			msg = fmt.Sprintf("%d %s", status, text)
+		}
+		d.Same("claude.chat.whole.error", in, msg, string(got[1]))
+		d.Same("claude.chat.whole", in, noClock(string(whole.Payload)), noClock(string(got[0])))
+	}
+	d.Done()
+}
+
+func TestBloodClaudeResponses(t *testing.T) {
+	gin.SetMode(gin.ReleaseMode)
+	d := blood.NewDiff(t)
+	r := rand.New(rand.NewSource(34))
+	ex := executor.NewClaudeExecutor(&config.Config{DisableClaudeCloakMode: true})
+	varied := 0
+	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
+	for i := 0; i < blood.N(); i++ {
+		asked := blood.Pick(r, "claude-opus-5-6", "claude-opus-5-6(high)")
+		tool := func() string {
+			n := blood.Pick(r, "shell", "apply_patch", "with space", "mcp__server__"+strings.Repeat("very_long_name", 6))
+			return blood.Pick(r, `{"type":"function","name":"`+n+`","parameters":{"type":"object","maximum":1.0}}`, `{"type":"custom","name":"`+n+`"}`, `{"type":"custom","name":"apply_patch"}`, `{"type":"namespace","name":"mcp__x","tools":[{"type":"function","name":"y"},{"type":"custom","name":"shell"}]}`, `{"type":"web_search"}`)
+		}
+		var tools []string
+		for k := r.Intn(4); k > 0; k-- {
+			tools = append(tools, tool())
+		}
+		body := []byte(`{"model":"` + asked + `","stream":true,"input":"hi","instructions":"be <b>","store":false,"tools":[` + strings.Join(tools, ",") + `]` + maybeField(r, 2, `,"tool_choice":"auto","reasoning":{"effort":"high","b":1.50},"text":{"verbosity":"low"},"user":"u","temperature":1.0,"metadata":{"b":"x","a":"<"},"max_output_tokens":10`) + maybeField(r, 1, `,"fallbacks":["x"]`) + `}`)
+		s := messageStream(r)
+		headers := http.Header{"User-Agent": {blood.Pick(r, "codex_cli_rs/0.177.0", "curl/8")}}
+		wire := &fakeWire{status: 200, chunks: cut(r, s)}
+		args := append([][]byte{body, []byte(asked), []byte("1"), []byte("User-Agent"), []byte(headers.Get("User-Agent"))}, wire.chunks...)
+		got := blood.Call("claude.responses.stream", args...)
+		in := fmt.Sprintf("%s\n%s", body, s)
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(wire))
+		opts := cliproxyexecutor.Options{Stream: true, SourceFormat: sdktranslator.FormatOpenAIResponse, OriginalRequest: body, Headers: headers}
+		var last *interfaces.ErrorMessage
+		run := func() (string, *interfaces.ErrorMessage, bool) {
+			wire.chunks = cut(r, s)
+			res, err := ex.ExecuteStream(ctx, claudeAuth(), cliproxyexecutor.Request{Model: asked, Payload: body}, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chunks, failed := collect(res)
+			last = failed
+			return responsesHandlerOutput(h, headers, chunks, failed)
+		}
+		want, first, started := run()
+		// Go ends calls left open in the random order of a map, so it is asked again when it differs.
+		for k := 0; k < 50 && noClock(want) != noClock(string(got[0])); k++ {
+			varied++
+			want, first, started = run()
+		}
+		// An answer cut inside its very last event reads as finished to the client in both. Go still
+		// counts it as failed; Blood doesn't.
+		if strings.HasSuffix(strings.TrimSpace(s), "}") {
+			learnt(d, "claude.responses.status", in, last, string(got[1]))
+		}
+		d.Same("claude.responses.started", in, map[bool]string{true: "1"}[started], string(got[2]))
+		d.Same("claude.responses.stream", in, noClock(want), noClock(string(got[0])))
+		if !started && first != nil {
+			d.Same("claude.responses.first", in, fmt.Sprintf("%d %s", first.StatusCode, first.Error), string(got[1]))
+		}
+		wire = &fakeWire{status: 200, chunks: cut(r, s)}
+		ctx = context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(wire))
+		opts.Stream = false
+		whole, err := ex.Execute(ctx, claudeAuth(), cliproxyexecutor.Request{Model: asked, Payload: body}, opts)
+		got = blood.Call("claude.responses.whole", []byte(s), body, []byte(asked))
+		msg := ""
+		if err != nil {
+			status, text := statusAndText(err)
+			msg = fmt.Sprintf("%d %s", status, text)
+		}
+		d.Same("claude.responses.whole.error", in, msg, string(got[1]))
+		d.Same("claude.responses.whole", in, noClock(string(whole.Payload)), noClock(string(got[0])))
+	}
+	t.Logf("asked Go again %d times", varied)
+	d.Done()
+}

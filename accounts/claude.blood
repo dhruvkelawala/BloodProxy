@@ -1,0 +1,125 @@
+/// Anthropic's sign-in: where it lives, what to send, and how to read the answers.
+namespace accounts.claude
+
+pub const AUTHORIZE: str = "https://claude.ai/oauth/authorize"
+pub const TOKEN: str = "https://platform.claude.com/v1/oauth/token"
+pub const PROFILE: str = "https://api.anthropic.com/api/oauth/profile"
+pub const CLIENT: str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+pub const REDIRECT: str = "http://localhost:54545/callback"
+pub const PORT: u32 = 54_545
+pub const SCOPE: str = "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
+/// Signing in also asks for the Console scope; refreshing doesn't.
+pub const LOGIN_SCOPE: str = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
+
+/// The page that asks the owner to sign in. `console` is the config's `oauth-include-create-api-key`.
+pub fn authorize_url(state: str, challenge: str, console: bool = true) -> str {
+    "$AUTHORIZE?${accounts.form([("code", "true"), ("client_id", CLIENT), ("response_type", "code"), ("redirect_uri", REDIRECT), ("scope", if console { LOGIN_SCOPE } else { SCOPE }),
+        ("code_challenge", challenge.clone()), ("code_challenge_method", "S256"), ("state", state.clone())])}"
+}
+
+priv fn json(fields: Vec<(str, str)>) -> str {
+    let out: str = "{"
+    for f in fields {
+        if out.len() > 1 { out.push(",") }
+        accounts.quote_into(mut out, f.0); out.push(":"); accounts.quote_into(mut out, f.1)
+    }
+    out.push("}")
+    out
+}
+
+/// Trades the code for tokens. The page may hand back `code#state`, and then that state is the one to send.
+pub fn exchange(code: str, state: str, verifier: str) -> accounts.Request {
+    let parts = code.split("#")
+    let sent = if parts.len() > 1 && parts[1] != "" { parts[1].clone() } else { state.clone() }
+    accounts.post_json(TOKEN, json([("grant_type", "authorization_code"), ("code", parts[0].clone()), ("redirect_uri", REDIRECT), ("client_id", CLIENT), ("code_verifier", verifier.clone()), ("state", sent)]))
+}
+
+pub fn refresh(token: str) -> accounts.Request {
+    accounts.post_json(TOKEN, json([("client_id", CLIENT), ("grant_type", "refresh_token"), ("refresh_token", token.clone()), ("scope", SCOPE)]))
+}
+
+pub fn profile(access: str) -> accounts.Request { accounts.get(PROFILE).bearing(access) }
+
+priv fn text_or_none(doc: std.json.Value, key: str, mut ok: bool) -> str {
+    match doc.get_view(key) { .Some(v) => match v { .Str { value } => value.clone(), .Null => "", _ => { ok = false; "" } }, .None => "" }
+}
+
+/// The token answer as one flat record, the form a receipt keeps. `.None` when it can't be read or holds
+/// no access token, which leaves nobody knowing what became of the refresh token.
+pub fn read_tokens(body: str, sent: str, now: i64) -> Option<std.json.Value> {
+    let .Some(doc) = accounts.parse_doc(body) else { return .None }
+    let ok = true
+    let access = text_or_none(doc, "access_token", mut ok)
+    let refresh = text_or_none(doc, "refresh_token", mut ok)
+    let _ = text_or_none(doc, "token_type", mut ok)
+    let lasts: i64 = match doc.get_view("expires_in") {
+        .Some(v) => match v { .Number { value } => match accounts.parse_int(value.text) { .Some(n) => n, .None => { ok = false; 0 } }, .Null => 0, _ => { ok = false; 0 } },
+        .None => 0,
+    }
+    for k in ["organization", "account"] { if doc.get_view(k) is .Some(v) { if !v.is_object() && !v.is_null() { ok = false } } }
+    let (org, who) = (accounts.section(doc, "organization"), accounts.section(doc, "account"))
+    let out = accounts.empty_doc()
+    accounts.put_text(mut out, "access_token", access)
+    accounts.put_text(mut out, "refresh_token", if refresh.bare() == "" { sent.clone() } else { refresh })
+    accounts.put_text(mut out, "email", text_or_none(who, "email_address", mut ok))
+    accounts.put_text(mut out, "account_uuid", text_or_none(who, "uuid", mut ok))
+    accounts.put_text(mut out, "organization_uuid", text_or_none(org, "uuid", mut ok))
+    accounts.put_text(mut out, "organization_name", text_or_none(org, "name", mut ok))
+    accounts.put_text(mut out, "organization_type", text_or_none(org, "organization_type", mut ok).bare())
+    accounts.put_text(mut out, "rate_limit_tier", text_or_none(org, "rate_limit_tier", mut ok).bare())
+    accounts.put_text(mut out, "expired", accounts.stamp(accounts.later(now, std.num.clamp(lasts, -4_000_000_000, 4_000_000_000) * accounts.SECOND)))
+    if ok && access.bare() != "" { .Some(out) } else { .None }
+}
+
+/// How long a 429 asks us to stay away: five seconds to five minutes, whatever it says.
+pub fn retry_after(r: accounts.Response, now: i64) -> i64 {
+    let raw = r.header("Retry-After")
+    if raw != "" {
+        if accounts.parse_span("${raw}s") is .Some(ns) { return hold(ns / 1_000_000) }
+        if accounts.parse_http_date(raw) is .Some(t) { return hold(t - now) }
+    }
+    let ms = r.header("Retry-After-Ms")
+    if ms != "" { if accounts.parse_span("${ms}ms") is .Some(ns) { return hold(ns / 1_000_000) } }
+    hold(0)
+}
+priv fn hold(ms: i64) -> i64 { std.num.clamp(ms, 5 * accounts.SECOND, 5 * accounts.MINUTE) }
+
+pub fn read_refresh(r: accounts.Response, sent: str, now: i64) -> accounts.Reply {
+    if r.status == 200 {
+        return match read_tokens(r.body, sent, now) { .Some(value) => .Fresh { value }, .None => .No(accounts.Refusal { failure: accounts.Failure.unknown("response-decode") }) }
+    }
+    let code = if r.status == 400 && accounts.is_hold_body(r.body) { accounts.ON_HOLD } else { "" }
+    let f = accounts.Failure.refused(r.status, code, "token refresh failed with status ${r.status}: ${r.body}")
+    if r.status == 429 { f.retry_after = .Some(retry_after(r, now)) }
+    .No(accounts.Refusal { failure: f, again: r.status >= 500 })
+}
+
+/// Adds what the profile says to an account. Its word on the plan is final. `false` when it named nobody.
+pub fn apply_profile(mut doc: std.json.Value, r: accounts.Response) -> bool {
+    if !r.ok() { return false }
+    let .Some(p) = accounts.parse_doc(r.body) else { return false }
+    let (who, org) = (accounts.section(p, "account"), accounts.section(p, "organization"))
+    if accounts.field(who, "uuid") == "" { return false }
+    accounts.put_known(mut doc, "email", accounts.field(who, "email"))
+    accounts.put_known(mut doc, "account_uuid", accounts.field(who, "uuid"))
+    accounts.put_known(mut doc, "organization_uuid", accounts.field(org, "uuid"))
+    accounts.put_known(mut doc, "organization_name", accounts.field(org, "name"))
+    accounts.put_plan(mut doc, accounts.field(org, "organization_type"), accounts.field(org, "rate_limit_tier"), true)
+    true
+}
+
+/// Writes a refresh into the account file's fields.
+pub fn apply(mut doc: std.json.Value, value: std.json.Value, now: i64) {
+    accounts.put_text(mut doc, "access_token", accounts.field_raw(value, "access_token"))
+    for k in ["refresh_token", "email", "account_uuid", "organization_uuid", "organization_name"] { accounts.put_known(mut doc, k, accounts.field_raw(value, k)) }
+    accounts.put_plan(mut doc, accounts.field(value, "organization_type"), accounts.field(value, "rate_limit_tier"), false)
+    accounts.put_text(mut doc, "expired", accounts.field_raw(value, "expired"))
+    accounts.put_text(mut doc, "type", "claude")
+    accounts.put_text(mut doc, "last_refresh", accounts.stamp(now))
+}
+
+/// A file name of its own for each organization, so two that share an email don't share a file.
+pub fn file_name(email: str, org: str, account: str) -> str {
+    let id = if org.bare() != "" { org.bare() } else { account.bare() }
+    if id == "" { "claude-${email.bare()}.json" } else { "claude-${accounts.short_hash(id)}-${email.bare()}.json" }
+}

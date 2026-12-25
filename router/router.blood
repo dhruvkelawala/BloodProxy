@@ -1,0 +1,1056 @@
+/// Which account serves a request: cooldowns, retries and sticky conversations.
+///
+/// The router does no I/O. `begin` says what to do first, and each answer to it (`report`, `refreshed`,
+/// `checked`, `resume`) says what to do next, until the request is done or refused. Many requests may be
+/// under way on one `Router`. Every call takes the time, in nanoseconds.
+namespace router
+
+
+@derive(Eq, Hash, std.Json)
+pub struct Rules { pub provider: str, pub rules: Vec<router.rule.Rule> }
+
+@derive(Eq, Hash, std.Json)
+pub struct Config {
+    /// Rounds of retries after the first, unless an account says otherwise.
+    pub rounds: i64 = 3
+    /// Accounts to try in one round; 0 for all.
+    pub most_accounts: u64 = 0
+    /// The longest rest to wait out between rounds.
+    pub longest_wait: i64 = 30_000_000_000
+    pub never_cools: bool = false
+    /// Rest after a passing server error: 0 for a minute, below 0 for none.
+    pub passing_seconds: i64 = 0
+    /// The status that replaces 429 when every account rests; 0 to leave it.
+    pub cooldown_status: u32 = 0
+    pub sticky: bool = true
+    pub rules: Vec<Rules> = []
+    /// Providers that can be asked whether an account has usage again.
+    pub checks: Vec<str> = ["claude"]
+}
+
+/// Which account alone can go on with something it began: a Claude thread, or an Antigravity answer.
+@derive(Eq, Hash)
+struct Owner { scope: str, message: str, account: str, until: i64 }
+@derive(Eq, Hash)
+struct Cursor { key: str, at: u64 }
+/// The accounts of one provider last seen ready for a model.
+@derive(Eq, Hash)
+struct Shift { provider: str, model: str, ready: Vec<str> }
+
+@derive(Eq, Hash)
+pub struct Router {
+    pub config: Config
+    /// In order of id.
+    pub accounts: Vec<router.account.Account> = []
+    pub affinity: router.affinity.Affinity
+    /// The number of the last attempt.
+    pub clock: u64 = 0
+    checks: Vec<router.recovery.Job> = []
+    owners: Vec<Owner> = []
+    continued: Vec<Owner> = []
+    cursors: Vec<Cursor> = []
+    shifts: Vec<Shift> = []
+}
+
+/// `rebind_on` is `any`, `quota` or `never`, and `fixed` the models whose conversations never move.
+pub fn new(config: Config, strategy: router.rotation.Strategy, ttl: i64, rebind_on: str, fixed: Vec<str>, subagents: bool) -> Router {
+    let a = router.affinity.affinity(ttl, rebind_on, fixed, subagents)
+    a.rotation.strategy = strategy
+    Router { config: config.clone(), affinity: a }
+}
+
+/// What a client wants.
+@derive(Eq, Hash)
+pub struct Ask {
+    pub request: router.session.Request
+    pub model: str
+    /// The providers that may serve it, best first; when empty, those that offer the model.
+    pub providers: Vec<str> = []
+    /// Only counting tokens: never sticky, and an account without that endpoint isn't at fault.
+    pub count: bool = false
+    pub stream: bool = false
+    /// `/responses/compact`, which not every account has.
+    pub compact: bool = false
+    /// The one account to use, by id.
+    pub pin: str = ""
+    pub profile: Option<router.profile.Profile> = .None
+}
+
+/// Send the request to this account. `model` is the provider's own name for it. `shown` is the name to put
+/// in the answer when the owner's alias asks for one, and `moved` that the conversation was elsewhere before.
+@derive(Eq, Hash)
+pub struct Send { pub account: str, pub provider: str, pub model: str, pub shown: str = "", pub session: str = "", pub parent: str = "", pub moved: bool = false, pub attempt: u64 = 0 }
+
+/// The next thing for the caller to do.
+@derive(Eq)
+pub enum Step {
+    Send { send: Send }
+    /// Get this account a new token, then call `refreshed`.
+    Refresh { account: str }
+    /// Ask the provider whether these accounts have usage again, once for all requests that want to know,
+    /// for five seconds at most. Then call `checked`.
+    Check { accounts: Vec<str> }
+    /// Call `resume` at `until`, or up to `spread` later so that waiting requests don't all come at once.
+    Wait { until: i64, spread: i64 }
+    Done
+    Fail { refusal: router.refusal.Refusal }
+}
+
+/// A request under way.
+@derive(Eq, Hash)
+pub struct Run {
+    pub ask: Ask
+    providers: Vec<str>
+    pin: str = ""
+    round: i64 = 0
+    tried: Vec<str> = []
+    attempted: Vec<str> = []
+    ever: Vec<str> = []
+    /// Accounts this request must not use again: unpaid ones, and Google's that ask for a long wait.
+    unpaid: Vec<str> = []
+    slow: Vec<str> = []
+    pub thread: router.affinity.Thread = router.affinity.Thread {}
+    send: Send = Send { account: "", provider: "", model: "" }
+    version: u64 = 0
+    grant: u64 = 0
+    renewed: bool = false
+    asked: bool = false
+    /// Usage is being checked before the first account is chosen.
+    door: bool = false
+    /// Why no account was found before usage was checked.
+    pending: Option<router.refusal.Refusal> = .None
+    held: Option<router.failure.Failure> = .None
+    before: Option<router.refusal.Refusal> = .None
+    last: Option<router.refusal.Refusal> = .None
+    upstream: Option<router.refusal.Refusal> = .None
+    kept: Option<router.refusal.Refusal> = .None
+    kept_upstream: Option<router.refusal.Refusal> = .None
+    back_at: i64 = 0
+    owned: bool = false
+    /// The pin is the client's profile.
+    bound: bool = false
+    /// For requests that may go to Google: what ties them to one account, and the account last sent to.
+    google: bool = false
+    marks: router.signed.Marks = router.signed.Marks {}
+    free: bool = true
+    holder: str = ""
+    held_by: str = ""
+    begun: bool = false
+    pub over: bool = false
+}
+
+priv fn Router.at(r: Router, id: str) -> Option<u64> { r.accounts.find_index({ a => a.id == id }) }
+
+/// Takes the owner's new settings. Where cooldowns are now off, rests end that no rule of the owner's forced.
+pub fn Router.configure(mut r: Router, config: Config, now: i64) {
+    r.config = config.clone()
+    for i in 0..r.accounts.len() { r.relax(i, now) }
+}
+priv fn Router.relax(mut r: Router, i: u64, now: i64) {
+    if !r.accounts[i].off() && !r.policy(r.accounts[i]).never_cools { return }
+    if r.accounts[i].cool_off(now) && !r.accounts[i].off() { r.accounts[i].recovered = std.num.max(r.accounts[i].recovered, r.clock) }
+}
+
+@derive(std.Json)
+struct Saved { version: u32 = 1, accounts: Vec<router.account.Account> }
+
+/// The rests that should outlive a restart, as JSON for `restore`. No tokens are in it.
+pub fn Router.saved(r: Router, now: i64) -> str {
+    let out = Saved { accounts: [] }
+    for a in r.accounts { if a.rests(now) { out.accounts.push(a.clone()) } }
+    std.json.encode(out)
+}
+
+/// Brings back what `saved` wrote, for the accounts that are still here. False when it can't be read.
+pub fn Router.restore(mut r: Router, text: str, now: i64) -> bool {
+    let from: Saved = std.json.decode(text) catch { std.json.Bad { .. } => return false }
+    if from.version != 1 { return false }
+    for s in from.accounts { if r.at(s.id) is .Some(i) { r.accounts[i].resume(s, now); r.relax(i, now); r.look_at(i, now) } }
+    true
+}
+
+/// Adds an account, or gives a known one new settings: its models, names, turns and rules, and whether it is
+/// off. What is known about its limits and its token stays; a new token goes through `token`.
+pub fn Router.put(mut r: Router, a: router.account.Account, now: i64) {
+    if r.at(a.id) is .Some(i) {
+        let was = r.accounts[i].clone()
+        let k = was.clone()
+        k.provider = a.provider.clone()
+        k.priority = a.priority
+        k.weight = a.weight
+        k.offers = a.offers.clone()
+        k.prefix = a.prefix.clone()
+        k.aliases = a.aliases.clone()
+        k.account_ref = a.account_ref.clone()
+        k.never_cools = a.never_cools
+        k.rounds = a.rounds
+        k.rules = a.rules.clone()
+        k.can_refresh = a.can_refresh
+        r.accounts[i] = k
+        if a.disabled != was.disabled { r.disable(a.id, a.disabled, now) } else { r.relax(i, now); r.look_at(i, now) }
+        return
+    }
+    r.accounts.push(a.clone())
+    r.accounts.sort_by({ x, y => x.id.cmp(y.id) })
+}
+
+/// Forgets an account and lets its conversations go elsewhere.
+pub fn Router.remove(mut r: Router, id: str, now: i64) {
+    r.accounts.retain({ a => a.id != id })
+    r.affinity.rotation.forget(id)
+    let _n = r.affinity.release_account(id, true, now)
+}
+
+/// Turns an account off or on. Its conversations stay its own, and go on there if it comes back in time.
+pub fn Router.disable(mut r: Router, id: str, off: bool, now: i64) {
+    let i = r.at(id) ?? return
+    let never = r.policy(r.accounts[i]).never_cools
+    r.accounts[i].turn(off, r.clock, never, now)
+    if off { r.affinity.rotation.forget(id) }
+    r.look_at(i, now)
+}
+
+/// The owner clears an account's usage limits.
+pub fn Router.reset_quota(mut r: Router, id: str, now: i64) {
+    let i = r.at(id) ?? return
+    r.accounts[i].reset_quota(r.clock, now)
+    router.recovery.forget(mut r.checks, id)
+    r.look_at(i, now)
+}
+
+/// Accounts to ask the provider about in the once-a-minute round. Call `checked_one` with each answer.
+pub fn Router.due_checks(mut r: Router, now: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in r.accounts { if r.config.checks.contains(a.runs_on()) && router.recovery.candidate(a, now) && router.recovery.due(r.checks, a.id, now) { out.push(a.id.clone()) } }
+    for id in out { r.asks(id, now) }
+    out
+}
+
+/// One account's usage, as the provider tells it.
+pub struct Checked { pub account: str, pub recovered: bool = false, pub failed: bool = false, pub retry_after: Option<i64> = .None }
+
+pub fn Router.checked_one(mut r: Router, c: Checked, now: i64) -> bool {
+    let i = r.at(c.account) ?? return false
+    let was_open = !r.accounts[i].quota.exceeded
+    let good = c.recovered && !c.failed && router.recovery.candidate(r.accounts[i], now) && router.recovery.still(r.checks, c.account, r.accounts[i].updated)
+    if good { r.accounts[i].reset_quota(r.clock, now); r.look_at(i, now) }
+    router.recovery.finished(mut r.checks, c.account, good, c.failed, c.retry_after, now)
+    good || was_open
+}
+
+/// A Claude answer began or continued a thread on this account, which alone has its state.
+pub fn Router.own_thread(mut r: Router, caller_scope: str, message: str, account: str, now: i64) {
+    if message == "" || account == "" { return }
+    let scope = if caller_scope == "" { "cpa-claude-thread-default-caller" } else { caller_scope.clone() }
+    if r.owners.find_index({ o => o.scope == scope && o.message == message }) is .Some(i) {
+        if now >= r.owners[i].until { r.owners[i].account = account.clone(); r.owners[i].until = now + 24 * router.account.HOUR }
+        return
+    }
+    r.owners.push(Owner { scope, message: message.clone(), account: account.clone(), until: now + 24 * router.account.HOUR })
+    if r.owners.len() > 1024 { r.owners.drop_front(1) }
+}
+
+/// An Antigravity answer gave this token to go on from it, which works on this account alone.
+pub fn Router.own_continuation(mut r: Router, caller_scope: str, token: str, account: str, now: i64) {
+    let t = router.text.trim(token)
+    if t == "" || account == "" { return }
+    let scope = continuation_scope(caller_scope)
+    let until = now + router.account.HOUR
+    if r.continued.find_index({ o => o.scope == scope && o.message == t }) is .Some(i) { if now < r.continued[i].until && r.continued[i].account == account { until = r.continued[i].until } }
+    r.continued.retain({ o => !(o.scope == scope && o.message == t) })
+    r.continued.push(Owner { scope, message: t, account: account.clone(), until })
+    if r.continued.len() > 4096 { r.continued.drop_front(1) }
+}
+priv fn continuation_scope(s: str) -> str { let t = router.text.trim(s); if t == "" { "cpa-antigravity-continuation-default-caller" } else { t } }
+
+/// The provider's name for a model on this account, and what an alias changes.
+pub fn upstream(a: router.account.Account, model: str) -> router.model.Resolved {
+    let asked = model.clone()
+    if a.prefix != "" { asked = router.text.without_prefix(model, "${router.text.trim(a.prefix)}/") ?? model.clone() }
+    if router.text.trim(asked) == "" { asked = router.text.trim(model) }
+    let r = router.model.resolve(a.aliases, asked)
+    if router.text.trim(r.upstream) == "" { r.upstream = asked }
+    r
+}
+
+priv fn offers(a: router.account.Account, name: str) -> bool { let k = router.text.key(name); k != "" && a.offers.find_index({ o => router.text.key(o) == k }) is .Some(_) }
+
+/// Whether an account can serve a model, by the name asked for or by the one its alias leads to.
+pub fn serves(a: router.account.Account, model: str) -> bool {
+    let base = router.model.base(model)
+    if base == "" || offers(a, model) || offers(a, base) { return true }
+    let own = router.model.base(upstream(a, model).upstream)
+    !router.model.same(own, base) && offers(a, own)
+}
+
+/// The providers that offer a model: those with the most accounts first, then by name. An account its
+/// provider shut out still counts, so that the client is told of trouble and not of an unknown model.
+pub fn Router.providers(r: Router, model: str) -> Vec<str> {
+    for name in [router.model.base(model), model.clone()] {
+        for spelled in [name.clone(), std.text.lower(name)] {
+            let found: Vec<(str, u64)> = []
+            for a in r.accounts {
+                if (a.disabled && !a.shut) || !a.offers.contains(spelled) { continue }
+                let on = a.runs_on()
+                if found.find_index({ f => f.0 == on }) is .Some(i) { found[i] = (on, found[i].1 + 1) } else { found.push((on, 1)) }
+            }
+            if found.is_empty() { continue }
+            found.sort_by({ x, y => if x.1 == y.1 { x.0.cmp(y.0) } else { y.1.cmp(x.1) } })
+            let out: Vec<str> = []
+            for f in found { out.push(f.0.clone()) }
+            return out
+        }
+    }
+    []
+}
+
+priv fn Router.policy(r: Router, a: router.account.Account) -> router.account.Policy { router.account.Policy { never_cools: a.never_cools ?? r.config.never_cools, passing_seconds: r.config.passing_seconds } }
+priv fn Router.rules(r: Router, a: router.account.Account) -> Vec<router.rule.Rule> {
+    if !a.rules.is_empty() { return a.rules.clone() }
+    match r.config.rules.find_index({ x => router.text.key(x.provider) == a.runs_on() }) { .Some(i) => r.config.rules[i].rules.clone(), .None => [] }
+}
+priv fn Router.limit(r: Router, a: router.account.Account) -> i64 { a.rounds ?? std.num.max(r.config.rounds, 0) }
+
+/// Starts a request.
+pub fn Router.begin(mut r: Router, move ask: Ask, now: i64) -> (Run, Step) {
+    let providers: Vec<str> = []
+    for p in ask.providers { router.text.add(mut providers, router.text.key(p)) }
+    let run = Run { ask, providers }
+    let step = r.admit(mut run, now)
+    (run, step)
+}
+
+priv fn Router.admit(mut r: Router, mut run: Run, now: i64) -> Step {
+    if run.providers.is_empty() {
+        run.providers = r.providers(run.ask.model)
+        if run.providers.is_empty() {
+            let text = "{\"error\":{\"message\":${router.json.quoted("unknown provider for model ${run.ask.model}")},\"type\":\"invalid_request_error\",\"code\":\"model_not_found\",\"param\":\"model\"}}"
+            return stop(mut run, router.refusal.Refusal { kind: .Provider, failure: router.failure.Failure { status: 400, text, sent: false } })
+        }
+    }
+    run.pin = router.text.trim(run.ask.pin)
+    if run.ask.profile is .Some(p) {
+        let (id, no) = p.pin(r.accounts, run.providers, run.pin, now)
+        if no is .Some(e) {
+            if e.fault.code == "target_unavailable" && !run.asked {
+                let only = p.rules[p.rules.find_index({ x => x.provider == run.providers[0] }) ?? 0].only.clone()
+                let who = router.profile.target(r.accounts, run.providers[0], only, now).0
+                let ids = r.askable(run, who, now)
+                if !ids.is_empty() { run.door = true; return r.check(mut run, ids, now) }
+            }
+            return stop(mut run, e.clone())
+        }
+        if id != "" { run.pin = id; run.bound = true }
+    }
+    run.asked = false
+    if !run.ask.count { if r.thread_owner(run, now) is .Some(id) {
+        if run.pin != "" && run.pin != id { return stop(mut run, router.refusal.error("thread_auth_conflict", "the pinned credential does not own this Claude Thread; replay with thread create", 409)) }
+        run.pin = id
+        run.owned = true
+    } }
+    run.google = run.providers.contains(GOOGLE)
+    if run.google {
+        run.marks = router.signed.marks(run.ask.request.format, run.ask.request.body)
+        run.free = !run.marks.bound
+        let t = if run.ask.count { "" } else { router.signed.continuation(run.ask.request.body) }
+        if t != "" {
+            let scope = continuation_scope(run.ask.request.caller_scope)
+            let .Some(i) = r.continued.find_index({ o => o.scope == scope && o.message == t && now < o.until }) else { return stop(mut run, router.refusal.error("continuation_auth_not_found", "no issuing credential binding was found for this Antigravity continuationToken; start a new request", 404)) }
+            let id = r.continued[i].account.clone()
+            if run.pin != "" && run.pin != id { return stop(mut run, router.refusal.error("continuation_auth_conflict", "the pinned credential does not own this Antigravity continuationToken", 409)) }
+            run.pin = id
+        }
+    }
+    r.start_round(mut run, now)
+}
+
+const GOOGLE: str = "antigravity"
+
+/// A request tied to one Google account may not be sent again from another.
+priv fn no_replay() -> router.refusal.Refusal {
+    let e = router.refusal.error(router.fault.REQUEST, "Antigravity request cannot be replayed with a different or unverified credential", 503)
+    e.stop = true
+    e.replay = true
+    e
+}
+/// The account a request is tied to by now, if any.
+priv fn Run.tied(run: Run) -> str { if run.google && !run.free && run.held_by == GOOGLE { run.holder.clone() } else { "" } }
+/// The providers still open to it: signed for Google, it may only go to another Google account.
+priv fn Run.open(run: Run) -> Vec<str> { if run.google && run.marks.signed && run.free && run.held_by == GOOGLE { [GOOGLE] } else { run.providers.clone() } }
+
+priv fn Router.thread_owner(r: Router, run: Run, now: i64) -> Option<str> {
+    if run.ask.request.format != "claude" || !run.providers.contains("claude") || r.owners.is_empty() { return .None }
+    let b = run.ask.request.body.clone()
+    let message = router.json.text(b, router.json.get(b, router.json.parse(b), "thread.previous_message_id"))
+    if message == "" { return .None }
+    let scope = router.text.trim(run.ask.request.caller_scope)
+    if scope == "" { scope = "cpa-claude-thread-default-caller" }
+    let i = r.owners.find_index({ o => o.scope == scope && o.message == message && now < o.until })?
+    .Some(r.owners[i].account.clone())
+}
+
+fn stop(mut run: Run, e: router.refusal.Refusal) -> Step { run.over = true; .Fail { refusal: e.explained(run.providers, run.ask.model) } }
+
+priv fn Router.start_round(mut r: Router, mut run: Run, now: i64) -> Step {
+    run.tried = run.unpaid.clone()
+    for id in run.slow { router.text.add(mut run.tried, id) }
+    if run.round > 0 { for a in r.accounts { if run.round > r.limit(a) { router.text.add(mut run.tried, a.id) } } }
+    run.attempted = []
+    run.last = .None
+    run.upstream = .None
+    r.next(mut run, now)
+}
+
+/// Accounts of this request that rest on a limit the provider could be asked about.
+priv fn Router.askable(r: Router, run: Run, pin: str, now: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in r.accounts {
+        if (pin != "" && a.id != pin) || run.tried.contains(a.id) || !run.providers.contains(a.runs_on()) || !r.config.checks.contains(a.runs_on()) { continue }
+        if router.recovery.candidate(a, now) && router.recovery.may_ask(r.checks, a.id, now) { out.push(a.id.clone()) }
+    }
+    out
+}
+priv fn Router.asks(mut r: Router, id: str, now: i64) { let seen = match r.at(id) { .Some(i) => r.accounts[i].updated, .None => 0 }; router.recovery.started(mut r.checks, id, seen, now) }
+priv fn Router.check(mut r: Router, mut run: Run, ids: Vec<str>, now: i64) -> Step {
+    run.asked = true
+    for id in ids { r.asks(id, now) }
+    .Check { accounts: ids.clone() }
+}
+
+/// The answers to a `Check`.
+pub fn Router.checked(mut r: Router, mut run: Run, answers: Vec<Checked>, now: i64) -> Step {
+    let any = false
+    for c in answers { if r.checked_one(c, now) { any = true } }
+    if run.door {
+        run.door = false
+        let step = r.admit(mut run, now)
+        return step
+    }
+    if any { return r.next(mut run, now) }
+    let e = run.pending.clone() ?? router.refusal.error("auth_not_found", NONE_LEFT, 0)
+    r.none_left(mut run, e, now)
+}
+
+/// Remembers what a provider last said, to tell the client when nothing else is left. What came inside a
+/// stream stays, unless that was silence.
+priv fn keep(mut slot: Option<router.refusal.Refusal>, e: router.refusal.Refusal) {
+    if !(e.kind is .Provider) || !e.failure.sent { return }
+    if slot is .Some(old) {
+        let bare = old.bare && e.failure.inside
+        if old.failure.inside && (e.failure.silent() || !(old.failure.silent() || bare)) { return }
+    }
+    slot = .Some(e.clone())
+}
+
+priv fn preferred(last: Option<router.refusal.Refusal>, sent: Option<router.refusal.Refusal>, other: router.refusal.Refusal) -> router.refusal.Refusal {
+    let l = last.clone() ?? other.clone()
+    if l.fault.code == "session_auth_retry" && l.kind is .Ours { return l }
+    sent.clone() ?? l
+}
+
+const NONE_LEFT: str = "no auth available"
+
+/// Tries the next account of this round.
+priv fn Router.next(mut r: Router, mut run: Run, now: i64) -> Step {
+    let nobody = router.refusal.error("auth_not_found", NONE_LEFT, 0)
+    if r.config.most_accounts > 0 && run.attempted.len() >= r.config.most_accounts {
+        let e = if run.last is .Some(_) { preferred(run.last, run.upstream, nobody) } else { nobody }
+        return r.end_round(mut run, e, now)
+    }
+    run.thread = router.affinity.Thread { keepalive: !run.ask.count && run.providers.contains(GOOGLE) && router.session.keeps_warm(run.ask.request.body) }
+    let tied = run.tied()
+    let pin = run.pin.clone()
+    if tied != "" {
+        if pin != "" && pin != tied { return r.end_round(mut run, no_replay(), now) }
+        run.pin = tied.clone()
+    }
+    let c = r.choose(mut run, now)
+    run.pin = pin.clone()
+    if c.refusal is .Some(e) {
+        if !run.asked { let ids = r.askable(run, if tied != "" { tied.clone() } else { pin.clone() }, now); if !ids.is_empty() { run.pending = .Some(e.clone()); return r.check(mut run, ids, now) } }
+        return r.none_left(mut run, e.clone(), now)
+    }
+    run.asked = false
+    router.text.add(mut run.tried, c.account)
+    if run.attempted.find_index({ x => x != c.account }) is .Some(_) || run.ever.find_index({ x => x != c.account }) is .Some(_) || run.unpaid.find_index({ x => x != c.account }) is .Some(_) { run.thread.moved = true }
+    router.text.add(mut run.attempted, c.account)
+    router.text.add(mut run.ever, c.account)
+    run.renewed = false
+    run.before = .None
+    r.send(mut run, c.account, now)
+}
+
+priv fn Router.none_left(mut r: Router, mut run: Run, e: router.refusal.Refusal, now: i64) -> Step {
+    run.asked = false
+    if run.last is .Some(_) && !e.stops() && e.fault.code != "session_auth_retry" { let p = preferred(run.last, run.upstream, e); return r.end_round(mut run, p, now) }
+    r.end_round(mut run, e, now)
+}
+
+priv fn Router.send(mut r: Router, mut run: Run, id: str, now: i64) -> Step {
+    r.clock += 1
+    let i = r.at(id) ?? 0
+    let a = r.accounts[i].clone()
+    let to = upstream(a, run.ask.model)
+    if run.google {
+        if run.holder != "" && run.holder != id && (a.runs_on() == GOOGLE || run.held_by == GOOGLE) && (!run.free || (run.marks.signed && (run.held_by != GOOGLE || a.runs_on() != GOOGLE))) { return r.end_round(mut run, no_replay(), now) }
+        run.holder = id.clone()
+        run.held_by = a.runs_on()
+    }
+    if run.ask.profile is .Some(p) { if r.breaks(p, run, a, .Some(to.upstream.clone()), now) is .Some(e) { return r.end_round(mut run, e, now) } }
+    run.version = a.version
+    run.grant = a.grant
+    let session = run.thread.canonical.clone()
+    let parent = run.thread.parent.clone()
+    if session == "" {
+        if router.session.explicit(run.ask.request) is .Some(x) { session = router.session.bound(x.id); parent = router.session.bound(x.parent) } else { session = router.session.bound(router.session.implied(run.ask.request).id) }
+    }
+    if parent == session { parent = "" }
+    run.send = Send { account: id.clone(), provider: a.runs_on(), model: to.upstream, shown: if to.force { to.shown } else { "" }, session, parent, moved: run.thread.moved, attempt: r.clock }
+    .Send { send: run.send.clone() }
+}
+
+/// The profile checked once more against the account about to be used, or refreshed when there is no `model`.
+priv fn Router.breaks(r: Router, p: router.profile.Profile, run: Run, a: router.account.Account, model: Option<str>, now: i64) -> Option<router.refusal.Refusal> {
+    if p.stale { return .Some(router.refusal.profile("client_profile_stale", "binding")) }
+    if !p.strict() { return .None }
+    let on = a.runs_on()
+    let .Some(i) = p.rules.find_index({ x => x.provider == on }) else { return .Some(router.refusal.profile("profile_provider_unsupported", on)) }
+    if p.rules[i].only == "" { return .None }
+    let (id, wrong) = router.profile.target(r.accounts, on, p.rules[i].only, now)
+    if wrong != "" { return .Some(router.refusal.profile(wrong, on)) }
+    if match model { .Some(m) => a.block(m, false, now).blocked(), .None => false } { return .Some(router.refusal.profile("target_unavailable", on)) }
+    if id != a.id || run.pin != a.id { return .Some(router.refusal.profile("profile_target_changed", on)) }
+    .None
+}
+
+struct Pick { account: str = "", refusal: Option<router.refusal.Refusal> = .None }
+priv fn no(e: router.refusal.Refusal) -> Pick { Pick { refusal: .Some(e.clone()) } }
+
+/// The accounts a request may use, sorted by who is ready.
+struct Field { all: Vec<router.account.Account> = [], fresh: Vec<router.account.Account> = [], peers: Vec<router.account.Account> = [] }
+
+priv fn Router.field(r: Router, run: Run) -> Field {
+    let f = Field {}
+    let open = run.open()
+    for a in r.accounts {
+        if a.off() || !open.contains(a.runs_on()) || !serves(a, run.ask.model) || (a.weight == 0 && r.affinity.rotation.strategy is .Weighted) { continue }
+        let used = run.tried.contains(a.id)
+        if !used && !(run.bound && a.id != run.pin) { f.peers.push(a.clone()) }
+        if run.pin != "" && a.id != run.pin { continue }
+        f.all.push(a.clone())
+        if !used { f.fresh.push(a.clone()) }
+    }
+    f
+}
+
+/// Without sticky conversations a provider's accounts take turns only as long as one of them is ready:
+/// when the last goes to rest, the next turn starts from the first again. `only` limits the look to one
+/// account, whose state just changed.
+priv fn Router.look(mut r: Router, provider: str, only: str, model: str, now: i64) {
+    for k in 0..r.shifts.len() {
+        let s = r.shifts[k].clone()
+        if s.provider != provider || (model != "" && s.model != model) { continue }
+        for a in r.accounts {
+            if a.runs_on() != provider || (only != "" && a.id != only) || !serves(a, s.model) { continue }
+            let ready = !a.block(s.model, false, now).blocked()
+            if ready { if !s.ready.contains(a.id) { s.ready.push(a.id.clone()) } } else {
+                let id = a.id.clone()
+                s.ready.retain({ x => x != id })
+                let level = a.priority
+                if r.accounts.find_index({ x => x.priority == level && s.ready.contains(x.id) }) is .None { r.affinity.rotation.restart("$provider/${s.model}/$level") }
+            }
+        }
+        r.shifts[k].ready = s.ready
+    }
+}
+
+/// The same after anything else that changed one account.
+priv fn Router.look_at(mut r: Router, i: u64, now: i64) {
+    if r.config.sticky { return }
+    let a = r.accounts[i].clone()
+    r.look(a.runs_on(), a.id, "", now)
+}
+
+priv fn seat(a: router.account.Account) -> router.rotation.Seat { router.rotation.Seat { id: a.id.clone(), provider: a.runs_on(), priority: a.priority, weight: a.weight } }
+
+/// The seats ready to serve a model, or why there are none.
+priv fn ready(accounts: Vec<router.account.Account>, model: str, provider: str, now: i64) -> (Vec<router.rotation.Seat>, Option<router.refusal.Refusal>) {
+    if accounts.is_empty() { return ([], .Some(router.refusal.error("auth_not_found", "no auth candidates", 0))) }
+    let out: Vec<router.rotation.Seat> = []
+    let models: Vec<str> = []
+    let reasons: Vec<router.account.Reason> = []
+    let cooling: u64 = 0
+    let gone: u64 = 0
+    let soonest: i64 = 0
+    for a in accounts {
+        let m = upstream(a, model).upstream
+        models.push(m.clone())
+        let b = a.block(m, false, now)
+        if !b.blocked() { out.push(seat(a)); continue }
+        if b.why is .Cooldown { cooling += 1 }
+        reasons.push(a.reason(m, now))
+        if !(b.why is .Disabled) && b.until > now && (soonest == 0 || b.until < soonest) { soonest = b.until }
+        if a.signed_out() { gone += 1 }
+    }
+    if !out.is_empty() { return (out, .None) }
+    let e = router.refusal.Refusal { cause: router.account.latest(accounts, models) }
+    if cooling == accounts.len() && soonest != 0 {
+        e.kind = .Cooling
+        e.model = model.clone()
+        e.provider = provider.clone()
+        e.wait = soonest - now
+        if limits(accounts, models, now) is .Some(s) { e.claude = true; e.signals = s }
+        return ([], .Some(e))
+    }
+    e.fault = router.fault.Fault { code: "auth_unavailable", message: NONE_LEFT }
+    if gone == accounts.len() {
+        e.fault.status = 503
+        e.signed_out = true
+        let who: Vec<router.account.Account> = []
+        for a in accounts { who.push(a.clone()) }
+        let f: Option<router.fault.Fault> = .None
+        let at: i64 = 0
+        for a in who { if a.last is .Some(x) { if f is .None || a.updated >= at { f = .Some(x.clone()); at = a.updated } } }
+        if f is .Some(_) { e.cause = f }
+        return ([], .Some(e))
+    }
+    e.blocked = router.account.tally(reasons)
+    if soonest != 0 { e.fault.status = 503; e.fault.retryable = true; e.wait = soonest - now }
+    ([], .Some(e))
+}
+
+/// Claude's limit headers of the account that is back first, when all of them rest on Claude limits.
+priv fn limits(accounts: Vec<router.account.Account>, models: Vec<str>, now: i64) -> Option<Vec<router.text.Header>> {
+    let first: Option<Vec<router.text.Header>> = .None
+    let at: i64 = 0
+    for k in 0..accounts.len() {
+        let s = accounts[k].claude_signals(models[k], now)?
+        let b = accounts[k].block(models[k], false, now)
+        if b.why is .Cooldown && b.until > now && (first is .None || b.until < at) { first = .Some(s); at = b.until }
+    }
+    first
+}
+
+priv fn Router.choose(mut r: Router, mut run: Run, now: i64) -> Pick {
+    let model = run.ask.model.clone()
+    let warm = run.thread.keepalive
+    if !r.config.sticky { return if warm { no(router.refusal.ours(router.affinity.unbound_keepalive())) } else { r.plain(run, now) } }
+    let stays = r.affinity.stays(model)
+    let look = stays || warm
+    let f = r.field(run)
+    if f.fresh.is_empty() && !look { return no(router.refusal.error("auth_not_found", NONE_LEFT, 0)) }
+    let (seats, none) = ready(f.fresh, model, "", now)
+    if f.fresh.is_empty() { none = .None }
+    if none is .Some(e) { if !look { return no(e) } }
+    let away: Vec<str> = []
+    if stays || r.affinity.quota_only { for a in f.all { if !a.lost(upstream(a, model).upstream, now) { away.push(a.id.clone()) } } }
+    let room = router.affinity.Room { ready: seats.clone(), away, none: if seats.is_empty() { .Some(router.affinity.no_account("no auth candidates")) } else { .None } }
+    if run.pin != "" && r.affinity.rotation.strategy is .Weighted && !seats.is_empty() { room.peers = ready(f.peers, model, "", now).0; room.pinned = run.pin.clone() }
+    if run.ask.count && !(r.affinity.rotation.strategy is .Weighted) && idle_google(run, seats) { return no(router.refusal.ours(router.affinity.unbound_keepalive())) }
+    let c = if !run.ask.count { r.affinity.pick(mut run.thread, run.ask.request, model, room, now) } else if seats.is_empty() { router.affinity.Choice { fault: room.none.clone() } } else { r.affinity.fresh(room, model) }
+    let .Some(why) = c.fault else { return Pick { account: c.account } }
+    if why.code == "auth_not_found" && why.status != 404 { return no(none ?? router.refusal.error("auth_not_found", NONE_LEFT, 0)) }
+    no(router.refusal.ours(why))
+}
+
+/// A request that only keeps a prompt cache warm has no business starting a conversation on Google.
+priv fn idle_google(run: Run, seats: Vec<router.rotation.Seat>) -> bool { seats.any({ s => s.provider == GOOGLE }) && router.session.keeps_warm(run.ask.request.body) }
+
+/// Without sticky conversations: providers take turns in proportion to their ready accounts, and each
+/// provider's accounts take turns among themselves.
+priv fn Router.plain(mut r: Router, run: Run, now: i64) -> Pick {
+    let model = run.ask.model.clone()
+    for p in run.open() {
+        let base = router.model.key(model)
+        if r.shifts.find_index({ s => s.provider == p && s.model == base }) is .None { r.shifts.push(Shift { provider: p.clone(), model: base.clone(), ready: [] }) }
+        r.look(p, "", base, now)
+    }
+    let f = r.field(run)
+    if f.fresh.is_empty() { return no(router.refusal.error("auth_not_found", NONE_LEFT, 0)) }
+    let open = run.open()
+    let aliased = r.accounts.find_index({ a => !a.off() && open.contains(a.runs_on()) && !run.tried.contains(a.id) && !router.model.same(upstream(a, model).upstream, model) }) is .Some(_)
+    let (seats, none) = ready(f.fresh, model, if run.providers.len() == 1 && !aliased { run.providers[0].clone() } else { "" }, now)
+    if none is .Some(e) { return no(e) }
+    if aliased && idle_google(run, seats) { return no(router.refusal.ours(router.affinity.unbound_keepalive())) }
+    let best = router.rotation.best(seats)
+    let key = router.model.key(model)
+    if r.affinity.rotation.strategy is .Weighted {
+        let peers = if run.pin == "" { best } else { let p = ready(f.peers, model, "", now).0; let level = best[0].priority; p.retain({ s => s.priority == level }); p }
+        return Pick { account: r.affinity.rotation.charge("mixed:$key", peers, run.pin) ?? "" }
+    }
+    if aliased {
+        return Pick { account: r.affinity.rotation.next("mixed:", best) ?? "" }
+    }
+    let groups: Vec<Vec<router.rotation.Seat>> = []
+    let total: u64 = 0
+    for p in run.providers { let g = best.clone(); g.retain({ s => s.provider == p }); total += g.len(); groups.push(g) }
+    let pick = groups.find_index({ g => !g.is_empty() }) ?? 0
+    if r.affinity.rotation.strategy is .FillFirst { return Pick { account: groups[pick][0].id.clone() } }
+    if run.pin == "" && run.providers.len() > 1 {
+        let name = "${std.text.join(run.providers, ",")}:$key"
+        let c = r.cursors.find_index({ x => x.key == name })
+        let slot = (match c { .Some(k) => r.cursors[k].at, .None => 0 }) % total
+        let end: u64 = 0
+        for k in 0..groups.len() { end += groups[k].len(); if slot < end { pick = k; break } }
+        if c is .Some(k) { r.cursors[k].at = slot + 1 } else { r.cursors.push(Cursor { key: name, at: slot + 1 }) }
+    }
+    let id = r.affinity.rotation.next("${run.providers[pick]}/$key/${best[0].priority}", groups[pick]) ?? ""
+    Pick { account: id }
+}
+
+/// What an attempt came to. `ran_as` is the model a Google account really used, when it wasn't the one asked.
+/// `begun` is a failure after part of the answer went to the client, so that no other account can take over.
+pub struct Report { pub failure: Option<router.failure.Failure> = .None, pub ran_as: str = "", pub begun: bool = false }
+
+/// Tells the router how the last `Send` went.
+pub fn Router.report(mut r: Router, mut run: Run, report: Report, now: i64) -> Step {
+    if run.over || run.send.account == "" { return .Done }
+    if report.ran_as != "" { run.send.model = report.ran_as.clone() }
+    let .Some(f) = report.failure else {
+        r.mark(mut run, .None, .None, false, [], now)
+        run.over = true
+        return .Done
+    }
+    if report.begun { run.begun = true; return r.judge(mut run, f, now) }
+    let (wants, broken) = r.wants_token(mut run, f, now)
+    if broken is .Some(e) { return r.end_round(mut run, e, now) }
+    if wants {
+        run.held = .Some(f.clone())
+        let i = r.at(run.send.account) ?? return r.judge(mut run, f, now)
+        // Another request already fetched one.
+        if r.accounts[i].version > run.version { return r.again(mut run, now) }
+        return .Refresh { account: run.send.account.clone() }
+    }
+    r.judge(mut run, f, now)
+}
+
+/// Whether a refused token is worth replacing, or what stops the request instead. The account is marked as
+/// having a bad one either way.
+priv fn Router.wants_token(mut r: Router, mut run: Run, f: router.failure.Failure, now: i64) -> (bool, Option<router.refusal.Refusal>) {
+    let raw = said(f)
+    if run.send.provider == GOOGLE && f.status == 401 { run.free = f.code == router.fault.GRANT_GONE && !run.marks.bound && !run.marks.signed }
+    if !raw.unauthorized() || raw.grant() || f.request || f.stop || f.refreshed || final_for(run.send.provider, f, false) { return (false, .None) }
+    let code = router.text.trim(f.code)
+    if code == router.fault.OTHER_TOKEN || code == router.fault.UNREAD_401 || code == router.fault.FINAL_401 || code == router.fault.REQUEST { return (false, .None) }
+    let i = r.at(run.send.account) ?? return (false, .None)
+    if router.rule.find(r.rules(r.accounts[i]), f.status, f.code, f.shown()) is .Some(_) { return (false, .None) }
+    let known = r.accounts[i].version == run.version
+    if known { r.accounts[i].rejected = true; r.look_at(i, now) }
+    if run.renewed || !r.accounts[i].can_refresh { return (false, .None) }
+    let a = r.accounts[i].clone()
+    if run.ask.profile is .Some(p) { if r.breaks(p, run, a, .None, now) is .Some(e) { return (false, .Some(e)) } }
+    if a.signed_out() { return (false, .None) }
+    if !known { return (true, .None) }
+    // No use asking with a refresh token that was refused, nor asking Google again so soon.
+    if a.sign_in { r.accounts[i].stuck(now); r.look_at(i, now) } else if !(a.runs_on() == GOOGLE && a.refresh_at > now && (a.refusal is .Some(_) || a.last is .Some(_))) { return (true, .None) }
+    let why = a.refusal ?? a.last ?? return (false, .None)
+    if run.send.provider == GOOGLE && why.code == router.fault.GRANT_GONE { run.free = !run.marks.bound && !run.marks.signed }
+    (false, .None)
+}
+
+priv fn final_for(provider: str, f: router.failure.Failure, go_on: bool) -> bool {
+    if provider == GOOGLE { return router.google.is_final(f, go_on) }
+    f.fault().terms() || router.text.key(f.code) == router.fault.POOL_PAUSED
+}
+
+/// The same account again, with its new token.
+priv fn Router.again(mut r: Router, mut run: Run, now: i64) -> Step {
+    if run.held is .Some(f) { run.before = .Some(refusal(run, f, now)) }
+    run.held = .None
+    run.renewed = true
+    let id = run.send.account.clone()
+    r.send(mut run, id, now)
+}
+
+/// What a refresh came to: a token that runs out at `until` (0 for unknown), or the provider's refusal.
+/// `quiet` is a refresh that never took place, such as one a client gave up on; it leaves no mark. `next` is
+/// when the account will be refreshed again, if that is planned already.
+/// `rotated` says that the refresh token changed too.
+pub struct Token { pub until: i64 = 0, pub next: i64 = 0, pub rotated: bool = false, pub failure: Option<router.failure.Failure> = .None, pub quiet: bool = false }
+
+/// The end of a `Refresh`.
+pub fn Router.refreshed(mut r: Router, mut run: Run, token: Token, now: i64) -> Step {
+    if run.over { return .Done }
+    if token.failure is .None && !token.quiet {
+        // Another request that waited for the same refresh has told already.
+        if r.at(run.send.account) is .Some(i) { if r.accounts[i].version > run.version { return r.again(mut run, now) } }
+        r.token(run.send.account, router.account.Renewal { until: token.until, next: token.next, rotated: token.rotated }, now)
+        return r.again(mut run, now)
+    }
+    if token.quiet { if r.at(run.send.account) is .Some(i) { r.accounts[i].refresh_at = router.account.later(r.accounts[i].refresh_at, router.account.later(token.next, now + router.account.SECOND)); r.look_at(i, now) } }
+    if token.failure is .Some(why) {
+        if !token.quiet { r.no_token(run.send.account, why, now) }
+        if run.send.provider == GOOGLE && why.code == router.fault.GRANT_GONE { run.free = !run.marks.bound && !run.marks.signed }
+    }
+    let f = run.held.clone() ?? return .Done
+    run.held = .None
+    r.judge(mut run, f, now)
+}
+
+/// An account could not get a new token, whoever asked for it.
+pub fn Router.no_token(mut r: Router, account: str, why: router.failure.Failure, now: i64) {
+    let i = r.at(account) ?? return
+    let was = r.accounts[i].off()
+    r.accounts[i].refresh_failed(why, now)
+    r.look_at(i, now)
+    if !was && r.accounts[i].off() { r.affinity.rotation.forget(account); let _n = r.affinity.release_account(account, false, now) }
+}
+
+/// An account got a new access token, whoever asked for it.
+pub fn Router.token(mut r: Router, account: str, t: router.account.Renewal, now: i64) {
+    let i = r.at(account) ?? return
+    let never = r.policy(r.accounts[i]).never_cools
+    r.accounts[i].renewed(t, r.clock, never, now)
+    r.look_at(i, now)
+}
+
+priv fn refusal(run: Run, f: router.failure.Failure, now: i64) -> router.refusal.Refusal { router.refusal.Refusal { kind: .Provider, failure: f.clone(), provider: run.send.provider.clone() } }
+
+/// Records an outcome on the account and on the conversation.
+priv fn Router.mark(mut r: Router, mut run: Run, fault: Option<router.fault.Fault>, retry_after: Option<i64>, whole: bool, headers: Vec<router.text.Header>, now: i64) {
+    if r.at(run.send.account) is .Some(i) {
+        let a = r.accounts[i].clone()
+        if run.version < a.version {
+            // An answer to a token since replaced says nothing, unless Google refused the account itself.
+            let about_account = a.runs_on() == GOOGLE && a.can_refresh && run.grant == a.grant && (match fault { .Some(f) => f.terms() || router.google.validation(f.status, f.code, f.message), .None => false })
+            if !about_account { return }
+        }
+        let p = r.policy(a)
+        let o = router.account.Outcome { model: run.send.model.clone(), fault: fault.clone(), retry_after, whole, seq: run.send.attempt, signals: router.failure.rejected_signals(run.send.provider, headers) }
+        if !r.accounts[i].record_outcome(o, p, r.clock, now) { return }
+        if !r.config.sticky { r.look(a.runs_on(), a.id, if whole || a.block("", false, now).blocked() != r.accounts[i].block("", false, now).blocked() { "" } else { router.model.key(run.send.model) }, now) }
+    }
+    if r.config.sticky && !run.ask.count { r.affinity.settle(mut run.thread, run.ask.request, run.send.account, run.send.provider, fault, now) }
+}
+
+/// Google asks for a longer wait than any request will sit through.
+const LONG_WAIT: i64 = 240_000_000_000
+
+/// Decides what a failure means for the request, the account and the conversation.
+priv fn Router.judge(mut r: Router, mut run: Run, f: router.failure.Failure, now: i64) -> Step {
+    let on = run.send.provider.clone()
+    let id = run.send.account.clone()
+    let fault = f.fault()
+    let scoped = f.whole || router.text.same(router.text.trim(f.code), router.fault.QUOTA)
+    let whole = scoped
+    let long = on == GOOGLE && (f.retry_after ?? 0) > LONG_WAIT
+    if f.status == 402 { router.text.add(mut run.unpaid, id) } else if long { router.text.add(mut run.slow, id) }
+    let local = f.code == router.fault.TARGET_REJECTED
+    let rule: Option<router.rule.Action> = if local { .None } else { match r.at(id) { .Some(i) => router.rule.find(r.rules(r.accounts[i]), f.status, f.code, f.shown()), .None => .None } }
+    let stops = match rule { .Some(x) => x.stop, .None => false }
+    let policy = if on == GOOGLE { if f.stop && f.request && !whole { router.google.Policy.Request } else { router.google.policy(f) } } else if fault.terms() { router.google.Policy.Terms } else if router.text.key(f.code) == router.fault.POOL_PAUSED { router.google.Policy.Request } else { router.google.Policy.None }
+    match policy {
+        .Terms => { fault.code = router.fault.TERMS; whole = true },
+        .Request => { if !stops { fault.code = router.fault.REQUEST; whole = false } else { if run.ask.count { whole = false }; fault.code = ruled(fault, rule) } },
+        .None => fault.code = ruled(fault, rule),
+    }
+    let e = refusal(run, f, now)
+    // The retry with a new token counts as part of the stream whose token was refused.
+    if run.renewed && !f.inside { if run.before is .Some(b) { if b.failure.inside { e.failure.inside = true; e.bare = true } } }
+    e.go_on = rule is .Some(_) && !stops && ((on == GOOGLE && router.google.may_continue(f)) || (!f.stop && !final_for(on, f, false)))
+    let neutral = fault.code != router.fault.FORCED && ((run.ask.count && no_counting(f, run.send.model)) || (run.ask.compact && !run.ask.stream && no_compacting(f, fault)))
+    if !neutral && !local { r.mark(mut run, .Some(fault), f.retry_after, whole, f.headers, now) }
+    if !neutral { if f.retry_after is .Some(d) { if d > 0 { e.until = router.account.plus(now, d) } } }
+    if run.begun { return stop(mut run, e) }
+    let ends = e.stops() || final_for(on, f, e.go_on) || stops
+    if ends || (!e.go_on && rule is .None && invalid(e)) { e.failure.inside = false; e.bare = false }
+    if f.sent { keep(mut run.upstream, e) } else if run.before is .Some(b) { keep(mut run.upstream, b) }
+    if ends { e.stop = true; return r.end_round(mut run, e, now) }
+    if rule is .None {
+        let compact_fault = run.ask.compact && !run.ask.stream && !scoped && !specific(f) && (router.fault.request_fault(f.status, f.shown()) || f.status == 400 || f.status == 404 || f.status == 405 || f.status == 409 || f.status == 413 || f.status == 422 || f.status == 501)
+        if compact_fault || invalid(e) { return r.end_round(mut run, e, now) }
+    }
+    run.last = .Some(e)
+    r.next(mut run, now)
+}
+
+priv fn ruled(f: router.fault.Fault, rule: Option<router.rule.Action>) -> str {
+    if f.terms() { return f.code.clone() }
+    match rule { .Some(x) => if x.rest { router.fault.FORCED } else { router.fault.REQUEST }, .None => f.code.clone() }
+}
+
+/// The provider's status and words, without the caller's code.
+priv fn said(f: router.failure.Failure) -> router.fault.Fault { router.fault.Fault { message: f.shown(), status: f.status } }
+
+/// Whether the provider's words are about the account in a way its status alone isn't.
+priv fn specific(f: router.failure.Failure) -> bool { let x = said(f); x.challenge() || x.grant() || x.no_credit() }
+
+/// The request is at fault, whoever serves it.
+pub fn invalid(e: router.refusal.Refusal) -> bool {
+    if !(e.kind is .Provider) { return e.kind is .Ours && e.fault.code == router.fault.REQUEST }
+    let f = e.failure.clone()
+    if e.whole() { return false }
+    if f.cut_short { return true }
+    if router.text.trim(f.code) == router.fault.NO_IMAGES { return false }
+    if f.request { return true }
+    let named = said(f)
+    named.code = f.code.clone()
+    !named.missing_model("") && said(f).request_invalid()
+}
+
+/// This account's provider can't count tokens, which isn't the account's fault.
+priv fn no_counting(f: router.failure.Failure, model: str) -> bool {
+    let x = router.fault.Fault { code: router.text.trim(f.code), message: f.shown(), status: f.status }
+    if x.missing_model(router.model.base(model)) { return false }
+    if f.status == 404 { return true }
+    let bare = router.fault.Fault { message: f.shown(), status: 400 }
+    if f.whole || specific(f) || (bare.no_model() && !bare.missing_model("")) { return false }
+    if f.status == 501 { return true }
+    let code = router.text.key(f.code).replace("-", "_").replace(" ", "_")
+    f.status == 0 && ["not_implemented", "count_tokens_unsupported", "count_tokens_not_supported", "unsupported_operation", "unsupported_capability", "method_not_implemented"].any({ c => c == code })
+}
+priv fn no_compacting(f: router.failure.Failure, kept: router.fault.Fault) -> bool {
+    !f.whole && !specific(f) && !kept.challenge() && !kept.grant() && !kept.no_credit() && f.status != 401 && f.status != 402 && f.status != 403 && f.status != 429
+}
+
+/// The end of a round: refuse the request, or go round again when an account will be back soon enough.
+priv fn Router.end_round(mut r: Router, mut run: Run, e: router.refusal.Refusal, now: i64) -> Step {
+    if e.stops() || hopeless(e) {
+        if e.replay && (run.kept is .Some(_) || run.kept_upstream is .Some(_)) { let p = preferred(run.kept, run.kept_upstream, e); return stop(mut run, p) }
+        return stop(mut run, e)
+    }
+    if e.kind is .Cooling && e.wait > 0 { let t = now + e.wait; if run.back_at == 0 || t < run.back_at { run.back_at = t } }
+    if e.kind is .Provider && e.failure.sent && !e.failure.inside && !e.go_on && invalid(e) { run.kept_upstream = .Some(e.clone()) } else { keep(mut run.kept_upstream, e) }
+    run.kept = .Some(e.clone())
+    if r.wait_for(run, e, now) is .Some(d) {
+        run.round += 1
+        if d <= 0 { return r.start_round(mut run, now) }
+        let spread = std.num.min(std.num.min(d / 4, 2 * router.account.SECOND), if r.config.longest_wait > 0 { r.config.longest_wait - d } else { std.i64.MAX })
+        return .Wait { until: now + d, spread: std.num.max(spread, 0) }
+    }
+    // A stream refused outright is told so, whatever another account said before.
+    let last = if run.ask.stream && !e.failure.inside && !e.go_on && invalid(e) { e.clone() } else { preferred(run.kept, run.kept_upstream, e) }
+    last = r.told_to_wait(run, last, now)
+    last = r.pool(run, last, now)
+    if run.owned && loses_thread(last) { last = router.refusal.error("thread_not_found", "No thread state was found for the requested previous_message_id on an available credential. Replay the full conversation with thread create to start a new Thread.", 404) }
+    stop(mut run, last)
+}
+
+/// Google's accounts all rest, and the last error says that waiting won't help.
+priv fn hopeless(e: router.refusal.Refusal) -> bool {
+    if !(e.kind is .Cooling) || e.provider != GOOGLE { return false }
+    let f = e.cause ?? return false
+    f.terms() || router.google.is_final(router.failure.Failure { status: 429, code: f.code.clone(), text: f.message.clone() }, false)
+}
+
+/// The end of a `Wait`.
+pub fn Router.resume(mut r: Router, mut run: Run, now: i64) -> Step { if run.over { .Done } else { r.start_round(mut run, now) } }
+
+priv fn round_error(e: router.refusal.Refusal) -> bool {
+    if !e.whole() && router.text.key(e.code()) == router.fault.TRANSPORT { return true }
+    if router.account.round_status(e.status()) { return true }
+    if e.status() != 0 { return false }
+    let words = e.text()
+    router.text.trim(words) == "EOF" || (e.kind is .Provider && router.fault.transport_words(words))
+}
+
+/// How long to wait before another round; none when another round won't help.
+priv fn Router.wait_for(mut r: Router, run: Run, e: router.refusal.Refusal, now: i64) -> Option<i64> {
+    if e.status() == 200 || invalid(e) { return .None }
+    let pin = run.pin.clone()
+    let tied = run.tied()
+    if tied != "" { if pin != "" && pin != tied { return .None }; pin = tied }
+    let open = run.open()
+    if r.config.sticky && r.affinity.stays(run.ask.model) {
+        if e.fault.code == "session_auth_unavailable" { return .None }
+        if r.affinity.peek(run.ask.request, run.ask.model, open, now) is .Some(id) {
+            if (pin != "" && pin != id) || (e.kind is .Provider && e.kept().moves()) || (!(e.kind is .Provider) && our_moves(e)) { return .None }
+            pin = id
+        }
+    }
+    if !round_error(e) { return .None }
+    let any = false
+    let best: Option<i64> = .None
+    for a in r.accounts {
+        if a.off() || run.unpaid.contains(a.id) || run.slow.contains(a.id) || (pin != "" && a.id != pin) || !open.contains(a.runs_on()) || !serves(a, run.ask.model) || run.round >= r.limit(a) { continue }
+        let model = upstream(a, run.ask.model).upstream
+        let .Some(until) = a.next_round(model, now) else { continue }
+        any = true
+        let quick = !run.attempted.contains(a.id) || r.policy(a).never_cools || e.status() != 429 || (!a.has_open_limit(model, now) && a.was_busy(model))
+        let d = if until == 0 { if quick { 0 } else { LIMIT_FLOOR } } else if quick { until - now } else { std.num.max(until - now, LIMIT_FLOOR) }
+        if (best is .None) || d < (best ?? 0) { best = .Some(d) }
+    }
+    if !any { return .None }
+    let d = best ?? 0
+    if d > 0 && (r.config.longest_wait <= 0 || d > r.config.longest_wait) { .None } else { .Some(d) }
+}
+const LIMIT_FLOOR: i64 = 10_000_000_000
+
+/// Whether the router's own refusal is one that lets a conversation move.
+priv fn our_moves(e: router.refusal.Refusal) -> bool {
+    if e.kind is .Cooling { return match e.cause { .Some(f) => f.moves(), .None => false } }
+    e.fault.moves()
+}
+
+/// A conversation that may not move is told to come back, not given another account's error.
+priv fn Router.told_to_wait(mut r: Router, run: Run, e: router.refusal.Refusal, now: i64) -> router.refusal.Refusal {
+    if !(e.kind is .Provider) || invalid(e) || !r.config.sticky || !r.affinity.stays(run.ask.model) { return e.clone() }
+    if r.affinity.peek(run.ask.request, run.ask.model, run.providers, now) is .None { return e.clone() }
+    let f = e.kept()
+    if f.moves() || (f.harmless() && !f.transport() && !f.closed()) { return e.clone() }
+    let out = router.refusal.error("session_auth_retry", "bound session credential is transiently unavailable", 503)
+    out.fault.retryable = true
+    out
+}
+
+/// Says when the pool, rather than the one account that answered last, can serve again.
+priv fn Router.pool(r: Router, run: Run, e: router.refusal.Refusal, now: i64) -> router.refusal.Refusal {
+    let s = e.status()
+    let out = e.clone()
+    if (s != 429 && s != 502 && s != 503) || e.cools() || (e.kind is .Ours && e.fault.code == "auth_unavailable") { return out }
+    let free = false
+    let other_free = false
+    let limit = false
+    let soonest: i64 = 0
+    for a in r.accounts {
+        if a.off() || (a.weight == 0 && r.affinity.rotation.strategy is .Weighted) || (run.pin != "" && a.id != run.pin) || !run.providers.contains(a.runs_on()) || !serves(a, run.ask.model) { continue }
+        let b = a.block(upstream(a, run.ask.model).upstream, false, now)
+        if !b.blocked() { free = true; if !run.ever.is_empty() && !run.ever.contains(a.id) { other_free = true }; continue }
+        if b.why is .Cooldown { limit = true }
+        if !(b.why is .Disabled) && b.until > now && (soonest == 0 || b.until < soonest) { soonest = b.until }
+    }
+    let back = if run.back_at > now { run.back_at } else { 0 }
+    if s == 429 {
+        if free { return out }
+        let at = if limit && soonest != 0 { soonest } else { back }
+        if at != 0 { out.pool = .Limit; out.pool_until = at }
+        return out
+    }
+    if !has_wait(e, now) { return out }
+    if other_free { out.pool = .Wait; return out }
+    if free { return out }
+    let at = if soonest != 0 { soonest } else { back }
+    if at != 0 { out.pool = .Wait; out.pool_until = at }
+    out
+}
+
+/// Whether an error says when to come back, in a header, in its body or by its kind.
+priv fn has_wait(e: router.refusal.Refusal, now: i64) -> bool {
+    if e.until > now || (e.failure.retry_after ?? 0) > 0 || e.wait > 0 { return true }
+    if !(e.kind is .Provider) { return false }
+    let b = std.bytes.of_str(router.text.trim(e.text()))
+    if !router.json.valid(b) { return false }
+    let root = router.json.parse(b)
+    for path in ["headers", "error.headers", "response.error.headers"] {
+        let h = router.json.get(b, root, path)
+        let at: u64 = 0
+        while h.is_object() {
+            let .Some(m) = router.json.next(b, h, mut at) else { break }
+            let name = router.text.canonical(router.text.trim(router.json.text(b, m.key)))
+            if (name == "Retry-After" || name == "Retry-After-Ms") && (m.value.is_text() || m.value.kind is .Number) && router.text.trim(router.json.text(b, m.value)) != "" { return true }
+        }
+    }
+    false
+}
+
+/// The owner of a Claude thread can't serve it, so the client must start the thread over.
+priv fn loses_thread(e: router.refusal.Refusal) -> bool {
+    if e.stops() || (e.kind is .Provider && e.failure.busy && !e.whole()) || invalid(e) { return false }
+    if e.cools() { return true }
+    let code = router.text.key(e.code())
+    if code == "user_credits_insufficient" || code == "user_period_limit_exceeded" { return false }
+    if code == "auth_not_found" || code == "auth_unavailable" || code == "session_auth_unavailable" || e.whole() { return true }
+    if e.kind is .Provider && specific(e.failure) && !said(e.failure).challenge() { return true }
+    let s = e.status()
+    s == 401 || s == 402 || s == 403 || s == 429
+}

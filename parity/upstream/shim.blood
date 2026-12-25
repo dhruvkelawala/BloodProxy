@@ -1,0 +1,427 @@
+/// One entry point for every function under test. `input` is a list of byte strings, each after its
+/// length as a little-endian u32: the function's name, then its arguments. The answer is such a list
+/// too. The return value is the length needed; when that is more than `out` holds, nothing was written.
+namespace upstream_parity
+
+pub struct Args { priv list: Vec<Vec<u8>> }
+
+pub fn Args.bytes(a: Args, i: u64) -> [u8] from { a } { a.list[i].view_of() }
+pub fn Args.text(a: Args, i: u64) -> str { if i < a.list.len() { upstream.text_of(a.list[i]) } else { "" } }
+pub fn Args.len(a: Args) -> u64 { a.list.len() }
+
+pub fn number(s: str) -> i64 { std.num.parse_i64(s) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 } }
+
+pub fn usage(u: upstream.Usage) -> str { "${u.input} ${u.output} ${u.reasoning} ${u.cached} ${u.cache_read} ${u.cache_write}" }
+
+/// The arguments from `i` on, taken two at a time.
+pub fn pairs(a: Args, i: u64) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    let at = i
+    while at + 1 < a.list.len() { all.push((a.text(at), a.text(at + 1))); at += 2 }
+    all
+}
+
+pub fn put(mut out: std.bytes.Bytes, b: [u8]) {
+    out.push_u32_le(b.len().to_u32())
+    out.push_bytes(b)
+}
+
+/// Status, text, who is to blame, when to retry and the provider's limits, or nothing.
+priv fn put_failure(mut out: std.bytes.Bytes, f: Option<upstream.Failure>) {
+    let .Some(why) = f else { return }
+    put(mut out, "${why.status}")
+    put(mut out, why.text)
+    put(mut out, match why.blame { .Request => "request", .Account => "account", .Model => "model", .Upstream => "upstream" })
+    put(mut out, if why.retry_at is .Some(t) { "$t" } else { "" })
+    for h in why.limits { put(mut out, h.0); put(mut out, h.1) }
+}
+
+priv fn split(input: [u8]) -> Args {
+    let list: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at + 4 <= input.len() {
+        let n = std.bytes.load_u32_le(input, at).to_u64()
+        list.push(input[at + 4..at + 4 + n].to_vec())
+        at += 4 + n
+    }
+    Args { list }
+}
+
+@export("bp_upstream")
+pub fn call(input: [u8], mut out: [u8]) -> i64 {
+    let args = split(input)
+    let answer = std.bytes.Bytes.new()
+    run(args.text(0), args, mut answer)
+    if answer.len() <= out.len() { for i in 0..answer.len() { out[i] = answer.byte(i) } }
+    answer.len().to_i64()
+}
+
+priv fn run(name: str, a: Args, mut out: std.bytes.Bytes) {
+    match name {
+        "json.get" => {
+            let v = upstream.json(a.bytes(1)).get(a.text(2))
+            put(mut out, v.raw)
+            put(mut out, v.text())
+            put(mut out, "${v.int()}")
+            put(mut out, if v.bool() { "true" } else { "false" })
+        }
+        "json.items" => { for v in upstream.json(a.bytes(1)).items() { put(mut out, v.raw) } }
+        "json.members" => { for m in upstream.json(a.bytes(1)).members() { put(mut out, m.name()); put(mut out, m.value.raw) } }
+        "json.put" => {
+            let d = upstream.doc(a.bytes(1))
+            let done = d.put(a.text(2), a.text(3))
+            put(mut out, d.bytes())
+            put(mut out, if done { "ok" } else { "" })
+        }
+        "json.put_raw" => {
+            let d = upstream.doc(a.bytes(1))
+            let done = d.put_raw(a.text(2), a.bytes(3))
+            put(mut out, d.bytes())
+            put(mut out, if done { "ok" } else { "" })
+        }
+        "json.delete" => { let d = upstream.doc(a.bytes(1)); let _ = d.delete(a.text(2)); put(mut out, d.bytes()) }
+        "json.valid" => put(mut out, if upstream.is_json(a.bytes(1)) { "1" } else { "0" }),
+        "json.quoted" => { put(mut out, upstream.quoted(a.text(1), true)); put(mut out, upstream.quoted(a.text(1), false)) }
+        "thinking" => {
+            let d = upstream.doc(a.bytes(1))
+            let to = a.text(5)
+            let bad: str = ""
+            let provider: str = to
+            try { upstream.apply_thinking(mut d, a.bytes(2), a.text(3), a.text(4), to, upstream.find(provider, upstream.split_model(a.text(3)).0))? }
+            catch { upstream.Refused { message, .. } => { bad = message } }
+            put(mut out, if bad == "" { d.bytes() } else { "" })
+            put(mut out, bad)
+        }
+        "thinking.known" => {
+            // body, source, model, from, to, the model's catalogue entry, whether it is the account's own
+            let d = upstream.doc(a.bytes(1))
+            let known: Option<upstream.Model> = if a.text(6) == "" { .None } else { .Some(upstream.Model { own: a.text(7) == "1", ..upstream.model_of(upstream.json(a.bytes(6)), a.text(5)) }) }
+            let bad: str = ""
+            try { upstream.apply_thinking(mut d, a.bytes(2), a.text(3), a.text(4), a.text(5), known)? } catch { upstream.Refused { message, .. } => { bad = message } }
+            put(mut out, d.bytes())
+            put(mut out, bad)
+        }
+        "claude" => {
+            // body, model, token, base url, from, stream, counting, then header names and values
+            let headers = pairs(a, 8)
+            let who = upstream.account(a.text(3), a.text(4))
+            let counting = a.text(7) == "1"
+            let from = a.text(5)
+            let caller = if from == "claude" { upstream.claude_caller(headers, a.bytes(1), counting) } else { upstream.Caller {} }
+            let shape = upstream.Shape { caller, counting, stream: a.text(6) == "1", agent: "test/1" }
+            let d = upstream.doc(a.bytes(1))
+            let bad: str = ""
+            try { upstream.claude_body(mut d, a.bytes(1), from, a.text(2), headers, who, shape)? }
+            catch { upstream.Refused { message, .. } => { bad = message } }
+            put(mut out, bad)
+            if bad != "" { return }
+            put(mut out, d.bytes())
+            let s = upstream.claude_send(move d, headers, who, shape)
+            put(mut out, s.url)
+            put(mut out, s.body)
+            put(mut out, if shape.caller.native { if shape.caller.helper { "helper" } else { "native" } } else { "" })
+            for h in s.headers { put(mut out, h.0); put(mut out, h.1) }
+        }
+        "signature" => {
+            put(mut out, upstream.claude_signature(a.text(1)) ?? "")
+            put(mut out, if upstream.is_gpt_signature(a.text(1)) { "gpt" } else { "" })
+        }
+        "error" => {
+            let status = number(a.text(1)).to_u16()
+            put(mut out, upstream.claude_error(status, a.text(2)))
+            put(mut out, upstream.openai_error(status, a.text(2)))
+        }
+        "claude.failure" => {
+            // status, body, now, then headers
+            let f = upstream.claude_failure(number(a.text(1)).to_u16(), pairs(a, 4), a.bytes(2), number(a.text(3)))
+            put(mut out, if f.retry_at is .Some(t) { "$t" } else { "" })
+            put(mut out, match f.blame { .Request => "request", .Account => "account", .Model => "model", .Upstream => "upstream" })
+            for h in f.limits { put(mut out, h.0); put(mut out, h.1) }
+        }
+        "claude.stream" => {
+            // how it broke, then the chunks
+            let s = upstream.ClaudeStream.new()
+            let text = std.bytes.Bytes.new()
+            for i in 2..a.len() { if !s.feed(a.bytes(i), mut text) { break } }
+            s.finish(if a.text(1) == "" { .None } else { .Some(a.text(1)) }, mut text)
+            put(mut out, text)
+            put(mut out, if s.failure is .Some(f) { "${f.status} ${f.text}" } else { "" })
+            put(mut out, usage(s.usage))
+            put(mut out, if s.started { "1" } else { "" })
+        }
+        "visible" => { for h in upstream.visible_headers(pairs(a, 1)) { put(mut out, h.0); put(mut out, h.1) } }
+        "codex" => {
+            // body, model, plan, stream, compact, session, then header names and values
+            let who = upstream.codex_account("test-token", "acct_1", a.text(3))
+            let shape = upstream.CodexShape { stream: a.text(4) == "1", compact: a.text(5) == "1", session: a.text(6), agent: "test/1" }
+            try {
+                let s = upstream.codex_native(pairs(a, 7), a.bytes(1), a.text(2), who, shape)?
+                put(mut out, "")
+                put(mut out, s.url)
+                put(mut out, s.body)
+                for h in s.headers { put(mut out, h.0); put(mut out, h.1) }
+            } catch { upstream.Refused { message, .. } => put(mut out, message) }
+        }
+        "usage.openai" => { put(mut out, usage(upstream.codex_compact(a.bytes(1)).usage)) }
+        "usage.claude" => { put(mut out, usage(upstream.claude_message_usage(a.bytes(1)))) }
+        "usage.claude.stream" => {
+            let s = upstream.ClaudeStream.new()
+            let text = std.bytes.Bytes.new()
+            for i in 1..a.len() { let _ = s.feed(a.bytes(i), mut text) }
+            put(mut out, usage(s.usage))
+        }
+        "to.claude" => {
+            // dialect, body, model, token, then headers
+            let shape = upstream.Shape { stream: true, agent: "test/1" }
+            let who = upstream.account(a.text(4), "")
+            try {
+                let s = if a.text(1) == "responses" { upstream.claude_responses(pairs(a, 5), a.bytes(2), a.text(3), who, shape)? } else { upstream.claude_chat(pairs(a, 5), a.bytes(2), a.text(3), who, shape)? }
+                put(mut out, "")
+                put(mut out, s.body)
+                for h in s.headers { put(mut out, h.0); put(mut out, h.1) }
+            } catch { upstream.Refused { message, .. } => put(mut out, message) }
+        }
+        "to.codex" => {
+            // dialect, body, model, plan, stream, then headers
+            let shape = upstream.CodexShape { stream: a.text(5) == "1", agent: "test/1" }
+            let who = upstream.codex_account("test-token", "acct_1", a.text(4))
+            try {
+                let s = if a.text(1) == "claude" { upstream.codex_messages(pairs(a, 6), a.bytes(2), a.text(3), who, shape)? } else { upstream.codex_chat(pairs(a, 6), a.bytes(2), a.text(3), who, shape)? }
+                put(mut out, "")
+                put(mut out, s.body)
+                for h in s.headers { put(mut out, h.0); put(mut out, h.1) }
+            } catch { upstream.Refused { message, .. } => put(mut out, message) }
+        }
+        "codex.compact" => { let w = upstream.codex_compact(a.bytes(1)); put(mut out, w.body) }
+        "codex.chat.stream" => {
+            // request, asked model, chunks
+            let s = upstream.CodexChatStream.new(a.bytes(1), a.text(2))
+            let text = std.bytes.Bytes.new()
+            for i in 3..a.len() { if !s.feed(a.bytes(i), 1790000000, mut text) { break } }
+            s.finish(1790000000, mut text)
+            put(mut out, text)
+            put(mut out, if s.failure is .Some(f) { "${f.status} ${f.text}" } else { "" })
+            put(mut out, if s.started { "1" } else { "" })
+        }
+        "codex.chat.whole" => {
+            try { let w = upstream.codex_chat_whole(a.bytes(1), a.bytes(2), 1790000000)?; put(mut out, w.body); put(mut out, "") }
+            catch { upstream.Failure { status, text, .. } => { put(mut out, ""); put(mut out, "$status $text") } }
+        }
+        "codex.messages.stream" => {
+            // request, input tokens, chunks
+            let s = upstream.CodexMessagesStream.new(a.bytes(1), number(a.text(2)))
+            let text = std.bytes.Bytes.new()
+            for i in 3..a.len() { if !s.feed(a.bytes(i), 1790000000, mut text) { break } }
+            s.finish(1790000000, mut text)
+            put(mut out, text)
+            put(mut out, if s.failure is .Some(f) { "${f.status} ${f.text}" } else { "" })
+            put(mut out, if s.started { "1" } else { "" })
+        }
+        "codex.messages.whole" => {
+            try { let w = upstream.codex_messages_whole(a.bytes(1), a.bytes(2), 1790000000)?; put(mut out, w.body); put(mut out, "") }
+            catch { upstream.Failure { status, text, .. } => { put(mut out, ""); put(mut out, "$status $text") } }
+        }
+        "claude.responses.stream" => {
+            // request, asked model, header count, headers, chunks
+            let n = number(a.text(3)).to_u64()
+            let headers: Vec<(str, str)> = []
+            for i in 0..n { headers.push((a.text(4 + i * 2), a.text(5 + i * 2))) }
+            let s = upstream.ClaudeResponsesStream.new(headers, a.bytes(1), a.text(2))
+            let text = std.bytes.Bytes.new()
+            for i in 4 + n * 2..a.len() { if !s.feed(a.bytes(i), 1790000000, mut text) { break } }
+            s.finish(1790000000, mut text)
+            put(mut out, text)
+            put(mut out, if s.failure is .Some(f) { "${f.status} ${f.text}" } else { "" })
+            put(mut out, if s.started { "1" } else { "" })
+        }
+        "claude.responses.whole" => {
+            try { let w = upstream.claude_responses_whole(a.bytes(1), a.bytes(2), a.text(3), 1790000000)?; put(mut out, w.body); put(mut out, "") }
+            catch { upstream.Failure { status, text, .. } => { put(mut out, ""); put(mut out, "$status $text") } }
+        }
+        "claude.chat.stream" => {
+            // request, asked model, chunks
+            let s = upstream.ClaudeChatStream.new(a.bytes(1), a.text(2))
+            let text = std.bytes.Bytes.new()
+            for i in 3..a.len() { if !s.feed(a.bytes(i), 1790000000, mut text) { break } }
+            s.finish(1790000000, mut text)
+            put(mut out, text)
+            put(mut out, if s.failure is .Some(f) { "${f.status} ${f.text}" } else { "" })
+            put(mut out, if s.started { "1" } else { "" })
+        }
+        "claude.chat.whole" => {
+            try { let w = upstream.claude_chat_whole(a.bytes(1), a.bytes(2), a.text(3), 1790000000)?; put(mut out, w.body); put(mut out, "") }
+            catch { upstream.Failure { status, text, .. } => { put(mut out, ""); put(mut out, "$status $text") } }
+        }
+        "send" => {
+            // provider, dialect, body, model, token, base url, account id, plan, flags, headers
+            let flags = a.text(9)
+            let on = flags.contains("stream")
+            try {
+                let s = if a.text(1) == "claude" {
+                    let who = upstream.account(a.text(5), a.text(6))
+                    let caller = if a.text(2) == "claude" { upstream.claude_caller(pairs(a, 10), a.bytes(3), flags.contains("count")) } else { upstream.Caller {} }
+                    let shape = upstream.Shape { caller, counting: flags.contains("count"), stream: on, agent: "CLIProxyAPI/dev" }
+                    match a.text(2) {
+                        "claude" => upstream.claude_native(pairs(a, 10), a.bytes(3), a.text(4), who, shape)?,
+                        "openai" => upstream.claude_chat(pairs(a, 10), a.bytes(3), a.text(4), who, shape)?,
+                        _ => upstream.claude_responses(pairs(a, 10), a.bytes(3), a.text(4), who, shape)?,
+                    }
+                } else {
+                    let who = upstream.codex_account(a.text(5), a.text(7), a.text(8))
+                    if a.text(6) != "" { who.base_url = a.text(6) }
+                    who.api_key = flags.contains("key")
+                    let shape = upstream.CodexShape { stream: on, compact: flags.contains("compact"), agent: "CLIProxyAPI/dev" }
+                    match a.text(2) {
+                        "claude" => upstream.codex_messages(pairs(a, 10), a.bytes(3), a.text(4), who, shape)?,
+                        "openai" => upstream.codex_chat(pairs(a, 10), a.bytes(3), a.text(4), who, shape)?,
+                        _ => upstream.codex_native(pairs(a, 10), a.bytes(3), a.text(4), who, shape)?,
+                    }
+                }
+                put(mut out, "")
+                put(mut out, s.url)
+                put(mut out, s.body)
+                for h in s.headers { put(mut out, h.0); put(mut out, h.1) }
+            } catch { upstream.Refused { message, .. } => put(mut out, message) }
+        }
+        "live" => {
+            // provider and dialect, request, asked model, prompt tokens, how it ended ("", "end" or
+            // "broken: why"), now, then every chunk so far
+            let text = std.bytes.Bytes.new()
+            let at = number(a.text(6))
+            let last = a.text(5) != ""
+            let more = true
+            let end: Option<upstream.Failure> = .None
+            let spent = upstream.Usage {}
+            match a.text(1) {
+                "claude.claude" => {
+                    let s = upstream.ClaudeStream.new()
+                    for i in 7..a.len() { if !s.feed(a.bytes(i), mut text) { more = false; break } }
+                    if last { s.finish(if a.text(5) == "end" { .None } else { .Some(a.text(5)) }, mut text) }
+                    end = std.mem.replace(mut s.failure, .None)
+                    spent = s.usage
+                }
+                "claude.openai" => { let s = upstream.ClaudeChatStream.new(a.bytes(2), a.text(3)); for i in 7..a.len() { if !s.feed(a.bytes(i), at, mut text) { more = false; break } }; if last { s.finish(at, mut text) }; end = std.mem.replace(mut s.failure, .None); spent = s.usage }
+                "claude.openai-response" => { let s = upstream.ClaudeResponsesStream.new([], a.bytes(2), a.text(3)); for i in 7..a.len() { if !s.feed(a.bytes(i), at, mut text) { more = false; break } }; if last { s.finish(at, mut text) }; end = std.mem.replace(mut s.failure, .None); spent = s.usage }
+                "codex.claude" => { let s = upstream.CodexMessagesStream.new(a.bytes(2), number(a.text(4))); for i in 7..a.len() { if !s.feed(a.bytes(i), at, mut text) { more = false; break } }; if last { s.finish(at, mut text) }; end = std.mem.replace(mut s.failure, .None); spent = s.usage }
+                "codex.openai" => { let s = upstream.CodexChatStream.new(a.bytes(2), a.text(3)); for i in 7..a.len() { if !s.feed(a.bytes(i), at, mut text) { more = false; break } }; if last { s.finish(at, mut text) }; end = std.mem.replace(mut s.failure, .None); spent = s.usage }
+                _ => { let s = upstream.CodexStream.new([], a.bytes(2), a.text(3)); for i in 7..a.len() { if !s.feed(a.bytes(i), at, mut text) { more = false; break } }; if last { s.finish(at, mut text) }; end = std.mem.replace(mut s.failure, .None); spent = s.usage }
+            }
+            put(mut out, text)
+            put(mut out, if more { "" } else { "over" })
+            put(mut out, usage(spent))
+            put_failure(mut out, end)
+        }
+        "once" => {
+            // provider and dialect, answer, request, asked model, now
+            let at = number(a.text(5))
+            try {
+                let w = match a.text(1) {
+                    "claude.claude" => {
+                        if upstream.claude_refusal(upstream.json(a.bytes(2))) is .Some(m) { fail upstream.Failure { status: 400, text: m, blame: .Request } }
+                        let own = std.bytes.Bytes.new()
+                        own.push_bytes(a.bytes(2))
+                        upstream.Whole { body: own, usage: upstream.claude_message_usage(a.bytes(2)) }
+                    }
+                    "claude.openai" => upstream.claude_chat_whole(a.bytes(2), a.bytes(3), a.text(4), at)?,
+                    "claude.openai-response" => upstream.claude_responses_whole(a.bytes(2), a.bytes(3), a.text(4), at)?,
+                    "codex.claude" => upstream.codex_messages_whole(a.bytes(2), a.bytes(3), at)?,
+                    "codex.openai" => upstream.codex_chat_whole(a.bytes(2), a.bytes(3), at)?,
+                    "codex.compact" => upstream.codex_compact(a.bytes(2)),
+                    _ => upstream.codex_whole(a.bytes(2), at)?,
+                }
+                put(mut out, w.body)
+                put(mut out, "")
+                put(mut out, usage(w.usage))
+            } catch { upstream.Failure { status, text, blame, retry_at, limits } => { put(mut out, ""); put(mut out, ""); put(mut out, usage(upstream.Usage {})); put_failure(mut out, .Some(upstream.Failure { status, text, blame, retry_at, limits })) } }
+        }
+        "refused" => {
+            // provider, status, body, now, then headers
+            let f = if a.text(1) == "claude" { upstream.claude_failure(number(a.text(2)).to_u16(), pairs(a, 5), a.bytes(3), number(a.text(4))) } else { upstream.codex_failure(number(a.text(2)).to_u16(), pairs(a, 5), a.bytes(3), number(a.text(4))) }
+            put_failure(mut out, .Some(f))
+        }
+        "translate" => {
+            // which way, body, model, stream
+            let on = a.text(4) == "1"
+            try {
+                let d = match a.text(1) {
+                    "chat.codex" => upstream.chat_to_codex(a.bytes(2), a.text(3), on)?,
+                    "chat.claude" => upstream.chat_to_claude(a.bytes(2), a.text(3), on)?,
+                    "messages.codex" => upstream.messages_to_codex(a.bytes(2), a.text(3))?,
+                    _ => upstream.responses_to_claude(a.bytes(2), a.text(3), on)?,
+                }
+                put(mut out, "")
+                put(mut out, d.bytes())
+            } catch { upstream.Refused { message, .. } => put(mut out, message) }
+        }
+        "step" => {
+            // which way, request, asked model, then every chunk so far
+            let text = std.bytes.Bytes.new()
+            let at: i64 = 1790000000
+            let bad: str = ""
+            match a.text(1) {
+                "codex.chat" => { let s = upstream.CodexChatStream.new(a.bytes(2), a.text(3)); for i in 4..a.len() { let _ = s.feed(a.bytes(i), at, mut text) }; if s.failure is .Some(f) { bad = f.text.clone() } }
+                "claude.chat" => { let s = upstream.ClaudeChatStream.new(a.bytes(2), a.text(3)); for i in 4..a.len() { let _ = s.feed(a.bytes(i), at, mut text) }; if s.failure is .Some(f) { bad = f.text.clone() } }
+                "codex.messages" => { let s = upstream.CodexMessagesStream.new(a.bytes(2), 0); for i in 4..a.len() { let _ = s.feed(a.bytes(i), at, mut text) }; if s.failure is .Some(f) { bad = f.text.clone() } }
+                _ => { let s = upstream.ClaudeResponsesStream.new([], a.bytes(2), a.text(3)); for i in 4..a.len() { let _ = s.feed(a.bytes(i), at, mut text) }; if s.failure is .Some(f) { bad = f.text.clone() } }
+            }
+            put(mut out, text)
+            put(mut out, bad)
+        }
+        "whole" => {
+            // which way, answer, request, asked model
+            let at: i64 = 1790000000
+            try {
+                let w = match a.text(1) {
+                    "codex.chat" => upstream.codex_chat_whole(a.bytes(2), a.bytes(3), at)?,
+                    "claude.chat" => upstream.claude_chat_whole(a.bytes(2), a.bytes(3), a.text(4), at)?,
+                    "codex.messages" => upstream.codex_messages_whole(a.bytes(2), a.bytes(3), at)?,
+                    _ => upstream.claude_responses_whole(a.bytes(2), a.bytes(3), a.text(4), at)?,
+                }
+                put(mut out, w.body)
+                put(mut out, "")
+            } catch { upstream.Failure { text, .. } => { put(mut out, ""); put(mut out, text) } }
+        }
+        "models" => {
+            // client version, plain ids, then an entry (with `like` for an alias) and its providers, separated by spaces
+            let list: Vec<upstream.Served> = []
+            let i: u64 = 3
+            while i + 1 < a.len() { list.push(upstream.Served { entry: a.text(i), by: a.text(i + 1).split(" "), like: upstream.json(a.bytes(i)).get("like").text() }); i += 2 }
+            put(mut out, upstream.openai_models(list))
+            put(mut out, upstream.claude_models(list, a.text(2) == "1"))
+            put(mut out, upstream.codex_models(list, a.text(1)))
+        }
+        "models.served" => { for m in upstream.served(a.text(1)) { put(mut out, m.entry) } }
+        "models.menu" => { put(mut out, upstream.claude_menu_id(a.text(1))); put(mut out, upstream.from_claude_menu(a.text(1))) }
+        "tokens" => { put(mut out, "${upstream.count_tokens(a.text(1))}") }
+        "tokens.claude" => { put(mut out, "${upstream.claude_tokens(a.bytes(1))}") }
+        "tokens.codex" => {
+            try { put(mut out, upstream.codex_count_tokens(a.bytes(1), a.text(2))?) } catch { upstream.Refused { message, .. } => put(mut out, message) }
+        }
+        "codex.stream" => {
+            // request, asked model, header count, headers, chunks
+            let n = number(a.text(3)).to_u64()
+            let headers: Vec<(str, str)> = []
+            for i in 0..n { headers.push((a.text(4 + i * 2), a.text(5 + i * 2))) }
+            let s = upstream.CodexStream.new(headers, a.bytes(1), a.text(2))
+            let text = std.bytes.Bytes.new()
+            for i in 4 + n * 2..a.len() { if !s.feed(a.bytes(i), 1790000000, mut text) { break } }
+            s.finish(1790000000, mut text)
+            put(mut out, text)
+            put(mut out, if s.failure is .Some(f) { "${f.status} ${f.text}" } else { "" })
+            put(mut out, if s.started { "1" } else { "" })
+            put(mut out, usage(s.usage))
+        }
+        "codex.whole" => {
+            try { let w = upstream.codex_whole(a.bytes(1), 1790000000)?; put(mut out, w.body); put(mut out, ""); put(mut out, usage(w.usage)) }
+            catch { upstream.Failure { status, text, .. } => { put(mut out, ""); put(mut out, "$status $text") } }
+        }
+        "codex.failure" => {
+            let f = upstream.codex_failure(number(a.text(1)).to_u16(), pairs(a, 4), a.bytes(2), number(a.text(3)))
+            put(mut out, "${f.status}")
+            put(mut out, f.text)
+            put(mut out, if f.retry_at is .Some(t) { "$t" } else { "" })
+            put(mut out, match f.blame { .Request => "request", .Account => "account", .Model => "model", .Upstream => "upstream" })
+        }
+        _ => put(mut out, "no such function"),
+    }
+}

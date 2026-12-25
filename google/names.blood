@@ -1,0 +1,99 @@
+/// Function names Google accepts, and the way back to the names the client used.
+namespace google.names
+
+/// Client name to Google name, for every tool a request declares.
+pub struct Names {
+    pub given: Vec<str> = []
+    pub sent: Vec<str> = []
+}
+
+priv fn allowed(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == ':' || c == '-' }
+
+/// The name with every character Google refuses turned into `_`, at most 64 bytes long.
+pub fn clean(name: str) -> str {
+    if name == "" { return "" }
+    let out: str = ""
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        // A character of several bytes is one `_`, so its tail is skipped.
+        if c >= 0x80 && c < 0xC0 { continue }
+        if allowed(c) { out.push_byte(c & 127) } else { out.push("_") }
+    }
+    let first = out.byte(0)
+    if !(std.text.is_ascii_alpha(first) || first == '_') {
+        if out.len() >= 64 { out = out[0..63].clone() }
+        out = "_$out"
+    }
+    if out.len() > 64 { out[0..64].clone() } else { out }
+}
+
+priv fn collect(tool: google.json.J, mut out: Vec<str>) {
+    if tool.member("tools") is .Some(inner) && inner.is_list() {
+        for t in inner.items { collect(t, mut out) }
+        return
+    }
+    let declared = false
+    for key in ["functionDeclarations", "function_declarations"] {
+        if tool.member(key) is .Some(list) && list.is_list() {
+            declared = true
+            for d in list.items { if d.str_at("name") != "" { out.push(d.str_at("name")) } }
+        }
+    }
+    if declared { return }
+    if tool.str_at("function.name") != "" { out.push(tool.str_at("function.name")) }
+    else if tool.str_at("name") != "" { out.push(tool.str_at("name")) }
+}
+
+/// Two names that clean to the same thing get a hash of the original at the end.
+priv fn apart(base: str, name: str, used: Vec<str>) -> str {
+    let attempt: u64 = 0
+    while true {
+        let input = std.bytes.Bytes.new()
+        input.push_str(name)
+        input.push_byte(0)
+        input.push_u64(attempt)
+        let digest = std.crypto.sha256(input)
+        let short = std.enc.hex_str(digest[0..6])
+        let head = if base.len() > 51 { base[0..51].clone() } else { base.clone() }
+        let candidate = "${head}_$short"
+        if !used.contains(candidate) { return candidate }
+        attempt += 1
+    }
+    ""
+}
+
+/// The names in a request's `tools`, whichever dialect it speaks.
+pub fn of_request(body: google.json.J) -> Names {
+    let all: Vec<str> = []
+    if body.member("tools") is .Some(tools) && tools.is_list() { for t in tools.items { collect(t, mut all) } }
+    let given: Vec<str> = []
+    for n in all { if !given.contains(n) { given.push(n.clone()) } }
+    given.sort()
+    let bases = given.map { n => clean(n) }
+    let sent: Vec<str> = []
+    for i in 0..given.len() {
+        let base = bases[i].clone()
+        let clash = bases.count { b => b == base } > 1 || sent.contains(base)
+        let name = if clash { apart(base, given[i], sent) } else { move base }
+        sent.push(move name)
+    }
+    Names { given: move given, sent: move sent }
+}
+
+/// The name to send for a client's name.
+pub fn Names.send(n: Names, name: str) -> str {
+    for i in 0..n.given.len() { if n.given[i] == name { return n.sent[i].clone() } }
+    clean(name)
+}
+
+/// The client's name for one Google sent back.
+pub fn Names.restore(n: Names, name: str) -> str {
+    for i in 0..n.sent.len() { if n.sent[i] == name { return n.given[i].clone() } }
+    name.clone()
+}
+
+/// Whether any name is sent differently from how it was given.
+pub fn Names.differ(n: Names) -> bool {
+    for i in 0..n.sent.len() { if n.sent[i] != n.given[i] { return true } }
+    false
+}

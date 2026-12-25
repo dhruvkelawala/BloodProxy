@@ -1,0 +1,116 @@
+/// Saved logins: signing in to Claude, Codex and Antigravity, keeping the tokens fresh, and the files
+/// they live in. The files are CLIProxyAPI's, so either proxy can read what the other wrote.
+///
+/// A Claude or Codex refresh token works once. If a refresh is lost or sent twice, the owner is signed
+/// out, so every refresh goes through `accounts.Rotation`, which `rotation_model_tests.blood` explores in full.
+namespace accounts
+
+
+/// What this proxy calls itself wherever it speaks for itself.
+pub const USER_AGENT: str = "blood-proxy"
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Provider { Claude, Codex, Antigravity }
+
+pub fn Provider.label(p: Provider) -> str { match p { .Claude => "claude", .Codex => "codex", .Antigravity => "antigravity" } }
+
+/// The provider an account file names, whatever its case. Others aren't this proxy's to touch.
+pub fn Provider.from_text(s: str) -> Option<Provider> {
+    let t = std.text.lower(s.bare())
+    if t == "claude" { .Some(.Claude) } else if t == "codex" { .Some(.Codex) } else if t == "antigravity" { .Some(.Antigravity) } else { .None }
+}
+
+/// How long before its token expires an account is refreshed. Codex drops tokens early, hence days.
+pub fn Provider.lead(p: Provider) -> i64 { match p { .Claude => 4 * HOUR, .Codex => 96 * HOUR, .Antigravity => 30 * MINUTE } }
+
+@derive(Copy, Eq, std.Json)
+pub enum Status { Active, Error, Disabled }
+
+/// A failure as it may be shown: a known code and a short text, never the provider's own words,
+/// which could quote a token.
+@derive(Eq, std.Json, Show)
+pub struct Fault { pub code: str = "", pub message: str = "", pub status: u32 = 0, pub retryable: bool = false }
+
+/// What is known about an account beyond its file. It's kept in memory and starts afresh with the proxy.
+@derive(Eq, std.Json)
+pub struct Standing {
+    pub status: Status = .Active
+    pub status_message: str = ""
+    pub disabled: bool = false
+    pub unavailable: bool = false
+    pub last_error: Option<Fault> = .None
+    pub refresh_error: Option<Fault> = .None
+    pub last_refreshed: i64 = NEVER
+    /// No refresh before this time.
+    pub next_refresh: i64 = NEVER
+    /// No request before this time.
+    pub next_retry: i64 = NEVER
+    pub refresh_failures: u32 = 0
+    /// The provider won't take the refresh token any more, so only signing in again helps.
+    pub needs_sign_in: bool = false
+    pub sign_in_since: i64 = NEVER
+    pub rejected_access: str = ""
+    pub rejected_siwc_access: str = ""
+    pub rejected_refresh: str = ""
+    pub rejected_siwc_refresh: str = ""
+    pub warned_for: str = ""
+}
+
+/// One saved login. It has no `Show`, because `doc` holds the tokens.
+pub struct Account {
+    /// The file's name in the auth folder, which is also the account's id.
+    pub id: str
+    pub provider: Provider
+    pub doc: std.json.Value
+    pub standing: Standing = Standing {}
+}
+
+/// Settings for Antigravity's refreshes, from the proxy's config.
+@derive(Copy)
+pub struct Policy {
+    /// Refresh only when a request needs the token.
+    pub lazy: bool = false
+    /// Milliseconds before expiry; `0` keeps the usual half hour.
+    pub lead: i64 = 0
+    pub skip_tos: bool = false
+}
+
+pub fn Account.email(a: Account) -> str { field(a.doc, "email") }
+pub fn Account.label(a: Account) -> str {
+    for k in ["label", "email", "project_id"] { let s = field_raw(a.doc, k); if s != "" { return s } }
+    ""
+}
+
+/// The main sign-in's token. Codex can hold a second one under `siwc`.
+pub fn Account.outer_token(a: Account) -> str { outer_token(a.doc) }
+priv fn outer_token(doc: std.json.Value) -> str { let t = field(doc, "access_token"); if t != "" { t } else { field(doc, "accessToken") } }
+
+/// The token requests go out with.
+pub fn Account.access_token(a: Account) -> str { if a.uses_siwc() { a.siwc("access_token") } else { a.outer_token() } }
+pub fn Account.refresh_token(a: Account) -> str { let t = field(a.doc, "refresh_token"); if t != "" { t } else { field(a.doc, "refreshToken") } }
+/// A field of Codex's second sign-in ("Sign in with ChatGPT").
+pub fn Account.siwc(a: Account, key: str) -> str { field(section(a.doc, "siwc"), key) }
+
+pub fn Account.uses_siwc(a: Account) -> bool { a.provider is .Codex && (as_flag(a.doc.get_view("use_siwc")) ?? false) }
+
+/// Whether the file says it's an API key, which nothing here refreshes.
+pub fn Account.is_api_key(a: Account) -> bool { !a.uses_siwc() && says_api_key(a.doc) }
+pub fn says_api_key(doc: std.json.Value) -> bool {
+    let k = std.text.lower(field(doc, "auth_kind"))
+    k == "apikey" || k == "api_key" || k == "api-key"
+}
+
+pub fn Account.is_disabled(a: Account) -> bool { a.standing.disabled || a.standing.status is .Disabled }
+
+/// Whether requests may use the account now, as far as signing in goes. Quotas are the router's.
+pub fn Account.usable(a: Account, now: i64) -> bool { !a.is_disabled() && !a.standing.unavailable && a.standing.next_retry <= now && a.has_valid_token(now) }
+
+/// Whether a file's tokens differ from this account's, so that what's known of the old ones no
+/// longer counts.
+pub fn tokens_differ(a: Account, b: Account) -> bool {
+    if a.outer_token() != b.outer_token() || a.refresh_token() != b.refresh_token() || a.uses_siwc() != b.uses_siwc() { return true }
+    if id_token(a.doc) != id_token(b.doc) || field(a.doc, "api_key") != field(b.doc, "api_key") { return true }
+    for k in ["access_token", "refresh_token", "id_token", "client_id"] { if a.siwc(k) != b.siwc(k) { return true } }
+    false
+}
+priv fn id_token(doc: std.json.Value) -> str { let t = field(doc, "id_token"); if t != "" { t } else { field(doc, "idToken") } }

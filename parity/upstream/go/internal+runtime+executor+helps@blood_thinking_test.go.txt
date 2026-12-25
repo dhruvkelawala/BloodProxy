@@ -1,0 +1,150 @@
+package helps
+
+import (
+	"encoding/json"
+	"context"
+	"fmt"
+	"math/rand"
+	"strings"
+	"testing"
+
+	"github.com/MoeForge/moego/ojson"
+	blood "github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/thinking/provider/claude"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/thinking/provider/codex"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+)
+
+func thinkingBody(r *rand.Rand, dialect string) string {
+	word := func() string {
+		return blood.Pick(r, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`, `"minimal"`, `"none"`, `"auto"`, `" High "`, `""`, `"weird"`, `null`, `3`, `"disabled"`)
+	}
+	var f []string
+	add := func(p int, s string) {
+		if r.Intn(10) < p {
+			f = append(f, s)
+		}
+	}
+	add(9, `"model":"x"`)
+	add(5, `"max_tokens":`+blood.Pick(r, "0", "1", "1000", "1024", "4096", "32000", "200000"))
+	switch dialect {
+	case "claude":
+		var t []string
+		if r.Intn(5) > 0 {
+			t = append(t, `"type":`+blood.Pick(r, `"enabled"`, `"adaptive"`, `"disabled"`, `"auto"`, `"between_tools"`, `null`, `"Adaptive"`))
+		}
+		if r.Intn(2) > 0 {
+			t = append(t, `"budget_tokens":`+blood.Pick(r, "0", "-1", "1", "512", "1024", "5000", "30000", "128000", "500000", `"7"`))
+		}
+		if r.Intn(3) == 0 {
+			t = append(t, `"display":`+blood.Pick(r, `"summarized"`, `"updates"`, `"omitted"`, `"x"`, `null`))
+		}
+		if r.Intn(5) == 0 {
+			t = append(t, `"block_binding":{"a":1}`)
+		}
+		add(8, `"thinking":`+blood.Pick(r, "{"+strings.Join(t, ",")+"}", "{"+strings.Join(t, ",")+"}", "{"+strings.Join(t, ",")+"}", "null"))
+		add(6, `"output_config":{"effort":`+word()+blood.Pick(r, "", `,"format":{}`)+`}`)
+	case "openai":
+		add(7, `"reasoning_effort":`+word())
+		add(2, `"include_reasoning":`+blood.Pick(r, "true", "false", "1"))
+		add(2, `"reasoning":{"exclude":`+blood.Pick(r, "true", "false")+`,"summary":`+blood.Pick(r, `"auto"`, `"none"`, `"x"`, "null")+`}`)
+		add(1, `"thinking":{"include_thoughts":`+blood.Pick(r, "true", "false")+`}`)
+	default:
+		var t []string
+		if r.Intn(5) > 0 {
+			t = append(t, `"effort":`+word())
+		}
+		if r.Intn(3) > 0 {
+			t = append(t, `"summary":`+blood.Pick(r, `"auto"`, `"detailed"`, `"concise"`, `"none"`, `null`, `"x"`))
+		}
+		if r.Intn(5) == 0 {
+			t = append(t, `"generate_summary":"auto"`)
+		}
+		add(8, `"reasoning":{`+strings.Join(t, ",")+`}`)
+		if r.Intn(3) == 0 {
+			var in []string
+			for i := r.Intn(4); i >= 0; i-- {
+				in = append(in, blood.Pick(r, `{"type":"message","role":"user"}`, `{"type":"configuration_update","reasoning":{"effort":`+word()+`}}`))
+			}
+			f = append(f, `"input":[`+strings.Join(in, ",")+`]`)
+		}
+	}
+	r.Shuffle(len(f), func(i, j int) { f[i], f[j] = f[j], f[i] })
+	return "{" + strings.Join(f, ",") + "}"
+}
+
+func TestBloodThinking(t *testing.T) {
+	d := blood.NewDiff(t)
+	r := rand.New(rand.NewSource(3))
+	claude := []string{"claude-haiku-4-5-20251001", "claude-sonnet-4-6", "claude-opus-5", "claude-opus-5-6", "claude-sonnet-5-5", "claude-opus-4-20250514", "claude-3-5-haiku-20241022", "claude-opus-5-6[1m]", "claude-opus-5-20270101", "claude-unknown-9", "mystery"}
+	codex := []string{"gpt-6.3-astra", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-luna", "codex-auto-review", "gpt-nope"}
+	for i := 0; i < blood.N(); i++ {
+		to := blood.Pick(r, "claude", "codex")
+		from := blood.Pick(r, "claude", "openai", "openai-response")
+		models := claude
+		if to == "codex" {
+			models = codex
+		}
+		model := blood.Pick(r, models...)
+		if r.Intn(4) == 0 {
+			model += blood.Pick(r, "(high)", "(none)", "(auto)", "(8192)", "(0)", "(-1)", "(weird)", "()", "(max)", "(500000)", "(3)")
+		}
+		src := thinkingBody(r, from)
+		body := src
+		if from != to && !(to == "codex" && from == "openai-response") {
+			body = thinkingBody(r, to)
+		}
+		doc := ojson.NewDocString(body)
+		req := cliproxyexecutor.Request{Model: model, Payload: []byte(src)}
+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString(from), OriginalRequest: []byte(src)}
+		err := ApplyRequestThinkingDocContext(context.Background(), doc, req, opts, from, to, to)
+		got := blood.Call("thinking", []byte(body), []byte(src), []byte(model), []byte(from), []byte(to))
+		want, msg := doc.String(), ""
+		if err != nil {
+			want, msg = "", err.Error()
+		}
+		in := fmt.Sprintf("%s -> %s %s\n     src  %s\n     body %s", from, to, model, src, body)
+		d.Same("thinking", in, want, string(got[0]))
+		d.Same("thinking.error", in, msg, string(got[1]))
+
+		// The same with an entry of the account's own, listing any levels.
+		if to == "claude" && from == "claude" && r.Intn(4) > 0 {
+			continue
+		}
+		info := &registry.ModelInfo{ID: "own-model", Type: blood.Pick(r, "claude", "openai", "")}
+		if r.Intn(8) > 0 {
+			info.Thinking = &registry.ThinkingSupport{ZeroAllowed: r.Intn(2) == 0, DynamicAllowed: r.Intn(2) == 0}
+			for _, l := range []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"} {
+				if r.Intn(3) > 0 {
+					info.Thinking.Levels = append(info.Thinking.Levels, l)
+				}
+			}
+			if to == "claude" && r.Intn(2) == 0 {
+				info.Thinking.Min, info.Thinking.Max = 1024, 32000
+			}
+			if to == "claude" && r.Intn(3) == 0 {
+				info.Thinking.Levels = nil
+			}
+		}
+		info.SupportConfigurationUpdate = to == "codex" && r.Intn(2) == 0
+		doc = ojson.NewDocString(body)
+		req.Metadata = map[string]any{"cliproxy.resolved_codex_oauth_model_info": info}
+		err = ApplyRequestThinkingDocContext(context.Background(), doc, req, opts, from, to, to)
+		entry, _ := json.Marshal(info)
+		described := ojson.NewDoc(entry)
+		_ = described.Set("support_configuration_update", info.SupportConfigurationUpdate)
+		got = blood.Call("thinking.known", []byte(body), []byte(src), []byte(model), []byte(from), []byte(to), described.Bytes(), []byte("1"))
+		want, msg = doc.String(), ""
+		if err != nil {
+			want, msg = "", err.Error()
+			got[0] = nil
+		}
+		in += "\n     own  " + described.String()
+		d.Same("thinking.own", in, want, string(got[0]))
+		d.Same("thinking.own.error", in, msg, string(got[1]))
+	}
+	d.Done()
+}

@@ -1,0 +1,710 @@
+/// Fills Go's config types from a YAML tree the way `yaml.v3` does, following the table in
+/// `schema.blood`. Values stay in this general shape until `settings.blood` gives them names.
+namespace settings
+
+/// A setting that was refused. The message is Go's, except that it never repeats a value from the file:
+/// Go's would show the first characters of a mistyped key.
+@derive(Eq, Show)
+pub struct Refused { message: str }
+
+@derive(Copy, Eq)
+priv enum TypeKind { Bool, Int, Uint, Float, Text, Duration, Any, List, Dict, Pointer, Struct, Special }
+
+priv struct Type { name: str, kind: TypeKind, elem: u32, from: u32, to: u32 }
+priv struct Field { name: str, ty: u32 }
+priv struct Move { old: str, current: str }
+
+/// One Go value. `Null` is a nil pointer, slice, map or interface.
+pub enum Val {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    Uint { value: u64 }
+    Float { value: f64 }
+    Text { value: str }
+    Time { value: str }
+    List { items: Vec<Val> }
+    /// Keys are text except inside untyped values, where YAML allows any scalar.
+    Dict { keys: Vec<Val>, values: Vec<Val> }
+    /// Fields in the order of the schema.
+    Struct { ty: u32, fields: Vec<Val> }
+    /// A YAML node kept as it is.
+    Raw { node: u32 }
+}
+
+pub fn text_val(s: str) -> Val { Val.Text { value: s.clone() } }
+
+/// Whether two values are the same map key to Go.
+priv fn same_key(a: Val, b: Val) -> bool {
+    match a {
+        .Text { value } => { let x = value.clone(); match b { .Text { value } => x == value, _ => false } },
+        .Int { value } => { let x = value; match b { .Int { value } => x == value, _ => false } },
+        .Uint { value } => { let x = value; match b { .Uint { value } => x == value, _ => false } },
+        .Bool { value } => { let x = value; match b { .Bool { value } => x == value, _ => false } },
+        .Float { value } => { let x = value; match b { .Float { value } => x == value, _ => false } },
+        .Time { value } => { let x = value.clone(); match b { .Time { value } => x == value, _ => false } },
+        .Null => b is .Null,
+        _ => false,
+    }
+}
+
+priv fn zero(ty: u32) -> Val {
+    let t: view Type = TYPES[ty.to_u64()]
+    match t.kind {
+        .Bool => .Bool { value: false },
+        .Int | .Duration => .Int { value: 0 },
+        .Uint => .Uint { value: 0 },
+        .Float => .Float { value: 0.0 },
+        .Text => .Text { value: "" },
+        .Any | .List | .Dict | .Pointer => .Null,
+        .Struct | .Special => {
+            if t.name == "config.DisableImageGenerationMode" { return .Int { value: 0 } }
+            if t.name == "config.PayloadReplacement" { return .Null }
+            let fields: Vec<Val> = []
+            for i in t.from..t.to { fields.push(zero(FIELDS[i.to_u64()].ty)) }
+            .Struct { ty, fields: move fields }
+        },
+    }
+}
+
+/// The place of a field in its struct.
+priv fn slot(ty: u32, name: str) -> Option<u64> {
+    let t: view Type = TYPES[ty.to_u64()]
+    for i in t.from..t.to { if FIELDS[i.to_u64()].name == name { return .Some((i - t.from).to_u64()) } }
+    .None
+}
+
+/// A decoder's progress. Type errors gather here; anything worse fails at once.
+priv struct Decoder {
+    errors: Vec<str> = []
+    known: bool = false
+    count: u64 = 0
+    aliased: u64 = 0
+    depth: u64 = 0
+    open: Set<u32> = Set.new()
+    /// Keys already set around a merge.
+    merged: Option<Vec<Val>> = .None
+    /// Whether the untyped map being merged into takes only text keys.
+    text_keys: bool = false
+}
+
+priv fn yaml_refused(b: settings.yml.Bad) -> Refused { Refused { message: b.message.clone() } }
+
+priv fn type_errors(d: Decoder) -> str { "yaml: unmarshal errors:\n  ${std.text.join(d.errors, "\n  ")}" }
+
+/// Decodes a node on its own, as `node.Decode(&out)` does.
+priv fn decode_node(t: settings.yml.Tree, id: u32, ty: u32, mut out: Val) fails { Refused } {
+    let d = Decoder {}
+    let _ = fill(t, mut d, id, ty, mut out)?
+    if d.errors.len() > 0 { fail Refused { message: type_errors(d) } }
+}
+
+priv fn type_id(name: str) -> u32 {
+    for i in 0..TYPES.len() { if TYPES[i].name == name { return i.to_u32() } }
+    0
+}
+
+priv fn mismatch(t: settings.yml.Tree, mut d: Decoder, id: u32, tag: str, ty: u32) {
+    let n: view settings.yml.Node = t.nodes[id.to_u64()]
+    let shown = if n.tag != "" { settings.yml.short_tag(n.tag) } else { settings.yml.short_tag(tag) }
+    d.errors.push("line ${n.line}: cannot unmarshal $shown into ${TYPES[ty.to_u64()].name}")
+}
+
+/// Returns whether the value was set; a list leaves out items that were not.
+priv fn fill(t: settings.yml.Tree, mut d: Decoder, id: u32, ty: u32, mut out: Val) -> bool fails { Refused } {
+    d.count += 1
+    if d.depth > 0 { d.aliased += 1 }
+    if d.aliased > 100 && d.count > 1000 && d.aliased.to_f64() / d.count.to_f64() > alias_ratio(d.count) {
+        fail Refused { message: "yaml: document contains excessive aliasing" }
+    }
+    let n: view settings.yml.Node = t.nodes[id.to_u64()]
+    if n.kind == .Document {
+        if n.content.len() != 1 { return false }
+        let _ = fill(t, mut d, n.content[0], ty, mut out)?
+        return true
+    }
+    if n.kind == .Alias {
+        if d.open.contains(id) { fail Refused { message: "yaml: anchor '${n.value}' value contains itself" } }
+        d.open.insert(id)
+        d.depth += 1
+        let good = fill(t, mut d, n.alias, ty, mut out)?
+        d.depth -= 1
+        d.open.remove(id)
+        return good
+    }
+    let null = t.short_tag(id) == "!!null"
+    let kind = TYPES[ty.to_u64()].kind
+    let elem = TYPES[ty.to_u64()].elem
+    if kind == .Pointer {
+        if null && n.kind == .Scalar { out = .Null; return true }
+        let inner = if out is .Null { zero(elem) } else { std.mem.replace(mut out, .Null) }
+        let good = fill_plain(t, mut d, id, elem, mut inner)?
+        out = move inner
+        return good
+    }
+    fill_plain(t, mut d, id, ty, mut out)?
+}
+
+priv fn alias_ratio(count: u64) -> f64 {
+    if count <= 400000 { 0.99 } else if count >= 4000000 { 0.10 } else { 0.99 - 0.89 * ((count - 400000).to_f64() / 3600000.0) }
+}
+
+priv fn fill_plain(t: settings.yml.Tree, mut d: Decoder, id: u32, ty: u32, mut out: Val) -> bool fails { Refused } {
+    let kind = TYPES[ty.to_u64()].kind
+    if kind == .Special && t.short_tag(id) != "!!null" { return special(t, mut d, id, ty, mut out)? }
+    match t.kind(id) {
+        .Scalar => fill_scalar(t, mut d, id, ty, mut out)?,
+        .Mapping => fill_map(t, mut d, id, ty, mut out)?,
+        .Sequence => fill_list(t, mut d, id, ty, mut out)?,
+        .Zero => if kind == .Any || kind == .List || kind == .Dict { out = .Null; true } else { false },
+        _ => { fail Refused { message: "yaml: cannot decode node with unknown kind" } },
+    }
+}
+
+/// The bytes of a `!!binary` scalar. Go would keep bytes that are not text; no setting can use them.
+priv fn binary_value(s: str) -> str fails { Refused } {
+    let clean: Vec<u8> = []
+    for i in 0..s.len() { if s.byte(i) != '\n' && s.byte(i) != '\r' { clean.push(s.byte(i)) } }
+    let raw = std.enc.base64_decode_vec(clean, .Standard) catch {
+        std.Malformed { .. } => { fail Refused { message: "yaml: !!binary value contains invalid base64 data" } }
+    }
+    std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => { fail Refused { message: "yaml: !!binary value is not UTF-8 text" } } }
+}
+
+priv fn fill_scalar(t: settings.yml.Tree, mut d: Decoder, id: u32, ty: u32, mut out: Val) -> bool fails { Refused } {
+    let kind = TYPES[ty.to_u64()].kind
+    let text = t.text(id)
+    let tag: str = "!!str"
+    let v: settings.yml.Scalar = .Text
+    if !t.is_text(id) {
+        v = settings.yml.resolve(t.tag(id), text) catch { b => { fail Refused { message: without_value(b.message) } } }
+        tag = if v is .Text | .Merge { t.short_tag(id) } else { v.tag() }
+        if tag == "!!binary" {
+            let plain = binary_value(text)?
+            text = move plain
+        }
+        if tag == "" { tag = "!!str" }
+    }
+    if v is .Null {
+        // Go keeps a null item of a map type, and then drops the rule that holds it.
+        let is_map = kind == .Dict || TYPES[ty.to_u64()].name == "config.PayloadReplacement"
+        if kind == .Any || kind == .List || is_map || kind == .Pointer { out = .Null; return true }
+        return false
+    }
+    match kind {
+        .Text => { out = .Text { value: move text }; return true },
+        .Any => {
+            out = match v {
+                .Bool { value } => Val.Bool { value },
+                .Int { value } => Val.Int { value },
+                .Uint { value } => Val.Uint { value },
+                .Float { value } => Val.Float { value },
+                .Time { text } => Val.Time { value: text.clone() },
+                _ => Val.Text { value: text.clone() },
+            }
+            return true
+        },
+        .Bool => match v {
+            .Bool { value } => { out = .Bool { value }; return true },
+            .Text | .Merge => {
+                if one_word(text, "y Y yes Yes YES on On ON") { out = .Bool { value: true }; return true }
+                if one_word(text, "n N no No NO off Off OFF") { out = .Bool { value: false }; return true }
+            },
+            _ => (),
+        },
+        .Int => match v {
+            .Int { value } => { out = .Int { value }; return true },
+            .Float { value } => if value <= 9223372036854775807.0 { out = .Int { value: value.to_i64() }; return true },
+            _ => (),
+        },
+        .Uint => {
+            let top: u64 = if TYPES[ty.to_u64()].elem == 16 { 0xffff } else { std.u64.MAX }
+            match v {
+                .Int { value } => if value >= 0 && value.to_u64() <= top { out = .Uint { value: value.to_u64() }; return true },
+                .Uint { value } => if value <= top { out = .Uint { value }; return true },
+                .Float { value } => if value <= 18446744073709551615.0 && value.to_u64() <= top { out = .Uint { value: value.to_u64() }; return true },
+                _ => (),
+            }
+        },
+        .Float => match v {
+            .Int { value } => { out = .Float { value: value.to_f64() }; return true },
+            .Uint { value } => { out = .Float { value: value.to_f64() }; return true },
+            .Float { value } => { out = .Float { value }; return true },
+            _ => (),
+        },
+        .Duration => if v is .Text | .Merge { if duration(text) is .Some(value) { out = .Int { value }; return true } },
+        _ => (),
+    }
+    mismatch(t, mut d, id, tag, ty)
+    false
+}
+
+/// Drops the part between backquotes, which is a value from the file.
+priv fn without_value(s: str) -> str {
+    let from = s.find("`") ?? return s.clone()
+    let to = s.rfind("`") ?? return s.clone()
+    "${s[..from]}${s[std.num.min(to + 2, s.len())..]}"
+}
+
+priv fn one_word(s: str, words: str) -> bool {
+    for w in words.split(" ") { if w == s { return true } }
+    false
+}
+
+priv fn fill_list(t: settings.yml.Tree, mut d: Decoder, id: u32, ty: u32, mut out: Val) -> bool fails { Refused } {
+    let kind = TYPES[ty.to_u64()].kind
+    if kind != .List && kind != .Any {
+        mismatch(t, mut d, id, "!!seq", ty)
+        return false
+    }
+    let elem = if kind == .Any { ty } else { TYPES[ty.to_u64()].elem }
+    let items: Vec<Val> = []
+    for i in 0..t.len(id) {
+        let item = zero(elem)
+        if fill(t, mut d, t.child(id, i), elem, mut item)? { items.push(move item) }
+    }
+    out = .List { items: move items }
+    true
+}
+
+priv fn is_merge(t: settings.yml.Tree, id: u32) -> bool {
+    let n: view settings.yml.Node = t.nodes[id.to_u64()]
+    n.kind == .Scalar && n.value == "<<" && (n.tag == "" || n.tag == "!" || settings.yml.short_tag(n.tag) == "!!merge")
+}
+
+priv fn repeated_keys(t: settings.yml.Tree, mut d: Decoder, id: u32) -> bool {
+    let first: Map<str, i64> = Map.new()
+    let n = t.len(id)
+    let again = false
+    let i: u64 = 0
+    while i < n {
+        let k: view settings.yml.Node = t.nodes[t.child(id, i).to_u64()]
+        let name = if k.kind == .Scalar { "s${k.value}" } else if k.kind == .Alias { "a${k.value}" } else if k.kind == .Mapping { "m" } else { "q" }
+        if first.contains(name) { again = true; break }
+        first.insert(move name, k.line)
+        i += 2
+    }
+    if !again { return false }
+    // Slow only when there is something to report, in the original's order.
+    i = 0
+    while i < n {
+        let a: view settings.yml.Node = t.nodes[t.child(id, i).to_u64()]
+        let j = i + 2
+        while j < n {
+            let b: view settings.yml.Node = t.nodes[t.child(id, j).to_u64()]
+            if a.kind == b.kind && a.value == b.value { d.errors.push("line ${b.line}: mapping key ${go_quoted(b.value)} already defined at line ${a.line}") }
+            j += 2
+        }
+        i += 2
+    }
+    true
+}
+
+/// Go's `%#v` of a string: a quoted literal.
+priv fn go_quoted(s: str) -> str {
+    let out: str = "\""
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        i += d.len
+        if d.c == 34 { out.push("\\\"") }
+        else if d.c == 92 { out.push("\\\\") }
+        else if d.c == 10 { out.push("\\n") }
+        else if d.c == 13 { out.push("\\r") }
+        else if d.c == 9 { out.push("\\t") }
+        else if d.c == 7 { out.push("\\a") }
+        else if d.c == 8 { out.push("\\b") }
+        else if d.c == 11 { out.push("\\v") }
+        else if d.c == 12 { out.push("\\f") }
+        else if d.c < 32 || d.c == 127 { out.push("\\x"); std.text.push_hex_u64(mut out, d.c.to_u64(), 2) }
+        else if d.c == 0x85 || d.c == 0xa0 || d.c == 0xfeff || d.c != 32 && is_go_space(d.c) { out.push("\\u"); std.text.push_hex_u64(mut out, d.c.to_u64(), 4) }
+        else { out.push_scalar(d.c) }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn fill_map(t: settings.yml.Tree, mut d: Decoder, id: u32, ty: u32, mut out: Val) -> bool fails { Refused } {
+    if repeated_keys(t, mut d, id) { return false }
+    let kind = TYPES[ty.to_u64()].kind
+    if kind == .Struct || kind == .Special { return fill_struct(t, mut d, id, ty, mut out)? }
+    if kind != .Dict && kind != .Any {
+        mismatch(t, mut d, id, "!!map", ty)
+        return false
+    }
+    let elem = if kind == .Any { ty } else { TYPES[ty.to_u64()].elem }
+    // A merge keeps to the kind of keys its parent map has.
+    let only_text = if d.merged.is_some() { d.text_keys } else { all_text_keys(t, id) }
+    let key_ty = if kind == .Any && !only_text { T_ANY } else { T_TEXT }
+    let keys: Vec<Val> = []
+    let values: Vec<Val> = []
+    let fresh = true
+    if kind == .Dict {
+        match move std.mem.replace(mut out, .Null) {
+            .Dict { keys: k, values: v } => { keys = move k; values = move v; fresh = false },
+            _ => (),
+        }
+    } else if d.merged.is_some() {
+        // Merging into an untyped map adds to it.
+        match move std.mem.replace(mut out, .Null) {
+            .Dict { keys: k, values: v } => { keys = move k; values = move v; fresh = false },
+            _ => (),
+        }
+    }
+    let outer = std.mem.replace(mut d.merged, .None)
+    let merge = settings.yml.NONE
+    let n = t.len(id)
+    let i: u64 = 0
+    while i < n {
+        let k = t.child(id, i)
+        let v = t.child(id, i + 1)
+        i += 2
+        if is_merge(t, k) { merge = v; continue }
+        let key = zero(key_ty)
+        if !fill(t, mut d, k, key_ty, mut key)? { continue }
+        if key is .List { .. } | .Dict { .. } { fail Refused { message: "yaml: invalid map key" } }
+        if outer is .Some(done) {
+            if has_key(done, key) { continue }
+            outer = add_key(outer, key)
+        }
+        let item = zero(elem)
+        let good = fill(t, mut d, v, elem, mut item)?
+        let at = key_at(keys, key)
+        if good || t.short_tag(v) == "!!null" && (fresh || at.is_none()) {
+            match at {
+                .Some(j) => { values[j] = move item },
+                .None => { keys.push(move key); values.push(move item) },
+            }
+        }
+    }
+    d.merged = outer
+    out = .Dict { keys: move keys, values: move values }
+    if merge != settings.yml.NONE {
+        let before = d.text_keys
+        d.text_keys = only_text
+        merge_map(t, mut d, id, merge, ty, mut out)?
+        d.text_keys = before
+    }
+    true
+}
+
+priv fn has_key(keys: Vec<Val>, k: Val) -> bool { key_at(keys, k).is_some() }
+
+priv fn add_key(keys: Option<Vec<Val>>, k: Val) -> Option<Vec<Val>> {
+    let all = keys.clone() ?? []
+    all.push(k.clone())
+    .Some(all)
+}
+
+priv fn key_at(keys: Vec<Val>, k: Val) -> Option<u64> {
+    for i in 0..keys.len() { if same_key(keys[i], k) { return .Some(i) } }
+    .None
+}
+
+priv fn all_text_keys(t: settings.yml.Tree, id: u32) -> bool {
+    let i: u64 = 0
+    while i < t.len(id) {
+        let tag = t.short_tag(t.child(id, i))
+        if tag != "!!str" && tag != "!!merge" { return false }
+        i += 2
+    }
+    true
+}
+
+priv fn merge_map(t: settings.yml.Tree, mut d: Decoder, parent: u32, merge: u32, ty: u32, mut out: Val) fails { Refused } {
+    let outer = d.merged.clone()
+    if outer.is_none() {
+        let done: Vec<Val> = []
+        d.merged = .None
+        let i: u64 = 0
+        while i < t.len(parent) {
+            let key: Val = .Null
+            if fill(t, mut d, t.child(parent, i), T_ANY, mut key)? { done.push(move key) }
+            i += 2
+        }
+        d.merged = .Some(done)
+    }
+    if t.kind(merge) == .Sequence {
+        for i in 0..t.len(merge) { merge_one(t, mut d, t.child(merge, i), ty, mut out)? }
+    } else {
+        merge_one(t, mut d, merge, ty, mut out)?
+    }
+    d.merged = outer
+}
+
+priv fn merge_one(t: settings.yml.Tree, mut d: Decoder, id: u32, ty: u32, mut out: Val) fails { Refused } {
+    let to = if t.kind(id) == .Alias { t.nodes[id.to_u64()].alias } else { id }
+    if t.kind(to) != .Mapping { fail Refused { message: "yaml: map merge requires map or sequence of maps as the value" } }
+    let _ = fill(t, mut d, id, ty, mut out)?
+}
+
+priv fn fill_struct(t: settings.yml.Tree, mut d: Decoder, id: u32, ty: u32, mut out: Val) -> bool fails { Refused } {
+    let n = t.len(id)
+    let i: u64 = 0
+    let fields: Vec<Val> = match move std.mem.replace(mut out, .Null) { .Struct { fields: f, .. } => f, _ => return false }
+    while i < n {
+        let k = t.child(id, i)
+        let v = t.child(id, i + 1)
+        i += 2
+        if is_merge(t, k) { continue }
+        let name: Val = .Text { value: "" }
+        if !fill(t, mut d, k, T_TEXT, mut name)? { continue }
+        let key = val_text(name)
+        if (key == "positions" || key == "paths") && TYPES[ty.to_u64()].name == "config.PayloadReplaceTarget" {
+            // Read by `replace_target`, which wants the items as they were written.
+            if t.kind(v) != .Sequence && t.short_tag(v) != "!!null" { d.errors.push("line ${t.nodes[v.to_u64()].line}: cannot unmarshal ${t.short_tag(v)} into []yaml.Node") }
+            continue
+        }
+        match slot(ty, key) {
+            .Some(at) => {
+                let field_ty = FIELDS[TYPES[ty.to_u64()].from.to_u64() + at].ty
+                let value = std.mem.replace(mut fields[at], .Null)
+                let _ = fill(t, mut d, v, field_ty, mut value)?
+                fields[at] = move value
+            },
+            .None => if d.known { d.errors.push("line ${t.nodes[k.to_u64()].line}: field $key not found in type ${TYPES[ty.to_u64()].name}") },
+        }
+    }
+    out = .Struct { ty, fields: move fields }
+    true
+}
+
+pub fn val_text(v: Val) -> str { match v { .Text { value } => value.clone(), _ => "" } }
+pub fn val_int(v: Val) -> i64 { match v { .Int { value } => value, _ => 0 } }
+pub fn val_bool(v: Val) -> bool { match v { .Bool { value } => value, _ => false } }
+
+/// Types with a reader of their own in Go.
+priv fn special(t: settings.yml.Tree, mut d: Decoder, id: u32, ty: u32, mut out: Val) -> bool fails { Refused } {
+    let name: view str = TYPES[ty.to_u64()].name
+    let n: view settings.yml.Node = t.nodes[id.to_u64()]
+    if name == "config.DisableImageGenerationMode" {
+        out = .Int { value: image_mode(t, id)? }
+        return true
+    }
+    if name == "config.PayloadReplacement" {
+        out = replacement(t, id)?
+        return true
+    }
+    if name == "config.PluginInstanceConfig" {
+        // The settings belong to the plugin, so only the two that are the proxy's are read.
+        let enabled: Val = .Bool { value: false }
+        let priority: Val = .Int { value: 0 }
+        if n.kind == .Mapping {
+            let i: u64 = 0
+            while i < n.content.len() {
+                let key: view str = t.value(n.content[i])
+                if key == "enabled" {
+                    enabled = .Bool { value: false }
+                    decode_node(t, n.content[i + 1], T_BOOL, mut enabled) catch { e => { fail Refused { message: "parse plugin enabled: ${e.message}" } } }
+                } else if key == "priority" {
+                    priority = .Int { value: 0 }
+                    decode_node(t, n.content[i + 1], T_INT, mut priority) catch { e => { fail Refused { message: "parse plugin priority: ${e.message}" } } }
+                }
+                i += 2
+            }
+        }
+        out = .Struct { ty, fields: [move enabled, move priority, .Raw { node: id }] }
+        return true
+    }
+    if name == "config.CodexWebSearchResultCacheConfig" {
+        out = search_cache(t, id, ty)?
+        return true
+    }
+    // The rest decode plainly first, as a type of their own whose errors join this one's.
+    let inner = Decoder {}
+    let fresh = zero(ty)
+    let good = if n.kind == .Mapping { fill_map(t, mut inner, id, ty, mut fresh)? } else { fill_plain_as(t, mut inner, id, ty, mut fresh)? }
+    let _ = good
+    if inner.errors.len() > 0 {
+        for e in inner.errors { d.errors.push(plain_name(e, name)) }
+        return false
+    }
+    if ty == T_CONCURRENCY { fill_concurrency(t, id, mut fresh) }
+    if name == "config.CodexLiveMediaRelayConfig" { live_relay(t, id, mut fresh)? }
+    if name == "config.PayloadReplaceTarget" { replace_target(t, id, mut fresh)? }
+    out = move fresh
+    true
+}
+
+priv fn fill_plain_as(t: settings.yml.Tree, mut d: Decoder, id: u32, ty: u32, mut out: Val) -> bool fails { Refused } {
+    let _ = out
+    if t.kind(id) == .Sequence { mismatch(t, mut d, id, "!!seq", ty); return false }
+    let scratch: Val = .Null
+    fill_scalar(t, mut d, id, ty, mut scratch)?
+}
+
+/// Go decodes these through a local type, and its errors name that type.
+priv fn plain_name(e: str, name: str) -> str {
+    let local = if name == "config.CodexLiveMediaRelayConfig" { "config.plain" }
+        else if name == "config.CredentialConcurrencyConfig" { "config.rawCredentialConcurrencyConfig" }
+        else { "struct { Role string \"yaml:\\\"role\\\"\"; Positions []yaml.Node \"yaml:\\\"positions\\\"\"; All bool \"yaml:\\\"all\\\"\"; Paths []yaml.Node \"yaml:\\\"paths\\\"\" }" }
+    if e.ends_with(" into $name") { "${e[..e.len() - name.len()]}$local" } else { e.clone() }
+}
+
+priv fn image_mode(t: settings.yml.Tree, id: u32) -> i64 fails { Refused } {
+    if t.kind(id) != .Scalar { fail Refused { message: "invalid disable-image-generation value" } }
+    if t.short_tag(id) == "!!bool" {
+        let b: Val = .Bool { value: false }
+        decode_node(t, id, T_BOOL, mut b) catch { _ => { fail Refused { message: "invalid disable-image-generation value" } } }
+        return if val_bool(b) { 1 } else { 0 }
+    }
+    let v: Val = .Text { value: "" }
+    decode_node(t, id, T_TEXT, mut v) catch { _ => { fail Refused { message: "invalid disable-image-generation value" } } }
+    let s = trimmed(lowered(val_text(v)))
+    if s == "" || one_word(s, "false 0 off no") { return 0 }
+    if one_word(s, "true 1 on yes") { return 1 }
+    if s == "chat" { return 2 }
+    if s == "passthrough" { return 3 }
+    fail Refused { message: "invalid disable-image-generation value (allowed: true, false, chat, passthrough)" }
+}
+
+priv fn plain_text(t: settings.yml.Tree, id: u32) -> Option<str> {
+    let at = if t.kind(id) == .Alias { t.nodes[id.to_u64()].alias } else { id }
+    if t.kind(at) == .Scalar && t.tag(at) == "!!str" { .Some(t.text(at)) } else { .None }
+}
+
+/// `{from: to}`, or `{pattern: .., replacement: ..}`.
+priv fn replacement(t: settings.yml.Tree, id: u32) -> Val fails { Refused } {
+    let n: view settings.yml.Node = t.nodes[id.to_u64()]
+    if n.kind != .Mapping { fail Refused { message: "payload replacement must be a mapping" } }
+    let either: str = "payload replacement must contain either one string mapping or pattern and replacement"
+    if n.content.len() != 2 && n.content.len() != 4 { fail Refused { message: either } }
+    let pair = n.content.len() == 4
+    let keys: Vec<Val> = []
+    let values: Vec<Val> = []
+    let i: u64 = 0
+    while i < n.content.len() {
+        let k = plain_text(t, n.content[i])
+        let v = plain_text(t, n.content[i + 1])
+        if k.is_none() || v.is_none() {
+            fail Refused { message: if pair { "payload replacement pattern and replacement must be strings" } else { "payload replacement source and destination must be strings" } }
+        }
+        let key = text_val(k ?? "")
+        if has_key(keys, key) { fail Refused { message: "payload replacement contains duplicate keys" } }
+        keys.push(move key)
+        values.push(text_val(v ?? ""))
+        i += 2
+    }
+    if pair && !(has_key(keys, text_val("pattern")) && has_key(keys, text_val("replacement"))) { fail Refused { message: either } }
+    .Dict { keys: move keys, values: move values }
+}
+
+priv fn replace_target(t: settings.yml.Tree, id: u32, mut out: Val) fails { Refused } {
+    let positions = value_of(t, id, "positions")
+    if positions != settings.yml.NONE && t.kind(positions) == .Sequence {
+        let items: Vec<Val> = []
+        for i in 0..t.len(positions) {
+            let p = t.child(positions, i)
+            let at = if t.kind(p) == .Alias { t.nodes[p.to_u64()].alias } else { p }
+            if t.kind(at) != .Scalar || t.tag(at) != "!!int" { fail Refused { message: "payload replacement positions must be integers" } }
+            let v: Val = .Int { value: 0 }
+            decode_node(t, at, T_INT, mut v)?
+            items.push(move v)
+        }
+        set_field(mut out, "positions", .List { items: move items })
+    }
+    let paths = value_of(t, id, "paths")
+    if paths != settings.yml.NONE && t.kind(paths) == .Sequence {
+        let items: Vec<Val> = []
+        for i in 0..t.len(paths) {
+            let .Some(s) = plain_text(t, t.child(paths, i)) else { fail Refused { message: "payload replacement paths must be strings" } }
+            items.push(text_val(s))
+        }
+        set_field(mut out, "paths", .List { items: move items })
+    }
+}
+
+/// The value under a key of a mapping, or `NONE`.
+priv fn value_of(t: settings.yml.Tree, id: u32, key: str) -> u32 {
+    match t.find(id, key) { .Some(i) => t.child(id, i + 1), .None => settings.yml.NONE }
+}
+
+pub fn set_field(mut v: Val, name: str, move to: Val) {
+    match move std.mem.replace(mut v, .Null) {
+        .Struct { ty, fields } => {
+            let all = move fields
+            if slot(ty, name) is .Some(i) { all[i] = move to }
+            v = .Struct { ty, fields: move all }
+        },
+        other => { v = move other },
+    }
+}
+
+/// A field by its YAML name; `Null` when there is none.
+pub fn field(v: Val, name: str) -> Val {
+    match v {
+        .Struct { ty, fields } => match slot(ty, name) { .Some(i) => fields[i].clone(), .None => .Null },
+        _ => .Null,
+    }
+}
+
+priv fn live_relay(t: settings.yml.Tree, id: u32, mut out: Val) fails { Refused } {
+    let seen: Vec<bool> = []
+    for name in ["allow-private-remote-ips", "disable-private-remote-ips"] {
+        let at = value_of(t, id, name)
+        if at == settings.yml.NONE { continue }
+        let v: Val = .Bool { value: false }
+        decode_node(t, at, T_BOOL, mut v) catch { e => { fail Refused { message: "decode codex.live-media-relay.$name: ${e.message}" } } }
+        seen.push(val_bool(v))
+        if name.starts_with("allow") { set_field(mut out, "disable-private-remote-ips", .Bool { value: !val_bool(v) }) }
+    }
+    if seen.len() == 2 { fail Refused { message: "codex.live-media-relay cannot set both allow-private-remote-ips and disable-private-remote-ips" } }
+}
+
+priv fn search_cache(t: settings.yml.Tree, id: u32, ty: u32) -> Val fails { Refused } {
+    let at: str = "client.codex.web-search-result-cache"
+    let n: view settings.yml.Node = t.nodes[id.to_u64()]
+    if n.kind != .Mapping { fail Refused { message: "$at must be a mapping" } }
+    let out = zero(ty)
+    let i: u64 = 0
+    while i < n.content.len() {
+        let key = t.text(n.content[i])
+        let v = n.content[i + 1]
+        i += 2
+        let tag = t.tag(v).to_owned()
+        let scalar = t.kind(v) == .Scalar
+        if key != "enabled" && key != "ttl" && key != "limit" { fail Refused { message: "$at: unknown field ${go_quoted(key)}" } }
+        if tag == "!!null" { continue }
+        if key == "enabled" {
+            if !scalar || tag != "!!bool" { fail Refused { message: "$at.enabled must be a boolean" } }
+            let b: Val = .Bool { value: false }
+            decode_node(t, v, T_BOOL, mut b) catch { e => { fail Refused { message: "$at.enabled: ${e.message}" } } }
+            set_field(mut out, "enabled", move b)
+        } else if key == "ttl" {
+            if !scalar || tag != "!!str" && tag != "!!int" { fail Refused { message: "$at.ttl must be a duration string or integer seconds" } }
+            set_field(mut out, "ttl", text_val(trimmed(t.value(v))))
+        } else {
+            if !scalar || tag != "!!int" { fail Refused { message: "$at.limit must be an integer" } }
+            let b: Val = .Int { value: 0 }
+            decode_node(t, v, T_INT, mut b) catch { e => { fail Refused { message: "$at.limit: ${e.message}" } } }
+            set_field(mut out, "limit", move b)
+        }
+    }
+    let ttl = val_text(field(out, "ttl"))
+    if ttl != "" && ttl != "0" {
+        match settings.yml.go_int(ttl, 10) {
+            .Some(s) => {
+                if s < 0 { fail Refused { message: "$at.ttl must not be negative" } }
+                if s > 9223372036 { fail Refused { message: "$at.ttl overflows duration" } }
+            },
+            .None => match duration(ttl) {
+                .None => { fail Refused { message: "$at.ttl is invalid" } },
+                .Some(v) => if v < 0 { fail Refused { message: "$at.ttl must not be negative" } },
+            },
+        }
+    }
+    if val_int(field(out, "limit")) < 0 { fail Refused { message: "$at.limit must not be negative" } }
+    out
+}
+
+/// Go's default for each concurrency setting that is not in the file at all.
+priv fn fill_concurrency(t: settings.yml.Tree, id: u32, mut out: Val) {
+    let second: i64 = 1000000000
+    let defaults: Vec<(str, i64)> = [
+        ("cpa-heartbeat-timeout", 3 * second), ("cpa-cancel-bound", 5 * second), ("reclaim-grace", 5 * second), ("cleanup-interval", 5 * second),
+        ("release-flush-interval", second / 4), ("release-max-backoff", 2 * second), ("busy-retry-min", second / 4), ("busy-retry-max", second), ("max-limit", 1000000),
+    ]
+    for d in defaults {
+        if id == settings.yml.NONE || t.find(id, d.0).is_none() { set_field(mut out, d.0, .Int { value: d.1 }) }
+    }
+}

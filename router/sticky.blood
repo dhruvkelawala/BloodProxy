@@ -1,0 +1,523 @@
+/// Which account each named conversation is on. A binding is held under one key per name the
+/// conversation goes by, every use renews it, and it remembers whether the conversation ever changed
+/// account.
+namespace router.sticky
+
+const MOST_NAMES: u64 = 64
+const MOST_KEYS: u64 = 65_536
+
+/// A cache key and the session it stands for.
+@derive(Eq, Hash)
+pub struct Name { pub key: str, pub session: str }
+
+@derive(Eq, Hash)
+pub struct Binding {
+    pub scope: str = ""
+    pub session: str = ""
+    /// Other ids of the conversation. Those also in `loose` only share its account, not its identity.
+    pub aliases: Vec<str> = []
+    loose: Vec<str> = []
+    alias_keys: Vec<Name> = []
+    main_keys: Vec<Name> = []
+    pub provider: str = ""
+    pub order: u64 = 0
+}
+
+@derive(Eq, Hash)
+pub struct Group { pub account: str, pub expires: i64, pub keys: Vec<str>, pub binding: Binding, pub moved: bool }
+
+/// Groups are kept oldest first, which is the order they are dropped in when there are too many.
+@derive(Eq, Hash)
+pub struct Cache {
+    pub ttl: i64
+    most: u64 = MOST_KEYS
+    pub groups: Vec<Group> = []
+    order: u64 = 0
+    past: router.prefix.Past = router.prefix.Past {}
+    /// Models whose conversations never change account.
+    pub fixed: Vec<str> = []
+    swept: i64 = 0
+}
+
+pub fn cache(ttl: i64, fixed: Vec<str>) -> Cache { Cache { ttl, fixed: fixed.clone() } }
+
+/// An answer of the cache.
+pub struct Hit { pub session: str, pub aliases: Vec<str>, pub account: str, pub provider: str, pub moved: bool, pub loose: bool = false }
+
+pub fn key(provider: str, session: str, model: str, scope: str) -> str {
+    if scope == "" { "$provider::$session::$model" } else { "$scope\0$provider::$session::$model" }
+}
+
+pub fn model_of(key: str) -> str {
+    let at = key.rfind("::") catch { NotFound {} => return "" }
+    router.text.part(key, at + 2, key.len())
+}
+
+/// Bindings are swept twice per lifetime, as Go's timer does, and are dead from the moment they expire.
+pub fn Cache.sweep(mut c: Cache, now: i64) {
+    let half = std.num.max(c.ttl / 2, 1)
+    let tick = now - now % half
+    if c.swept == tick { return }
+    c.swept = tick
+    c.groups.retain({ g => tick < g.expires })
+}
+
+priv fn at(c: Cache, key: str) -> Option<u64> { c.groups.find_index({ g => g.keys.contains(key) }) }
+priv fn live(c: Cache, key: str, now: i64) -> Option<u64> {
+    let i = at(c, key)?
+    if now < c.groups[i].expires { .Some(i) } else { .None }
+}
+
+priv fn hit(g: Group, moved: bool) -> Hit {
+    Hit { session: g.binding.session.clone(), aliases: g.binding.aliases.clone(), account: g.account.clone(), provider: g.binding.provider.clone(), moved }
+}
+
+priv fn alike(a: str, b: str) -> bool { router.session.is_number_of(a, b) || router.session.is_number_of(b, a) }
+
+priv fn owns(b: Binding, session: str) -> bool {
+    if session == "" { return false }
+    if b.session == session { return true }
+    b.aliases.contains(session) && (!b.loose.contains(session) || alike(b.session, session))
+}
+
+priv fn identities(b: Binding) -> Vec<str> {
+    let out: Vec<str> = []
+    router.text.add(mut out, b.session)
+    for a in b.aliases { if owns(b, a) { router.text.add(mut out, a) } }
+    out
+}
+
+/// The binding under exactly this key.
+pub fn Cache.exact(c: Cache, key: str, now: i64) -> Option<Hit> {
+    let i = live(c, key, now)?
+    .Some(hit(c.groups[i], c.groups[i].moved))
+}
+
+/// `exact`, which also renews the binding.
+pub fn Cache.use(mut c: Cache, key: str, now: i64) -> Option<Hit> {
+    let i = at(c, key)?
+    if now >= c.groups[i].expires { c.drop(i); return .None }
+    let h = hit(c.groups[i], c.groups[i].moved)
+    renew(mut c, i, key, now)
+    .Some(h)
+}
+
+/// `exact`, saying whether `session` only borrows this binding's account.
+pub fn Cache.borrowed(c: Cache, key: str, session: str, now: i64) -> Option<Hit> {
+    let h = c.exact(key, now)?
+    let i = at(c, key)?
+    let b = c.groups[i].binding.clone()
+    h.loose = session != "" && b.session != "" && b.session != session && !alike(b.session, session) && b.loose.contains(session)
+    .Some(h)
+}
+
+priv fn Cache.drop(mut c: Cache, i: u64) { let _gone = c.groups.remove(i) catch { NotFound {} => return } }
+
+priv fn renew(mut c: Cache, i: u64, key: str, now: i64) {
+    let g = c.groups.remove(i) catch { NotFound {} => return }
+    let keys: Vec<str> = [key.clone()]
+    for k in g.keys { router.text.add(mut keys, k) }
+    store(mut c, g.account, now.saturating_add(c.ttl), trimmed(keys), g.binding, g.moved)
+}
+
+/// The session's newest binding whatever its model, over everything its other names lead to. Only
+/// bindings of `providers` count, and more than one account among them means the session has moved.
+pub fn Cache.latest(c: Cache, session: str, providers: [str], scope: str, now: i64) -> Option<Hit> {
+    if session == "" || providers.len() == 0 { return .None }
+    let queue: Vec<str> = [session.clone()]
+    let seen: Vec<u64> = []
+    let best: Option<u64> = .None
+    let moved = false
+    let first = ""
+    let head: u64 = 0
+    while head < queue.len() {
+        let sid = queue[head].clone()
+        head += 1
+        for i in 0..c.groups.len() {
+            let b = c.groups[i].binding.clone()
+            if b.order == 0 || b.scope != scope || !owns(b, sid) || now >= c.groups[i].expires || seen.contains(i) || !providers.any({ p => p == b.provider }) { continue }
+            seen.push(i)
+            moved = moved || c.groups[i].moved
+            if first == "" { first = c.groups[i].account.clone() } else if c.groups[i].account != first { moved = true }
+            let newer = match best { .Some(k) => b.order > c.groups[k].binding.order, .None => true }
+            if newer { best = .Some(i) }
+            for x in identities(b) { router.text.add(mut queue, x) }
+        }
+    }
+    let i = best?
+    let h = hit(c.groups[i], moved)
+    if h.session == "" { h.session = session.clone() }
+    .Some(h)
+}
+
+/// The account of the newest binding that merely mentions this session, for a subagent of it.
+pub fn Cache.mentioned(c: Cache, session: str, providers: [str], scope: str, now: i64) -> str {
+    let best: Option<u64> = .None
+    for i in 0..c.groups.len() {
+        let g = c.groups[i].clone()
+        if g.binding.order == 0 || g.binding.scope != scope || !g.binding.loose.contains(session) || now >= g.expires || !providers.any({ p => p == g.binding.provider }) { continue }
+        let newer = match best { .Some(k) => g.binding.order > c.groups[k].binding.order, .None => true }
+        if newer { best = .Some(i) }
+    }
+    match best { .Some(i) => c.groups[i].account.clone(), .None => "" }
+}
+
+/// At most one prompt-cache name and 64 others.
+priv fn trimmed(keys: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let cached = false
+    let others: u64 = 0
+    for k in keys {
+        let by_cache = k.starts_with("pck:") || (match router.text.cut(k, "::") { .Some((_, rest)) => rest.starts_with("pck:"), .None => false })
+        if by_cache {
+            if cached { continue }
+            cached = true
+        } else {
+            if others >= MOST_NAMES { continue }
+            others += 1
+        }
+        out.push(k.clone())
+    }
+    out
+}
+
+pub fn other_names(session: str, aliases: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in aliases { if a != session { router.text.add(mut out, a) } }
+    if out.len() > MOST_NAMES { out.truncate(MOST_NAMES) }
+    out
+}
+
+/// Leaves out of a binding every name no key of `keys` stands for any more.
+priv fn pruned(keys: Vec<str>, b: Binding) -> Binding {
+    let p = b.clone()
+    p.main_keys.retain({ n => n.session != "" && keys.contains(n.key) })
+    let kept: Vec<str> = []
+    for a in b.aliases {
+        let tracked = b.alias_keys.find_index({ n => n.session == a }) is .Some(_)
+        let backed = b.alias_keys.find_index({ n => n.session == a && keys.contains(n.key) }) is .Some(_)
+        if !tracked || backed { kept.push(a.clone()) }
+    }
+    p.aliases = other_names(b.session, kept)
+    settle(mut p, keys)
+    p
+}
+
+priv fn settle(mut b: Binding, keys: Vec<str>) {
+    let names = b.aliases.clone()
+    let session = b.session.clone()
+    b.loose.retain({ a => a != session && names.contains(a) })
+    b.alias_keys.retain({ n => n.session != session && names.contains(n.session) && keys.contains(n.key) })
+}
+
+priv fn store(mut c: Cache, account: str, expires: i64, keys: Vec<str>, binding: Binding, moved: bool) {
+    if keys.is_empty() { return }
+    c.groups.retain({ g => g.keys[0] != keys[0] })
+    c.groups.push(Group { account: account.clone(), expires, keys: keys.clone(), binding: pruned(keys, binding), moved })
+    let n: u64 = 0
+    for g in c.groups { n += g.keys.len() }
+    let drop: u64 = 0
+    while n > c.most { n -= c.groups[drop].keys.len(); drop += 1 }
+    if drop > 0 { c.groups.drop_front(drop) }
+}
+
+pub struct Alias { pub session: str, pub key: str, pub verified: bool }
+
+/// What to bind: the conversation's own key first, then others that stand for it, then its aliases.
+pub struct Claim {
+    pub account: str
+    pub provider: str
+    pub session: str
+    pub main: Vec<Name>
+    pub aliases: Vec<Alias>
+    pub scope: str
+    pub moved: bool
+}
+
+priv fn add_name(mut list: Vec<Name>, n: Name) { if list.find_index({ x => x.key == n.key }) is .None { list.push(n.clone()) } }
+
+/// Whether another conversation already goes by this alias.
+priv fn taken(mut c: Cache, claim: Claim, a: Alias, now: i64) -> bool {
+    let same = a.session != "" && (a.verified || alike(claim.session, a.session))
+    if at(c, a.key) is .Some(i) {
+        if now >= c.groups[i].expires { c.drop(i) } else {
+            let o = c.groups[i].binding.session.clone()
+            if o != "" && o != claim.session && !(same && o == a.session) { return true }
+        }
+    }
+    for g in c.groups {
+        if g.binding.order == 0 || g.binding.scope != claim.scope || now >= g.expires || !owns(g.binding, a.session) { continue }
+        if claim.provider != "" && g.binding.provider != "" && g.binding.provider != claim.provider { continue }
+        let o = g.binding.session.clone()
+        if o != "" && o != claim.session && !(same && o == a.session) { return true }
+    }
+    false
+}
+
+/// Takes a conversation's own key back from a binding that only borrowed it.
+priv fn detach(mut c: Cache, key: str, session: str, now: i64) {
+    let .Some(i) = at(c, key) else { return }
+    if now >= c.groups[i].expires { c.drop(i); return }
+    let b = c.groups[i].binding.clone()
+    if b.session == "" || owns(b, session) || router.session.is_number_of(session, b.session) { return }
+    let g = c.groups.remove(i) catch { NotFound {} => return }
+    let keys = g.keys.clone()
+    keys.retain({ k => k != key })
+    b.aliases.retain({ a => a != session && a != key })
+    let names = b.aliases.clone()
+    b.loose.retain({ a => names.contains(a) })
+    store(mut c, g.account, g.expires, keys, b, g.moved)
+}
+
+/// Binds a conversation. `chosen` says the account was selected for it now; without it an existing
+/// binding is only refreshed, and keeps its place among the session's others.
+pub fn Cache.bind(mut c: Cache, claim: Claim, chosen: bool, now: i64) {
+    if claim.account == "" { return }
+    if !claim.main.is_empty() { detach(mut c, claim.main[0].key, claim.session, now) }
+    let asked: Vec<str> = []
+    for n in claim.main { asked.push(n.key.clone()) }
+    let added = Binding { scope: claim.scope.clone(), session: claim.session.clone(), provider: claim.provider.clone(), main_keys: claim.main.clone() }
+    let same: Vec<str> = [claim.session.clone()]
+    let loose: Vec<str> = []
+    for a in claim.aliases {
+        if taken(mut c, claim, a, now) { continue }
+        asked.push(a.key.clone())
+        router.text.add(mut added.aliases, a.session)
+        if a.session == claim.session { continue }
+        add_name(mut added.alias_keys, Name { key: a.key.clone(), session: a.session.clone() })
+        if a.verified || alike(claim.session, a.session) { router.text.add(mut same, a.session) } else { router.text.add(mut loose, a.session) }
+    }
+    added.loose = loose
+    write(mut c, claim.account, added, chosen, claim.moved, asked, now)
+    if !chosen && claim.moved { c.mark(same, claim.provider, claim.scope, claim.account, now) }
+}
+
+priv fn write(mut c: Cache, account: str, given: Binding, chosen: bool, crossed: bool, asked: Vec<str>, now: i64) {
+    let keys: Vec<str> = []
+    for k in asked { router.text.add(mut keys, k) }
+    let moved = crossed
+    let before: Vec<Group> = []
+    for k in asked {
+        let .Some(i) = at(c, k) else { continue }
+        if now >= c.groups[i].expires { c.drop(i); continue }
+        let g = c.groups[i].clone()
+        if g.moved || (g.account != "" && g.account != account) { moved = true }
+        for x in g.keys { router.text.add(mut keys, x) }
+        before.push(g)
+    }
+    let kept = trimmed(keys)
+    if kept.is_empty() { return }
+    let b = Binding {}
+    if chosen && given.session != "" && given.provider != "" {
+        b = given.clone()
+        c.order += 1
+        b.order = c.order
+        let sure: Vec<str> = []
+        for a in given.aliases { if a != given.session && !given.loose.contains(a) { sure.push(a.clone()) } }
+        for g in before { if g.binding.session == b.session { absorb(mut b, g.binding, sure) } }
+    } else {
+        let from = ""
+        for g in before {
+            if g.binding.order > b.order || (b.order == 0 && b.session == "" && g.binding.session != "") { b = g.binding.clone(); from = g.account.clone() }
+        }
+        if from != "" && from != account { b.provider = given.provider.clone() }
+        if b.session == "" && given.session != "" {
+            b.session = given.session.clone()
+            b.scope = given.scope.clone()
+            if b.provider == "" { b.provider = given.provider.clone() }
+        }
+        if !given.aliases.is_empty() || !given.alias_keys.is_empty() || !given.main_keys.is_empty() {
+            let sure: Vec<str> = []
+            for a in given.aliases { if a != b.session && !given.loose.contains(a) { sure.push(a.clone()) } }
+            let sum = Binding { scope: b.scope.clone(), session: b.session.clone(), provider: b.provider.clone(), order: b.order
+                aliases: given.aliases.clone(), loose: given.loose.clone(), alias_keys: given.alias_keys.clone(), main_keys: given.main_keys.clone() }
+            absorb(mut sum, b, sure)
+            b = sum
+        }
+    }
+    b = pruned(kept, b)
+    let own = model_of(kept[0])
+    let own_fixed = own != "" && c.fixed.contains(router.model.key(own))
+    let queue = identities(b)
+    let stale: Vec<Group> = []
+    let head: u64 = 0
+    while b.provider != "" && head < queue.len() {
+        let sid = queue[head].clone()
+        head += 1
+        for g in c.groups {
+            if g.binding.order == 0 || g.binding.provider != b.provider || g.binding.scope != b.scope || now >= g.expires || !owns(g.binding, sid) { continue }
+            let theirs = model_of(g.keys[0])
+            if theirs == own || !(own_fixed || c.fixes(g)) {
+                if g.moved || (g.account != "" && g.account != account) { moved = true }
+                if chosen && b.provider == "antigravity" && g.account != account { stale.push(g.clone()) }
+            }
+            for x in identities(g.binding) { router.text.add(mut queue, x) }
+        }
+    }
+    c.groups.retain({ g => before.find_index({ x => x.keys[0] == g.keys[0] }) is .None })
+    store(mut c, account, now.saturating_add(c.ttl), kept, b, moved)
+    if chosen {
+        for s in identities(b) { c.past.forget(past_key(b.provider, s, b.scope)) }
+        for n in b.main_keys { c.past.forget(past_key(b.provider, n.session, b.scope)) }
+    }
+    // A Google conversation is on one account for all its models, so its other bindings follow.
+    for old in stale {
+        for g in mut c.groups { if g.keys[0] == old.keys[0] && g.binding.order == old.binding.order && g.account != account { g.account = account.clone(); g.moved = true } }
+    }
+    if moved { c.mark(identities(b), b.provider, b.scope, account, now) }
+}
+
+priv fn absorb(mut b: Binding, old: Binding, sure: Vec<str>) {
+    for n in old.main_keys { add_name(mut b.main_keys, n) }
+    for a in old.aliases { router.text.add(mut b.aliases, a) }
+    for a in old.loose { if !sure.contains(a) { router.text.add(mut b.loose, a) } }
+    for n in old.alias_keys { add_name(mut b.alias_keys, n) }
+}
+
+priv fn Cache.fixes(c: Cache, g: Group) -> bool { let m = model_of(g.keys[0]); m != "" && c.fixed.contains(router.model.key(m)) }
+
+/// Marks every binding of these sessions as having changed account.
+pub fn Cache.mark(mut c: Cache, sessions: Vec<str>, provider: str, scope: str, account: str, now: i64) {
+    let queue: Vec<str> = []
+    for s in sessions { router.text.add(mut queue, s) }
+    let head: u64 = 0
+    while head < queue.len() {
+        let sid = queue[head].clone()
+        head += 1
+        for i in 0..c.groups.len() {
+            let g = c.groups[i].clone()
+            if g.binding.order == 0 || g.binding.scope != scope || now >= g.expires || !owns(g.binding, sid) { continue }
+            if provider != "" && g.binding.provider != "" && g.binding.provider != provider { continue }
+            if account != "" && g.account != "" && g.account != account && c.fixes(g) { continue }
+            c.groups[i].moved = true
+            for x in identities(g.binding) { router.text.add(mut queue, x) }
+        }
+    }
+}
+
+/// `mark` for whatever is bound under these keys.
+pub fn Cache.mark_keys(mut c: Cache, keys: Vec<str>, now: i64) {
+    for k in keys {
+        let .Some(i) = live(c, k, now) else { continue }
+        c.groups[i].moved = true
+        let g = c.groups[i].clone()
+        c.mark(identities(g.binding), g.binding.provider, g.binding.scope, g.account, now)
+    }
+}
+
+/// Renews a binding after its account answered. None when it isn't on that account any more.
+pub fn Cache.touch(mut c: Cache, key: str, account: str, now: i64) -> Option<Hit> {
+    if key == "" || account == "" { return .None }
+    let i = live(c, key, now)?
+    if c.groups[i].account != account { return .None }
+    let h = hit(c.groups[i], c.groups[i].moved)
+    renew(mut c, i, key, now)
+    .Some(h)
+}
+
+/// Forgets one key if `account` still holds it; the binding's other keys stay.
+pub fn Cache.forget(mut c: Cache, key: str, account: str) -> bool {
+    if key == "" || account == "" { return false }
+    let .Some(i) = at(c, key) else { return false }
+    if c.groups[i].account != account { return false }
+    let g = c.groups.remove(i) catch { NotFound {} => return false }
+    let keys = g.keys.clone()
+    keys.retain({ k => k != key })
+    store(mut c, g.account, g.expires, keys, without(g.binding, key, keys), g.moved)
+    true
+}
+
+priv fn without(b: Binding, key: str, left: Vec<str>) -> Binding {
+    let r = b.clone()
+    let gone = match b.alias_keys.find_index({ n => n.key == key }) { .Some(i) => b.alias_keys[i].session.clone(), .None => "" }
+    if b.alias_keys.find_index({ n => n.session == gone && left.contains(n.key) }) is .Some(_) { gone = "" }
+    r.aliases.retain({ a => a != key && !(gone != "" && a == gone) })
+    settle(mut r, left)
+    r.main_keys.retain({ n => n.session != "" && left.contains(n.key) })
+    r
+}
+
+priv fn past_key(provider: str, session: str, scope: str) -> str { if session == "" { "" } else { "$scope\0$provider\0$session" } }
+
+priv fn remember(mut c: Cache, g: Group) {
+    for s in identities(g.binding) { c.past.record(past_key(g.binding.provider, s, g.binding.scope), g.account, g.moved, c.most) }
+    for n in g.binding.main_keys { c.past.record(past_key(g.binding.provider, n.session, g.binding.scope), g.account, g.moved, c.most) }
+}
+
+/// Who served any of these sessions before their binding was let go, and whether they had moved by then.
+pub fn Cache.before(c: Cache, providers: Vec<str>, sessions: Vec<str>, scope: str) -> Option<(str, bool)> {
+    let account = ""
+    let moved = false
+    let found = false
+    for s in sessions {
+        if s == "" { continue }
+        let places = providers.clone()
+        places.push("")
+        for p in places {
+            let .Some(r) = c.past.at(past_key(p, s, scope)) else { continue }
+            found = true
+            moved = moved || r.moved
+            if account == "" { account = r.account.clone() } else if r.account != "" && r.account != account { moved = true }
+        }
+    }
+    if found { .Some((account, moved)) } else { .None }
+}
+
+/// Lets go of an account's bindings, except those of `spared` models.
+pub fn Cache.release_account(mut c: Cache, account: str, spared: Vec<str>) -> u64 {
+    let gone: Vec<Group> = []
+    for g in c.groups {
+        if account == "" || g.account != account || g.keys.find_index({ k => spared.contains(router.model.key(model_of(k))) }) is .Some(_) { continue }
+        gone.push(g.clone())
+    }
+    for g in gone { remember(mut c, g) }
+    c.groups.retain({ g => gone.find_index({ x => x.keys[0] == g.keys[0] }) is .None })
+    gone.len()
+}
+
+/// Lets go of every binding of these sessions, whatever names of theirs were given.
+pub fn Cache.release_sessions(mut c: Cache, sessions: Vec<str>) -> u64 {
+    let sure: Vec<(str, str, str)> = []
+    let grew = true
+    while grew {
+        grew = false
+        for g in c.groups {
+            let b = g.binding.clone()
+            let names = identities(b)
+            let named = names.find_index({ s => sessions.contains(s) || sure.contains((b.provider.clone(), b.scope.clone(), s.clone())) }) is .Some(_)
+                || b.main_keys.find_index({ n => sessions.contains(n.session) }) is .Some(_)
+            if !named { continue }
+            for s in names {
+                let x = (b.provider.clone(), b.scope.clone(), s.clone())
+                let whole = sessions.contains(s) || b.order > 0 || b.main_keys.find_index({ n => sessions.contains(n.session) }) is .Some(_)
+                if whole && !sure.contains(x) { sure.push(x); grew = true }
+            }
+        }
+    }
+    let removed: u64 = 0
+    for g in c.groups.clone() {
+        let b = g.binding.clone()
+        let whole = false
+        let loose: Vec<str> = []
+        if b.session != "" {
+            whole = sessions.contains(b.session) || identities(b).find_index({ s => sure.contains((b.provider.clone(), b.scope.clone(), s.clone())) }) is .Some(_)
+                || b.main_keys.find_index({ n => sessions.contains(n.session) }) is .Some(_)
+            for n in b.alias_keys { if sessions.contains(n.session) { if b.loose.contains(n.session) && !alike(b.session, n.session) { loose.push(n.key.clone()) } else { whole = true } } }
+        } else { whole = g.keys.find_index({ k => sessions.contains(k) || sessions.contains(session_of(k)) }) is .Some(_) }
+        if !whole && loose.is_empty() { continue }
+        removed += 1
+        c.groups.retain({ x => x.keys[0] != g.keys[0] })
+        if whole { remember(mut c, g); continue }
+        let left = g.keys.clone()
+        left.retain({ k => !loose.contains(k) })
+        for k in loose { b = without(b, k, left) }
+        store(mut c, g.account, g.expires, left, b, g.moved)
+    }
+    removed
+}
+
+priv fn session_of(key: str) -> str {
+    let .Some((_, rest)) = router.text.cut(key, "::") else { return "" }
+    let at = rest.rfind("::") catch { NotFound {} => return "" }
+    router.text.part(rest, 0, at)
+}

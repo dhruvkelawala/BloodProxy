@@ -1,0 +1,881 @@
+/// What Codex's answers become for a client that speaks the Responses API: events passed on as they
+/// arrive, one JSON body when it didn't ask for a stream, and errors in the shape it expects.
+namespace upstream
+
+const CUT_OFF: str = "stream error: stream disconnected before completion: stream closed before response.completed"
+const NOTHING_MADE: str = "stream error: upstream terminated with incomplete empty response (0 tokens)"
+
+priv fn field(b: Json, path: str) -> str { trim(b.get(path).text()) }
+priv fn any_is(b: Json, paths: Vec<str>, words: Vec<str>) -> bool {
+    for p in paths { let v = std.text.lower(field(b, p)); if v != "" && words.contains(v) { return true } }
+    false
+}
+
+const KIND_PATHS: [str; 3] = ["error.type", "type", "body.error.type"]
+const CODE_PATHS: [str; 3] = ["error.code", "code", "body.error.code"]
+
+priv fn used_up(b: Json) -> bool { any_is(b, ["error.type", "type", "body.error.type", "error.code", "code", "body.error.code"], ["usage_limit_reached"]) }
+
+priv fn out_of_credit(b: Json) -> bool {
+    any_is(b, ["error.type", "type", "body.error.type", "response.error.type"], ["insufficient_quota"])
+        || any_is(b, ["error.code", "code", "body.error.code", "response.error.code"], ["insufficient_quota", "credit_balance_exhausted", "subscription_sharing_usage_limit_exceeded"])
+}
+
+/// The model is busy for everyone; the account is fine.
+priv fn is_busy(b: Json, all: [u8]) -> bool {
+    let code: str = ""
+    for p in CODE_PATHS { code = std.text.lower(field(b, p)); if code != "" { break } }
+    if code != "" && code != "turn_rate_limit_exceeded" && code != "model_at_capacity" && code != "model_is_at_capacity" { return false }
+    for s in [b.get("error.message").text(), b.get("message").text(), text_of(all)] {
+        let l = std.text.lower(s)
+        if l.contains("model_at_capacity") || l.contains("model_is_at_capacity") || (l.contains("model") && l.contains("at capacity")) { return true }
+    }
+    if any_is(b, ["error.code", "code", "body.error.code"], ["turn_rate_limit_exceeded"]) { return true }
+    for p in CODE_PATHS { if field(b, p) != "" { return false } }
+    if !any_is(b, ["error.type", "type", "body.error.type"], ["rate_limit_error"]) { return false }
+    for p in ["error.message", "message", "body.error.message"] { if low(b.get(p).text()).contains("at capacity") { return true } }
+    false
+}
+
+/// Codex's error as the code and type a client can act on, where Go gives it one.
+priv fn known_error(status: u16, body: [u8]) -> Option<(str, str)> {
+    let b = json(body)
+    let said = low(b.get("error.message").text())
+    if said == "" { said = low(b.get("message").text()) }
+    let all = low(text_of(body))
+    let code = low(b.get("error.code").text())
+    let kind = low(b.get("error.type").text())
+    let ordinary = kind == "" || kind == "invalid_request_error"
+    if status == 413 || code == "context_length_exceeded" || code == "context_too_large" || (ordinary && (said.contains("context length") || said.contains("context_length") || said.contains("maximum context") || said.contains("too many tokens"))) {
+        return .Some(("context_too_large", "invalid_request_error"))
+    }
+    if all.contains("invalid signature in thinking block") || all.contains("invalid_encrypted_content") { return .Some(("thinking_signature_invalid", "invalid_request_error")) }
+    if code == "previous_response_not_found" || all.contains("previous_response_not_found") || (all.contains("previous_response_id") && all.contains("not found")) { return .Some(("previous_response_not_found", "invalid_request_error")) }
+    if status == 401 || kind == "authentication_error" || code == "invalid_api_key" || all.contains("invalid or expired token") || all.contains("refresh_token_reused") { return .Some(("auth_unavailable", "authentication_error")) }
+    .None
+}
+
+priv fn codex_reset(b: Json, now: i64) -> Option<i64> {
+    for q in [b.get("error"), b, b.get("body.error"), b.get("response.error")] {
+        let kind = low(q.get("type").text())
+        let code = low(q.get("code").text())
+        if !(kind == "usage_limit_reached" || code == "usage_limit_reached" || code == "subscription_sharing_usage_limit_exceeded") { continue }
+        if q.get("resets_at").int() > now { return .Some(q.get("resets_at").int()) }
+        if q.get("resets_in_seconds").int() > 0 { return .Some(now.saturating_add(q.get("resets_in_seconds").int())) }
+    }
+    .None
+}
+
+/// What a refused request to Codex means.
+pub fn codex_failure(status: u16, headers: Vec<(str, str)>, body: [u8], now: i64) -> Failure {
+    let b = json(body)
+    let spent = used_up(b)
+    let broke = out_of_credit(b)
+    let busy = !spent && !broke && is_busy(b, body)
+    let cooling = any_is(b, ["error.type", "type", "body.error.type", "response.error.type", "error.code", "code", "body.error.code", "response.error.code"], ["model_cooldown"])
+    let code: u16 = if busy || spent || broke || cooling { 429 } else { status }
+    let text = text_of(body)
+    if known_error(code, body) is .Some(k) {
+        let said = b.get("error.message").text()
+        if said == "" { said = b.get("message").text() }
+        if said == "" { said = trim(text) }
+        if said == "" { said = status_text(code) }
+        let d = doc("{\"error\":{}}")
+        let _ = d.put("error.message", said)
+        let _ = d.put("error.type", k.1)
+        let _ = d.put("error.code", k.0)
+        text = d.str()
+    }
+    let retry_at: Option<i64> = if code == 429 { codex_reset(json(text), now) } else { .None }
+    if retry_at is .None && (code == 429 || code == 408 || code == 500 || code == 502 || code == 503 || code == 504) {
+        let after = header(headers, "Retry-After")
+        // Go can't wait longer than some 292 years, and a time that has passed means now.
+        let wait = std.num.parse_i64(after) catch { std.Malformed { .. } => -1, std.Overflow { .. } => -1 }
+        if wait >= 0 { retry_at = .Some(now + std.num.min(wait, 9_223_372_036)) }
+        else if http_date(after) is .Some(t) { retry_at = .Some(std.num.max(t.to_i64(), now)) }
+    }
+    let limits: Vec<(str, str)> = []
+    for h in headers { if std.text.ascii_lower_str(trim(h.0)).starts_with("x-codex-") { limits.push((h.0.clone(), h.1.clone())) } }
+    let blame: Blame = if spent || broke { .Account } else if code == 429 { .Model } else { blame_for(code) }
+    Failure { status: code, text, blame, retry_at, limits }
+}
+
+priv fn policy_message(code: str) -> str {
+    match low(code) {
+        "bio_policy" => "This content was flagged for possible biological risk.",
+        "cyber_policy" | "cyber_policy_violation" => "This request has been flagged for possible cybersecurity risk.",
+        "misalignment_policy_violation" => "This request was blocked due to a misalignment policy violation.",
+        "invalid_prompt" => "Invalid request.",
+        _ => "",
+    }
+}
+
+const COMPLEXITY_NOTE: str = " (Set tool_choice to {\"type\":\"image_generation\"}, use a compatible Responses model such as gpt-5.4-mini, or call /v1/images/generations directly.)"
+
+priv fn needs_complexity_note(e: Json) -> bool {
+    let m = trim(e.get("message").text())
+    low(e.get("type").text()) == "image_generation_user_error" && (low(e.get("param").text()) == "complexity" || std.text.lower(m).contains("complexity")) && !m.contains("/v1/images/generations")
+}
+
+/// The error inside a failed stream event, as the body an HTTP error would have had.
+priv fn error_body(e: Json) -> Option<Doc> {
+    let kind = trim(e.get("type").text())
+    if kind == "" && is_json(e.raw) {
+        for p in ["error", "body.error", "response.error"] { let n = e.get(p); if n.is_object() || (n.is_text() && trim(n.text()) != "") { kind = "error" } }
+        if field(e, "code") != "" && field(e, "message") != "" { kind = "error" }
+    }
+    if kind != "error" && kind != "response.failed" { return .None }
+    let d = doc("{\"error\":{}}")
+    let found = false
+    let paths: Vec<str> = if kind == "error" { ["error", "body.error", "response.error"] } else { ["response.error", "error", "body.error"] }
+    for p in paths {
+        let n = e.get(p)
+        if !n.has() { continue }
+        if n.is_object() || n.is_array() { let _ = d.put_raw("error", n.raw) } else if trim(n.text()) != "" { let _ = d.put("error.message", trim(n.text())) }
+        if field(d.view(), "error.message") == "" && field(e, "response.error.message") != "" { let _ = d.put("error.message", field(e, "response.error.message")) }
+        let code = field(d.view(), "error.code")
+        if field(d.view(), "error.message") == "" && code != "" { let _ = d.put("error.message", if policy_message(code) == "" { code } else { policy_message(code) }) }
+        if field(d.view(), "error.message") == "" && field(d.view(), "error.type") != "" { let _ = d.put("error.message", field(d.view(), "error.type")) }
+        if needs_complexity_note(d.get("error")) { let _ = d.put("error.message", "${field(d.view(), "error.message")}$COMPLEXITY_NOTE") }
+        found = true
+        break
+    }
+    if !found {
+        let message = field(e, "message")
+        let code = field(e, "code")
+        let sort = field(e, "error_type")
+        let param = field(e, "param")
+        if message == "" && code == "" && sort == "" && param == "" { let _ = d.put_raw("error", "{\"message\":\"upstream stream failed without error details\"}") }
+        else {
+            if message != "" { let _ = d.put("error.message", message) }
+            if code != "" { let _ = d.put("error.code", code) }
+            if sort != "" { let _ = d.put("error.type", sort) }
+            if param != "" { let _ = d.put("error.param", param) }
+            for f in ["resets_at", "resets_in_seconds"] { let n = e.get(f); if n.has() { let _ = d.put_raw("error.$f", n.raw) } }
+            if message == "" {
+                if code != "" { let _ = d.put("error.message", if policy_message(code) == "" { code } else { policy_message(code) }) }
+                else if sort != "" { let _ = d.put("error.message", sort) }
+            }
+        }
+    }
+    for p in ["status_code", "status", "body.status_code", "body.status"] { let n = e.get(p).int(); if n >= 400 && n <= 599 { let _ = d.put_int("status", n); break } }
+    if e.get("sequence_number").exists() { let _ = d.put_int("sequence_number", e.get("sequence_number").int()) }
+    .Some(d)
+}
+
+priv fn status_of(b: Json) -> u16 {
+    for p in ["error.status_code", "error.status", "status_code", "status"] { let n = b.get(p).int(); if n >= 400 && n <= 599 { return n.to_u16() } }
+    let kind = low(b.get("error.type").text())
+    let code = low(b.get("error.code").text())
+    named_status(kind, code, true)
+}
+
+priv fn one_of(x: str, words: Vec<str>) -> bool { words.contains(x) }
+
+/// The HTTP status an error's names stand for. `full` also knows the names for running out of quota.
+priv fn named_status(kind: str, code: str, full: bool) -> u16 {
+    if one_of(code, ["cyber_policy", "cyber_policy_violation", "bio_policy", "misalignment_policy_violation", "invalid_prompt", "content_policy_violation", "image_content_policy_violation"]) { return 400 }
+    if kind == "not_found_error" || code == "not_found" || code == "model_not_found" { return 404 }
+    if kind == "authentication_error" || code == "invalid_api_key" || code == "unauthorized" { return 401 }
+    if kind == "permission_error" || code == "forbidden" || code == "permission_denied" { return 403 }
+    if kind == "rate_limit_error" || code == "rate_limit_exceeded" { return 429 }
+    if full && (one_of(kind, ["usage_limit_reached", "model_cooldown", "insufficient_quota"]) || one_of(code, ["usage_limit_reached", "model_cooldown", "insufficient_quota", "credit_balance_exhausted", "subscription_sharing_usage_limit_exceeded"])) { return 429 }
+    if one_of(kind, ["invalid_request_error", "bad_request_error", "image_generation_user_error"]) || (!full && kind == "invalid_request") || code == "invalid_value" || code == "invalid_request_error" { return 400 }
+    502
+}
+
+/// The failure a stream event reports, if it reports one.
+pub fn codex_event_failure(event: [u8], now: i64) -> Option<Failure> {
+    let .Some(d) = error_body(json(event)) else { return .None }
+    let b = d.view()
+    let code = low(b.get("error.code").text())
+    let said = low(b.get("error.message").text())
+    let long = code == "context_length_exceeded" || code == "context_too_large" || said.contains("context window") || said.contains("context length") || said.contains("too many tokens")
+    let sealed = if known_error(400, d.bytes()) is .Some(k) { k.0 == "thinking_signature_invalid" } else { false }
+    let status: u16 = if long || used_up(b) || out_of_credit(b) || is_busy(b, d.bytes()) || sealed { 400 } else { status_of(b) }
+    let headers: Vec<(str, str)> = []
+    let e = json(event)
+    for p in ["headers", "body.headers", "error.headers", "body.error.headers", "response.error.headers"] {
+        for m in e.get(p).members() {
+            let n = trim(m.name())
+            let seen = false
+            for h in headers { if std.text.eq_ignore_ascii_case(h.0, n) { seen = true } }
+            if n != "" && !seen { headers.push((n, if m.value.is_text() || m.value.is_number() || m.value.is_bool() { trim(if m.value.is_text() { m.value.text() } else { text_of(m.value.raw) }) } else { "" })) }
+        }
+    }
+    .Some(codex_failure(status, headers, d.bytes(), now))
+}
+
+/// Counts from a Responses `usage` object.
+priv fn responses_usage(u: Json) -> Usage {
+    if !u.is_object() { return Usage {} }
+    let pick = u.get("input_tokens_details.cached_tokens")
+    let cached = if u.get("prompt_tokens_details.cached_tokens").exists() { u.get("prompt_tokens_details.cached_tokens").int() } else { pick.int() }
+    let write: i64 = 0
+    for p in ["input_tokens_details.cache_creation_tokens", "input_tokens_details.cache_write_tokens", "prompt_tokens_details.cache_creation_tokens", "prompt_tokens_details.cache_write_tokens"] { if u.get(p).exists() { write = u.get(p).int(); break } }
+    let thought: i64 = 0
+    for p in ["completion_tokens_details.reasoning_tokens", "output_tokens_details.reasoning_tokens", "reasoning_tokens"] { if u.get(p).exists() { thought = u.get(p).int(); break } }
+    Usage {
+        input: if u.get("prompt_tokens").exists() { u.get("prompt_tokens").int() } else { u.get("input_tokens").int() },
+        output: if u.get("completion_tokens").exists() { u.get("completion_tokens").int() } else { u.get("output_tokens").int() },
+        reasoning: thought, cached, cache_read: cached, cache_write: write,
+    }
+}
+
+/// Joins stream lines whose JSON was split over several `data:` lines.
+priv struct Joiner { held: std.bytes.Bytes, joined: std.bytes.Bytes, count: u64 = 0, depth: i64 = 0, quoted: bool = false, escaped: bool = false }
+
+priv fn new_joiner() -> Joiner { Joiner { held: std.bytes.Bytes.new(), joined: std.bytes.Bytes.new() } }
+
+/// Whether the brackets are closed after this text.
+priv fn nest(mut j: Joiner, p: [u8]) -> bool {
+    for c in p {
+        if j.quoted {
+            if j.escaped { j.escaped = false } else if c == '\\' { j.escaped = true } else if c == '"' { j.quoted = false }
+        } else if c == '"' { j.quoted = true }
+        else if c == '{' || c == '[' { j.depth += 1 }
+        else if c == '}' || c == ']' { j.depth -= 1; if j.depth <= 0 { return true } }
+    }
+    false
+}
+
+priv fn let_go(mut j: Joiner, mut out: Vec<std.bytes.Bytes>) {
+    if j.count == 0 { return }
+    let old = std.mem.replace(mut j, new_joiner())
+    if old.count > 1 && is_json(old.joined) {
+        let whole = std.bytes.Bytes.new()
+        whole.push_str("data: ")
+        whole.push_str(compact(text_of(old.joined)))
+        out.push(whole)
+        return
+    }
+    let whole = std.bytes.Bytes.new()
+    whole.push_bytes(old.held)
+    out.push(whole)
+}
+
+priv fn is_open(v: [u8]) -> bool {
+    if v.len() == 0 || !(v[0] == '{' || v[0] == '[') { return false }
+    let last = v[v.len() - 1]
+    !((last == '}' || last == ']') && is_json(v))
+}
+
+priv fn join_line(mut j: Joiner, line: [u8], mut out: Vec<std.bytes.Bytes>) {
+    let own = std.bytes.Bytes.new()
+    own.push_bytes(line)
+    if !begins(line, "data:") {
+        if line.len() == 0 { let_go(mut j, mut out) }
+        out.push(own)
+        return
+    }
+    if j.count == 0 && !is_open(bare(line[5..])) { out.push(own); return }
+    let value = if line.len() > 5 && line[5] == ' ' { line[6..] } else { line[5..] }
+    if j.count > 0 { j.held.push_byte('\n'); j.joined.push_byte('\n') }
+    j.held.push_bytes(line)
+    j.joined.push_bytes(value)
+    j.count += 1
+    if nest(mut j, value) { let_go(mut j, mut out) }
+}
+
+/// The output items a stream finished, by position, for an ending that doesn't repeat them.
+priv struct Finished { placed: Vec<(i64, std.bytes.Bytes)>, loose: Vec<std.bytes.Bytes> }
+
+priv fn no_items() -> Finished { Finished { placed: [], loose: [] } }
+
+priv fn keep_item(mut f: Finished, e: Json) {
+    let item = std.bytes.Bytes.new()
+    item.push_bytes(e.get("item").raw)
+    if !e.get("output_index").exists() { f.loose.push(item); return }
+    let n = e.get("output_index").int()
+    let at = f.placed.len()
+    for i in 0..f.placed.len() {
+        if f.placed[i].0 == n { f.placed[i].1 = move item; return }
+        if f.placed[i].0 > n { at = i; break }
+    }
+    f.placed.insert(at, (n, item)) catch { std.NotFound => {} }
+}
+
+priv fn count_items(f: Finished) -> u64 { f.placed.len() + f.loose.len() }
+
+priv fn list_items(f: Finished) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for p in f.placed { if out.len() > 1 { out.push_byte(',') }; out.push_bytes(p.1) }
+    for p in f.loose { if out.len() > 1 { out.push_byte(',') }; out.push_bytes(p) }
+    out.push_byte(']')
+    out
+}
+
+/// Fills an ending's empty `output` with the items the stream finished, or their ids where it left
+/// them out.
+priv fn complete_output(event: [u8], f: Finished) -> std.bytes.Bytes {
+    let d = doc(event)
+    let output = json(event).get("response.output")
+    if output.is_array() && output.count() > 0 {
+        let items = output.items()
+        for i in 0..items.len() {
+            let id = items[i].get("id")
+            if id.has() && !(id.is_text() && trim(id.text()) == "") { continue }
+            for p in f.placed {
+                if p.0 != i.to_i64() { continue }
+                let given = json(p.1).get("id")
+                if given.is_text() && trim(given.text()) != "" { let _ = d.put_raw("response.output.$i.id", given.raw) }
+            }
+        }
+    } else if count_items(f) > 0 { let _ = d.put_raw("response.output", list_items(f)) }
+    d.take()
+}
+
+priv fn says_something(e: Json) -> bool {
+    let k = e.get("type").text()
+    (k == "response.output_text.delta" || k == "response.refusal.delta" || k == "response.reasoning_text.delta" || k == "response.reasoning_summary_text.delta" || k == "response.function_call_arguments.delta") && trim(e.get("delta").text()) != ""
+}
+
+priv fn made_nothing(e: Json, items: u64, spoke: bool) -> bool {
+    let u = e.get("response.usage.output_tokens")
+    e.get("type").is("response.incomplete") && !spoke && items == 0 && !(e.get("response.output").is_array() && e.get("response.output").count() > 0) && u.raw.eq("0")
+}
+
+/// Token details newer clients insist on, filled with zeros when Codex leaves them out.
+priv fn fill_usage(mut d: Doc) {
+    if d.get("object").is("response.compaction") { return }
+    for at in ["response.usage", "usage"] {
+        if !d.get(at).is_object() { continue }
+        for f in [("output_tokens_details", "reasoning_tokens"), ("input_tokens_details", "cached_tokens")] {
+            let v = d.get("$at.${f.0}")
+            if v.exists() && !v.is_object() { let _ = Doc.put_raw(mut d, "$at.${f.0}", "{\"${f.1}\":0}") }
+            else if !v.get(f.1).has() { let _ = Doc.put_int(mut d, "$at.${f.0}.${f.1}", 0) }
+        }
+    }
+}
+
+/// One JSON body from Codex's event stream, for a client that didn't ask for a stream.
+pub struct Whole { pub body: std.bytes.Bytes, pub usage: Usage }
+
+/// The last event of a stream, with its output filled in. The other dialects start from it too.
+priv fn codex_ending(data: [u8], now: i64) -> std.bytes.Bytes fails { Failure } {
+    let lines = Lines.new()
+    let joiner = new_joiner()
+    let all: Vec<std.bytes.Bytes> = []
+    for l in lines.feed(data) { join_line(mut joiner, l, mut all) }
+    if lines.rest() is .Some(l) { join_line(mut joiner, l, mut all) }
+    let_go(mut joiner, mut all)
+    let items = no_items()
+    let spoke = false
+    for l in all {
+        if !begins(l, "data:") { continue }
+        let event = bare(l.view_of()[5..])
+        let e = json(event)
+        if says_something(e) { spoke = true }
+        if codex_event_failure(event, now) is .Some(f) { fail f }
+        let kind = e.get("type").text()
+        if kind == "response.output_item.done" { let it = e.get("item"); if it.is_object() || it.is_array() { keep_item(mut items, e) }; continue }
+        if kind != "response.completed" && kind != "response.incomplete" { continue }
+        if made_nothing(e, count_items(items), spoke) { fail Failure { status: 502, text: NOTHING_MADE, blame: .Request } }
+        return complete_output(event, items)
+    }
+    fail Failure { status: 408, text: CUT_OFF, blame: .Request }
+}
+
+pub fn codex_whole(data: [u8], now: i64) -> Whole fails { Failure } {
+    let ending = codex_ending(data, now)?
+    let r = json(ending).get("response")
+    if r.raw.len() == 0 { fail Failure { status: 502, text: BAD_PATCH } }
+    let d = doc(r.raw)
+    fill_usage(mut d)
+    Whole { body: d.take(), usage: responses_usage(r.get("usage")) }
+}
+
+const BAD_PATCH: str = "Invalid apply_patch tool arguments received from upstream."
+
+/// The body of a `/v1/responses/compact` answer.
+pub fn codex_compact(data: [u8]) -> Whole {
+    let d = doc(data)
+    fill_usage(mut d)
+    Whole { body: d.take(), usage: responses_usage(json(data).get("usage")) }
+}
+
+/// Codex's own client, which wants failures as `response.failed`.
+pub fn is_codex_client(headers: Vec<(str, str)>) -> bool {
+    let ua = header(headers, "User-Agent")
+    if ua.starts_with("Codex Desktop/") || ua.starts_with("codex-tui/") || ua == "codex_cli_rs" || ua.starts_with("codex_cli_rs/") || ua.starts_with("codex_exec/") { return true }
+    let o = low(header(headers, "Originator"))
+    if o == "codex desktop" || o == "codex-tui" || o == "codex_cli_rs" || o.starts_with("codex desktop/") || o.starts_with("codex-tui/") || o.starts_with("codex_cli_rs/") { return true }
+    header(headers, "X-Codex-Window-Id") != "" || header(headers, "X-Codex-Turn-Metadata") != ""
+}
+
+priv fn is_secret_name(name: str) -> bool {
+    let k = low(name).replace("-", "_")
+    if k.contains("tokens") || k.contains("token_count") || k.contains("token_limit") || k.contains("token_usage") { return false }
+    if one_of(k, ["authorization", "secret", "password", "passwd", "api_key", "apikey", "token", "access_token", "refresh_token", "id_token", "auth_token", "session_token", "api_token", "client_secret", "client_key"]) { return true }
+    k.ends_with("_secret") || k.ends_with("_password") || k.ends_with("_api_key") || k.ends_with("_token")
+}
+
+priv fn word_at(b: [u8], at: u64, word: str) -> bool {
+    if at + word.len() > b.len() { return false }
+    for i in 0..word.len() { if std.text.ascii_lower(b[at + i]) != word.byte(i) { return false } }
+    true
+}
+
+priv fn is_word_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+
+/// Hides keys and tokens written out in an error's text: `token=...`, `"api_key": "..."`, `Bearer ...`.
+priv fn redact(text: str) -> str {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        let from = if b[i] == '"' { i + 1 } else { i }
+        let n: u64 = 0
+        for w in ["api_key", "api-key", "apikey", "access_token", "access-token", "accesstoken", "token", "authorization", "secret"] { if word_at(b, from, w) { n = w.len(); break } }
+        if n == 0 { out.push_byte(b[i]); i += 1; continue }
+        let at = from + n
+        if at < b.len() && b[at] == '"' { at += 1 }
+        while at < b.len() && re_space(b[at]) { at += 1 }
+        if at >= b.len() || !(b[at] == '=' || b[at] == ':') { out.push_byte(b[i]); i += 1; continue }
+        at += 1
+        while at < b.len() && re_space(b[at]) { at += 1 }
+        if at < b.len() && b[at] == '"' { at += 1 }
+        let end = at
+        while end < b.len() && !(re_space(b[end]) || b[end] == '"' || b[end] == '&' || b[end] == ',' || b[end] == ';' || b[end] == '}') { end += 1 }
+        if end == at { out.push_byte(b[i]); i += 1; continue }
+        out.push_bytes(b[i..at])
+        out.push_str("[REDACTED]")
+        i = end
+    }
+    hide_bearer(text_of(out))
+}
+
+priv fn re_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 }
+
+priv fn hide_bearer(text: str) -> str {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        let end = i + 6
+        if word_at(b, i, "bearer") && (i == 0 || !is_word_byte(b[i - 1])) {
+            while end < b.len() && re_space(b[end]) { end += 1 }
+            let from = end
+            while end < b.len() && (std.text.is_ascii_alnum(b[end]) || "._~+/=-".contains(text_of(b[end..end + 1]))) { end += 1 }
+            if from > i + 6 && end > from { out.push_str("Bearer [REDACTED]"); i = end; continue }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    text_of(out)
+}
+
+priv fn shorten(text: str, most: u64) -> str {
+    if text.char_count() <= most { return text.clone() }
+    let out: str = ""
+    let n: u64 = 0
+    for c in text.chars() { if n == most { break }; std.text.push_scalar(mut out, c); n += 1 }
+    out.push("\u{2026}")
+    out
+}
+
+/// A value with its secrets hidden and its keys sorted, as Go writes one it has decoded.
+priv fn push_safe(mut out: std.bytes.Bytes, v: Json) {
+    if v.is_text() { push_string(mut out, shorten(redact(decoded(contents(v), true)), 2048), true); return }
+    if v.is_array() {
+        let items = v.items()
+        out.push_byte('[')
+        for i in 0..items.len() { if i > 0 { out.push_byte(',') }; push_safe(mut out, items[i]) }
+        out.push_byte(']')
+        return
+    }
+    if !v.is_object() { out.push_bytes(v.raw); return }
+    let names: Vec<str> = []
+    for m in v.members() { let n = decoded(m.key, true); if !names.contains(n) { names.push(n) } }
+    names.sort_by { a, b => a.cmp(b) }
+    out.push_byte('{')
+    for i in 0..names.len() {
+        if i > 0 { out.push_byte(',') }
+        push_string(mut out, names[i], true)
+        out.push_byte(':')
+        if is_secret_name(names[i]) { out.push_str("\"[REDACTED]\"") } else { push_safe(mut out, v.last(names[i])) }
+    }
+    out.push_byte('}')
+}
+
+/// An error's text as a Responses client may see it.
+pub fn safe_error(status: u16, text: str) -> str {
+    let t = trim(text)
+    if t == "" { t = status_text(status) }
+    if !is_json(t) || !(json(t).is_object() || trim(t) == "null") { return shorten(redact(t), 2048) }
+    let b = json(t)
+    let out = std.bytes.Bytes.new()
+    if t == "null" { return "{}" }
+    for e in [b.last("error"), b.last("response").last("error"), b.last("body").last("error")] {
+        if !e.is_object() { continue }
+        out.push_str("{\"error\":")
+        push_safe(mut out, e)
+        let n = b.last("sequence_number")
+        if n.exists() {
+            out.push_str(",\"sequence_number\":")
+            if n.is_text() { push_string(mut out, decoded(contents(n), true), true) } else { let _ = scrub(n, false, mut out) }
+        }
+        out.push_byte('}')
+        return text_of(out)
+    }
+    push_safe(mut out, b)
+    text_of(out)
+}
+
+/// The error event of a Responses stream: `error`, or `response.failed` when `failed`.
+priv fn error_event(status: u16, text: str, sequence: i64, failed: bool) -> str {
+    let at: str = if failed { "response.error" } else { "error" }
+    let d = doc(if failed { "{\"type\":\"response.failed\",\"sequence_number\":0,\"response\":{\"status\":\"failed\",\"error\":{}}}" } else { "{\"type\":\"error\",\"error\":{},\"sequence_number\":0}" })
+    let t = trim(text)
+    let message: str = if t == "" { status_text(status) } else { t.clone() }
+    let (kind, code): (str, str) = match status {
+        401 => ("invalid_request_error", "invalid_api_key"), 403 => ("invalid_request_error", "insufficient_quota"), 429 => ("invalid_request_error", "rate_limit_exceeded"),
+        404 => ("invalid_request_error", "model_not_found"), 408 => ("server_error", "request_timeout"),
+        _ => if status >= 500 { ("server_error", "internal_server_error") } else if status >= 400 { ("invalid_request_error", "invalid_request_error") } else { ("invalid_request_error", "unknown_error") },
+    }
+    let param: str = ""
+    let seq = if sequence < 0 { 0 } else { sequence }
+    let b = json(t)
+    if is_json(t) && b.is_object() {
+        if b.get("sequence_number").is_number() { seq = b.get("sequence_number").int() }
+        let _ = d.put_int("sequence_number", seq)
+        let plain = false
+        for p in ["error", "response.error", "body.error"] {
+            let e = b.get(p)
+            if !e.has() { continue }
+            if e.is_object() {
+                let _ = d.put_raw(at, e.raw)
+                let c = trim(e.get("code").text())
+                if c != "" { if trim(e.get("message").text()) == "" { let _ = d.put("$at.message", if policy_message(c) == "" { c } else { policy_message(c) }) } }
+                else if e.get("type").is("invalid_request_error") && e.get("message").text().starts_with("prompt is too long") { let _ = d.put("$at.code", "context_length_exceeded") }
+                return d.str()
+            }
+            if e.is_text() && !plain { message = if trim(e.text()) == "" { status_text(status) } else { trim(e.text()) }; plain = true }
+        }
+        let m = b.get("message")
+        if m.is_text() && trim(m.text()) != "" { message = trim(m.text()) }
+        if b.get("code").has() && trim(b.get("code").text()) != "" {
+            code = trim(b.get("code").text())
+            if !plain && trim(m.text()) == "" { message = if policy_message(code) == "" { code.clone() } else { policy_message(code) } }
+        }
+        let k = b.get("type")
+        if k.is_text() && trim(k.text()) != "" && !one_of(trim(k.text()), ["error", "response.failed", "response.error"]) { kind = trim(k.text()) }
+        param = text_of(b.get("param").raw)
+    }
+    let _ = d.put_int("sequence_number", seq)
+    let _ = d.put_raw(at, "{\"type\":\"\",\"code\":\"\",\"message\":\"\",\"param\":null}")
+    let _ = d.put("$at.type", kind)
+    let _ = d.put("$at.code", code)
+    let _ = d.put("$at.message", message)
+    if param != "" { let _ = d.put_raw("$at.param", param) }
+    d.str()
+}
+
+/// A Codex answer streamed to a client of the Responses API.
+pub struct CodexStream {
+    priv lines: Lines
+    priv joiner: Joiner
+    /// The client is Codex itself: failures end in `response.failed`, and its private events go through.
+    priv codex: bool
+    /// The request had the lite form, whose endings go through as they are.
+    priv lite: bool
+    priv asked: str
+    priv items: Finished
+    priv shown: Finished
+    priv spoke: bool = false
+    priv pending: std.bytes.Bytes
+    priv early: std.bytes.Bytes
+    priv ending: str = ""
+    priv last: str = ""
+    priv frames: i64 = 0
+    priv lines_out: u64 = 0
+    priv closed: bool = false
+    pub usage: Usage = Usage {}
+    /// The model that answered, by its own account.
+    pub model: str = ""
+    pub response_id: str = ""
+    /// A real event has gone to the client, so a failure can no longer be an HTTP error.
+    pub started: bool = false
+    pub failure: Option<Failure> = .None
+}
+
+/// `asked` is the model name the client used.
+pub fn CodexStream.new(headers: Vec<(str, str)>, request: [u8], asked: str) -> CodexStream {
+    CodexStream {
+        lines: Lines.new(), joiner: new_joiner(), codex: is_codex_client(headers), lite: is_lite(headers, json(request)), asked: asked.clone(),
+        items: no_items(), shown: no_items(), pending: std.bytes.Bytes.new(), early: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn has_field(frame: [u8], name: str) -> bool {
+    let at: u64 = 0
+    while at < frame.len() {
+        let end = std.bytes.find_byte(frame, at, frame.len(), '\n')
+        if begins(bare(frame[at..end]), name) { return true }
+        at = end + 1
+    }
+    false
+}
+
+/// The joined `data:` lines of a frame, or `.None` when it has none.
+priv fn frame_data(frame: [u8]) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.new()
+    let found = false
+    let at: u64 = 0
+    while at < frame.len() {
+        let end = std.bytes.find_byte(frame, at, frame.len(), '\n')
+        let l = bare(frame[at..end])
+        if begins(l, "data:") { if found { out.push_byte('\n') }; out.push_bytes(bare(l[5..])); found = true }
+        at = end + 1
+    }
+    if found { .Some(out) } else { .None }
+}
+
+priv fn event_name(frame: [u8]) -> str {
+    let at: u64 = 0
+    while at < frame.len() {
+        let end = std.bytes.find_byte(frame, at, frame.len(), '\n')
+        let l = bare(frame[at..end])
+        if begins(l, "event:") { return trim(text_of(l[6..])) }
+        at = end + 1
+    }
+    ""
+}
+
+priv fn data_ready(frame: [u8]) -> bool {
+    let .Some(d) = frame_data(frame) else { return true }
+    let b = bare(d)
+    b.len() == 0 || b.eq("[DONE]") || is_json(b)
+}
+
+priv fn is_error_event(n: str) -> bool { n == "response.failed" || n == "response.error" || n == "error" }
+priv fn is_last_event(n: str) -> bool { is_error_event(n) || n == "response.completed" || n == "response.incomplete" || n == "response.done" }
+priv fn sounds_wrong(n: str) -> bool { let l = low(n); l == "" || is_error_event(l) || l == "invalid_request" || l.ends_with("_error") || l.ends_with(".error") }
+
+priv fn is_private(s: CodexStream, n: str) -> bool {
+    if n == "" || is_error_event(n) { return false }
+    if n.starts_with("responsesapi.") || n == "response.subscription_usage" { return true }
+    if s.codex { n == "codex.rate_limits" } else { n.starts_with("codex.") || n == "response.metadata" }
+}
+
+priv fn carries_error(name: str, b: Json) -> bool {
+    if b.get("error").has() || b.get("response.error").has() { return true }
+    let e = b.get("body.error")
+    if e.has() && !(e.is_text() && trim(e.text()) == "") && sounds_wrong(name) && sounds_wrong(b.get("type").text()) { return true }
+    b.get("code").exists() && b.get("message").exists()
+}
+
+/// Writes one event, ending it properly.
+priv fn emit(mut s: CodexStream, frame: [u8], mut out: std.bytes.Bytes) {
+    if frame.len() == 0 { return }
+    let to_early = s.frames == 0
+    let made = std.bytes.Bytes.new()
+    made.push_bytes(frame)
+    if !ends_event(frame) { if frame[frame.len() - 1] != '\n' { made.push_byte('\n') }; made.push_byte('\n') }
+    if to_early { s.early.push_bytes(made); return }
+    if s.early.len() > 0 { let e = std.mem.replace(mut s.early, std.bytes.Bytes.new()); out.push_bytes(e) }
+    s.started = true
+    out.push_bytes(made)
+}
+
+/// Replaces an error a client could misread, or that shows a secret, with one in the usual shape.
+priv fn emit_error(mut s: CodexStream, payload: [u8], mut out: std.bytes.Bytes) {
+    let b = json(payload)
+    let status: u16 = 0
+    for p in ["status", "status_code", "error.status", "error.status_code", "response.error.status", "response.error.status_code", "body.status", "body.status_code", "body.error.status", "body.error.status_code"] { let n = b.get(p).int(); if n >= 400 && n <= 599 { status = n.to_u16(); break } }
+    if status == 0 {
+        let kind: str = ""
+        for p in ["error.type", "response.error.type", "body.error.type", "type"] { let k = low(b.get(p).text()); if k != "" && !is_error_event(k) { kind = k; break } }
+        let code: str = ""
+        for p in ["error.code", "response.error.code", "body.error.code", "code"] { code = low(b.get(p).text()); if code != "" { break } }
+        status = named_status(kind, code, false)
+    }
+    let noted = doc(payload)
+    for p in ["error", "response.error"] { if b.get(p).is_object() && needs_complexity_note(b.get(p)) { let _ = noted.put("$p.message", "${trim(b.get(p).get("message").text())}$COMPLEXITY_NOTE"); break } }
+    let text = safe_error(status, noted.str())
+    let whole = b.get("type").is("response.failed")
+    let failed = whole || s.codex
+    let seq = if b.get("sequence_number").exists() { b.get("sequence_number").int() } else if json(text).get("sequence_number").exists() { json(text).get("sequence_number").int() } else { s.frames - 1 }
+    s.ending = if failed { "response.failed" } else { "error" }
+    s.failure = .Some(Failure { status, text: text.clone() })
+    let made = error_event(status, text, seq, failed)
+    if whole && b.get("response").is_object() {
+        let full = complete_shown(payload, s.shown)
+        let r = doc(json(full).get("response").raw)
+        let _ = r.put("status", "failed")
+        let e = json(made).get("response.error")
+        if e.exists() { let _ = r.put_raw("error", e.raw) }
+        let d = doc("{\"type\":\"response.failed\",\"sequence_number\":0,\"response\":{}}")
+        let _ = d.put_int("sequence_number", seq)
+        let _ = d.put_raw("response", r.bytes())
+        made = d.str()
+    }
+    emit(mut s, "event: ${s.ending}\ndata: $made\n\n", mut out)
+}
+
+priv fn complete_shown(payload: [u8], f: Finished) -> std.bytes.Bytes {
+    let d = doc(payload)
+    let o = json(payload).get("response.output")
+    if count_items(f) > 0 && (!o.exists() || (o.is_array() && o.count() == 0)) { let _ = d.put_raw("response.output", list_items(f)) }
+    d.take()
+}
+
+priv fn show(mut s: CodexStream, frame: [u8], mut out: std.bytes.Bytes) {
+    let name = event_name(frame)
+    if is_private(s, name) { return }
+    let .Some(d) = frame_data(frame) else { return emit(mut s, frame, mut out) }
+    if d.len() == 0 { return emit(mut s, frame, mut out) }
+    if d.view_of().eq("[DONE]") { s.frames += 1; return emit(mut s, frame, mut out) }
+    let b = json(d)
+    let kind = b.get("type").text()
+    if is_private(s, trim(kind)) { return }
+    if !is_json(d) { return emit(mut s, frame, mut out) }
+    s.frames += 1
+    let which = if kind == "" || is_last_event(name) { name.clone() } else { kind.clone() }
+    if is_error_event(kind) || carries_error(name, b) {
+        if kind != "" { s.last = trim(kind) }
+        return emit_error(mut s, d, mut out)
+    }
+    if which != "" { s.last = trim(which) }
+    if is_error_event(which) { return emit_error(mut s, d, mut out) }
+    if is_last_event(which) { s.ending = which.clone() }
+    if which == "response.output_item.done" && b.get("item").is_object() && b.get("item.type").text() != "" { keep_item(mut s.shown, b) }
+    if which == "response.completed" {
+        let full = complete_shown(d, s.shown)
+        if !full.view_of().eq(d) {
+            let made = std.bytes.Bytes.new()
+            let at: u64 = 0
+            while at < frame.len() {
+                let end = std.bytes.find_byte(frame, at, frame.len(), '\n')
+                let l = bare(frame[at..end])
+                if l.len() > 0 && !begins(l, "data:") { made.push_bytes(frame[at..end]); made.push_byte('\n') }
+                at = end + 1
+            }
+            made.push_str("data: ")
+            made.push_bytes(full)
+            made.push_str("\n\n")
+            return emit(mut s, made, mut out)
+        }
+    }
+    emit(mut s, frame, mut out)
+}
+
+priv fn let_out(mut s: CodexStream, mut out: std.bytes.Bytes) {
+    let frame = std.mem.replace(mut s.pending, std.bytes.Bytes.new())
+    show(mut s, frame, mut out)
+}
+
+priv fn starts_field(l: [u8]) -> bool { begins(l, "data:") || begins(l, "event:") || begins(l, "id:") || begins(l, "retry:") || begins(l, ":") }
+
+/// Whether a line after an event with empty data belongs to the next event.
+priv fn stands_alone(line: [u8]) -> bool {
+    if !begins(line, "data:") { return true }
+    let data = bare(line[5..])
+    data.eq("[DONE]") || (is_json(data) && json(data).get("type").text() != "")
+}
+
+/// Adds one line to the event being gathered, and shows the event once its data is whole.
+priv fn gather(mut s: CodexStream, line: [u8], mut out: std.bytes.Bytes) {
+    if line.len() == 0 || s.ending != "" { return }
+    s.lines_out += 1
+    let had = bare(s.pending)
+    let nameless = had.len() > 0 && !has_field(had, "event:") && has_field(had, "data:") && data_ready(had)
+    if nameless && begins(bare(line), "data:") { let_out(mut s, mut out); if s.ending != "" { return } }
+    let blank_event = has_field(s.pending, "event:") && (if frame_data(s.pending) is .Some(d) { d.len() == 0 } else { false })
+    if blank_event && stands_alone(bare(line)) { let_out(mut s, mut out); if s.ending != "" { return } }
+    if s.pending.len() > 0 && starts_field(bare(line)) { s.pending.push_byte('\n') }
+    s.pending.push_bytes(line)
+    let now = bare(s.pending)
+    if now.len() == 0 { s.pending.clear(); return }
+    let full = if frame_data(now) is .Some(d) { d.len() > 0 } else { false }
+    if full && has_field(now, "event:") && data_ready(now) { let_out(mut s, mut out) }
+}
+
+priv fn drain(mut s: CodexStream, mut out: std.bytes.Bytes) {
+    if s.ending != "" || bare(s.pending).len() == 0 { return }
+    if has_field(s.pending, "data:") && data_ready(s.pending) { let_out(mut s, mut out) }
+    s.pending.clear()
+}
+
+/// Ends the answer with the failure `f`: as an event when the client has had one, else for the caller
+/// to send as an HTTP error.
+priv fn stop(mut s: CodexStream, move f: Failure, mut out: std.bytes.Bytes) {
+    s.closed = true
+    drain(mut s, mut out)
+    let status = f.status
+    let text = safe_error(status, f.text)
+    if s.failure is .None { s.failure = .Some(Failure { status, text: text.clone(), blame: f.blame, retry_at: f.retry_at, limits: f.limits.clone() }) }
+    if s.frames == 0 || s.ending != "" { return }
+    let seq = if json(text).get("sequence_number").exists() { json(text).get("sequence_number").int() } else { s.frames }
+    s.ending = if s.codex { "response.failed" } else { "error" }
+    out.push_str("\nevent: ${s.ending}\ndata: ${error_event(status, safe_error(status, text), seq, s.codex)}\n\n")
+}
+
+priv fn take_line(mut s: CodexStream, line: [u8], now: i64, mut out: std.bytes.Bytes) {
+    if !begins(line, "data:") { return gather(mut s, line, mut out) }
+    let data = bare(line[5..])
+    let e = json(data)
+    if codex_event_failure(data, now) is .Some(f) {
+        // The `event: error` line above may have ended the client's stream already, with nothing to say
+        // why. This is why, and the router should know.
+        s.failure = .None
+        return stop(mut s, Failure { status: f.status, text: f.text.clone(), blame: f.blame, retry_at: f.retry_at, limits: f.limits.clone() }, mut out)
+    }
+    if says_something(e) { s.spoke = true }
+    if made_nothing(e, count_items(s.items), s.spoke) { return stop(mut s, Failure { status: 502, text: NOTHING_MADE, blame: .Request }, mut out) }
+    let kind = e.get("type").text()
+    let d = doc(data)
+    let last = kind == "response.completed" || kind == "response.incomplete" || kind == "response.done"
+    if kind == "response.output_item.done" && (e.get("item").is_object() || e.get("item").is_array()) { keep_item(mut s.items, e) }
+    if last {
+        s.usage = responses_usage(e.get("response.usage"))
+        if kind == "response.done" { let _ = d.put("type", "response.completed") }
+        if !s.lite { d = doc(complete_output(d.bytes(), s.items)) }
+    }
+    if kind == "response.created" || kind == "response.in_progress" {
+        if s.response_id == "" { s.response_id = e.get("response.id").text() }
+        if e.get("response.model").exists() { s.model = e.get("response.model").text() } else if s.asked != "" { let _ = d.put("response.model", s.asked) }
+    }
+    fill_usage(mut d)
+    gather(mut s, "data: ${d.str()}", mut out)
+    if s.failure.is_some() { s.closed = true; return }
+    if !last { return }
+    close_answer(mut s, mut out)
+}
+
+/// Upstream is done. The answer still needs its last event to have come.
+priv fn close_answer(mut s: CodexStream, mut out: std.bytes.Bytes) {
+    s.closed = true
+    let begun = s.frames > 0
+    let clean = s.ending == "response.completed" || !begun
+    drain(mut s, mut out)
+    if s.failure is .None && s.ending == "" {
+        let last_event: str = if s.last == "" { "none" } else { s.last.clone() }
+        let why: str = if s.frames == 0 { "first payload" } else if begun { "a terminal event (last event: $last_event)" } else { "a terminal event" }
+        return stop(mut s, Failure { status: 502, text: "upstream stream closed before $why" }, mut out)
+    }
+    if s.failure is .None && !clean { out.push_str("\n") }
+}
+
+/// Adds bytes from upstream, received `now` seconds after 1970, and appends what the client should get.
+/// It answers false once the answer is over.
+pub fn CodexStream.feed(mut s: CodexStream, chunk: [u8], now: i64, mut out: std.bytes.Bytes) -> bool {
+    let ready: Vec<std.bytes.Bytes> = []
+    for l in s.lines.feed(chunk) { join_line(mut s.joiner, l, mut ready) }
+    for l in ready { if !s.closed { take_line(mut s, l, now, mut out) } }
+    !s.closed
+}
+
+/// The upstream stream is over. Appends the error event a client needs when it ended too soon; before
+/// anything was sent, `failure` says which HTTP error to send instead.
+pub fn CodexStream.finish(mut s: CodexStream, now: i64, mut out: std.bytes.Bytes) {
+    if s.closed { return }
+    let ready: Vec<std.bytes.Bytes> = []
+    if s.lines.rest() is .Some(l) { join_line(mut s.joiner, l, mut ready) }
+    let_go(mut s.joiner, mut ready)
+    for l in ready { if !s.closed { take_line(mut s, l, now, mut out) } }
+    if s.closed { return }
+    if s.lines_out == 0 { return stop(mut s, empty_stream(), mut out) }
+    stop(mut s, Failure { status: 408, text: CUT_OFF, blame: .Request }, mut out)
+}

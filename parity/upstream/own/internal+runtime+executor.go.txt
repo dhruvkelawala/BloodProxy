@@ -1,0 +1,476 @@
+// Answers for this package's own tests, given by Blood. own.py adds this file by overlay and renames
+// the functions it replaces to go<Name>. Go keeps the connection; Blood decides what goes out on it,
+// what the answer means and what the client gets. A request that needs something Blood leaves out goes
+// to Go's own function, with the reason in the output.
+package executor
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/MoeForge/moego/ojson"
+	blood "github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	responsesclaude "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/claude/openai/responses"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+)
+
+type bloodTurn struct {
+	provider, from, model, asked, key, base, account, plan string
+	flags                                           []string
+	stream                                          bool
+	body                                            []byte
+	source                                          string // the request before any middleware changed it
+	headers                                         http.Header
+}
+
+// leftOut is why Blood has no answer for a request, or nothing.
+func leftOut(cfg *config.Config, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) string {
+	from := opts.SourceFormat.String()
+	switch {
+	case from != "claude" && from != "openai" && from != "openai-response":
+		return "dialect " + from
+	case cliproxyexecutor.ResponseFormatOrSource(opts) != opts.SourceFormat:
+		return "an answer in another dialect than the request"
+	case helps.APIKeyModelIsCompat(req):
+		return "compat models"
+	case opts.Alt != "" && opts.Alt != "responses/compact":
+		return "alt " + opts.Alt
+	case cfg != nil && len(cfg.Payload.Default)+len(cfg.Payload.DefaultRaw)+len(cfg.Payload.Override)+len(cfg.Payload.OverrideRaw)+len(cfg.Payload.Replace)+len(cfg.Payload.Filter) > 0:
+		return "operator payload rules, which run between two calls to Blood"
+	}
+	return ""
+}
+
+// bloodNow is the time in whole seconds, rounded up so that no deadline comes early.
+func bloodNow() string { return fmt.Sprint(time.Now().Add(time.Second - 1).Unix()) }
+
+// askedFor is the model as the client named it, which a Responses answer repeats.
+func askedFor(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) string {
+	if name := ojson.GetBytes(opts.OriginalRequest, "model").String(); opts.SourceFormat == sdktranslator.FormatOpenAIResponse && name != "" {
+		return name
+	}
+	return req.Model
+}
+
+func headerArgs(h http.Header) [][]byte {
+	var out [][]byte
+	for name, values := range h {
+		for _, value := range values {
+			out = append(out, []byte(name), []byte(value))
+		}
+	}
+	return out
+}
+
+func (t bloodTurn) request(ctx context.Context) (*http.Request, error) {
+	args := [][]byte{[]byte(t.provider), []byte(t.from), t.body, []byte(t.model), []byte(t.key), []byte(t.base), []byte(t.account), []byte(t.plan), []byte(strings.Join(t.flags, " "))}
+	got := blood.Call("send", append(args, headerArgs(t.headers)...)...)
+	if why := string(got[0]); why != "" {
+		return nil, statusErr{code: http.StatusBadRequest, msg: why, requestScoped: true}
+	}
+	out, err := http.NewRequestWithContext(ctx, http.MethodPost, string(got[1]), bytes.NewReader(got[2]))
+	if err != nil {
+		return nil, err
+	}
+	for i := 3; i+1 < len(got); i += 2 {
+		out.Header.Add(string(got[i]), string(got[i+1]))
+	}
+	return out, nil
+}
+
+// bloodFailure is a failure as Go's conductor wants it told: status, text, blame, deadline, limits.
+func bloodFailure(provider string, got [][]byte) error {
+	if len(got) < 4 {
+		return nil
+	}
+	out := statusErr{msg: string(got[1])}
+	fmt.Sscan(string(got[0]), &out.code)
+	if at := string(got[3]); at != "" {
+		var seconds int64
+		fmt.Sscan(at, &seconds)
+		wait := time.Until(time.Unix(seconds, 0))
+		out.retryAfter = &wait
+	}
+	blame := string(got[2])
+	limits := http.Header{}
+	for i := 4; i+1 < len(got); i += 2 {
+		limits.Add(string(got[i]), string(got[i+1]))
+	}
+	if provider == "claude" && out.code == http.StatusTooManyRequests {
+		if blame == "request" {
+			return claudeEntitlementError{out}
+		}
+		return &claudeRateLimitError{statusErr: out, credentialScoped: blame == "account", headers: limits}
+	}
+	out.credentialScoped = provider == "codex" && blame == "account" && out.code == http.StatusTooManyRequests
+	// Go's conductor knows a 400 for the request's own fault by its status.
+	out.requestScoped = blame == "request" && out.code != http.StatusBadRequest
+	return out
+}
+
+func bloodUsage(text []byte) usage.Detail {
+	var d usage.Detail
+	fmt.Sscan(string(text), &d.InputTokens, &d.OutputTokens, &d.ReasoningTokens, &d.CachedTokens, &d.CacheReadTokens, &d.CacheCreationTokens)
+	d.TotalTokens = d.InputTokens + d.OutputTokens
+	return d
+}
+
+func (t bloodTurn) refused(res *http.Response, body []byte) error {
+	args := [][]byte{[]byte(t.provider), []byte(fmt.Sprint(res.StatusCode)), body, []byte(bloodNow())}
+	return bloodFailure(t.provider, blood.Call("refused", append(args, headerArgs(res.Header)...)...))
+}
+
+func (t bloodTurn) once(body []byte) ([]byte, usage.Detail, error) {
+	kind := t.provider + "." + t.from
+	for _, f := range t.flags {
+		if f == "compact" {
+			kind = "codex.compact"
+		}
+	}
+	got := blood.Call("once", []byte(kind), body, []byte(t.source), []byte(t.asked), []byte(bloodNow()))
+	return got[0], bloodUsage(got[2]), bloodFailure(t.provider, got[3:])
+}
+
+// pump reads the answer as it comes. Go's executors hand their errors on beside the chunks, where
+// Blood has the client's error event in its bytes already; that event is taken off again here.
+func (t bloodTurn) pump(ctx context.Context, body io.Reader, out chan<- cliproxyexecutor.StreamChunk, done func(usage.Detail, error)) {
+	var chunks [][]byte
+	sent := 0
+	tokens := ""
+	if t.provider == "codex" && t.from == "claude" {
+		tokens = string(blood.Call("tokens.claude", t.body)[0])
+	}
+	step := func(end string) (string, bool, usage.Detail, error) {
+		args := [][]byte{[]byte(t.provider + "." + t.from), []byte(t.source), []byte(t.asked), []byte(tokens), []byte(end), []byte(bloodNow())}
+		got := blood.Call("live", append(args, chunks...)...)
+		fresh := string(got[0][sent:])
+		sent = len(got[0])
+		return fresh, len(got[1]) > 0, bloodUsage(got[2]), bloodFailure(t.provider, got[3:])
+	}
+	send := func(text string, failed bool) bool {
+		var parts [][]byte
+		switch {
+		case t.from == "openai":
+			parts = blood.Chunks([]byte(text))
+		default:
+			parts = blood.Events([]byte(text))
+		}
+		if t.provider == "codex" && t.from == "openai-response" {
+			// The event names are the handler's work in Go.
+			for i, p := range parts {
+				if at := bytes.Index(p, []byte("data:")); at > 0 {
+					parts[i] = p[at:]
+				}
+			}
+		}
+		// An error event of the provider's own does go to the client.
+		if failed && len(parts) > 0 && bytes.Contains(parts[len(parts)-1], []byte("error")) && !bytes.Contains(bytes.Join(chunks, nil), bytes.TrimSpace(parts[len(parts)-1])) {
+			parts = parts[:len(parts)-1]
+		}
+		for _, p := range parts {
+			select {
+			case out <- cliproxyexecutor.StreamChunk{Payload: p}:
+			case <-ctx.Done():
+				return false
+			}
+		}
+		return true
+	}
+	buffer := make([]byte, 32<<10)
+	for {
+		n, errRead := body.Read(buffer)
+		if n > 0 {
+			chunks = append(chunks, bytes.Clone(buffer[:n]))
+			text, over, spent, failure := step("")
+			if !send(text, failure != nil) {
+				done(spent, ctx.Err())
+				return
+			}
+			if over {
+				if failure != nil {
+					select {
+					case out <- cliproxyexecutor.StreamChunk{Err: failure}:
+					case <-ctx.Done():
+					}
+				}
+				done(spent, failure)
+				return
+			}
+		}
+		if errRead == nil {
+			continue
+		}
+		end := "end"
+		if !errors.Is(errRead, io.EOF) {
+			end = errRead.Error()
+		}
+		text, _, spent, failure := step(end)
+		if send(text, failure != nil) && failure != nil {
+			select {
+			case out <- cliproxyexecutor.StreamChunk{Err: failure}:
+			case <-ctx.Done():
+			}
+		}
+		done(spent, failure)
+		return
+	}
+}
+
+func bloodClaude(e *ClaudeExecutor, ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, stream, counting bool) (bloodTurn, string) {
+	why := leftOut(e.cfg, auth, req, opts)
+	key, base := claudeCreds(auth)
+	source := opts.OriginalRequest
+	if len(source) == 0 {
+		source = req.Payload
+	}
+	_, seen := detectIncomingClaudeCodeRequest(ctx, opts.Headers, source, counting, e.cfg)
+	policy, _ := resolveClaudeWirePolicy(e.cfg, auth, key, seen.Confirmed)
+	expanded, options := req, opts
+	switch {
+	case why != "":
+	case e.upstreamRequestLogProvider() != "claude":
+		why = "another provider that borrows Claude's executor"
+	case responsesclaude.ClientToolSearchEnabledFor(ctx) && opts.SourceFormat == sdktranslator.FormatOpenAIResponse:
+		why = "the tool-search option"
+	case rebuildMidSystemMessageEnabled(e.cfg, auth):
+		why = "the rebuild-mid-system-message option"
+	case e.modelLevelCooling():
+		why = "the model-level cooling option"
+	case expandClaudeResponsesCompaction(ctx, &expanded, &options) != nil || !bytes.Equal(expanded.Payload, req.Payload):
+		why = "summaries of Go's own compaction"
+	}
+	if why == "" && policy.Cloak {
+		why = "disguise: Go dresses this caller up as Claude Code"
+	}
+	if why == "" && claudeResponsesCompactionRequested(req, opts) {
+		why = "compaction by prompt"
+	}
+	parsed := thinking.ParseSuffix(req.Model)
+	model := e.upstreamModel(parsed.ModelName)
+	if parsed.HasSuffix {
+		model += "(" + parsed.RawSuffix + ")"
+	}
+	t := bloodTurn{provider: "claude", from: opts.SourceFormat.String(), model: model, key: key, base: base, stream: stream, asked: askedFor(req, opts), body: req.Payload, source: or(string(opts.OriginalRequest), string(req.Payload)), headers: opts.Headers}
+	if stream {
+		t.flags = append(t.flags, "stream")
+	}
+	if counting {
+		t.flags = append(t.flags, "count")
+	}
+	return t, why
+}
+
+func bloodCodex(e *CodexExecutor, ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, stream bool) (bloodTurn, string) {
+	why := leftOut(e.cfg, auth, req, opts)
+	key, base := codexCredsForRequest(ctx, auth, opts.Headers)
+	expanded, options := req, opts
+	switch {
+	case why != "":
+	case isCodexOpenAIImageRequest(opts):
+		why = "the images endpoints"
+	case codexUseSIWCForRequest(ctx, auth, opts.Headers):
+		why = "sign-in with ChatGPT for other apps"
+	case e.modelLevelCooling():
+		why = "the model-level cooling option"
+	case codexvideo.File(ctx) != nil:
+		why = "video"
+	case e.resolveCodexModelIsCompat(auth, req, thinking.ParseSuffix(req.Model).ModelName):
+		why = "compat models"
+	case helps.ResolveCodexDisableImageGenerationMode(e.cfg, auth) != config.DisableImageGenerationOff:
+		why = "the disable-image-generation option"
+	case translatorcommon.VisibleCodexCommentary(helps.WithCodexCommentaryPolicy(ctx, e.cfg)):
+		why = "the visible commentary option"
+	case e.cfg != nil && e.cfg.Client.Codex.OptimizeMultiAgentV2:
+		why = "the multi-agent v2 option"
+	case stream && e.cfg != nil && e.cfg.Codex.StreamBootstrapBuffering:
+		why = "the stream-bootstrap-buffering option"
+	default:
+		if _, err := e.expandCodexResponsesCompaction(ctx, auth, &expanded, &options, thinking.ParseSuffix(req.Model).ModelName); err != nil || !bytes.Equal(expanded.Payload, req.Payload) {
+			why = "summaries of Go's own compaction"
+		}
+	}
+	t := bloodTurn{provider: "codex", from: opts.SourceFormat.String(), model: req.Model, key: key, base: base, stream: stream, asked: askedFor(req, opts), body: req.Payload, source: or(string(opts.OriginalRequest), string(req.Payload)), headers: opts.Headers}
+	if auth != nil {
+		t.account, _ = auth.Metadata["account_id"].(string)
+		t.plan = auth.Attributes["plan_type"]
+	}
+	if stream {
+		t.flags = append(t.flags, "stream")
+	}
+	if codexAuthUsesAPIKey(auth) {
+		t.flags = append(t.flags, "key")
+	}
+	if opts.Alt == "responses/compact" {
+		t.flags = append(t.flags, "compact")
+	}
+	return t, why
+}
+
+type bloodExecutor interface{ Identifier() string }
+
+func (t bloodTurn) execute(ctx context.Context, e bloodExecutor, cfg *config.Config, auth *cliproxyauth.Auth) (resp cliproxyexecutor.Response, err error) {
+	reporter := helps.NewExecutorUsageReporter(ctx, e, thinking.ParseSuffix(t.model).ModelName, auth)
+	defer reporter.TrackFailure(ctx, &err)
+	res, err := t.open(ctx, reporter, cfg, auth)
+	if err != nil {
+		return resp, err
+	}
+	defer func() { _ = res.Body.Close() }()
+	// Whether a broken connection matters depends on what had come by then, which is for Blood to say.
+	body, errRead := io.ReadAll(res.Body)
+	if errRead != nil && len(body) == 0 {
+		return resp, errRead
+	}
+	out, spent, err := t.once(body)
+	if err != nil {
+		return resp, err
+	}
+	reporter.Publish(ctx, spent)
+	return cliproxyexecutor.Response{Payload: out, Headers: res.Header.Clone()}, nil
+}
+
+func (t bloodTurn) open(ctx context.Context, reporter *helps.UsageReporter, cfg *config.Config, auth *cliproxyauth.Auth) (*http.Response, error) {
+	request, err := t.request(ctx)
+	if err != nil {
+		return nil, err
+	}
+	res, err := reporter.TrackHTTPClient(helps.NewUtlsHTTPClient(ctx, cfg, auth, 0)).Do(request)
+	if err != nil {
+		return nil, err
+	}
+	decoded, err := decodeResponseBody(res.Body, res.Header.Get("Content-Encoding"))
+	if err != nil {
+		if res.StatusCode >= 300 {
+			return nil, t.refused(res, []byte(fmt.Sprintf("failed to decode error response body: %v", err)))
+		}
+		return nil, err
+	}
+	res.Body = decoded
+	res.Header.Del("Content-Encoding")
+	res.Header.Del("Content-Length")
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		body, _ := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		return nil, t.refused(res, body)
+	}
+	return res, nil
+}
+
+func (t bloodTurn) executeStream(ctx context.Context, e bloodExecutor, cfg *config.Config, auth *cliproxyauth.Auth) (_ *cliproxyexecutor.StreamResult, err error) {
+	reporter := helps.NewExecutorUsageReporter(ctx, e, thinking.ParseSuffix(t.model).ModelName, auth)
+	defer reporter.TrackFailure(ctx, &err)
+	res, err := t.open(ctx, reporter, cfg, auth)
+	if err != nil {
+		return nil, err
+	}
+	out := make(chan cliproxyexecutor.StreamChunk)
+	go func() {
+		defer close(out)
+		defer func() { _ = res.Body.Close() }()
+		t.pump(ctx, res.Body, out, func(spent usage.Detail, failure error) {
+			if failure != nil {
+				reporter.PublishFailure(ctx, failure)
+				return
+			}
+			reporter.Publish(ctx, spent)
+		})
+	}()
+	return &cliproxyexecutor.StreamResult{Headers: res.Header.Clone(), Chunks: out}, nil
+}
+
+func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	t, why := bloodClaude(e, ctx, auth, req, opts, opts.SourceFormat != sdktranslator.FormatClaude, false)
+	if why != "" {
+		blood.Left(why)
+		return e.goExecute(ctx, auth, req, opts)
+	}
+	return t.execute(ctx, e, e.cfg, auth)
+}
+
+func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	t, why := bloodClaude(e, ctx, auth, req, opts, true, false)
+	if why != "" {
+		blood.Left(why)
+		return e.goExecuteStream(ctx, auth, req, opts)
+	}
+	return t.executeStream(ctx, e, e.cfg, auth)
+}
+
+func (e *ClaudeExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	t, why := bloodClaude(e, ctx, auth, req, opts, false, true)
+	if why == "" && opts.SourceFormat != sdktranslator.FormatClaude {
+		why = "counting for another dialect"
+	}
+	if why == "" && !shouldUseClaudeUpstreamTokenCount(t.key, or(t.base, "https://api.anthropic.com")) {
+		why = "a local estimate for gateways other than Anthropic"
+	}
+	if why != "" {
+		blood.Left(why)
+		return e.goCountTokens(ctx, auth, req, opts)
+	}
+	reporter := helps.NewExecutorUsageReporter(ctx, e, t.model, auth)
+	res, err := t.open(ctx, reporter, e.cfg, auth)
+	if err != nil {
+		return cliproxyexecutor.Response{}, err
+	}
+	defer func() { _ = res.Body.Close() }()
+	body, err := io.ReadAll(res.Body)
+	return cliproxyexecutor.Response{Payload: body, Headers: res.Header.Clone()}, err
+}
+
+func or(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	t, why := bloodCodex(e, ctx, auth, req, opts, false)
+	if why != "" {
+		blood.Left(why)
+		return e.goExecute(ctx, auth, req, opts)
+	}
+	return t.execute(ctx, e, e.cfg, auth)
+}
+
+func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	t, why := bloodCodex(e, ctx, auth, req, opts, true)
+	if why == "" && opts.Alt != "" {
+		why = "compaction asked for as a stream"
+	}
+	if why != "" {
+		blood.Left(why)
+		return e.goExecuteStream(ctx, auth, req, opts)
+	}
+	return t.executeStream(ctx, e, e.cfg, auth)
+}
+
+func (e *CodexExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	why := leftOut(e.cfg, auth, req, opts)
+	if why == "" && opts.SourceFormat != sdktranslator.FormatClaude {
+		why = "counting for another dialect"
+	}
+	if why == "" && !strings.HasPrefix(req.Model, "gpt-5") && !strings.HasPrefix(req.Model, "gpt-6") || req.Model == "gpt-60" {
+		why = "counting for models Codex doesn't serve"
+	}
+	if why != "" {
+		blood.Left(why)
+		return e.goCountTokens(ctx, auth, req, opts)
+	}
+	return cliproxyexecutor.Response{Payload: blood.Call("tokens.codex", req.Payload, []byte(req.Model))[0]}, nil
+}

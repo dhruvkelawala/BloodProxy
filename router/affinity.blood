@@ -1,0 +1,602 @@
+/// Keeps a conversation on one account, where the provider holds its prompt cache. A conversation is known
+/// by the ids its client sends or, without any, by its turns.
+namespace router.affinity
+
+@derive(Eq, Hash)
+pub struct Affinity {
+    pub cache: router.sticky.Cache
+    pub turns: router.prefix.Matcher
+    pub rotation: router.rotation.Rotation = router.rotation.Rotation {}
+    /// Never move a conversation; or move it only for a usage limit or a refused account.
+    pub never: bool = false
+    pub quota_only: bool = false
+    /// Subagents use their parent's account.
+    pub subagents: bool = true
+}
+
+/// `rebind_on` is `any`, `quota` or `never`; `fixed` lists models whose conversations never move.
+pub fn affinity(ttl: i64, rebind_on: str, fixed: Vec<str>, subagents: bool) -> Affinity {
+    let keys: Vec<str> = []
+    for m in fixed { router.text.add(mut keys, router.model.key(m)) }
+    let mode = router.text.key(rebind_on)
+    Affinity { cache: router.sticky.cache(ttl, keys), turns: router.prefix.matcher(ttl), never: mode == "never", quota_only: mode == "quota", subagents }
+}
+
+pub fn Affinity.stays(a: Affinity, model: str) -> bool { a.never || (model != "" && a.cache.fixed.contains(router.model.key(model))) }
+
+/// What one request has learnt about its conversation. It is kept over the request's attempts.
+@derive(Eq, Hash)
+pub struct Thread {
+    pub model: str = ""
+    pub canonical: str = ""
+    pub session: str = ""
+    pub parent: str = ""
+    pub fork: bool = false
+    pub compaction: bool = false
+    /// The conversation has been on more than one account.
+    pub moved: bool = false
+    pub keepalive: bool = false
+    provider: str = "mixed"
+    trail: router.turns.Trail = router.turns.Trail {}
+    /// The matcher's clock before this request's picks, and when each of its bindings was last used.
+    began: Option<u64> = .None
+    used: u64 = 0
+    google_used: u64 = 0
+    mirrored: bool = false
+    hold: bool = false
+}
+
+/// An account, or why there is none.
+pub struct Choice { pub account: str = "", pub fault: Option<router.fault.Fault> = .None }
+priv fn chosen(id: str) -> Choice { Choice { account: id.clone() } }
+fn refused(f: router.fault.Fault) -> Choice { Choice { fault: .Some(f.clone()) } }
+
+pub fn no_account(why: str) -> router.fault.Fault { router.fault.Fault { code: "auth_not_found", message: why.clone() } }
+pub fn unbound_keepalive() -> router.fault.Fault { router.fault.Fault { code: "auth_not_found", message: "keepalive request has no active session binding", status: 404 } }
+
+/// The conversation's own account can't serve it and it may not go elsewhere: come back when the trouble
+/// is passing, else a usage error.
+priv fn stuck(passing: bool) -> router.fault.Fault {
+    if passing { router.fault.Fault { code: "session_auth_retry", message: "bound session credential is transiently unavailable", status: 503, retryable: true } }
+    else { router.fault.Fault { code: "session_auth_unavailable", message: "bound session credential is unavailable", status: 429 } }
+}
+
+/// What the picker knows about the accounts: those ready now, best first by nothing but id, and those that
+/// are only briefly away. `none` is why no account is ready.
+pub struct Room { pub ready: Vec<router.rotation.Seat>, pub away: Vec<str> = [], pub none: Option<router.fault.Fault> = .None
+    /// With turns by weight and a request pinned to one account, the accounts it takes turns with and its id.
+    pub peers: Vec<router.rotation.Seat> = [], pub pinned: str = "" }
+
+priv fn Room.seat(r: Room, id: str) -> Option<router.rotation.Seat> { match r.ready.find_index({ s => s.id == id }) { .Some(i) => .Some(r.ready[i].clone()), .None => .None } }
+priv fn Room.provider(r: Room, id: str) -> str { match r.seat(id) { .Some(s) => s.provider, .None => "mixed" } }
+priv fn Room.google(r: Room) -> bool { r.ready.any({ s => s.provider == GOOGLE }) }
+
+const GOOGLE: str = "antigravity"
+
+priv fn Affinity.waits(a: Affinity, room: Room, model: str, id: str) -> bool { (a.quota_only || a.stays(model)) && id != "" && room.away.contains(id) }
+
+priv fn key_for(model: str) -> str { "mixed:${router.model.key(model)}" }
+
+/// The next account in turn, of the highest priority.
+pub fn Affinity.fresh(mut a: Affinity, room: Room, model: str) -> Choice {
+    if room.pinned != "" { return a.take(room, model, room.pinned) }
+    match a.rotation.next(key_for(model), router.rotation.best(room.ready)) { .Some(id) => chosen(id), .None => refused(no_account("no auth candidates")) }
+}
+/// This account, counting its turn.
+priv fn Affinity.take(mut a: Affinity, room: Room, model: str, id: str) -> Choice {
+    if a.rotation.strategy is .Weighted {
+        let level = match room.seat(id) { .Some(s) => s.priority, .None => 0 }
+        let peers = if room.pinned == "" { room.ready.clone() } else { room.peers.clone() }
+        peers.retain({ s => s.priority == level })
+        let _counted = a.rotation.charge(key_for(model), peers, id)
+    }
+    chosen(id)
+}
+
+/// A request's ids, bounded, with the cache keys they go by.
+priv struct Ids {
+    scope: str
+    model: str
+    primary: str
+    canonical: str
+    fallback: str
+    aliases: Vec<str>
+    child: bool
+    fork: bool
+    /// The binding was found through a name that doesn't prove it is this conversation.
+    loose: bool
+}
+priv fn Ids.key(i: Ids, id: str) -> str { router.sticky.key("mixed", id, i.model, i.scope) }
+priv fn Ids.joins(i: Ids) -> bool { i.fallback != "" && i.fallback != i.primary && !i.child && !i.fork }
+
+/// Takes the name the conversation was first bound by when this request goes by a number made from it.
+priv fn Ids.adopt(mut i: Ids, mut t: Thread, found: str, others: Vec<str>) -> bool {
+    let name = router.text.trim(found)
+    if name == "" || name == i.canonical || !router.session.is_number_of(name, i.primary) { return false }
+    let all = i.aliases.clone()
+    router.text.add(mut all, i.canonical)
+    for o in others { router.text.add(mut all, o) }
+    i.aliases = router.sticky.other_names(name, all)
+    i.canonical = name
+    t.canonical = i.canonical.clone()
+    true
+}
+
+priv fn kin(a: str, b: str) -> bool { router.session.is_number_of(a, b) || router.session.is_number_of(b, a) }
+priv fn Ids.stranger(i: Ids, adopted: bool, found: str) -> bool { let f = router.text.trim(found); !adopted && f != "" && f != i.canonical && !kin(i.canonical, f) }
+
+priv fn Affinity.bind(mut a: Affinity, i: Ids, room: Room, id: str, provider: str, chosen: bool, moved: bool, now: i64) {
+    let main: Vec<router.sticky.Name> = [router.sticky.Name { key: i.key(i.canonical), session: i.canonical.clone() }]
+    if i.primary != i.canonical { main.push(router.sticky.Name { key: i.key(i.primary), session: i.primary.clone() }) }
+    if i.joins() { main.push(router.sticky.Name { key: i.key(i.fallback), session: i.fallback.clone() }) }
+    let aliases: Vec<router.sticky.Alias> = []
+    if !i.loose { for x in i.aliases { aliases.push(router.sticky.Alias { session: x.clone(), key: i.key(x), verified: router.session.is_number_of(i.canonical, x) }) } }
+    let on = if chosen { room.provider(id) } else if provider == "" { "mixed" } else { provider.clone() }
+    a.cache.bind(router.sticky.Claim { account: id.clone(), provider: on, session: i.canonical.clone(), main, aliases, scope: i.scope.clone(), moved }, chosen, now)
+}
+
+/// The binding of one id. Google conversations are on one account for all their models, so any model's
+/// binding will do for them; where some model is fixed, this model's own comes first.
+priv fn Affinity.lookup(mut a: Affinity, i: Ids, id: str, google: [str], renew: bool, now: i64) -> Option<router.sticky.Hit> {
+    let key = i.key(id)
+    let exact_first = !a.cache.fixed.is_empty()
+    if exact_first { if a.exact(key, renew, now) is .Some(h) { return .Some(h) } }
+    if a.cache.latest(id, google, i.scope, now) is .Some(h) { return .Some(h) }
+    if exact_first { .None } else { a.exact(key, renew, now) }
+}
+priv fn Affinity.exact(mut a: Affinity, key: str, renew: bool, now: i64) -> Option<router.sticky.Hit> { if renew { a.cache.use(key, now) } else { a.cache.exact(key, now) } }
+
+/// Whether this very conversation, not one it shares a name with, was ever on another account than `id`.
+priv fn Affinity.own_moved(a: Affinity, i: Ids, session: str, aliases: Vec<str>, id: str, room: Room, google: [str], now: i64) -> bool {
+    if session == "" { return false }
+    let on = room.provider(id)
+    let one: Vec<str> = if on != "" && on != "mixed" { [on] } else { google.to_vec() }
+    if one.is_empty() { return false }
+    let names: Vec<str> = [session.clone()]
+    for x in aliases { if x != "" && x != session && kin(session, x) { names.push(x.clone()) } }
+    for n in names {
+        if a.cache.latest(n, one, i.scope, now) is .Some(h) { if h.moved || (id != "" && h.account != "" && h.account != id) { return true } }
+    }
+    false
+}
+
+/// Whether going to `id` counts as a move, also remembering accounts whose bindings were let go.
+priv fn Affinity.crosses(a: Affinity, i: Ids, room: Room, google: [str], id: str, already: bool) -> bool {
+    if already { return true }
+    let places: Vec<str> = [room.provider(id), "mixed"]
+    for g in google { places.push(g.clone()) }
+    let names: Vec<str> = [i.canonical.clone()]
+    if i.primary != i.canonical { names.push(i.primary.clone()) }
+    for x in i.aliases { if kin(i.canonical, x) { names.push(x.clone()) } }
+    match a.cache.before(places, names, i.scope) { .Some((was, moved)) => moved || (was != "" && id != was), .None => false }
+}
+
+priv fn pinned_to(provider: str) -> bool { provider == "" || provider == "mixed" || provider == GOOGLE }
+
+/// Chooses the account for a request and records where its conversation now is.
+pub fn Affinity.pick(mut a: Affinity, mut t: Thread, q: router.session.Request, model: str, room: Room, now: i64) -> Choice {
+    a.cache.sweep(now)
+    t.model = model.clone()
+    t.provider = "mixed"
+    let said = router.session.names(q)
+    if said.fork { t.fork = true }
+    if said.id == "" { if a.by_turns(mut t, q, model, room, now) is .Some(c) { return c } } else {
+        t.session = ""
+        t.used = 0
+        t.google_used = 0
+        t.mirrored = false
+        t.hold = false
+        t.began = .None
+        t.compaction = false
+        t.parent = if said.fallback == "" { "" } else { router.session.bound(said.fallback) }
+    }
+    let named = if said.id == "" { router.session.implied(q) } else { said.clone() }
+    let i = Ids { scope: router.text.trim(q.caller_scope), model: router.model.base(model), primary: router.session.bound(named.id), canonical: "", fallback: router.session.bound(named.fallback), aliases: [], child: false, fork: t.fork, loose: false }
+    if named.id == "" {
+        if t.keepalive { return refused(unbound_keepalive()) }
+        if room.none is .Some(f) { return refused(f) }
+        return a.fresh(room, model)
+    }
+    i.canonical = i.primary.clone()
+    for raw in said.aliases { let b = router.session.bound(raw); if b != i.primary && b != i.fallback { router.text.add(mut i.aliases, b) } }
+    i.child = !i.fork && router.session.is_child(i.primary, i.fallback)
+    t.canonical = i.primary.clone()
+    if room.none is .Some(f) { if !a.stays(model) && !t.keepalive { return refused(f) } }
+    let google: Vec<str> = if room.google() || (t.keepalive) { [GOOGLE] } else { [] }
+    if t.keepalive { return a.keepalive(mut t, mut i, model, room, google, now) }
+    let is_google = room.google()
+
+    let (found, by_alias) = a.search(i, google, true, now)
+    if found is .Some(h) {
+        let adopted = i.adopt(mut t, h.session, h.aliases)
+        let moved = h.moved
+        if (by_alias || h.aliases.contains(i.canonical)) && i.stranger(adopted, h.session) {
+            if by_alias { i.loose = true }
+            moved = a.own_moved(i, i.canonical, i.aliases, h.account, room, google, now)
+        }
+        if room.seat(h.account) is .Some(_) {
+            if moved { t.moved = true }
+            a.bind(i, room, h.account, "", true, moved, now)
+            return a.take(room, model, h.account)
+        }
+        if a.stays(model) || (is_google && moved && !i.loose && pinned_to(h.provider)) {
+            a.bind(i, room, h.account, h.provider, false, moved, now)
+            return refused(stuck(a.waits(room, model, h.account)))
+        }
+        if room.none is .Some(f) { return refused(f) }
+        let waits = a.waits(room, model, h.account)
+        let c = a.fresh(room, model)
+        if c.fault is .Some(_) { return c }
+        let crossed = moved || c.account != h.account
+        if crossed { t.moved = true }
+        if waits { a.bind(i, room, h.account, h.provider, false, moved, now) } else { a.bind(i, room, c.account, "", true, crossed, now) }
+        return c
+    }
+
+    let from = ""
+    let inherited = false
+    if i.child && a.subagents && router.session.is_guardian(q.headers) {
+        let providers: Vec<str> = []
+        for s in room.ready { router.text.add(mut providers, s.provider) }
+        if a.cache.latest(i.fallback, providers, i.scope, now) is .Some(h) {
+            if room.seat(h.account) is .Some(_) { return a.join(mut t, i, room, google, model, h.account, h.moved, now) }
+            from = h.account.clone()
+            inherited = h.moved
+        }
+    }
+    if i.fallback != "" && i.fallback != i.primary {
+        if a.parent(i, room, google, now) is .Some(h) {
+            if room.seat(h.account) is .Some(_) { if !i.child || a.subagents { return a.join(mut t, i, room, google, model, h.account, h.moved, now) } }
+            if !i.child && !i.fork {
+                if a.stays(model) || (is_google && h.moved && !h.loose && pinned_to(h.provider)) {
+                    a.bind(i, room, h.account, h.provider, false, h.moved, now)
+                    return refused(stuck(a.waits(room, model, h.account)))
+                }
+                if a.waits(room, model, h.account) {
+                    let c = a.fresh(room, model)
+                    if c.fault is .Some(_) { return c }
+                    if h.moved || c.account != h.account { t.moved = true }
+                    a.bind(i, room, h.account, h.provider, false, h.moved, now)
+                    return c
+                }
+            }
+            if !i.child || a.subagents { from = h.account.clone(); inherited = inherited || h.moved }
+        }
+    }
+    if room.none is .Some(f) { return refused(f) }
+    let c = a.fresh(room, model)
+    if c.fault is .Some(_) { return c }
+    let crossed = a.crosses(i, room, google, c.account, inherited || (from != "" && c.account != from))
+    if crossed { t.moved = true }
+    a.bind(i, room, c.account, "", true, crossed, now)
+    c
+}
+
+/// A new conversation begins on its parent's account.
+priv fn Affinity.join(mut a: Affinity, mut t: Thread, i: Ids, room: Room, google: [str], model: str, id: str, moved: bool, now: i64) -> Choice {
+    let crossed = a.crosses(i, room, google, id, moved)
+    if crossed { t.moved = true }
+    a.bind(i, room, id, "", true, crossed, now)
+    a.take(room, model, id)
+}
+
+/// The binding under the conversation's own id, or else under one of its aliases; true for the latter.
+priv fn Affinity.search(mut a: Affinity, i: Ids, google: [str], renew: bool, now: i64) -> (Option<router.sticky.Hit>, bool) {
+    if a.lookup(i, i.primary, google, renew, now) is .Some(h) { return (.Some(h), false) }
+    for x in i.aliases { if a.lookup(i, x, google, renew, now) is .Some(h) { return (.Some(h), true) } }
+    (.None, false)
+}
+
+/// The binding of the parent, or of the id this conversation used to go by.
+priv fn Affinity.parent(a: Affinity, i: Ids, room: Room, google: [str], now: i64) -> Option<router.sticky.Hit> {
+    let exact_first = !a.cache.fixed.is_empty()
+    let key = i.key(i.fallback)
+    let hit: Option<router.sticky.Hit> = if exact_first { a.cache.borrowed(key, i.fallback, now) } else { .None }
+    if hit is .None { hit = a.cache.latest(i.fallback, google, i.scope, now) }
+    if hit is .None && !exact_first { hit = a.cache.borrowed(key, i.fallback, now) }
+    let helped = i.child && a.subagents
+    if hit is .Some(h) {
+        if helped && h.loose { let x = h; x.moved = a.own_moved(i, i.fallback, [], x.account, room, google, now); return .Some(x) }
+        return .Some(h)
+    }
+    if !helped || google.len() == 0 { return .None }
+    let id = a.cache.mentioned(i.fallback, google, i.scope, now)
+    if id == "" { .None } else { .Some(router.sticky.Hit { session: "", aliases: [], account: id, provider: "", moved: false }) }
+}
+
+/// A request that only keeps a prompt cache warm goes where the conversation is, and changes nothing.
+priv fn Affinity.keepalive(mut a: Affinity, mut t: Thread, mut i: Ids, model: str, room: Room, google: [str], now: i64) -> Choice {
+    let (found, by_alias) = a.search(i, google, false, now)
+    let id = ""
+    let moved = false
+    if found is .Some(h) {
+        id = h.account.clone()
+        moved = h.moved
+        let name = router.text.trim(h.session)
+        let adopted = name != "" && name != i.canonical && router.session.is_number_of(name, i.primary)
+        if adopted { i.canonical = name; t.canonical = i.canonical.clone() }
+        if (by_alias || h.aliases.contains(i.canonical)) && i.stranger(adopted, h.session) { moved = a.own_moved(i, i.canonical, i.aliases, id, room, google, now) }
+    } else if i.fallback != "" && i.fallback != i.primary && (!i.child || a.subagents) {
+        if a.parent(i, room, google, now) is .Some(h) { id = h.account.clone(); moved = h.moved }
+    }
+    if id == "" { return refused(unbound_keepalive()) }
+    if room.seat(id) is .Some(_) { if moved { t.moved = true }; return chosen(id) }
+    if room.none is .Some(f) { return refused(f) }
+    refused(stuck(a.waits(room, model, id)))
+}
+
+/// Where conversations known by their turns are kept: one place per model, and one for all Google models.
+priv fn Affinity.space(a: Affinity, provider: str, model: str, scope: str) -> str {
+    if provider == GOOGLE && a.cache.fixed.is_empty() { return google_space(scope) }
+    if model == "" || scope == "" { "" } else { "lcp:v1::$provider::$model::$scope" }
+}
+priv fn google_space(scope: str) -> str { if scope == "" { "" } else { "lcp:v1::antigravity::*::$scope" } }
+
+priv fn Thread.shape(mut t: Thread, fork: bool, compaction: bool) { t.fork = fork; t.compaction = !fork && compaction }
+
+/// Which of two matches to follow: one that names an account, then the longer, then the newer.
+priv fn better(base: router.prefix.Match, other: router.prefix.Match) -> bool {
+    if (other.account != "") != (base.account != "") { return other.account != "" }
+    if other.length != base.length { other.length > base.length } else { other.touched > base.touched }
+}
+
+/// `pick` for a request without ids. None when its turns say nothing either.
+priv fn Affinity.by_turns(mut a: Affinity, mut t: Thread, q: router.session.Request, model: str, room: Room, now: i64) -> Option<Choice> {
+    let scope = router.text.trim(q.caller_scope)
+    let base = router.model.base(model)
+    let only_google = !room.ready.is_empty() && !room.ready.any({ s => s.provider != GOOGLE })
+    let on = if only_google { GOOGLE } else { "mixed" }
+    let space = a.space(on, base, scope)
+    if space == "" { return .None }
+    let trail = router.turns.trail(router.turns.read(q.format, q.body))
+    if trail.marks.is_empty() || trail.least == 0 || trail.least > trail.marks.len() { return .None }
+    t.provider = on.clone()
+    t.began = .Some(a.turns.clock)
+    t.used = 0
+    t.mirrored = false
+    t.google_used = 0
+    t.trail = trail.clone()
+    let stays = a.stays(model)
+    if room.none is .Some(f) { if !stays && !t.keepalive { return .Some(refused(f)) } }
+    let exact_first = !a.cache.fixed.is_empty()
+    let mirror = ""
+    if (on == "mixed" || exact_first) && (room.google() || t.keepalive) { let g = google_space(scope); if g != space { mirror = g } }
+    t.hold = false
+
+    let (match_, place) = a.match_turns(space, mirror, trail, exact_first, !t.keepalive, now)
+    if t.keepalive {
+        let .Some(m) = match_ else { return .Some(refused(unbound_keepalive())) }
+        let session = router.text.trim(m.bound_session)
+        if session == "" { session = if m.fork && router.text.trim(m.parent) != "" { router.text.trim(m.parent) } else { router.text.trim(m.session) } }
+        let .Some(h) = a.turns.holder(if exact_first { place } else { "" }, session, now) else { return .Some(refused(unbound_keepalive())) }
+        let id = router.text.trim(h.account)
+        if id == "" { return .Some(refused(unbound_keepalive())) }
+        if room.seat(id) is .None { return .Some(refused(stuck(a.waits(room, model, id)))) }
+        if session != "" { t.session = session.clone(); t.canonical = session }
+        if m.moved || h.moved { t.moved = true }
+        return .Some(chosen(id))
+    }
+    let from = ""
+    let moved = false
+    let kept = ""
+    if match_ is .Some(m) {
+        moved = m.moved
+        if room.seat(m.account) is .Some(s) {
+            if m.session != "" { t.session = m.session.clone(); t.canonical = m.session.clone() }
+            if m.moved { t.moved = true }
+            t.parent = m.parent.clone()
+            if place == mirror { t.google_used = m.touched } else { t.used = m.touched }
+            if mirror != "" && s.provider == GOOGLE { t.mirrored = true }
+            t.shape(m.fork, m.compaction)
+            return .Some(a.take(room, model, m.account))
+        }
+        if !m.fork && stays && m.account != "" {
+            if a.turns.bind(place, trail, m.account, m.session, t.began, now) is .Some(b) {
+                if b.session != "" {
+                    t.session = b.session.clone()
+                    t.canonical = b.session.clone()
+                    t.parent = b.parent.clone()
+                    if place == mirror { t.google_used = b.touched } else { t.used = b.touched }
+                    if mirror != "" && room.provider(m.account) == GOOGLE {
+                        t.mirrored = true
+                        let other = if place == mirror { space } else { mirror }
+                        if a.turns.bind(other, trail, m.account, b.session, t.began, now) is .Some(x) { if other == mirror { t.google_used = x.touched } else { t.used = x.touched } }
+                    }
+                    t.shape(false, b.compaction)
+                }
+            }
+            return .Some(refused(stuck(a.waits(room, model, m.account))))
+        }
+        from = if m.account != "" { m.account.clone() } else { m.last_account.clone() }
+        if !m.fork && m.account != "" && a.waits(room, model, m.account) { kept = m.account.clone() }
+    }
+    if room.none is .Some(f) { return .Some(refused(f)) }
+    let c = a.fresh(room, model)
+    if c.fault is .Some(_) { return .Some(c) }
+    if match_ is .None {
+        for s in [space.clone(), mirror.clone()] {
+            if a.turns.past(s, trail) is .Some(p) {
+                if p.moved { moved = true }
+                if p.account != "" { if from == "" { from = p.account.clone() } else if from != p.account { moved = true } }
+            }
+        }
+    }
+    let crossed = moved || (from != "" && c.account != from)
+    if crossed { t.moved = true }
+    let id = if kept != "" { kept } else { c.account }
+    let found = match_ is .Some(_)
+    let m = match_ ?? router.prefix.Match {}
+    let mirrors = mirror != "" && room.provider(id) == GOOGLE
+    if !mirrors && mirror != "" && kept != "" {
+        mirrors = on == GOOGLE || place == mirror || (m.session != "" && (match a.turns.holder(mirror, m.session, now) { .Some(h) => h.account == id, .None => false }))
+    }
+    let marks_moved = moved || (crossed && kept == "")
+    let first = if mirrors && place == mirror { mirror } else { space }
+    let name = if found && !m.fork && !(exact_first && place == mirror && marks_moved) && place == first { m.session.clone() } else { "" }
+    let bound = a.turns.bind(first, trail, id, name, t.began, now)
+    let used: u64 = 0
+    let google_used: u64 = 0
+    if bound is .Some(b) {
+        if first == mirror && mirrors { google_used = b.touched } else { used = b.touched }
+        if mirrors && b.session != "" {
+            let other = if first == mirror { space } else { mirror }
+            if a.turns.bind(other, trail, id, b.session, t.began, now) is .Some(x) { if other == mirror { google_used = x.touched } else { used = x.touched } }
+        }
+    }
+    if bound is .None || kept != "" { t.hold = true }
+    let b = bound ?? router.prefix.Bound {}
+    if b.session == "" { t.mirrored = false; t.google_used = 0; return .Some(c) }
+    if marks_moved {
+        for s in [space.clone(), if mirrors { mirror.clone() } else { "" }] { if s != "" { a.turns.mark_moved_trail(s, trail); a.turns.mark_moved(s, b.session) } }
+    }
+    t.session = b.session.clone()
+    t.canonical = b.session.clone()
+    t.parent = b.parent.clone()
+    t.used = used
+    if mirrors { t.mirrored = true; t.google_used = google_used }
+    t.shape(b.fork && kept == "", b.compaction)
+    .Some(c)
+}
+
+/// The conversation these turns continue, and the place it was found in.
+priv fn Affinity.match_turns(mut a: Affinity, space: str, mirror: str, trail: router.turns.Trail, exact_first: bool, use: bool, now: i64) -> (Option<router.prefix.Match>, str) {
+    if mirror == "" { return (a.seek(space, trail, use, now), space.clone()) }
+    if exact_first {
+        if a.seek(space, trail, use, now) is .Some(m) { return (.Some(m), space.clone()) }
+        if a.seek(mirror, trail, use, now) is .Some(m) { return (.Some(m), mirror.clone()) }
+        return (.None, space.clone())
+    }
+    let one = a.turns.peek(space, trail, now)
+    let two = a.turns.peek(mirror, trail, now)
+    let second = match two { .Some(y) => (match one { .Some(x) => better(x, y), .None => true }), .None => false }
+    if !use { return if second { (two, mirror.clone()) } else { (one, space.clone()) } }
+    let order = if second { [mirror.clone(), space.clone()] } else { [space.clone(), mirror.clone()] }
+    for s in order {
+        if (if s == mirror { two is .None } else { one is .None }) { continue }
+        if a.turns.find(s, trail, now) is .Some(m) { return (.Some(m), s.clone()) }
+    }
+    (.None, space.clone())
+}
+priv fn Affinity.seek(mut a: Affinity, space: str, trail: router.turns.Trail, use: bool, now: i64) -> Option<router.prefix.Match> { if use { a.turns.find(space, trail, now) } else { a.turns.peek(space, trail, now) } }
+
+/// The account a request's conversation is on, without touching it: none when it is on none.
+pub fn Affinity.peek(mut a: Affinity, q: router.session.Request, model: str, providers: Vec<str>, now: i64) -> Option<str> {
+    let scope = router.text.trim(q.caller_scope)
+    let base = router.model.base(model)
+    let exact_first = !a.cache.fixed.is_empty()
+    let google = providers.contains(GOOGLE)
+    let places: Vec<str> = ["mixed"]
+    for p in providers { if p != "" && p != "mixed" { places.push(p.clone()) } }
+    let named = router.session.names(q)
+    if named.id == "" {
+        let trail = router.turns.trail(router.turns.read(q.format, q.body))
+        if !trail.marks.is_empty() && trail.least > 0 && trail.least <= trail.marks.len() {
+            let spaces: Vec<str> = []
+            for p in places { spaces.push(a.space(match p { "codex" => "openai", _ => p.clone() }, base, scope)) }
+            if exact_first && google { spaces.push(google_space(scope)) }
+            for s in spaces { if a.turns.peek(s, trail, now) is .Some(m) { if !m.fork && m.account != "" { return .Some(m.account.clone()) } } }
+        }
+        named = router.session.implied(q)
+    }
+    let primary = router.session.bound(named.id)
+    let fallback = router.session.bound(named.fallback)
+    let ids: Vec<str> = []
+    if primary != "" { ids.push(primary.clone()) }
+    for x in named.aliases { let b = router.session.bound(x); if b != "" && b != primary && b != fallback { ids.push(b) } }
+    if !named.fork && fallback != "" && fallback != primary && (!router.session.is_child(primary, fallback) || a.subagents) { ids.push(fallback) }
+    let only: Vec<str> = if google { [GOOGLE] } else { [] }
+    for id in ids {
+        let exact: Option<str> = .None
+        for p in places { if exact is .None { if a.cache.exact(router.sticky.key(p, id, base, scope), now) is .Some(h) { if h.account != "" { exact = .Some(h.account.clone()) } } } }
+        if exact_first && exact is .Some(_) { return exact }
+        if a.cache.latest(id, only, scope, now) is .Some(h) { if h.account != "" { return .Some(h.account.clone()) } }
+        if exact is .Some(_) { return exact }
+    }
+    .None
+}
+
+/// Settles a conversation's binding after its account answered: renewed by a success, dropped by a failure
+/// that means the account can't serve it.
+pub fn Affinity.settle(mut a: Affinity, mut t: Thread, q: router.session.Request, id: str, provider: str, fault: Option<router.fault.Fault>, now: i64) {
+    if id == "" || t.keepalive { return }
+    if fault is .Some(f) { if f.harmless() || a.stays(t.model) || (a.quota_only && !f.moves()) { return } }
+    a.cache.sweep(now)
+    let ok = fault is .None
+    let said = router.session.names(q)
+    if said.fork { t.fork = true }
+    let base = router.model.base(t.model)
+    let scope = router.text.trim(q.caller_scope)
+    if said.id == "" {
+        let space = a.space(t.provider, base, scope)
+        if space != "" && !t.trail.marks.is_empty() {
+            let mirror = google_space(scope)
+            let both = mirror != space && (t.provider == "mixed" || !a.cache.fixed.is_empty()) && (provider == GOOGLE || t.mirrored)
+            let places: Vec<(str, u64)> = [(space, t.used)]
+            if both { places.push((mirror, t.google_used)) }
+            for (s, used) in places {
+                if ok {
+                    if t.hold { continue }
+                    let since: Option<u64> = if t.began is .Some(_) { t.began } else if used > 0 { .Some(used) } else { .None }
+                    if a.turns.touch(s, t.trail, id, t.session, since, now) && t.moved {
+                        a.turns.mark_moved_trail(s, t.trail)
+                        a.turns.mark_moved(s, t.session)
+                    }
+                } else if used > 0 {
+                    let _gone = a.turns.remove(s, t.trail, id, used, now)
+                    if !t.fork && t.session != "" { let _off = a.turns.unbind(s, t.session, id, used, now) }
+                }
+            }
+        }
+        if t.session != "" { return }
+    }
+    let named = if said.id == "" { router.session.implied(q) } else { said.clone() }
+    if named.id == "" && named.fallback == "" { return }
+    let primary = router.session.bound(named.id)
+    let fallback = router.session.bound(named.fallback)
+    let on = t.provider.clone()
+    let aliases: Vec<str> = []
+    for raw in said.aliases { let b = router.session.bound(raw); if b != primary && b != fallback { router.text.add(mut aliases, b) } }
+    let joins = fallback != "" && fallback != primary && !router.session.is_child(primary, fallback) && !t.fork
+    if !ok {
+        if said.id != "" && provider == GOOGLE && t.moved { return }
+        let _a = a.cache.forget(router.sticky.key(on, primary, base, scope), id)
+        for x in aliases { let _b = a.cache.forget(router.sticky.key(on, x, base, scope), id) }
+        if joins { let _c = a.cache.forget(router.sticky.key(on, fallback, base, scope), id) }
+        return
+    }
+    let served = a.cache.touch(router.sticky.key(on, primary, base, scope), id, now) is .Some(_)
+    for x in aliases { if a.cache.touch(router.sticky.key(on, x, base, scope), id, now) is .Some(_) { if kin(primary, x) { served = true } } }
+    if joins { if a.cache.touch(router.sticky.key(on, fallback, base, scope), id, now) is .Some(_) { served = true } }
+    if !served || !t.moved { return }
+    let keys: Vec<str> = [router.sticky.key(on, primary, base, scope)]
+    let names: Vec<str> = [primary.clone()]
+    for x in aliases { if kin(primary, x) { keys.push(router.sticky.key(on, x, base, scope)); names.push(x.clone()) } }
+    if joins { keys.push(router.sticky.key(on, fallback, base, scope)) }
+    a.cache.mark_keys(keys, now)
+    a.cache.mark(names, "", scope, id, now)
+}
+
+/// Lets go of everything bound to an account, and forgets its turns. A disabled account keeps the
+/// conversations that may never move, unless `all`.
+pub fn Affinity.release_account(mut a: Affinity, id: str, all: bool, now: i64) -> u64 {
+    if id == "" || (!all && a.never) { return 0 }
+    a.cache.sweep(now)
+    let spared: Vec<str> = if all { [] } else { a.cache.fixed.clone() }
+    a.cache.release_account(id, spared) + a.turns.release_account(id, spared, now)
+}
+
+/// What a session id may begin with; one that begins with none of these is looked for under each.
+const PREFIXES: [str; 18] = ["lcp:v1:", "lcp:", "codex:", "claude:", "header:", "session:", "affinity:", "slot:", "task:", "conv:", "thread:", "clientreq:", "geminicache:", "pck:", "user:", "execution:", "agy:", "derived:"]
+
+/// Lets go of one conversation, whichever of its ids is given.
+pub fn Affinity.release_session(mut a: Affinity, session: str, now: i64) -> u64 {
+    let id = router.text.trim(session)
+    if id == "" { return 0 }
+    let ids: Vec<str> = [id.clone()]
+    if !PREFIXES.any({ p => id.starts_with(p) }) { for p in PREFIXES { ids.push("$p$id") } }
+    let bounded: Vec<str> = []
+    let all: Vec<str> = []
+    for x in ids { router.text.add(mut bounded, router.session.bound(x)); router.text.add(mut all, x); router.text.add(mut all, router.session.bound(x)) }
+    a.cache.sweep(now)
+    a.cache.release_sessions(bounded) + a.turns.release_sessions(all, now)
+}

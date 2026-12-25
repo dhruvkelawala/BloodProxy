@@ -1,0 +1,228 @@
+namespace settings
+
+/// A v8 file with the settings the owner uses. Every credential is made up.
+const FILE: str = """
+    # Main config
+    config-version: 8
+    models:
+      catalog: "https://models.example/catalog.json"
+    server:
+      server-id: "AAAAAAAA-aaaa-4aaa-aaaa-aaaaaaaaaaaa" # keep
+      host: "127.0.0.1"
+      port: 18317
+      trusted-proxies: ["127.0.0.1", "10.0.0.0/8"]
+      tls: {enable: true, cert: c.pem, key: k.pem}
+      discovery:
+        enabled: true
+    # Who may call
+    access:
+      api-keys:
+        - "synthetic-a" # laptop
+        - synthetic-b
+      client-profiles:
+        - profile_ref: 6ea741d4-c122-4c46-924b-c93f15a99f39
+          label: app
+          revision: 3
+          policies:
+            claude: {mode: only, account_ref: bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb}
+            codex: {mode: automatic}
+    routing:
+      strategy: ff
+      session-affinity: true
+      session-affinity-ttl: "2h"
+      session-affinity-rebind-on: quota
+      session-affinity-rebind-on-models: [claude-fable-5-2]
+      cooldown: {status-code: 529}
+      retry: {request-retry: 3, max-retry-interval: 30}
+    plugins: {enabled: true}
+    observability:
+      logs: {debug: true, logs-max-total-size-mb: -4}
+      usage: {usage-statistics-enabled: true, redis-usage-queue-retention-seconds: 9000}
+    requests:
+      streaming: {keepalive-seconds: 15}
+      payload:
+        default-raw:
+          - models: [{name: "gpt-*", protocol: codex}]
+            params: {"a.b": "{\\"x\\": 1}"}
+          - models: [{name: bad}]
+            params: {a: "{oops"}
+    management: {allow-remote: true, secret-key: made-up-password}
+    oauth:
+      auth-dir: "~/.test-proxy"
+      model-alias:
+        Claude: [{name: claude-opus-5-6, alias: opus}, {name: same, alias: same}]
+      excluded-models: {codex: [GPT-4, gpt-4]}
+    upstream:
+      claude: {model-level-cooling: true}
+      codex: {stream-bootstrap-timeout: 20, websocket-compression: false}
+    api-keys:
+      claude:
+        - base-url: https://api.example
+          priority: 5
+          keys:
+            - {api-key: synthetic-up-1, weight: 2}
+            - {api-key: synthetic-up-2, priority: 9}
+      gemini:
+        - keys: [{api-key: synthetic-up-3}]
+    """
+
+priv fn parse(s: str) -> Settings fails { Refused } { Settings.parse(std.bytes.of_str(s))? }
+
+priv fn refusal(s: str) -> str {
+    let _ = parse(s) catch { e => return e.message }
+    "accepted"
+}
+
+test "reads the owner's kinds of settings" {
+    let s = parse(FILE)?
+    assert s.server.id == "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"
+    assert s.server.host == "127.0.0.1" && s.server.port == 18317
+    assert s.server.trusted_proxies.len() == 2 && s.server.tls.enable && s.server.tls.cert == "c.pem"
+    assert s.server.discovery.enabled && s.server.discovery.subtypes.len() == 5
+    assert s.model_catalog == "https://models.example/catalog.json"
+    assert s.api_keys.len() == 2 && s.api_keys[1].value == "synthetic-b"
+    assert s.routing.strategy == .FillFirst && s.routing.session_affinity && s.routing.session_subagents
+    assert s.routing.session_ttl_ns == 7200 * SECOND && s.routing.rebind_on == .Quota && s.routing.cooldown_status == 529
+    assert s.routing.request_retry == 3 && s.routing.max_retry_interval_seconds == 30
+    assert s.plugins_enabled
+    assert s.observability.debug && s.observability.logs_max_total_mb == 0 && s.observability.usage_queue_seconds == 3600
+    assert s.observability.error_logs_max_files == 10 && s.observability.pprof_addr == "127.0.0.1:8316"
+    assert s.requests.stream_keepalive_seconds == 15
+    assert s.management.allow_remote && s.management.secret.value == "made-up-password"
+    assert s.oauth.auth_dir == "~/.test-proxy"
+    let aliases = s.oauth.model_alias.lookup("claude") ?? []
+    assert aliases.len() == 1 && aliases[0].alias == "opus"
+    assert (s.oauth.excluded_models.lookup("codex") ?? []) == ["gpt-4"]
+    assert s.claude.model_level_cooling && !s.claude.tool_search
+    assert s.codex.stream_bootstrap_timeout_ns == 20 * SECOND && !s.codex.websocket_compression && s.codex.compress_min_bytes == 1024
+}
+
+test "a key's own settings win over its group's" {
+    let s = parse(FILE)?
+    assert s.claude_keys.len() == 2
+    assert s.claude_keys[0].common.priority == 5 && s.claude_keys[0].common.weight == .Some(2)
+    assert s.claude_keys[1].common.priority == 9 && s.claude_keys[1].common.weight.is_none()
+    assert s.claude_keys[1].common.base_url == "https://api.example"
+    assert s.gemini_keys.len() == 1
+}
+
+test "payload rules that are not JSON are dropped, the rest keep their values" {
+    let s = parse(FILE)?
+    assert s.requests.payload.default_raw.len() == 1
+    let rule: view PayloadRule = s.requests.payload.default_raw[0]
+    assert rule.models[0].name == "gpt-*" && rule.params[0].path == "a.b"
+    assert rule.params[0].value.as_str() == .Some("{\"x\": 1}")
+}
+
+test "a rule with a null replacement is dropped whole" {
+    let rule: str = "requests: {payload: {replace: [{target: {role: user, all: true}, replacements: [{a: b}"
+    assert parse("$rule]}]}}\n")?.requests.payload.replacements.len() == 1
+    assert parse("$rule, ~]}]}}\n")?.requests.payload.replacements.len() == 0
+}
+
+test "a missing optional policy means automatic" {
+    let s = parse(FILE)?
+    let p = s.profiles[0].policies.lookup("antigravity") ?? Policy {}
+    assert p.mode == "automatic" && s.profiles[0].revision == 3
+}
+
+test "an empty v8 file has Go's defaults" {
+    let s = parse("config-version: 8\n")?
+    assert s.server.port == 0 && s.server.id == "" && s.routing.strategy == .RoundRobin
+    assert s.routing.session_ttl_ns == 3600 * SECOND && s.routing.cooldown_status == 429
+    assert s.server.compress_responses && s.server.compress_min_bytes == 1024
+}
+
+test "a flat file is refused by name and a mixed one is read" {
+    assert refusal("port: 8317\n").contains("sets `port`")
+    assert refusal("claude-api-key: [{api-key: a}]\n").contains("flat layout")
+    let s = parse("config-version: 8\nport: 1\nserver: {port: 2}\nrequest-retry: 7\n")?
+    assert s.server.port == 2 && s.routing.request_retry == 7
+}
+
+test "refusals say where and never what" {
+    let secret: str = "hunter2-sentinel"
+    let files: Vec<str> = [
+        "server: {port: $secret}\n", "access: {api-keys: {a: $secret}}\n", "access: {api-keys: $secret}\n",
+        "management: {secret-key: *$secret}\n", "management: {secret-key: !!int $secret}\n", "server: {trusted-proxies: [$secret]}\n",
+        "api-keys: {claude: [{keys: [{api-key: a, weight: $secret}]}]}\n", "multimedia: {disable-image-generation: $secret}\n",
+        "oauth: {providers: {antigravity: {refresh-mode: $secret}}}\n", "server: {kv-store: {sync-interval: $secret}}\n",
+        "server: {server-id: $secret}\n", "requests: {proxy-url: [$secret]}\n",
+    ]
+    for f in files {
+        let said = refusal(f)
+        assert said != "accepted"
+        assert !said.contains("hunter2")
+    }
+}
+
+test "a secret does not show itself" {
+    let s = parse(FILE)?
+    assert "${s.management.secret}" == "(hidden)" && "${Secret { value: "" }}" == "(none)"
+}
+
+test "unknown and unused settings are listed" {
+    let s = parse("config-version: 8\nmystery: 1\nserver: {odd: 2}\nmultimedia: {codex-video: true}\nupstream: {claude: {cloak: {entrypoint: cli}}}\n")?
+    assert s.unknown == ["mystery", "server.odd"]
+    assert s.ignored == ["multimedia.codex-video", "upstream.claude.cloak.entrypoint"]
+}
+
+const ID: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+
+priv fn apply(file: str, path: Vec<str>, change: Edit) -> str fails { EditRefused } {
+    std.text.from_utf8_lossy(edit(std.bytes.of_str(file), path, change, ID)?.text)
+}
+
+test "an edit keeps comments, order and later documents" {
+    let file: str = "# top\nconfig-version: 8\nserver:\n  # where\n  port: 1 # side\n  host: a\n\n# end\n---\nsecond: [1,   2]\n"
+    let out = apply(file, ["server", "port"], .Replace { json: "2" })?
+    assert out == "# top\nconfig-version: 8\nserver:\n  # where\n  port: 2 # side\n  host: a\n  server-id: $ID\n\n# end\n---\nsecond: [1,   2]\n"
+}
+
+test "an edit can add, merge and delete" {
+    let file: str = "config-version: 8\nserver: {server-id: $ID, port: 1}\n"
+    let added = apply(file, ["routing", "strategy"], .Replace { json: json_string("fill-first") })?
+    assert added.contains("routing:\n  strategy: \"fill-first\"\n")
+    let merged = apply(added, [], .Merge { json: "{\"server\":{\"host\":\"h\"},\"routing\":{\"session-affinity\":true}}" })?
+    assert merged.contains("host: \"h\"") && merged.contains("strategy: \"fill-first\"") && merged.contains("session-affinity: true")
+    let gone = apply(added, ["routing", "strategy"], .Delete)?
+    assert !gone.contains("routing")
+}
+
+test "an edit keeps what it does not know as a comment" {
+    let e = edit(std.bytes.of_str("config-version: 8\nmystery: {a: 1}\n"), ["server", "port"], .Replace { json: "5" }, ID)?
+    assert std.text.from_utf8_lossy(e.text).contains("# mystery: {a: 1}")
+    assert e.archived.len() == 1 && e.archived[0].section == "mystery" && e.server_id == ID
+    assert e.archived[0].warning() == "unrecognized configuration section \"mystery\" commented out during v8 migration"
+}
+
+priv fn edit_error(file: str, path: Vec<str>, change: Edit) -> (u32, str) {
+    let _ = apply(file, path, change) catch { e => return (e.status, e.error) }
+    (200, "")
+}
+
+test "refused edits say why" {
+    let file: str = "config-version: 8\nserver: {port: 1}\n"
+    assert edit_error(file, ["server", "port"], .Replace { json: "{bad" }) == (400, "invalid_json")
+    assert edit_error(file, ["server", "port"], .Replace { json: "\"x\"" }) == (422, "invalid_config")
+    assert edit_error(file, ["server", "nothing"], .Delete) == (404, "not_found")
+    assert edit_error(file, [], .Delete) == (400, "cannot_delete_config")
+    assert edit_error(file, ["server", "odd"], .Replace { json: "1" }) == (400, "invalid_config")
+    assert edit_error(file, ["access", "client-profiles"], .Replace { json: "[{\"profile_ref\":\"x\"}]" }) == (400, "read_only_field")
+}
+
+test "startup gives the file an id and hashes a plain secret" {
+    let salt: [u8; 16] = [3; 16]
+    let p = prepare(std.bytes.of_str("# c\nmanagement: {secret-key: made-up} # s\n"), ID, salt)?
+    let text = std.text.from_utf8_lossy(p.text)
+    assert !text.contains("made-up") && text.contains("# c") && text.contains("# s") && p.server_id == ID
+    let s = parse(text)?
+    assert bcrypt_matches(s.management.secret.value, std.bytes.of_str("made-up"))
+    let again = prepare(p.text, "unused", salt)?
+    assert again.text == p.text
+}
+
+test "deep nesting is refused, not a crash" {
+    for open in ["[", "{a: ", "- "] { assert refusal(open.repeat(9_000)) != "accepted" }
+    assert refusal("mystery:\n  ${"- ".repeat(9_000)}").contains("nested too deeply")
+}

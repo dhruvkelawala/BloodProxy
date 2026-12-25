@@ -1,0 +1,95 @@
+/// Every order in which connections, workers, the lobby and the end can meet, explored with `pkg/verify`
+/// on the functions `Front.Live` ships.
+namespace gateway.stopping
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Law {
+    /// A number that was closed may already be somebody else's connection.
+    ClosedOnce,
+    /// When everybody has gone home, no client is left waiting on an open connection.
+    NoneLeft,
+}
+@derive(Copy, Eq, Hash, Show) pub enum Place { Lobby, Queue, Worker, Returned, Closed }
+@derive(Copy, Eq, Hash, Show) pub enum Act { Hand(u64), Take(u64), Finish(u64), Collect, Stop, SeeStop, Clear }
+@derive(Copy, Eq, Hash, Show) pub enum Desk { Open, Leaving, Gone }
+/// Mistakes to see caught.
+@derive(Copy, Eq, Hash, Show) pub enum Slip { None, TakesLate, NoLastLook, ClosesToo }
+
+@derive(Eq, Hash)
+pub struct World { pub at: Vec<Place> = [.Lobby, .Lobby, .Lobby], pub back: Vec<i32> = [], pub told: bool = false, pub lobby: Desk = .Open, pub twice: bool = false }
+pub struct Machine { pub slip: Slip = .None }
+const WORKERS: u64 = 2
+
+priv fn hall(w: World) -> gateway.Hall { let h = gateway.Hall { deadline: if w.told { .Some(1) } else { .None } }; for f in w.back { h.back.push(gateway.Back { fd: f }) }; h }
+priv fn close(mut w: World, i: u64) { if w.at[i] is .Closed { w.twice = true }; w.at[i] = .Closed }
+
+priv fn step(m: Machine, s: World, a: Act) -> Option<World> {
+    let w = s.clone()
+    match a {
+        .Hand(i) => w.at[i] = .Queue,
+        .Take(i) => w.at[i] = .Worker,
+        .Finish(i) => {
+            let h = hall(w)
+            if m.slip is .TakesLate { h.deadline = .None }
+            if h.take_in(gateway.Back { fd: i.to_i32() }) { w.at[i] = .Returned; if m.slip is .ClosesToo { close(mut w, i) } } else { close(mut w, i) }
+            w.back = []
+            for b in h.back { w.back.push(b.fd) }
+        },
+        .Collect => { let h = hall(w); w.back = []; for b in h.let_out() { if w.at[b.fd.to_u64()] is .Closed { w.twice = true }; w.at[b.fd.to_u64()] = .Lobby } },
+        .Stop => w.told = true,
+        .SeeStop => w.lobby = .Leaving,
+        .Clear => {
+            if !(m.slip is .NoLastLook) { let h = hall(w); w.back = []; for b in h.let_out() { close(mut w, b.fd.to_u64()) } }
+            for i in 0..w.at.len() { if w.at[i] is .Lobby { close(mut w, i) } }
+            w.lobby = .Gone
+        },
+    }
+    .Some(w)
+}
+
+impl verify.Model<World, Act> for Machine {
+    fn init(_m: Self, mut out: Vec<World>) { out.push(World {}) }
+    fn actions(_m: Self, s: World, mut out: Vec<Act>) {
+        let busy: u64 = 0
+        for p in s.at { if p is .Worker { busy += 1 } }
+        for i in 0..s.at.len() {
+            match s.at[i] {
+                .Lobby => if s.lobby is .Open { out.push(.Hand(i)) },
+                // A closed queue still gives out what's in it.
+                .Queue => if busy < WORKERS { out.push(.Take(i)) },
+                .Worker => out.push(.Finish(i)),
+                _ => {},
+            }
+        }
+        if s.lobby is .Open && s.back.len() > 0 { out.push(.Collect) }
+        if !s.told { out.push(.Stop) }
+        if s.told && s.lobby is .Open { out.push(.SeeStop) }
+        if s.lobby is .Leaving { out.push(.Clear) }
+    }
+    fn step(m: Self, s: World, a: Act) -> Option<World> { step(m, s, a) }
+    fn check(_m: Self, s: World, mut broken: Vec<verify.FailureId>) {
+        if s.twice { broken.push(broke(.ClosedOnce)) }
+        let done = s.lobby is .Gone
+        let left = false
+        for p in s.at { if p is .Queue | .Worker { done = false }; if !(p is .Closed) { left = true } }
+        if done && left { broken.push(broke(.NoneLeft)) }
+    }
+}
+impl verify.Named<Act> for Machine { fn action_name(_m: Self, a: Act) -> str { match a { .Hand(_) => "hand", .Take(_) => "take", .Finish(_) => "finish", .Collect => "collect", .Stop => "stop", .SeeStop => "see", .Clear => "clear" } } }
+priv fn broke(law: Law) -> verify.FailureId { verify.FailureId.invariant("stop", .Custom("$law")) }
+priv fn explore(move m: Machine, name: str) -> verify.Proof<Act> { verify.spec<Machine, World, Act>(move m).try_explore(.{ name: name.clone(), max_states: .Some(1_000_000) }).verdict }
+
+test "whenever the end comes, each connection is closed once and none is left open" {
+    provide { std.sys.Host } {
+        let proof = explore(Machine {}, "stopping")
+        if proof is .Proved { stats: .Graph { states, edges, .. } } { std.sys.Stdio.eprintln("  proved over $states states, $edges edges") }
+        proof.assert_proved()
+    }
+}
+test "taking a connection back too late, forgetting the last look and closing twice are all caught" {
+    verify.assert_all_break([
+        verify.breaks("takes late", explore(Machine { slip: .TakesLate }, "takes late"), op: .Some("stop"), kind: .Some(.Custom("${Law.NoneLeft}"))),
+        verify.breaks("no last look", explore(Machine { slip: .NoLastLook }, "no last look"), op: .Some("stop"), kind: .Some(.Custom("${Law.NoneLeft}"))),
+        verify.breaks("closes too", explore(Machine { slip: .ClosesToo }, "closes too"), op: .Some("stop"), kind: .Some(.Custom("${Law.ClosedOnce}"))),
+    ])
+}

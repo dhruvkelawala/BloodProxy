@@ -1,0 +1,940 @@
+/// Google's answers: taken out of Antigravity's envelope, whole or as a stream cut anywhere, with the
+/// rules for when a stream has properly ended.
+namespace google.response
+
+/// Tokens an answer used, as Google counted them.
+@derive(Copy, Eq, Show)
+pub struct Usage {
+    /// The question, tool results Google fetched included.
+    pub prompt: i64 = 0
+    pub output: i64 = 0
+    pub thoughts: i64 = 0
+    /// Part of `prompt` that came from Google's cache.
+    pub cached: i64 = 0
+    pub total: i64 = 0
+    /// Google gave the total; otherwise it was added up here.
+    pub total_given: bool = false
+}
+
+priv fn field(u: google.json.J, camel: str, snake: str) -> Option<i64> {
+    for key in [camel.clone(), snake.clone()] { if u.member(key) is .Some(v) && !v.is_null() { return .Some(v.as_int()) } }
+    .None
+}
+
+/// Reads one `usageMetadata`.
+pub fn count(u: google.json.J) -> Usage {
+    Usage {
+        prompt: field(u, "promptTokenCount", "prompt_token_count") ?? 0
+        output: field(u, "candidatesTokenCount", "candidates_token_count") ?? 0
+        thoughts: field(u, "thoughtsTokenCount", "thoughts_token_count") ?? 0
+        cached: field(u, "cachedContentTokenCount", "cached_content_token_count") ?? 0
+        total: field(u, "totalTokenCount", "total_token_count") ?? 0
+        total_given: field(u, "totalTokenCount", "total_token_count") is .Some(_)
+    }
+}
+
+/// The usage in a whole answer or one payload of a stream, for the books.
+pub fn usage_of(payload: google.json.J) -> Option<Usage> {
+    for path in ["response.usageMetadata", "response.usage_metadata", "response.cpaUsageMetadata", "usageMetadata", "usage_metadata", "cpaUsageMetadata"] {
+        if payload.get(path) is .Some(u) && u.is_object() {
+            let n = count(u)
+            n.prompt = n.prompt.wrapping_add(field(u, "toolUsePromptTokenCount", "tool_use_prompt_token_count") ?? 0)
+            if n.total == 0 { n.total = n.prompt.wrapping_add(n.output).wrapping_add(n.thoughts) }
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+/// Seconds since 1970 for Google's timestamps.
+pub fn unix(s: str) -> Option<i64> {
+    let t = std.time.parse_rfc3339(s) catch { std.Malformed { .. } => return .None }
+    .Some(google.errors.floor_div(t.ns, 1_000_000_000))
+}
+
+priv fn candidates(payload: google.json.J) -> Vec<google.json.J> {
+    let out: Vec<google.json.J> = []
+    for path in ["response.candidates", "candidates"] { if payload.get(path) is .Some(c) && c.is_list() { for x in c.items { out.push(x.clone()) } } }
+    out
+}
+
+/// Why a candidate stopped, when it did. `CONTINUATION` and the unspecified reason aren't a stop.
+priv fn stop_of(cand: google.json.J) -> Option<str> {
+    if !cand.is_object() { return .None }
+    for key in ["finishReason", "finish_reason"] {
+        let .Some(v) = cand.member(key) else { continue }
+        let r = v.show().trim().clone()
+        if v.is_number() { if v.truthy() { return .Some(move r) } else { continue } }
+        if !v.is_text() { continue }
+        let up = std.text.upper(r)
+        if up == "" || up == "0" || up == "FINISH_REASON_UNSPECIFIED" || up == "CONTINUATION" { continue }
+        return .Some(move up)
+    }
+    .None
+}
+
+pub fn finish(payload: google.json.J) -> Option<str> {
+    for c in candidates(payload) { if stop_of(c) is .Some(r) { return .Some(r.clone()) } }
+    .None
+}
+
+priv fn grounded(cand: google.json.J) -> bool {
+    for a in ["groundingMetadata", "grounding_metadata"] {
+        for b in ["groundingChunks", "grounding_chunks"] { if cand.get("$a.$b") is .Some(v) && v.is_list() && v.items.len() > 0 { return true } }
+    }
+    false
+}
+
+/// Whether a payload says anything at all: words, a call, a picture, a stop or tokens written.
+pub fn has_answer(payload: google.json.J) -> bool {
+    for c in candidates(payload) {
+        if stop_of(c) is .Some(_) || grounded(c) { return true }
+        if c.get("content.parts") is .Some(parts) && parts.is_list() {
+            for p in parts.items {
+                if p.member("text") is .Some(t) && t.is_text() && t.show() != "" { return true }
+                for k in ["functionCall", "function_call", "fileData", "file_data", "executableCode", "executable_code", "codeExecutionResult", "code_execution_result"] { if p.object_at(k) { return true } }
+                if !p.true_at("thought") { for k in ["inlineData", "inline_data"] { if p.get("$k.data") is .Some(d) && d.is_text() && d.show() != "" { return true } } }
+            }
+        }
+    }
+    for path in [
+        "response.usageMetadata", "response.usage_metadata", "response.cpaUsageMetadata", "response.cpa_usage_metadata",
+        "usageMetadata", "usage_metadata", "cpaUsageMetadata", "cpa_usage_metadata",
+    ] {
+        if payload.get(path) is .Some(u) && u.is_object() {
+            for k in ["candidatesTokenCount", "candidates_token_count", "thoughtsTokenCount", "thoughts_token_count"] { if u.int_at(k) > 0 { return true } }
+        }
+    }
+    false
+}
+
+/// The type of an attachment in an answer, guessed from its first bytes when Google leaves it out.
+/// Empty when it can't be shown.
+pub fn media_type(inline: google.json.J) -> str {
+    let said = google.turns.mime_in(inline)
+    if said.trim() != "" {
+        let why = google.turns.bad_mime(said)
+        if why is .None { return said }
+        if why is .Some(w) && !w.contains("octet-stream") { return "" }
+    }
+    let data = inline.str_at("data").replace("\n", "").replace("\r", "")
+    let some = if data.len() > 64 { data[0..64].clone() } else { move data }
+    let b = std.enc.base64_decode_vec_with(some, .Standard, .Lenient) catch { std.Malformed { .. } => return "" }
+    let is = b.len()
+    if is >= 8 && b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G' { return "image/png" }
+    if is >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF { return "image/jpeg" }
+    if is >= 6 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8' { return "image/gif" }
+    if is >= 5 && b[0] == '%' && b[1] == 'P' && b[2] == 'D' && b[3] == 'F' && b[4] == '-' { return "application/pdf" }
+    if is >= 12 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' {
+        if b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P' { return "image/webp" }
+        if b[8] == 'W' && b[9] == 'A' && b[10] == 'V' && b[11] == 'E' { return "audio/wave" }
+        if b[8] == 'A' && b[9] == 'V' && b[10] == 'I' { return "video/avi" }
+    }
+    if is >= 2 && b[0] == 'B' && b[1] == 'M' { return "image/bmp" }
+    if is >= 3 && b[0] == 'I' && b[1] == 'D' && b[2] == '3' { return "audio/mpeg" }
+    if is >= 5 && b[0] == 'O' && b[1] == 'g' && b[2] == 'g' && b[3] == 'S' && b[4] == 0 { return "application/ogg" }
+    if is >= 4 && b[0] == 0x1A && b[1] == 0x45 && b[2] == 0xDF && b[3] == 0xA3 { return "video/webm" }
+    if is >= 12 && b[4] == 'f' && b[5] == 't' && b[6] == 'y' && b[7] == 'p' { return "video/mp4" }
+    ""
+}
+
+/// Gives a Gemini client its own function names back.
+priv fn own_names(mut answer: google.json.J, names: google.names.Names) {
+    if !names.differ() { return }
+    let .Some(c) = answer.find("candidates") else { return }
+    for i in 0..answer.items[c].items.len() {
+        let .Some(parts) = answer.items[c].items[i].copy_at("content.parts") else { continue }
+        for n in 0..parts.items.len() {
+            for key in ["functionCall", "functionResponse", "function_call", "function_response"] {
+                let name = parts.items[n].str_at("$key.name")
+                if name != "" && names.restore(name) != name { answer.items[c].items[i].set("content.parts.$n.$key.name", google.json.text(names.restore(name))) }
+            }
+        }
+    }
+}
+
+/// A whole answer for a Gemini client.
+pub fn whole(payload: google.json.J, names: google.names.Names) -> google.json.J {
+    let out = payload.copy_member("response") ?? payload.clone()
+    if out.copy_member("cpaUsageMetadata") is .Some(u) && payload.has("response") {
+        out.put("usageMetadata", move u)
+        let _ = out.drop("cpaUsageMetadata")
+    }
+    own_names(mut out, names)
+    if out.find("candidates") is .Some(c) && out.items[c].is_list() {
+        for i in 0..out.items[c].items.len() { if out.items[c].items[i].is_object() && out.items[c].items[i].str_at("finishReason") == "" { out.items[c].items[i].put("finishReason", google.json.text("STOP")) } }
+    }
+    out
+}
+
+/// `countTokens` as Gemini clients expect it. Nothing when Google's answer has no number in it.
+pub fn token_count(body: [u8]) -> Option<str> {
+    let j = google.json.parse_bytes(body) catch { google.json.NotJson { .. } => return .None }
+    let .Some(n) = j.member("totalTokens") else { return .None }
+    if !n.is_number() { return .None }
+    let total = std.num.parse_u64(n.encode()) catch { Malformed => return .None, std.Overflow => return .None }
+    if total > 9_223_372_036_854_775_807 { return .None }
+    .Some("{\"totalTokens\":$total,\"promptTokensDetails\":[{\"modality\":\"TEXT\",\"tokenCount\":$total}]}")
+}
+
+// Streams.
+
+/// A JSON payload longer than this is given up.
+const MAX_FRAME: u64 = 268_435_456
+
+/// Cuts a byte stream into JSON payloads. The bytes may be split anywhere, a payload may be spread
+/// over several `data:` lines, and an upstream that forgets `data:` is still understood.
+pub struct Frames {
+    priv rest: Vec<u8> = []
+    priv held: str = ""
+    /// `held` came from `data:` lines. Otherwise it is bare JSON.
+    priv labelled: bool = false
+    /// A payload was too long, so everything up to the next blank line is skipped.
+    priv skipping: bool = false
+}
+
+priv fn payload_of(line: str) -> str {
+    let t = if line.starts_with("data:") { line[5..].trim().clone() } else { line.clone() }
+    if t.starts_with("{") || t.starts_with("[") && t != "[DONE]" { t } else { "" }
+}
+
+priv fn field_line(t: str) -> bool { t.starts_with("event:") || t.starts_with("id:") || t.starts_with("retry:") || t == "event" || t == "id" || t == "retry" }
+
+priv fn Frames.line(mut f: Frames, raw: str, mut out: Vec<str>) {
+    let t = raw.trim().clone()
+    if t.starts_with("\u{FEFF}") { t = t[3..].trim().clone() }
+    if t == "" {
+        if raw == "" && (f.labelled || f.held == "") {
+            f.held = ""
+            f.skipping = false
+        }
+        return
+    }
+    if f.skipping { return }
+    let data = t.starts_with("data:") || t == "data"
+    if f.held != "" && !f.labelled {
+        if data { f.held = "" }
+        else if field_line(t) || t == "[DONE]" {
+            f.held = ""
+            return
+        }
+        else if t.starts_with(":") { return }
+    }
+    if t.starts_with(":") || field_line(t) { return }
+    let more: str = ""
+    if f.held != "" {
+        if f.labelled {
+            if !t.starts_with("data:") { return }
+            more = t[5..].trim().clone()
+            if more == "[DONE]" { f.held = "" }
+            if more == "" || more == "[DONE]" { return }
+        } else { more = move t }
+    } else {
+        more = payload_of(t)
+        if more == "" { return }
+        f.labelled = data
+    }
+    let joined = if f.held == "" { move more } else { "${f.held}\n$more" }
+    f.held = ""
+    if google.json.is_json(joined) { out.push(move joined) }
+    else if joined.len() <= MAX_FRAME { f.held = move joined }
+    else { f.skipping = f.labelled }
+}
+
+/// Adds bytes as they came and gives back the payloads they complete.
+pub fn Frames.push(mut f: Frames, bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] != '\n' { continue }
+        f.rest.push_bytes(bytes[from..i])
+        from = i + 1
+        f.take_line(mut out)
+    }
+    f.rest.push_bytes(bytes[from..])
+    out
+}
+
+priv fn Frames.take_line(mut f: Frames, mut out: Vec<str>) {
+    let n = f.rest.len()
+    if n > 0 && f.rest[n - 1] == '\r' { n -= 1 }
+    let line = std.text.from_utf8_lossy(f.rest.view_of()[0..n])
+    f.rest.clear()
+    f.line(line, mut out)
+}
+
+/// The end of the stream: a last line without a newline still counts.
+pub fn Frames.finish(mut f: Frames) -> Vec<str> {
+    let out: Vec<str> = []
+    if f.rest.len() > 0 { f.take_line(mut out) }
+    out
+}
+
+/// Something went wrong with an answer, as the router should see it.
+@derive(Eq, Show)
+pub struct Broken {
+    pub status: u16
+    /// The text for the client. An error from Google is its JSON, unchanged.
+    pub message: str
+    /// The fault was in the answer, not in the account. Another try may do better.
+    pub passing: bool = false
+}
+
+/// What to send the client now, ready for the wire, and whether the answer ended badly.
+pub struct Step {
+    pub send: Vec<str> = []
+    pub broken: Option<Broken> = .None
+}
+
+priv struct Look { finish: str = "", candidate: bool = false, visible: bool = false, thought: bool = false, usage: bool = false, tokens: bool = false, blocked: bool = false }
+
+priv fn said(p: google.json.J, path: str) -> bool { p.str_at(path).trim() != "" }
+
+priv fn call_is_real(p: google.json.J, key: str) -> bool {
+    if !p.object_at(key) { return false }
+    if said(p, "$key.name") || said(p, "$key.id") { return true }
+    for k in ["partialArgs", "partial_args", "args"] { if p.get("$key.$k") is .Some(v) && v.items.len() > 0 { return true } }
+    false
+}
+
+priv fn look(payload: google.json.J) -> Look {
+    let out = Look {}
+    for path in ["usageMetadata", "usage_metadata", "response.usageMetadata", "response.usage_metadata"] {
+        if payload.get(path) is .Some(u) && u.is_object() {
+            out.usage = true
+            for k in ["candidatesTokenCount", "candidates_token_count", "thoughtsTokenCount", "thoughts_token_count"] { if u.int_at(k) > 0 { out.tokens = true } }
+        }
+    }
+    let why = if payload.has("promptFeedback") { "promptFeedback.blockReason" } else { "response.promptFeedback.blockReason" }
+    out.blocked = said(payload, why)
+    let list = payload.copy_at(if payload.list_at("candidates") { "candidates" } else { "response.candidates" }) ?? google.json.list([])
+    if !list.is_list() { return out }
+    out.candidate = list.items.len() > 0
+    for c in list.items {
+        if out.finish == "" { out.finish = if said(c, "finishReason") { c.str_at("finishReason").trim().clone() } else { c.str_at("finish_reason").trim().clone() } }
+        if grounded(c) { out.visible = true }
+        let .Some(parts) = c.get("content.parts") else { continue }
+        for p in parts.items {
+            let solid = call_is_real(p, "functionCall") || call_is_real(p, "function_call")
+            for path in [
+                "inlineData.data", "inline_data.data", "fileData.fileUri", "fileData.file_uri", "file_data.fileUri", "file_data.file_uri",
+                "executableCode.code", "executable_code.code", "codeExecutionResult.output", "codeExecutionResult.outcome",
+                "code_execution_result.output", "code_execution_result.outcome", "audioTranscription.text", "audio_transcription.text",
+            ] { if said(p, path) { solid = true } }
+            if p.true_at("thought") { if solid || p.str_at("text") != "" { out.thought = true } }
+            else if solid || said(p, "text") { out.visible = true }
+        }
+    }
+    out
+}
+
+priv fn failed_shape(reason: str) -> bool {
+    let r = std.text.upper(reason.trim())
+    r == "MALFORMED_FUNCTION_CALL" || r == "UNEXPECTED_TOOL_CALL" || r == "MALFORMED_RESPONSE"
+}
+
+priv fn nothing(reason: str) -> Broken {
+    let r = std.text.upper(reason.trim())
+    Broken { status: 502, passing: true, message: if r == "" { "upstream stream closed with zero output" } else { "upstream returned zero output with finishReason $r" } }
+}
+
+/// Whether a whole answer is an empty failure.
+pub fn empty_answer(payload: google.json.J) -> Option<Broken> {
+    let l = look(payload)
+    if failed_shape(l.finish) && !l.visible { .Some(nothing(l.finish)) } else { .None }
+}
+
+const FILTERED: str = "This request was blocked by Gemini's filters."
+
+/// Google's note that its filter stopped the answer, sent as if the model had said it.
+priv fn filter_note(payload: google.json.J) -> str {
+    for k in ["responseId", "modelVersion", "usageMetadata", "cpaUsageMetadata"] { if payload.has(k) || payload.has("response.$k") { return "" } }
+    for path in ["candidates", "response.candidates"] {
+        let .Some(list) = payload.get(path) else { continue }
+        if list.items.len() != 1 { continue }
+        let c = list.items[0].clone()
+        if said(c, "content.role") || said(c, "finishReason") || c.has("index") || c.has("safetyRatings") || c.has("citationMetadata") { return "" }
+        let parts: Vec<google.json.J> = match c.get("content.parts") { .Some(p) => p.items.clone(), .None => [] }
+        if parts.len() != 1 || parts[0].has("thought") || parts[0].has("thoughtSignature") || parts[0].has("functionCall") { return "" }
+        let t = parts[0].str_at("text").trim().clone()
+        if t.starts_with(FILTERED) && t.contains("https://policies.google.com/terms/generative-ai/use-policy") { return t }
+    }
+    ""
+}
+
+/// Hides the running count in all but the last payload, under a name clients don't read. Clients that
+/// add up every count they see would otherwise count the answer many times.
+priv fn hide_usage(mut p: google.json.J) {
+    if finish(p) is .Some(_) { return }
+    if p.find("response") is .Some(r) { hide_here(mut p.items[r]) }
+    hide_here(mut p)
+}
+
+priv fn hide_here(mut j: google.json.J) {
+    let key = if j.object_at("usageMetadata") { "usageMetadata" } else { "usage_metadata" }
+    if !j.object_at(key) { return }
+    let u = j.copy_member(key) ?? google.json.object()
+    if j.find("cpaUsageMetadata") is .None && !(j.has("usageMetadata") && j.has("usage_metadata")) {
+        if j.find(key) is .Some(i) { j.keys[i] = google.json.Key { name: "cpaUsageMetadata", raw: "\"cpaUsageMetadata\"" } }
+        return
+    }
+    j.put("cpaUsageMetadata", move u)
+    let _ = j.drop("usageMetadata")
+    let _ = j.drop("usage_metadata")
+}
+
+priv fn has_usage(p: google.json.J) -> bool {
+    for path in ["usageMetadata", "usage_metadata", "response.usageMetadata", "response.usage_metadata"] { if p.object_at(path) { return true } }
+    false
+}
+
+/// One streamed answer in the Gemini dialect. Feed it Google's payloads in order, then
+/// [[Stream.done]]. What comes back has no `data:` around it yet.
+pub struct Stream {
+    priv names: google.names.Names
+    /// The client asked for the JSON form, where each piece is a list.
+    priv listed: bool
+    priv answered: bool = false
+    priv finished: bool = false
+    priv model: str = ""
+    priv id: str = ""
+    priv usage: Option<google.json.J> = .None
+}
+
+pub fn Stream.new(names: google.names.Names, alt: str) -> Stream { Stream { names: names.clone(), listed: alt != "" } }
+
+pub fn Stream.push(mut s: Stream, p: google.json.J) -> Vec<str> {
+    if has_answer(p) { s.answered = true }
+    if finish(p) is .Some(_) { s.finished = true }
+    for home in ["response.modelVersion", "modelVersion"] { if s.model == "" { s.model = p.str_at(home) } }
+    for home in ["response.responseId", "responseId"] { if s.id == "" { s.id = p.str_at(home) } }
+    for home in ["response.usageMetadata", "response.usage_metadata", "response.cpaUsageMetadata", "response.cpa_usage_metadata", "usageMetadata", "usage_metadata", "cpaUsageMetadata", "cpa_usage_metadata"] {
+        if p.object_at(home) {
+            s.usage = p.copy_at(home)
+            break
+        }
+    }
+    if !s.listed { return match p.copy_member("response") { .Some(inner) => [client_view(inner, s.names)], .None => [] } }
+    let many: Vec<str> = []
+    if p.is_list() { for x in p.items { if x.copy_member("response") is .Some(inner) { many.push(client_view(inner, s.names)) } } }
+    ["[${std.text.join(many, ",")}]"]
+}
+
+/// The end of the stream. Real tool-call streams end without saying so, and get their ending here.
+/// One that never began gets nothing, so the caller can see that it failed.
+pub fn Stream.done(mut s: Stream) -> Vec<str> {
+    if !s.answered || s.finished { return [] }
+    s.finished = true
+    let end = google.json.known("{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\"}]},\"finishReason\":\"STOP\"}]}")
+    if s.usage is .Some(u) { end.put("usageMetadata", u.clone()) }
+    if s.model != "" { end.put("modelVersion", google.json.text(s.model)) }
+    if s.id != "" { end.put("responseId", google.json.text(s.id)) }
+    [if s.listed { "[${end.encode()}]" } else { end.encode() }]
+}
+
+/// One streamed answer from Antigravity on its way to one client.
+pub struct Relay {
+    priv dialect: google.think.Dialect
+    /// The client's `alt`. Empty means server-sent events.
+    priv alt: str
+    priv chat: google.chat.Stream
+    priv gemini: Stream
+    priv frames: Frames = Frames {}
+    priv started: bool = false
+    priv over: bool = false
+    /// Payloads with nothing in them, held until something follows.
+    priv shells: Vec<google.json.J> = []
+    priv shell_seen: bool = false
+    priv real_seen: bool = false
+    priv visible: bool = false
+    priv sent: bool = false
+    priv bad_finish: str = ""
+    priv note: Option<google.json.J> = .None
+    /// The trace whose last payload stopped without a count.
+    priv uncounted: str = ""
+    priv cut: bool = false
+    priv token: str = ""
+    priv spent: Option<Usage> = .None
+    priv signatures: Vec<str> = []
+    priv kept: Vec<google.chat.Kept> = []
+    /// The answer comes from the public API, which has no envelope.
+    priv keyed: bool = false
+    priv ended: bool = false
+    priv told: bool = false
+    priv owed: Option<google.json.J> = .None
+}
+
+/// A relay for an answer to [[google.request.with_key]].
+pub fn Relay.with_key(alt: str) -> Relay {
+    let r = Relay.new(.Gemini, google.names.Names {}, alt, "")
+    r.keyed = true
+    r
+}
+
+/// With an `alt` other than `sse` a Gemini client gets the payloads one after another with nothing
+/// between them, as the Go proxy sends them, and not one JSON list as Google's own API does.
+///
+/// `salt` is any text unlike that of other answers. It makes ids for tool calls that came without one.
+pub fn Relay.new(dialect: google.think.Dialect, names: google.names.Names, alt: str, salt: str) -> Relay {
+    Relay { dialect, alt: alt.clone(), chat: google.chat.Stream.new(names, salt), gemini: Stream.new(names, "") }
+}
+
+/// Tokens used so far. The last count Google gave is the one that holds.
+pub fn Relay.spent(r: Relay) -> Option<Usage> { r.spent }
+
+/// Signatures Google handed out in this answer, which belong to the account it came from.
+pub fn Relay.signatures(r: Relay) -> Vec<str> { r.signatures.clone() }
+
+/// The signatures of this answer's tool calls, for [[google.chat.give_back]].
+pub fn Relay.kept(r: Relay) -> Vec<google.chat.Kept> { r.kept.clone() }
+
+/// Google paused the answer and gave this token to go on with. Empty when it didn't.
+pub fn Relay.continuation(r: Relay) -> str { if r.cut { r.token.clone() } else { "" } }
+
+priv fn Relay.frame(r: Relay, body: str) -> str { if r.alt == "" || r.dialect == .OpenAi { "data: $body\n\n" } else { body.clone() } }
+
+/// Writes a payload in the client's dialect.
+priv fn Relay.emit(mut r: Relay, given: google.json.J, mut out: Vec<str>) {
+    let p = given.clone()
+    let trace = if p.has("traceId") { p.str_at("traceId") } else { p.str_at("trace_id") }
+    if trace != "" && finish(p) is .Some(_) && !has_usage(p) { r.uncounted = move trace }
+    else if trace != "" && r.uncounted == trace && has_usage(p) { r.uncounted = "" }
+    else { hide_usage(mut p) }
+    if r.keyed {
+        if finish(p) is .Some(_) { r.ended = true }
+        if p.object_at("usageMetadata") || p.object_at("usage_metadata") { r.told = true }
+        else if p.copy_member("cpaUsageMetadata") is .Some(u) && u.is_object() { r.owed = .Some(move u) }
+        for (key, home) in [("modelVersion", "model"), ("responseId", "id")] {
+            let v = p.str_at(key)
+            if home == "model" { if r.gemini.model == "" { r.gemini.model = move v } } else if r.gemini.id == "" { r.gemini.id = move v }
+        }
+        out.push(r.frame(p.encode()))
+        r.sent = true
+        return
+    }
+    for c in (if r.dialect == .OpenAi { r.chat.push(p) } else { r.gemini.push(p) }) {
+        out.push(r.frame(c))
+        r.sent = true
+    }
+}
+
+priv fn client_view(inner: google.json.J, names: google.names.Names) -> str {
+    let v = inner.clone()
+    if v.copy_member("cpaUsageMetadata") is .Some(u) {
+        v.put("usageMetadata", move u)
+        let _ = v.drop("cpaUsageMetadata")
+    }
+    own_names(mut v, names)
+    v.encode()
+}
+
+/// Lets a payload through once the answer is known to be more than empty shells.
+priv fn Relay.admit(mut r: Relay, p: google.json.J, mut out: Vec<str>) -> Option<Broken> {
+    let l = look(p)
+    if l.visible { r.visible = true }
+    if r.bad_finish != "" { return if l.usage { .Some(nothing(r.bad_finish)) } else { .None } }
+    if failed_shape(l.finish) && !r.visible {
+        r.bad_finish = l.finish.clone()
+        r.shells.clear()
+        return if l.usage { .Some(nothing(l.finish)) } else { .None }
+    }
+    if l.visible || l.thought || l.tokens || l.blocked || l.finish != "" { r.real_seen = true }
+    else if l.candidate || l.usage { r.shell_seen = true }
+    if !r.sent && l.finish == "" && !l.visible && !l.thought && !l.blocked {
+        r.shells.push(p.clone())
+        return .None
+    }
+    let held = std.mem.take(mut r.shells)
+    for s in held { r.emit(s, mut out) }
+    r.emit(p, mut out)
+    .None
+}
+
+priv fn Relay.take(mut r: Relay, text: str, mut out: Vec<str>) -> Option<Broken> {
+    let p = google.json.parse(text) catch { google.json.NotJson { .. } => return .None }
+    if r.keyed { return r.take_keyed(p, mut out) }
+    r.started = true
+    if google.errors.in_band(p) is .Some(f) { return .Some(Broken { status: f.status, message: f.body.clone() }) }
+    if usage_of(p) is .Some(u) { r.spent = .Some(u) }
+    for s in google.signature.given_out(p) { if !r.signatures.contains(s) { r.signatures.push(s.clone()) } }
+    for k in google.chat.keep(p) { r.kept.push(google.chat.Kept { call: k.call.clone(), signature: k.signature.clone() }) }
+    for home in ["response.candidates.0", "candidates.0"] {
+        let .Some(c) = p.get(home) else { continue }
+        let why = if said(c, "finishReason") { c.str_at("finishReason") } else { c.str_at("finish_reason") }
+        if std.text.upper(why.trim()) == "CONTINUATION" { r.cut = true }
+        r.token = token_in(c) ?? r.token
+    }
+    if r.note.clone() is .Some(held) {
+        if !look(p).visible { return .None }
+        r.note = .None
+        let bad = r.admit(held, mut out)
+        if bad is .Some(_) { return bad }
+    }
+    if filter_note(p) != "" {
+        r.note = .Some(move p)
+        return .None
+    }
+    r.admit(p, mut out)
+}
+
+/// Why the public API wouldn't look at the prompt, or nothing.
+priv fn prompt_blocked(p: google.json.J) -> str {
+    for path in ["candidates", "response.candidates"] { if p.get(path) is .Some(c) && c.is_list() && c.items.len() > 0 { return "" } }
+    for home in ["promptFeedback", "response.promptFeedback"] {
+        if !said(p, "$home.blockReason") { continue }
+        let why = p.str_at("$home.blockReason").trim().clone()
+        let more = p.str_at("$home.blockReasonMessage").trim().clone()
+        return if more == "" { "upstream blocked the prompt: $why" } else { "upstream blocked the prompt: $why - $more" }
+    }
+    ""
+}
+
+priv fn Relay.take_keyed(mut r: Relay, given: google.json.J, mut out: Vec<str>) -> Option<Broken> {
+    let p = google.errors.unwrap(given)
+    if !p.is_object() { return .None }
+    r.started = true
+    if filter_note(p) != "" {
+        r.note = .Some(move p)
+        return .None
+    }
+    let some = ["candidates", "response.candidates"].any { path => match p.get(path) { .Some(c) => c.is_list() && c.items.len() > 0, .None => false } }
+    if !some && google.errors.in_band(p) is .Some(f) { return .Some(Broken { status: f.status, message: f.body.clone() }) }
+    let why = prompt_blocked(p)
+    if why != "" { return .Some(Broken { status: 502, message: move why }) }
+    if usage_of(p) is .Some(u) { r.spent = .Some(u) }
+    if r.note.clone() is .Some(held) {
+        r.note = .None
+        let bad = r.admit(held, mut out)
+        if bad is .Some(_) { return bad }
+    }
+    r.admit(p, mut out)
+}
+
+priv fn Relay.finish_keyed(mut r: Relay, mut out: Vec<str>) -> Option<Broken> {
+    if r.note.clone() is .Some(n) {
+        if !r.ended { return .Some(Broken { status: 400, message: filter_note(n) }) }
+        let bad = r.admit(n, mut out)
+        if bad is .Some(_) { return bad }
+    }
+    if r.bad_finish != "" || (r.shell_seen && !r.real_seen) { return .Some(nothing(r.bad_finish)) }
+    let held = std.mem.take(mut r.shells)
+    for s in held { r.emit(s, mut out) }
+    if r.ended && !r.told && r.alt == "" && r.owed is .Some(u) {
+        let end = google.json.object()
+        end.put("usageMetadata", u.clone())
+        if r.gemini.model != "" { end.put("modelVersion", google.json.text(r.gemini.model)) }
+        if r.gemini.id != "" { end.put("responseId", google.json.text(r.gemini.id)) }
+        out.push(r.frame(end.encode()))
+    }
+    .None
+}
+
+/// Adds bytes from Google, cut anywhere.
+pub fn Relay.push(mut r: Relay, bytes: [u8]) -> Step {
+    let ready = r.frames.push(bytes)
+    r.run(ready)
+}
+
+priv fn Relay.run(mut r: Relay, ready: Vec<str>) -> Step {
+    let out: Vec<str> = []
+    if r.over { return Step {} }
+    for text in ready {
+        let bad = r.take(text, mut out)
+        if bad is .Some(_) {
+            r.over = true
+            return Step { send: move out, broken: move bad }
+        }
+    }
+    Step { send: move out }
+}
+
+/// Google closed the stream. `cleanly` is false when the connection broke; then nothing is made up to
+/// look like an ending.
+pub fn Relay.finish(mut r: Relay, cleanly: bool) -> Step {
+    let last = r.frames.finish()
+    let step = r.run(last)
+    if r.over { return step }
+    r.over = true
+    let out = move step.send
+    if !cleanly { return Step { send: move out, broken: .Some(Broken { status: 502, passing: true, message: "upstream closed the connection before the answer was complete" }) } }
+    if r.keyed {
+        let broken = r.finish_keyed(mut out)
+        return Step { send: move out, broken: move broken }
+    }
+    if r.note is .Some(n) { return Step { send: move out, broken: .Some(Broken { status: 400, message: filter_note(n) }) } }
+    if !r.started || r.bad_finish != "" || (r.shell_seen && !r.real_seen) { return Step { send: move out, broken: .Some(nothing(r.bad_finish)) } }
+    if r.cut && r.token == "" { return Step { send: move out, broken: .Some(Broken { status: 502, message: "upstream returned CONTINUATION finishReason without continuationToken" }) } }
+    let held = std.mem.take(mut r.shells)
+    for s in held { r.emit(s, mut out) }
+    if r.dialect == .OpenAi {
+        for c in r.chat.done() { out.push(r.frame(c)) }
+        out.push("data: [DONE]\n\n")
+        return Step { send: move out }
+    }
+    for c in r.gemini.done() { out.push(r.frame(c)) }
+    Step { send: move out }
+}
+
+// A stream made whole.
+
+priv fn has_inside(j: google.json.J) -> bool {
+    if j.is_list() { return j.items.len() > 0 }
+    if j.is_object() { return j.items.any { v => if v.is_object() || v.is_list() { has_inside(v) } else { !v.is_null() && !(v.is_text() && v.show() == "") } } }
+    false
+}
+
+priv struct Gathering {
+    parts: Vec<google.json.J> = []
+    /// `text` or `thought` while words are being joined.
+    kind: str = ""
+    words: str = ""
+    sig: str = ""
+    here: bool = false
+}
+
+priv fn Gathering.flush(mut g: Gathering) {
+    if g.kind != "" && (g.words != "" || g.sig != "") {
+        let p = google.json.object()
+        p.put("text", google.json.raw(google.json.quote_plain(g.words)))
+        if g.kind == "thought" { p.put("thought", google.json.boolean(true)) }
+        if g.sig != "" { p.put("thoughtSignature", google.json.raw(google.json.quote_plain(g.sig))) }
+        g.parts.push(move p)
+    }
+    g.kind = ""
+    g.words = ""
+    g.sig = ""
+    g.here = false
+}
+
+priv fn Gathering.add(mut g: Gathering, part: google.json.J) {
+    let sig: str = ""
+    let other = false
+    for i in 0..part.keys.len() {
+        let k = part.keys[i].name
+        if k == "thoughtSignature" || (k == "thought_signature" && sig == "") { sig = part.items[i].show() }
+        else if k != "text" && k != "thought" && k != "thought_signature" { other = true }
+    }
+    let thought = part.true_at("thought")
+    if other || !(thought || part.has("text")) {
+        g.flush()
+        let own = part.clone()
+        if own.has("thought_signature") {
+            if sig != "" { own.put("thoughtSignature", google.json.text(sig)) }
+            let _ = own.drop("thought_signature")
+        }
+        if own.copy_member("inline_data") is .Some(d) {
+            own.put("inlineData", move d)
+            let _ = own.drop("inline_data")
+        }
+        g.parts.push(move own)
+        return
+    }
+    let t = part.str_at("text")
+    if t == "" && sig == "" { return }
+    if !thought && t == "" {
+        // A signature with no words of its own stays apart, or it would sign the wrong ones.
+        g.flush()
+        g.kind = "text"
+        g.sig = move sig
+        g.flush()
+        return
+    }
+    let kind = if thought { "thought" } else { "text" }
+    let trailing = thought && t == "" && sig != "" && g.kind == "thought" && g.sig == ""
+    if g.kind != "" && (g.kind != kind || g.sig != "" || (g.here && !trailing)) { g.flush() }
+    g.kind = kind
+    g.words.push(t)
+    if sig != "" { g.sig = move sig }
+    g.here = true
+}
+
+/// The token to go on with, where the camelCase spelling is believed first.
+priv fn token_in(candidate: google.json.J) -> Option<str> {
+    for k in ["continuationToken", "continuation_token"] { if said(candidate, k) { return .Some(candidate.str_at(k).trim().clone()) } }
+    .None
+}
+
+/// Joins the payloads of a finished stream into one answer, still in Antigravity's envelope. Words
+/// are run together, and the last word on everything else holds.
+pub fn gather(payloads: Vec<str>) -> google.json.J {
+    let g = Gathering {}
+    let base: Option<google.json.J> = .None
+    let trace: str = ""
+    let why: str = ""
+    let token: str = ""
+    let role: str = ""
+    let top: Vec<(str, google.json.J)> = []
+    let cand: Vec<(str, google.json.J)> = []
+    let cites = google.json.object()
+    let bare_cite: Option<google.json.J> = .None
+    for text in payloads {
+        let root = google.json.parse_strict(text) catch { google.json.NotJson { .. } => continue }
+        let node = if root.object_at("response") { root.copy_member("response") ?? root.clone() } else { root.clone() }
+        for k in ["trace_id", "traceId"] { if root.str_at(k) != "" { trace = root.str_at(k) } }
+        for (camel, snake) in [("modelVersion", "model_version"), ("responseId", "response_id")] {
+            if node.str_at(camel) != "" { keep(mut top, camel, google.json.text(node.str_at(camel))) }
+            if node.str_at(snake) != "" { keep(mut top, camel, google.json.text(node.str_at(snake))) }
+        }
+        for k in ["promptFeedback", "prompt_feedback"] {
+            if node.copy_member(k) is .Some(v) && v.is_object() && (has_inside(v) || !top.any({ t => t.0 == "promptFeedback" })) { keep(mut top, "promptFeedback", v.clone()) }
+        }
+        let used: Option<google.json.J> = .None
+        for home in [node.clone(), root.clone()] { for k in ["usageMetadata", "usage_metadata"] { if used is .None && home.object_at(k) { used = home.copy_member(k) } } }
+        if used is .Some(u) { keep(mut top, "usageMetadata", u.clone()) }
+        else if node.object_at("cpaUsageMetadata") && !top.any({ t => t.0 == "usageMetadata" }) { keep(mut top, "usageMetadata", node.copy_member("cpaUsageMetadata") ?? google.json.object()) }
+        let inner = node.list_at("candidates")
+        let list = if inner { node.copy_member("candidates") } else { root.copy_member("candidates") }
+        let .Some(all) = list else { continue }
+        if !all.is_list() || all.items.len() == 0 || !all.items[0].is_object() { continue }
+        let c = all.items[0].clone()
+        let shell = node.clone()
+        shell.put("candidates", move all)
+        base = .Some(move shell)
+        token = token_in(c) ?? token
+        for i in 0..c.items.len() {
+            let k = c.keys[i].name.clone()
+            let v = c.items[i].clone()
+            if k == "finishReason" || k == "finish_reason" {
+                let said = if v.is_number() && !v.truthy() { "0" } else if v.is_text() || v.is_number() { v.show().trim().clone() } else { "" }
+                let up = std.text.upper(said)
+                if said == "" { continue }
+                let open = why == "" || std.text.upper(why) == "CONTINUATION"
+                if up == "CONTINUATION" { if open { why = move said } } else if up != "FINISH_REASON_UNSPECIFIED" && up != "0" { why = move said }
+            }
+            else if k == "index" && v.is_number() { keep(mut cand, "index", move v) }
+            else if (k == "avgLogprobs" || k == "avg_logprobs") && v.is_number() { keep(mut cand, "avgLogprobs", move v) }
+            else if (k == "safetyRatings" || k == "safety_ratings") && v.is_list() && v.items.len() > 0 { keep(mut cand, "safetyRatings", move v) }
+            else if k == "groundingMetadata" || k == "grounding_metadata" { better(mut cand, "groundingMetadata", v) }
+            else if k == "logprobsResult" || k == "logprobs_result" { better(mut cand, "logprobsResult", v) }
+            else if (k == "citationMetadata" || k == "citation_metadata") && v.is_object() {
+                if !has_inside(v) { bare_cite = .Some(move v) } else { cite(mut cites, v) }
+            }
+            else if k == "content" && v.is_object() {
+                if v.member("role") is .Some(who) && who.is_text() && who.show().trim() != "" { role = who.show().trim().clone() }
+                if v.member("parts") is .Some(parts) && parts.is_list() {
+                    g.here = false
+                    for p in parts.items { g.add(p) }
+                }
+            }
+        }
+    }
+    g.flush()
+    let out = base ?? google.json.known("{\"candidates\":[{\"content\":{\"role\":\"model\"}}]}")
+    out.set("candidates.0.content.parts", google.json.list(g.parts.clone()))
+    if role != "" { out.set("candidates.0.content.role", google.json.text(role)) }
+    for k in ["model_version", "response_id", "prompt_feedback", "usage_metadata", "cpaUsageMetadata"] { let _ = out.drop(k) }
+    for k in ["finish_reason", "continuation_token", "avg_logprobs", "safety_ratings", "grounding_metadata", "citation_metadata", "logprobs_result", "finishReason", "continuationToken"] { let _ = out.drop("candidates.0.$k") }
+    if why != "" { out.set("candidates.0.finishReason", google.json.text(why)) }
+    if token != "" && (why == "" || std.text.upper(why) == "CONTINUATION") { out.set("candidates.0.continuationToken", google.json.text(token)) }
+    for c in cand { out.set("candidates.0.${c.0}", c.1.clone()) }
+    if !cites.is_bare() { out.set("candidates.0.citationMetadata", move cites) }
+    else if bare_cite is .Some(b) && !out.has("candidates.0.citationMetadata") { out.set("candidates.0.citationMetadata", b.clone()) }
+    for t in top { out.put(t.0, t.1.clone()) }
+    if !out.has("usageMetadata") { out.put("usageMetadata", google.json.known("{\"promptTokenCount\":0,\"candidatesTokenCount\":0,\"totalTokenCount\":0}")) }
+    let whole = google.json.object()
+    whole.put("response", move out)
+    whole.put("traceId", google.json.text(trace))
+    whole
+}
+
+priv fn keep(mut all: Vec<(str, google.json.J)>, key: str, move v: google.json.J) {
+    all.retain { t => t.0 != key }
+    all.push((key.clone(), move v))
+}
+
+/// Something beats nothing, and the newest of either beats the older.
+priv fn better(mut all: Vec<(str, google.json.J)>, key: str, v: google.json.J) {
+    if !v.is_object() { return }
+    let full = all.any { t => t.0 == key && has_inside(t.1) }
+    if has_inside(v) || !full { keep(mut all, key, v.clone()) }
+}
+
+priv fn cite(mut out: google.json.J, v: google.json.J) {
+    for i in 0..v.items.len() {
+        let k = v.keys[i].name.clone()
+        if k == "citation_sources" { k = "citationSources" }
+        if k != "citations" && k != "citationSources" {
+            if !v.items[i].is_null() { out.put(k, v.items[i].clone()) }
+            continue
+        }
+        if !v.items[i].is_list() { continue }
+        let had = out.copy_member(k) ?? google.json.list([])
+        for x in v.items[i].items { if !had.items.any({ y => y.encode() == x.encode() }) { had.items.push(x.clone()) } }
+        if had.items.len() > 0 { out.put(k, move had) }
+    }
+}
+
+/// What a client gets for a whole answer, and what the router keeps from it.
+pub struct Whole {
+    pub body: str
+    pub spent: Option<Usage> = .None
+    pub signatures: Vec<str> = []
+    pub kept: Vec<google.chat.Kept> = []
+}
+
+priv const WORDLESS: str = "Invalid apply_patch tool arguments received from upstream."
+
+/// Turns a body that came with status 200 into a client's whole answer. `gathered` is
+/// [[google.request.Sent.gather]]: the body is then a finished stream.
+pub fn answer(body: [u8], dialect: google.think.Dialect, names: google.names.Names, salt: str, gathered: bool) -> Whole fails { Broken } {
+    let texts: Vec<str> = []
+    if gathered {
+        let f = Frames {}
+        texts = f.push(body)
+        for t in f.finish() { texts.push(t.clone()) }
+    } else { texts.push(std.text.from_utf8_lossy(body)) }
+    let used: Vec<str> = []
+    let held: str = ""
+    let note: str = ""
+    let cut = false
+    let token: str = ""
+    let ended = false
+    let signatures: Vec<str> = []
+    for text in texts {
+        let p = google.json.parse(text) catch { google.json.NotJson { .. } => google.json.known("null") }
+        if google.errors.in_band(p) is .Some(f) { fail Broken { status: f.status, message: f.body.clone() } }
+        for s in google.signature.given_out(p) { if !signatures.contains(s) { signatures.push(s.clone()) } }
+        if finish(p) is .Some(_) {
+            ended = true
+            cut = false
+        }
+        for home in ["response.candidates.0", "candidates.0"] {
+            let .Some(c) = p.get(home) else { continue }
+            if ended { continue }
+            if said(c, "finishReason") && std.text.upper(c.str_at("finishReason").trim()) == "CONTINUATION" || std.text.upper(c.str_at("finish_reason").trim()) == "CONTINUATION" { cut = true }
+            token = token_in(c) ?? token
+        }
+        if !gathered {
+            used.push(text.clone())
+            continue
+        }
+        if held != "" && look(p).visible {
+            used.push(held.clone())
+            held = ""
+        }
+        note = filter_note(p)
+        if note != "" { held = text.clone() } else { used.push(text.clone()) }
+    }
+    if held != "" { fail Broken { status: 400, message: filter_note(google.json.known(held)) } }
+    if used.len() == 0 { fail nothing("") }
+    if cut && token == "" { fail Broken { status: 502, message: "upstream returned CONTINUATION finishReason without continuationToken" } }
+    let p = if gathered { gather(used) } else { google.json.parse(used[0]) catch { google.json.NotJson { .. } => fail Broken { status: 502, passing: true, message: WORDLESS } } }
+    if empty_answer(p) is .Some(b) { fail Broken { status: b.status, message: b.message.clone(), passing: b.passing } }
+    let out = match dialect {
+        .OpenAi => google.chat.whole(p, names, salt) ?? "",
+        .Gemini => whole(p, names).encode(),
+    }
+    if out == "" { fail Broken { status: 502, passing: true, message: WORDLESS } }
+    Whole { body: move out, spent: usage_of(p), signatures: move signatures, kept: google.chat.keep(p) }
+}
+
+/// The public API's whole answer goes to the client as it came, unless it is a failure.
+pub fn answer_with_key(body: [u8]) -> Whole fails { Broken } {
+    let text = std.text.from_utf8_lossy(body)
+    let p = google.json.parse(text) catch { google.json.NotJson { .. } => google.json.known("null") }
+    if empty_answer(p) is .Some(b) { fail Broken { status: b.status, message: b.message.clone(), passing: b.passing } }
+    let why = prompt_blocked(p)
+    if why != "" { fail Broken { status: 502, message: move why } }
+    if text == "" { fail Broken { status: 502, passing: true, message: WORDLESS } }
+    Whole { body: move text, spent: usage_of(p) }
+}

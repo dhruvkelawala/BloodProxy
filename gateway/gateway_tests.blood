@@ -1,0 +1,151 @@
+namespace gateway.tests
+
+test "a packing is chosen as Go chooses it" {
+    for (given, want) in [("", ("", true)), ("gzip, deflate, br, zstd", ("zstd", true)), ("gzip", ("gzip", true)), ("zstd;q=0.5, gzip", ("gzip", true)), ("*", ("zstd", true)), ("identity", ("", true)), ("gzip;q=0", ("", true)), ("gzip;q=2", ("", true)), ("identity;q=0, gzip", ("gzip", false)), ("*;q=0", ("", false)), ("br", ("", true)), (";;;=,q", ("", true))] {
+        assert gateway.packing(given) == want
+    }
+}
+
+test "a page may send the headers it asks for, each once" {
+    assert gateway.allowed_headers("") == "Authorization, Content-Type, X-Api-Key, X-Goog-Api-Key, Anthropic-Version, Anthropic-Beta"
+    assert gateway.allowed_headers("x-api-key, x-other,,x-other").ends_with("Anthropic-Beta, X-Other")
+    assert !gateway.allowed_headers("x\r\nSet-Cookie: a").contains("\n")
+}
+
+test "dates are right on both sides of a leap day and of 1970" {
+    assert gateway.http_date(0) == "Thu, 01 Jan 1970 00:00:00 GMT"
+    assert gateway.http_date(1_709_210_096) == "Thu, 29 Feb 2024 12:34:56 GMT"
+    assert gateway.http_date(1_798_070_400) == "Thu, 24 Dec 2026 00:00:00 GMT"
+    assert gateway.civil(-1) == (1969, 12, 31)
+}
+
+test "every address leads to its door" {
+    assert gateway.find_door("POST", "/v1/messages") == .Messages
+    assert gateway.find_door("PUT", "/v1/messages") == .Nowhere
+    assert gateway.find_door("POST", "/v1/messages/") == .Moved
+    assert gateway.find_door("OPTIONS", "/anything") == .Preflight
+    assert gateway.find_door("HEAD", "/") == .Nowhere && gateway.find_door("GET", "/") == .Root
+    assert gateway.find_door("GET", "/v1/models/gpt-6.1-sol") == .Model("gpt-6.1-sol")
+    assert gateway.find_door("POST", "/v1beta/models/gemini-4-neon:countTokens") == .Gemini("gemini-4-neon:countTokens")
+    assert gateway.find_door("GET", "/v1/responses") == .Socket
+    assert gateway.find_door("POST", "/v1/audio/speech") == .Unserved("speech")
+    assert gateway.find_door("GET", "/v8/management/config") == .Dash
+    // Only pages that need no key open without one.
+    for d in [gateway.Door.Models, .Messages, .Chat, .Socket, .Unserved("video"), .GeminiList, .Search] { assert gateway.needs_key(d) }
+    for d in [gateway.Door.Root, .Health, .Nowhere, .Dash, .Preflight] { assert !gateway.needs_key(d) }
+}
+
+test "an address is taken apart without its host" {
+    let a = gateway.address("/v1beta/models/gemini%2D4:generateContent?key=a%20b&alt=sse")
+    assert a.path == "/v1beta/models/gemini-4:generateContent" && a.query == "key=a%20b&alt=sse"
+    assert gateway.address("http://127.0.0.1:8317/v1/models?x").path == "/v1/models"
+    assert gateway.address("").path == "/" && gateway.address("%").path != ""
+}
+
+test "redirects lead where a browser would go, and secrets stay behind" {
+    for (from, to, want) in [
+        ("https://a.example/x/y?q=1", "z", "https://a.example/x/z"), ("https://a.example/x/y", "/z", "https://a.example/z"), ("https://a.example", "z", "https://a.example/z"),
+        ("https://a.example/x", "//b.example/y", "https://b.example/y"), ("https://a.example/x?q", "?r", "https://a.example/x?r"), ("https://a.example/x", "http://c.example/", "http://c.example/"),
+    ] { assert gateway.follow(from, to) == want }
+    assert gateway.stays_with("example.com", "api.example.com") && gateway.stays_with("example.com:1", "example.com:2")
+    assert !gateway.stays_with("example.com", "badexample.com") && !gateway.stays_with("api.example.com", "example.com")
+}
+
+test "patterns for models match as Go's do" {
+    for (p, name, want) in [("*", "x", true), ("claude-*", "claude-opus-5", true), ("*-image", "gpt-image", true), ("a*b*c", "a-b-c", true), ("a*b*c", "a-c-b", false), ("abc", "abc", true), ("abc", "abcd", false), ("", "", false), ("a*a", "a", false), ("*b*", "abc", true)] {
+        assert gateway.matches(p, name) == want
+    }
+}
+
+priv fn model(id: str) -> upstream.Served { upstream.Served { entry: "{\"id\":\"$id\",\"name\":\"$id\"}", by: ["claude"] } }
+priv fn ids(list: Vec<upstream.Served>) -> str { let out: Vec<str> = []; for m in list { out.push(upstream.json(m.entry).get("id").text()) }; std.text.join(out, " ") }
+priv fn alias(name: str, to: str, fork: bool) -> settings.ModelAlias { settings.ModelAlias { name: name.clone(), alias: to.clone(), display_name: "", fork, force_mapping: false } }
+
+test "exclusions, aliases and a prefix shape what an account offers" {
+    let all: Vec<upstream.Served> = [model("opus"), model("haiku"), model("sonnet")]
+    assert ids(gateway.arrange(all, ["hai*"], [], "", false)) == "opus sonnet"
+    assert ids(gateway.arrange(all, [], [alias("Opus", "big", false)], "", false)) == "big haiku sonnet"
+    assert ids(gateway.arrange(all, [], [alias("opus", "big", true)], "", false)) == "opus big haiku sonnet"
+    assert ids(gateway.arrange([model("opus")], [], [], "team", false)) == "opus team/opus"
+    assert ids(gateway.arrange([model("opus")], [], [], "team", true)) == "team/opus"
+}
+
+test "packed bodies are unpacked, and a body that only claims to be packed is read as it is" {
+    let body = std.bytes.of_str("{\"model\":\"x\"}")
+    assert gateway.unpack(std.compress.gzip.compress(body), "gzip", 0) == .Ok(body.clone())
+    assert gateway.unpack(std.compress.zstd.compress(std.compress.gzip.compress(body)), "gzip, zstd", 0) == .Ok(body.clone())
+    assert gateway.unpack(body, "zstd", 0) == .Ok(body.clone())
+    assert gateway.unpack(std.bytes.of_str("nope"), "zstd", 0) is .Err(_)
+    assert gateway.unpack(std.bytes.of_str("nope"), "br", 0) == .Err("unsupported request content encoding: br")
+    // A small body that unpacks into a huge one is refused, not held.
+    let zeros: Vec<u8> = []
+    for _i in 0..100_000 { zeros.push(48) }
+    assert gateway.unpack(std.compress.gzip.compress(zeros), "gzip", 1_000) is .Err(_)
+}
+
+test "usage is there only when every window has room" {
+    let yes = "{\"five_hour\":{\"utilization\":10},\"seven_day\":{\"utilization\":99.9}"
+    assert gateway.has_usage(upstream.json("$yes}"))
+    assert gateway.has_usage(upstream.json("$yes,\"seven_day_opus\":null,\"cedar_ember\":{\"at_limit\":false}}"))
+    for more in [",\"seven_day_opus\":{\"utilization\":100}", ",\"cedar_ember\":{\"at_limit\":true}", ",\"cedar_ember\":{}", ",\"limits\":[{\"percent\":100}]"] { assert !gateway.has_usage(upstream.json("$yes$more}")) }
+    assert !gateway.has_usage(upstream.json("{\"five_hour\":null,\"seven_day\":{\"utilization\":1}}"))
+    assert gateway.has_usage(upstream.json("{\"five_hour\":null,\"seven_day\":{\"utilization\":1},\"limits\":[{\"kind\":\"weekly_all\",\"is_active\":true,\"percent\":1}]}"))
+    for junk in ["", "[]", "null", "{\"five_hour\":7}"] { assert !gateway.has_usage(upstream.json(junk)) }
+}
+
+test "completions go out as chat and come back as completions" {
+    let sent = upstream.json(gateway.from_completion("{\"model\":\"m\",\"prompt\":[\"a\",\"b\"],\"logprobs\":2,\"stream\":true}"))
+    assert sent.get("messages.0.content").text() == "a\nb" && sent.get("logprobs").is_true() && sent.get("top_logprobs").int() == 2 && sent.get("stream").is_true()
+    let back = upstream.json(gateway.to_completion("{\"id\":\"i\",\"created\":5,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"total_tokens\":3}}"))
+    assert back.get("object").is("text_completion") && back.get("choices.0.text").is("hi") && back.get("choices.0.finish_reason").is("stop") && back.get("usage.total_tokens").int() == 3
+    let events = upstream.text_of(gateway.to_completion_events("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n"))
+    assert events.contains("\"text\":\"x\"") && events.ends_with("data: [DONE]\n\n") && !events.contains("role")
+}
+
+test "a name the owner wants shown replaces the provider's, in events too" {
+    assert gateway.shown_in("{\"model\":\"real\",\"x\":1}", "mine") == "{\"model\":\"mine\",\"x\":1}"
+    let e = upstream.text_of(gateway.shown_in_events("event: message_start\ndata: {\"message\":{\"model\":\"real\"}}\n\ndata: {\"text\":\"model\"}\n\n", "mine"))
+    assert e == "event: message_start\ndata: {\"message\":{\"model\":\"mine\"}}\n\ndata: {\"text\":\"model\"}\n\n"
+}
+
+priv fn payload(yaml: str) -> settings.Payload fails { settings.Refused } { let s = settings.Settings.parse(std.bytes.of_str("config-version: 8\nserver:\n  port: 1\nrequests:\n  payload:\n$yaml"))?; s.requests.payload.clone() }
+priv fn job(body: str) -> gateway.Job { gateway.Job { id: "", kind: .Messages, model: "claude-opus-5", body: std.bytes.of_str(body), headers: [("X-Team", "red")] } }
+
+test "the owner's payload rules change what goes out, and never where it goes" {
+    let p = payload("    override:\n      - models: [{name: \"claude-*\", protocol: claude}]\n        params: {temperature: 0.5}\n    default:\n      - models: [{name: \"*\"}]\n        params: {top_k: 5, max_tokens: 9}\n    filter:\n      - models: [{name: \"claude-*\", headers: {X-Team: red}}]\n        params: [metadata]\n")?
+    let sent = "{\"model\":\"claude-opus-5\",\"max_tokens\":100,\"metadata\":{\"a\":1}}"
+    let out = upstream.json(gateway.apply_rules(p, std.bytes.of_str(sent), "claude", job(sent), "claude-opus-5"))
+    assert out.get("temperature").number() == 0.5 && out.get("top_k").int() == 5 && out.get("max_tokens").int() == 100 && !out.get("metadata").exists()
+    let none = upstream.json(gateway.apply_rules(p, std.bytes.of_str(sent), "codex", job(sent), "gpt-6"))
+    assert !none.get("temperature").exists()
+    let bad = payload("    override:\n      - models: [{name: \"*\"}]\n        params: {\"model\": \"claude-opus-5\"}\n")?
+    let g = upstream.json(gateway.apply_rules(bad, std.bytes.of_str("{\"model\":\"gemini-4-neon\",\"request\":{}}"), "antigravity", job("{}"), "gemini-4-neon"))
+    assert g.get("model").is("gemini-4-neon")
+}
+
+test "a failed request's file is named so that it stays in its folder" {
+    provide { std.sys.Clock.Fixed } {
+        let n = gateway.failure_name("/v1/../../etc/passwd", "abcdef0123456", 0)
+        assert n.starts_with("error-v1-..-..-etc-passwd-") && !n.contains("/") && n.ends_with("-abcdef01.log")
+        assert gateway.failure_name("/", "", 0).starts_with("error-root-")
+    }
+}
+
+priv fn head_of(text: str) -> Option<Vec<(str, str)>> {
+    let scan: u64 = 0
+    match http.next_head(std.bytes.of_str(text), mut scan) { .Whole { head, .. } => gateway.header_lines(std.bytes.of_str(text), head), _ => .None }
+}
+test "header lines come out as they were sent" {
+    let h = head_of("GET / HTTP/1.1\r\nHost: a\r\nX-One:  two words \r\nX-Empty:\r\n\r\n") ?? []
+    assert h == [("Host", "a"), ("X-One", "two words"), ("X-Empty", "")]
+    let raw: Vec<u8> = std.bytes.of_str("GET / HTTP/1.1\r\nHost: a\r\nX: ")
+    raw.push(0xff)
+    raw.append_cloned(std.bytes.of_str("\r\n\r\n"))
+    let scan: u64 = 0
+    if http.next_head(raw, mut scan) is .Whole { head, .. } { assert gateway.header_lines(raw, head) is .None }
+}
+
+test "answers that end with their head are known" {
+    for x in [101u32, 204, 304] { assert gateway.bodiless(x) }
+    for x in [200u32, 206, 404, 599, 999] { assert !gateway.bodiless(x) }
+}

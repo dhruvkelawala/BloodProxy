@@ -1,0 +1,1271 @@
+/// What an attempt's outcome does to the account it ran on: how long the model, or the whole account,
+/// rests, and what a success, a new token or a reset clears again.
+namespace router.account
+
+const LIMIT_FLOOR: i64 = 10 * SECOND
+const LIMIT_MOST: i64 = 30 * MINUTE
+const REFUSED: i64 = 30 * MINUTE
+const ABSENT: i64 = 12 * HOUR
+const REFRESH_PAUSE: i64 = 5 * MINUTE
+
+/// `never_cools` is the owner turning cooldowns off. `passing_seconds` is the rest after a passing server
+/// error: 0 for the usual minute, below 0 for none.
+@derive(Copy, Eq, Hash)
+pub struct Policy { pub never_cools: bool = false, pub passing_seconds: i64 = 0 }
+
+/// How one attempt ended. No fault is a success.
+pub struct Outcome {
+    pub model: str
+    pub fault: Option<router.fault.Fault> = .None
+    pub retry_after: Option<i64> = .None
+    /// The failure counts against the whole account and not just this model.
+    pub whole: bool = false
+    /// The number the attempt got when it started; 0 when unknown.
+    pub seq: u64 = 0
+    /// Claude's rate-limit headers, when one of them says "rejected".
+    pub signals: Vec<router.text.Header> = []
+}
+
+/// `now + d`, stopping at the end of time.
+pub fn plus(now: i64, d: i64) -> i64 { if d > 0 && now > std.i64.MAX - d { std.i64.MAX } else { now + d } }
+
+/// The next wait for a usage limit the provider gave no end for: one second, doubling to half an hour.
+pub fn wait(level: u32) -> (i64, u32) {
+    if level >= 11 { return (LIMIT_MOST, level) }
+    let d = SECOND << level.to_i64()
+    if d >= LIMIT_MOST { (LIMIT_MOST, level) } else { (d, level + 1) }
+}
+
+/// A limit that is still open keeps its end; otherwise the next wait starts now.
+pub fn limit_until(recover: i64, level: u32, now: i64) -> (i64, u32) {
+    if recover > now { return (recover, level) }
+    let (d, next) = wait(level)
+    (now + d, next)
+}
+
+/// A bot check: the usual doubling wait, but at least ten seconds.
+priv fn challenge_until(level: u32, p: Policy, now: i64) -> (i64, u32) {
+    if p.never_cools { return (0, level) }
+    let (d, next) = wait(level)
+    (now + std.num.max(d, LIMIT_FLOOR), next)
+}
+
+priv fn passing_until(retry: Option<i64>, p: Policy, now: i64) -> i64 {
+    if p.never_cools || p.passing_seconds < 0 { return 0 }
+    if retry is .Some(d) { if d > 0 { return plus(now, d) } }
+    if p.passing_seconds == 0 { now + MINUTE } else { plus(now, p.passing_seconds.saturating_mul(SECOND)) }
+}
+priv fn busy_until(retry: Option<i64>, p: Policy, now: i64) -> i64 { if (retry ?? 1) == 0 { 0 } else { passing_until(retry, p, now) } }
+
+priv fn told(retry: Option<i64>, usual: i64, p: Policy, now: i64) -> i64 {
+    if p.never_cools { return 0 }
+    plus(now, match retry { .Some(d) => if d > 0 { d } else { usual }, .None => usual })
+}
+
+/// Keeps the watermarks of `from` when they are further on.
+priv fn keep_marks(mut m: Model, from: Model) {
+    m.recovered = std.num.max(m.recovered, from.recovered)
+    m.reset = std.num.max(m.reset, from.reset)
+    m.expired = std.num.max(m.expired, from.expired)
+}
+
+priv fn bare(m: Model) -> Model { let c = m.clone(); c.own = []; c }
+
+priv fn clear_model(mut m: Model, now: i64) {
+    m = Model { name: m.name.clone(), updated: now, recovered: m.recovered, reset: m.reset, expired: m.expired }
+}
+
+/// Takes the account's limit off a model, leaving the rest of its own if it has one.
+priv fn uncover(mut m: Model, now: i64) {
+    let before = bare(m)
+    let marks = bare(m)
+    if !m.own.is_empty() && m.own[0].resting(now) { let own = bare(m.own[0]); m = own } else {
+        clear_model(mut m, before.updated)
+        marks.reset = std.num.max(marks.reset, before.recorded)
+    }
+    keep_marks(mut m, marks)
+    m.name = before.name.clone()
+    m.updated = before.updated
+}
+
+pub fn Model.refused_token(m: Model) -> bool {
+    if m.last is .Some(f) { if f.status == 401 || router.text.same(f.code, "unauthorized") || f.unauthorized() || f.grant() { return true } }
+    refusal_note(m.note)
+}
+priv fn refusal_note(s: str) -> bool { let n = std.text.lower(s); n.contains("unauthorized") || n.contains("invalid_grant") }
+
+/// Once a rest is over, answers to attempts from before it no longer count; remembers up to which.
+priv fn settle_model(mut m: Model, now: i64) {
+    if m.recorded == 0 || m.refused_token() || (m.unavailable && m.retry > now) || (m.quota.exceeded && m.quota.recover > now) { return }
+    if limitish(m) { m.reset = std.num.max(m.reset, m.recorded) } else if m.retry != 0 { m.expired = std.num.max(m.expired, m.recorded) }
+}
+priv fn limitish(m: Model) -> bool { m.quota.exceeded || m.quota.reason == "quota" || m.quota.reason == "credential_quota" || m.quota.recover != 0 }
+
+/// Which kinds of rest ended on the account: usage limit, anything else.
+priv fn ended(a: Account, now: i64) -> (bool, bool) {
+    if a.off() || a.signed_out() { return (false, false) }
+    let whole = a.quota.reason == "credential_quota"
+    let other = (a.retry != 0 && !whole) || (a.quota.recover != 0 && !whole) || a.rest_until != 0
+    (whole && a.quota.recover != 0 && a.quota.recover <= now, other && !a.resting(now) && a.rest_until <= now)
+}
+priv fn ended_model(a: Account, m: Model, now: i64) -> (bool, bool) {
+    if m.refused_token() || (m.retry == 0 && m.quota.recover == 0) || active(a, m, now) { return (false, false) }
+    let l = limitish(m)
+    (l, !l)
+}
+
+priv fn settle(mut a: Account, now: i64) {
+    if a.recorded == 0 { return }
+    let (limit, other) = ended(a, now)
+    if limit { a.reset = std.num.max(a.reset, a.recorded) }
+    if other { a.expired = std.num.max(a.expired, a.recorded) }
+}
+
+priv fn active(a: Account, m: Model, now: i64) -> bool {
+    if m.limit() { return a.limited(now) || (!m.own.is_empty() && m.own[0].resting(now)) }
+    m.resting(now)
+}
+
+/// An answer to an attempt that began before the account recovered, or before its last rest ended, says
+/// nothing about it now. A refused token always counts.
+fn outdated(a: Account, m: Option<Model>, o: Outcome, now: i64) -> bool {
+    let n = o.seq
+    if n == 0 { return false }
+    let limit = true
+    if o.fault is .Some(f) {
+        if refuses_token(f) || f.grant() || f.code == router.fault.FINAL_401 || f.code == router.fault.GRANT_GONE { return false }
+        limit = is_limit(f, o.whole) || (f.status == 429 && !f.challenge() && !f.grant() && !f.no_credit())
+    }
+    let own = match m { .Some(x) => x, .None => Model {} }
+    let acting = m is .Some(_) && active(a, own, now)
+    if n <= a.recovered || n <= own.recovered || (limit && (n <= a.reset || n <= own.reset)) || (n <= a.expired && !acting) || n <= own.expired { return true }
+    if n <= own.recorded { let (l, x) = ended_model(a, own, now); if (l && limit) || x { return true } }
+    if n <= a.recorded { let (l, x) = ended(a, now); if (l && limit) || (x && !acting) { return true } }
+    false
+}
+
+priv fn is_limit(f: router.fault.Fault, whole: bool) -> bool { !f.harmless() && !f.no_model() && (f.quota() || (whole && f.busy() && f.status == 429)) }
+
+fn refuses_token(f: router.fault.Fault) -> bool {
+    f.code != router.fault.FORCED && f.code != router.fault.OTHER_TOKEN && f.code != router.fault.FINAL_401 && f.code != router.fault.GRANT_GONE && !f.harmless() && f.unauthorized()
+}
+
+/// Applies an outcome. False when it came too late to count. `clock` is the last attempt number given out.
+pub fn Account.record_outcome(mut a: Account, o: Outcome, p: Policy, clock: u64, now: i64) -> bool {
+    let model = router.model.base(o.model)
+    let at = a.find(model)
+    let before: Option<Model> = match at { .Some(i) => .Some(a.models[i].clone()), .None => .None }
+    if outdated(a, before, o, now) { return false }
+    let was_out = a.signed_out()
+    let updated = match before { .Some(m) => m.updated, .None => 0 }
+    if o.fault is .Some(f) {
+        if !a.off() {
+            if model != "" { if !f.harmless() { fail_model(mut a, model, o, f, p, clock, was_out, now) } } else if !was_out { fail_account(mut a, o, f, p, clock, now) }
+        }
+        if f.code == router.fault.GRANT_GONE && a.runs_on() == "antigravity" && a.can_refresh {
+            a.sign_in = true
+            a.refusal = .Some(f.clone())
+            a.refresh_at = 0
+        }
+        if refuses_token(f) { a.rejected = true }
+    } else { succeed(mut a, model, o, clock, was_out, now) }
+    if was_out {
+        a.unavailable = true
+        a.status = .Failing
+        a.refresh_at = 0
+        a.retry = 0
+    } else if o.fault is .Some(f) {
+        if !a.off() && refuses_token(f) && a.can_refresh && a.refresh_at == 0 { a.refresh_at = if a.refreshed != 0 && now - a.refreshed < REFRESH_PAUSE { now + REFRESH_PAUSE } else { now } }
+    }
+    a.updated = now
+    if o.whole { if a.find(model) is .Some(i) { a.models[i].updated = updated } }
+    true
+}
+
+priv fn heal_model(mut a: Account, model: str, seq: u64, now: i64) {
+    let hurt = match a.find(model) { .Some(i) => impaired(a, a.models[i], now), .None => false }
+    let i = a.record(model)
+    if !hurt { settle_model(mut a.models[i], now) }
+    clear_model(mut a.models[i], now)
+    if hurt { a.models[i].recovered = std.num.max(a.models[i].recovered, seq) }
+}
+priv fn impaired(a: Account, m: Model, now: i64) -> bool { active(a, m, now) || m.refused_token() || (m.unavailable && m.retry == 0 && m.quota.recover == 0) }
+
+priv fn succeed(mut a: Account, model: str, o: Outcome, clock: u64, was_out: bool, now: i64) {
+    let seq = if o.seq == 0 { clock } else { o.seq }
+    if a.off() { a.unavailable = true; return }
+    if was_out { if model != "" { heal_model(mut a, model, seq, now) }; return }
+    if a.quota.reason == "credential_quota" && a.quota.recover > now { return }
+    if o.seq > 0 {
+        // The rest was recorded after this attempt began, so the attempt can't end it.
+        if a.find(model) is .Some(i) { if a.models[i].resting(now) && o.seq <= a.models[i].recorded { return } }
+        if o.seq <= a.recorded && (a.rest_until > now || (model == "" && a.resting(now))) { return }
+    }
+    if model != "" {
+        heal_model(mut a, model, seq, now)
+        let resting = a.rest_until > now || a.other_rest_until > now
+        if !resting && (a.rest_until != 0 || a.other_rest_until != 0) { a.expired = std.num.max(a.expired, a.recorded) }
+        a.rest_until = 0
+        a.token_moves_until = 0
+        a.other_rest_until = 0
+        a.other_last = .None
+        a.other_moves_until = 0
+        if resting { a.recovered = std.num.max(a.recovered, seq) }
+        sum_up(mut a, now)
+        if !a.off() && (!a.has_fault(now) || recovered_summary(a, now)) && a.forced_until <= now {
+            a.last = .None
+            a.note = ""
+            a.status = .Active
+        }
+        return
+    }
+    let hurt = a.resting(now) || a.rest_until > now || a.other_rest_until > now || a.forced_until > now || (a.unavailable && a.retry == 0 && a.quota.recover == 0)
+    if !hurt { settle(mut a, now); for m in mut a.models { settle_model(mut m, now) } }
+    for m in mut a.models { if m.limit() { uncover(mut m, now) } }
+    wipe(mut a)
+    if hurt { a.recovered = std.num.max(a.recovered, seq) }
+}
+
+priv fn wipe(mut a: Account) {
+    a.unavailable = false
+    a.status = .Active
+    a.note = ""
+    a.quota = Quota {}
+    a.last = .None
+    a.retry = 0
+    a.recorded = 0
+    a.forced_until = 0
+    a.quota_forced_until = 0
+    a.limit_forced_until = 0
+    a.rest_until = 0
+    a.token_moves_until = 0
+    a.other_rest_until = 0
+    a.other_last = .None
+    a.other_moves_until = 0
+    a.other_until = 0
+}
+
+priv fn recovered_summary(a: Account, now: i64) -> bool {
+    if a.unavailable || a.models.find_index({ m => m.status is .Failing && m.retry > now }) is .Some(_) { return false }
+    let .Some(f) = a.last else { return true }
+    a.models.find_index({ m => (match m.last { .Some(x) => x == f, .None => false }) }) is .Some(_)
+}
+
+/// Works out whether the account as a whole is unavailable, and until when, from its models and its own rests.
+pub fn sum_up(mut a: Account, now: i64) {
+    if a.off() || a.signed_out() { a.unavailable = true; return }
+    if a.rest_until != 0 && a.rest_until <= now { a.expired = std.num.max(a.expired, a.recorded); a.rest_until = 0 }
+    if a.token_moves_until <= now { a.token_moves_until = 0 }
+    if a.other_rest_until != 0 && a.other_rest_until <= now { a.other_rest_until = 0; a.other_last = .None }
+    if a.other_moves_until <= now { a.other_moves_until = 0 }
+    if a.limited(now) {
+        a.unavailable = true
+        a.retry = later(a.retry, a.quota.recover)
+        if a.forced_until > now { a.retry = later(a.retry, a.forced_until) }
+        a.retry = later(a.retry, a.rest_until)
+        return
+    }
+    if a.quota.exceeded && a.quota.reason == "credential_quota" && a.quota.recover != 0 { a.reset = std.num.max(a.reset, a.recorded) }
+    if a.forced_until <= now && a.forced_until != 0 { a.expired = std.num.max(a.expired, a.recorded); a.forced_until = 0 }
+    let whole = later(if a.forced_until > now { a.forced_until } else { 0 }, a.rest_until)
+    if a.models.is_empty() {
+        if whole != 0 { a.unavailable = true; a.retry = later(a.retry, whole) } else { a.unavailable = false; a.retry = 0; a.quota = Quota {} }
+        return
+    }
+    let out = true
+    let next: i64 = 0
+    let limit = Quota {}
+    for m in mut a.models {
+        if !(m.status is .Disabled) {
+            if m.unavailable && m.retry > now { if out && (next == 0 || m.retry < next) { next = m.retry } } else {
+                if m.unavailable && m.retry != 0 {
+                    settle_model(mut m, now)
+                    m.unavailable = false
+                    m.retry = 0
+                }
+                out = false
+                next = 0
+            }
+        }
+        if m.quota.exceeded {
+            limit.exceeded = true
+            if limit.recover == 0 || (m.quota.recover != 0 && m.quota.recover < limit.recover) { limit.recover = m.quota.recover }
+            limit.level = std.num.max(limit.level, m.quota.level)
+        }
+    }
+    a.unavailable = out || whole != 0
+    a.retry = later(next, whole)
+    if limit.exceeded {
+        a.quota.exceeded = true
+        a.quota.reason = "quota"
+        a.quota.recover = later(limit.recover, a.quota.recover)
+        a.quota.level = limit.level
+    } else if !(a.quota.exceeded && a.quota.recover > now) { a.quota = Quota {} }
+}
+
+priv fn keep_failure(mut m: Model, forced: bool, until: i64, now: i64) {
+    let old = match m.failure { .Some(f) => f.forced_until, .None => if m.forced_until != m.quota_forced_until { m.forced_until } else { 0 } }
+    let challenge = if m.quota.reason == CHALLENGE { let q = m.quota.clone(); q.signals = []; q } else { Quota {} }
+    m.failure = .Some(Failure { at: now, forced_until: if forced { later(old, until) } else { old }, fault: m.last.clone(), challenge })
+}
+
+const CHALLENGE: str = "cloudflare challenge"
+
+/// Notes until when something other than a usage limit keeps the model resting.
+priv fn note_other(mut m: Model, f: router.fault.Fault, until: i64) {
+    let full = f.full_model()
+    m.other_until = later(m.other_until, until)
+    if !full { m.lasting_until = later(m.lasting_until, until) }
+    if !f.refreshable() {
+        m.spare_other_until = later(m.spare_other_until, until)
+        if !full { m.spare_lasting_until = later(m.spare_lasting_until, until) }
+    }
+}
+
+priv fn fail_model(mut a: Account, model: str, o: Outcome, f: router.fault.Fault, given: Policy, clock: u64, was_out: bool, now: i64) {
+    let forced = f.forced()
+    let p = Policy { never_cools: given.never_cools && !forced, passing_seconds: given.passing_seconds }
+    let i = a.record(model)
+    let m = a.models[i].clone()
+    if m.limit() && !a.limited(now) { uncover(mut m, now) }
+    settle_model(mut m, now)
+    settle(mut a, now)
+    let outer = bare(m)
+    // The account's limit covers the model, so this failure goes on the model's own layer beneath it.
+    let beneath = !o.whole && a.quota.reason == "credential_quota" && a.quota.recover > now
+    if beneath {
+        m = if m.own.is_empty() { Model { name: m.name.clone() } } else { bare(m.own[0]) }
+        keep_marks(mut m, outer)
+        settle_model(mut m, now)
+    }
+    m.unavailable = true
+    m.status = .Failing
+    m.updated = now
+    let had = bare(m)
+    let mine = f.clone()
+    if a.runs_on() == "antigravity" && f.quota() { mine.hint = o.retry_after }
+    m.last = .Some(mine.clone())
+    m.note = f.message.clone()
+    if !was_out { a.last = .Some(f.clone()); a.note = f.message.clone() }
+    let own_forced: i64 = 0
+    let own_other: i64 = 0
+    let covers = false
+    if f.no_model() {
+        m.retry = told(o.retry_after, ABSENT, p, now)
+        own_other = m.retry
+    } else if f.challenge() {
+        let (until, level) = challenge_until(m.quota.level, p, now)
+        m.retry = until
+        own_other = until
+        m.note = CHALLENGE
+        if !was_out { a.note = CHALLENGE }
+        m.quota = Quota { exceeded: true, reason: CHALLENGE, recover: until, level }
+    } else if f.grant() || f.no_credit() {
+        m.retry = if p.never_cools { 0 } else { now + REFUSED }
+        own_other = m.retry
+    } else if !o.whole && f.busy() && f.status == 429 {
+        let until = busy_until(o.retry_after, p, now)
+        own_other = until
+        if forced { own_forced = until }
+        if m.quota.exceeded && m.quota.recover > (if until != 0 { until } else { now }) { until = m.quota.recover }
+        m.retry = until
+        m.unavailable = until != 0
+    } else if f.terms() {
+        m.retry = 0
+        m.status = .Disabled
+        m.note = router.fault.TERMS
+    } else {
+        if f.status == 429 { covers = limit_model(mut a, i, mut m, outer, had, o, p, forced, mut own_forced, was_out, now)
+        } else if f.status == 401 || f.status == 402 || f.status == 403 { m.retry = if p.never_cools { 0 } else { now + REFUSED }
+        } else if f.status == 404 { m.retry = told(o.retry_after, ABSENT, p, now)
+        } else {
+            m.retry = passing_until(if router.fault.passing(f.status) { o.retry_after } else { Option<i64>.None }, p, now)
+            m.unavailable = m.retry != 0
+        }
+        if !f.quota() { own_other = m.retry }
+    }
+    if p.never_cools && !f.terms() && m.retry == 0 && m.quota.recover == 0 { m.unavailable = false; m.quota.exceeded = false }
+    if forced && m.retry == 0 { m.retry = now + MINUTE; m.unavailable = true }
+    if forced && !f.quota() { own_other = later(own_other, m.retry) }
+    if !o.whole && own_other > now { keep_failure(mut m, forced, own_other, now) }
+    note_other(mut m, f, own_other)
+    if !covers {
+        if o.whole && a.quota.exceeded && a.quota.reason == "credential_quota" && a.limit_forced_until > now && a.quota.recover > now {
+            let note = m.note.clone()
+            let marks = bare(m)
+            m = outer.clone()
+            keep_marks(mut m, marks)
+            m.last = .Some(mine)
+            m.note = note
+            m.unavailable = true
+            m.status = .Failing
+            m.retry = later(m.retry, a.limit_forced_until)
+            note_other(mut m, f, own_other)
+            m.updated = now
+        } else {
+            if forced && own_forced == 0 { own_forced = m.retry }
+            m.forced_until = if forced { later(had.forced_until, own_forced) } else { had.forced_until }
+            if forced && f.quota() { m.quota_forced_until = later(m.quota_forced_until, own_forced) }
+            if m.forced_until > now {
+                m.retry = later(m.retry, m.forced_until)
+                m.unavailable = true
+                m.status = .Failing
+                if (!m.quota.exceeded || m.quota.recover == 0) && had.quota.exceeded && had.quota.recover > now {
+                    m.quota = had.quota.clone()
+                    if p.never_cools { m.quota.recover = std.num.min(m.quota.recover, m.forced_until) }
+                }
+            }
+        }
+    }
+    if m.retry != 0 && had.retry > m.retry && had.retry > now { m.retry = had.retry }
+    m.recorded = clock
+    if beneath {
+        let over = outer.clone()
+        if m.resting(now) { over.own = [bare(m)] }
+        over.recorded = clock
+        keep_marks(mut over, m)
+        over.covered = true
+        over.unavailable = true
+        over.status = .Failing
+        over.updated = now
+        over.last = m.last.clone()
+        over.note = m.note.clone()
+        over.retry = later(later(over.retry, m.retry), a.quota.recover)
+        if !(over.quota.exceeded && over.quota.reason == "credential_quota") {
+            over.quota = Quota { exceeded: true, reason: "credential_quota", recover: a.quota.recover, level: a.quota.level, signals: a.quota.signals.clone() }
+        }
+        m = over
+    }
+    a.models[i] = m
+    if o.whole && !p.never_cools && f.status == 429 {
+        a.recorded = clock
+        for x in mut a.models { x.recorded = clock }
+    }
+    if o.whole && !p.never_cools && !covers && !f.terms() && !was_out && own_other > now {
+        rest_account(mut a, f, own_other)
+        a.other_until = later(a.other_until, own_other)
+        if forced { a.forced_until = later(a.forced_until, own_other) }
+        a.recorded = clock
+    }
+    if f.terms() { suspend(mut a) } else { a.status = .Failing }
+    sum_up(mut a, now)
+}
+
+priv fn suspend(mut a: Account) {
+    a.note = router.fault.TERMS
+    a.status = .Disabled
+    a.disabled = true
+    a.shut = true
+    a.unavailable = true
+    a.retry = 0
+}
+
+/// Rests the whole account, and notes whether a new token or only time ends it and whether kept
+/// conversations may leave.
+priv fn rest_account(mut a: Account, f: router.fault.Fault, until: i64) {
+    a.rest_until = later(a.rest_until, until)
+    if f.refreshable() { a.token_moves_until = later(a.token_moves_until, until); return }
+    if until > a.other_rest_until { a.other_rest_until = until; a.other_last = .Some(f.clone()) } else if a.other_last is .None { a.other_last = .Some(f.clone()) }
+    if f.moves() { a.other_moves_until = later(a.other_moves_until, until) }
+}
+
+/// A usage limit on a model. When it is the account's limit it is laid over all its models; true then.
+priv fn limit_model(mut a: Account, i: u64, mut m: Model, outer: Model, had: Model, o: Outcome, p: Policy, forced: bool, mut own_forced: i64, was_out: bool, now: i64) -> bool {
+    let whole_before = a.quota.exceeded && a.quota.reason == "credential_quota"
+    let open = had.quota.exceeded && had.quota.recover > now
+    let level = if o.whole { if whole_before { a.quota.level } else { 0 } } else { m.quota.level }
+    let until: i64 = 0
+    let account_until: i64 = 0
+    let kept = false
+    if !p.never_cools {
+        if o.retry_after is .Some(d) {
+            until = plus(now, std.num.max(d, LIMIT_FLOOR))
+            if forced { own_forced = until }
+        } else {
+            let nothing: (i64, u32) = (0, 0)
+            let (recover, from) = if !o.whole { (m.quota.recover, m.quota.level) } else if whole_before { (a.quota.recover, a.quota.level) } else { nothing }
+            let (end, next) = limit_until(recover, from, now)
+            until = end
+            level = next
+            if forced {
+                let standing = if o.whole { a.limit_forced_until } else { had.forced_until }
+                own_forced = if recover <= now { until } else if standing > now { standing } else { limit_until(0, from, now).0 }
+            }
+        }
+        account_until = until
+        if open && (had.quota.recover > until || (!o.whole && o.retry_after is .None)) { until = had.quota.recover; kept = true
+        } else if o.whole && o.retry_after is .None && a.limited(now) { kept = open && had.quota.recover == until }
+    }
+    let signals: Vec<router.text.Header> = []
+    if !p.never_cools {
+        signals = if kept { had.quota.signals.clone() } else { o.signals.clone() }
+        if !kept && signals.is_empty() && open && had.quota.recover == until { signals = had.quota.signals.clone() }
+    }
+    m.retry = until
+    m.quota = Quota { exceeded: true, reason: "quota", recover: until, level, signals }
+    if !o.whole { m.own = []; return false }
+    if p.never_cools { return false }
+    if !m.covered && outer.quota.reason != "credential_quota" {
+        m.own = []
+        if had.retry > now { let own = outer.clone(); own.retry = had.retry; own.unavailable = true; own.status = .Failing; m.own = [own] }
+    }
+    let was_open = a.limited(now)
+    let was_until = a.quota.recover
+    let words = if was_open && (was_until > account_until || o.retry_after is .None) { a.quota.signals.clone() } else if o.signals.is_empty() && was_open && was_until == account_until { a.quota.signals.clone() } else { o.signals.clone() }
+    cover(mut a, .Some(i), account_until, level, words, was_open, was_until, now)
+    if was_out { return true }
+    let end = if was_open { later(account_until, was_until) } else { account_until }
+    a.unavailable = true
+    a.quota = Quota { exceeded: true, reason: "credential_quota", recover: end, level, signals: words.clone() }
+    a.retry = end
+    if end > m.quota.recover || (was_open && o.retry_after is .None) {
+        m.quota.recover = end
+        m.quota.signals = words
+        m.retry = later(m.retry, end)
+    }
+    if forced { a.limit_forced_until = later(a.limit_forced_until, own_forced) }
+    m.covered = true
+    true
+}
+
+/// Lays the account's limit over every model but `skip`, keeping each one's own rest beneath it.
+priv fn cover(mut a: Account, skip: Option<u64>, until: i64, level: u32, signals: Vec<router.text.Header>, was_open: bool, was_until: i64, now: i64) {
+    for k in 0..a.models.len() {
+        if skip is .Some(i) { if i == k { continue } }
+        let m = a.models[k].clone()
+        if m.limit() && !was_open { uncover(mut m, now) }
+        if !m.limit() { m.own = if m.resting(now) { [bare(m)] } else { [] } }
+        m.covered = true
+        m.unavailable = true
+        m.status = .Failing
+        let end = if was_open { later(until, was_until) } else { until }
+        let words = signals.clone()
+        if m.quota.exceeded && m.quota.recover > end { end = m.quota.recover; words = m.quota.signals.clone() }
+        m.retry = later(end, m.retry)
+        m.quota = Quota { exceeded: true, reason: "credential_quota", recover: end, level, signals: words }
+        a.models[k] = m
+    }
+}
+
+/// A failure that names no model rests the account itself.
+priv fn fail_account(mut a: Account, o: Outcome, f: router.fault.Fault, given: Policy, clock: u64, now: i64) {
+    let p = Policy { never_cools: given.never_cools && !f.forced(), passing_seconds: given.passing_seconds }
+    settle(mut a, now)
+    let was_open = a.limited(now)
+    let was_until = a.quota.recover
+    let was_signals = a.quota.signals.clone()
+    // The account's own fields sum up its models; set that aside to judge the account by itself.
+    let aside = o.whole && !a.models.is_empty() && a.quota.reason != "credential_quota"
+    let sum = a.quota.clone()
+    if aside { a.retry = later(a.rest_until, if a.forced_until > now { a.forced_until } else { if a.rest_until == 0 { a.forced_until } else { 0 } }); a.quota = Quota {} }
+    let open = a.quota.exceeded && a.quota.recover > now
+    let old = a.quota.clone()
+    let kept = !p.never_cools && f.status == 429 && open && (match o.retry_after { .Some(d) => old.recover > plus(now, std.num.max(d, LIMIT_FLOOR)), .None => true })
+    let (own_forced, own_rest) = blame(mut a, f, o.retry_after, p, now)
+    let limit = !p.never_cools && f.status == 429 && !f.busy() && !f.challenge() && !f.no_credit() && !f.grant() && a.quota.exceeded
+    if limit {
+        a.quota.signals = if kept { old.signals.clone() } else if !o.signals.is_empty() { o.signals.clone() } else if open && a.quota.recover == old.recover { old.signals.clone() } else { [] }
+        if o.whole && !f.harmless() {
+            a.quota.reason = "credential_quota"
+            if f.forced() { a.limit_forced_until = later(a.limit_forced_until, own_forced) }
+            let words = if was_open && (was_until > a.quota.recover || o.retry_after is .None) { was_signals } else { a.quota.signals.clone() }
+            let (until, level) = (a.quota.recover, a.quota.level)
+            cover(mut a, .None, until, level, words, was_open, was_until, now)
+            for m in mut a.models { m.recorded = clock }
+        }
+    } else {
+        if o.whole && !p.never_cools && !f.harmless() && own_rest > now { rest_account(mut a, f, own_rest) }
+        if aside && !f.challenge() && !f.terms() { a.quota = sum; sum_up(mut a, now) }
+    }
+    a.recorded = clock
+}
+
+/// Sets the account's own rest for a fault. Gives how long a forced rest and this rest last.
+priv fn blame(mut a: Account, f: router.fault.Fault, retry: Option<i64>, p: Policy, now: i64) -> (i64, i64) {
+    if !f.terms() && f.harmless() { return (0, 0) }
+    let forced = f.forced()
+    let had_retry = a.retry
+    let had_forced = a.forced_until
+    let had = a.quota.clone()
+    let had_limit = if a.limited(now) && a.limit_forced_until > now { a.limit_forced_until } else { 0 }
+    let own_forced: i64 = 0
+    let own_other: i64 = 0
+    a.unavailable = true
+    a.status = .Failing
+    a.last = .Some(f.clone())
+    if f.message != "" { a.note = f.message.clone() }
+    if f.terms() { suspend(mut a)
+    } else if f.busy() && f.status == 429 {
+        let until = busy_until(retry, p, now)
+        own_other = until
+        if forced { own_forced = until }
+        if a.quota.exceeded && a.quota.recover > (if until != 0 { until } else { now }) { until = a.quota.recover }
+        a.retry = until
+        a.unavailable = until != 0
+    } else if f.challenge() {
+        let (until, level) = challenge_until(a.quota.level, p, now)
+        a.note = CHALLENGE
+        own_other = until
+        a.quota = Quota { exceeded: true, reason: CHALLENGE, recover: until, level }
+        a.retry = until
+    } else if f.grant() || f.no_credit() || f.status == 401 || f.status == 402 || f.status == 403 {
+        a.note = if f.grant() { "invalid_grant" } else if f.no_credit() || f.status != 401 { "payment_required" } else { "unauthorized" }
+        a.retry = if p.never_cools { 0 } else { now + REFUSED }
+    } else if f.status == 404 {
+        a.note = "not_found"
+        a.retry = told(retry, ABSENT, p, now)
+    } else if f.status == 429 {
+        a.note = "quota exhausted"
+        a.quota.exceeded = true
+        a.quota.reason = "quota"
+        let until: i64 = 0
+        if !p.never_cools {
+            if retry is .Some(d) {
+                until = plus(now, std.num.max(d, LIMIT_FLOOR))
+                if forced { own_forced = until }
+            } else {
+                let from = a.quota.level
+                let recover = a.quota.recover
+                let (end, level) = limit_until(recover, from, now)
+                until = end
+                a.quota.level = level
+                if forced { own_forced = if recover <= now { until } else if had_forced > now { had_forced } else { limit_until(0, from, now).0 } }
+            }
+            until = later(until, a.quota.recover)
+        }
+        a.quota.recover = until
+        a.retry = until
+    } else {
+        let passing = router.fault.passing(f.status)
+        if passing { a.note = "transient upstream error" } else if a.note == "" { a.note = "request failed" }
+        a.retry = passing_until(if passing { retry } else { Option<i64>.None }, p, now)
+        a.unavailable = a.retry != 0
+    }
+    if forced && a.retry == 0 { a.retry = now + MINUTE; a.unavailable = true }
+    let own_rest = if forced { later(a.retry, own_forced) } else { a.retry }
+    if !f.quota() {
+        if own_other != 0 || f.busy() { own_rest = own_other } else { own_other = a.retry }
+        if forced { own_other = later(own_other, own_forced) }
+        a.other_until = later(a.other_until, own_other)
+    }
+    if forced && own_forced == 0 { own_forced = a.retry }
+    a.forced_until = if forced { later(had_forced, own_forced) } else { had_forced }
+    if forced && f.quota() { a.quota_forced_until = later(a.quota_forced_until, own_forced) }
+    if had_limit > now {
+        a.limit_forced_until = later(a.limit_forced_until, had_limit)
+        if !a.quota.exceeded || a.quota.reason != "credential_quota" || a.quota.recover < had_limit {
+            let back = had.clone()
+            if p.never_cools { back.recover = std.num.min(back.recover, had_limit) } else if a.quota.exceeded { back.recover = later(back.recover, a.quota.recover) }
+            a.quota = back
+        }
+    }
+    let standing = if a.quota.exceeded && a.quota.reason == "credential_quota" { later(a.forced_until, a.limit_forced_until) } else { a.forced_until }
+    if standing > now {
+        a.retry = later(a.retry, standing)
+        a.unavailable = true
+        if (!a.quota.exceeded || a.quota.recover == 0) && had.exceeded && had.recover > now {
+            a.quota = had.clone()
+            if p.never_cools { a.quota.recover = std.num.min(a.quota.recover, standing) }
+        }
+    }
+    if a.retry != 0 && had_retry > a.retry && had_retry > now { a.retry = had_retry }
+    if p.never_cools && !f.terms() && a.retry == 0 && a.quota.recover == 0 { a.unavailable = false; a.quota.exceeded = false }
+    (if forced { own_forced } else { 0 }, own_rest)
+}
+
+/// Lifts the account's usage limit, leaving forced rests and each model's own.
+priv fn lift_limit(mut a: Account, now: i64) {
+    let last = a.last.clone()
+    let note = a.note.clone()
+    a.quota = Quota {}
+    for m in mut a.models { if m.quota.exceeded && m.limit() { uncover(mut m, now) } }
+    a.limit_forced_until = 0
+    a.last = .None
+    if a.forced_until > now {
+        a.unavailable = true
+        a.retry = a.forced_until
+        a.status = .Failing
+        a.note = router.fault.FORCED
+        if last is .Some(f) { if f.forced() { a.last = .Some(f); a.note = note } }
+    } else {
+        a.forced_until = 0
+        a.status = .Active
+        a.note = ""
+        a.unavailable = false
+        a.retry = 0
+    }
+    if !a.models.is_empty() {
+        sum_up(mut a, now)
+        if a.unavailable && a.status is .Active { a.status = .Failing }
+    } else if a.rest_until > now {
+        a.unavailable = true
+        a.retry = later(a.retry, a.rest_until)
+        a.status = .Failing
+    }
+}
+
+/// The limit of one model gone, with whatever else keeps it resting still there. True when it had one.
+priv fn strip(mut m: Model, now: i64) -> bool {
+    if m.quota.reason == CHALLENGE || (!m.quota.exceeded && m.quota.recover == 0 && m.quota.reason != "quota") { return false }
+    let other = m.other_until
+    if m.failure is .None && other == 0 { if m.last is .Some(f) { if !f.quota() { other = m.retry } } }
+    let forced = if m.forced_until == m.quota_forced_until { 0 } else { m.forced_until }
+    m.quota = Quota {}
+    if m.failure is .Some(x) {
+        forced = x.forced_until
+        if other > now {
+            m.last = x.fault.clone()
+            m.note = if x.challenge.reason != "" { x.challenge.reason.clone() } else { match x.fault { .Some(f) => if router.text.trim(f.code) != "" { router.text.trim(f.code) } else { router.text.trim(f.message) }, .None => "" } }
+        }
+        if x.challenge.recover > now { m.quota = x.challenge.clone() }
+    }
+    m.forced_until = forced
+    m.quota_forced_until = 0
+    if m.status is .Disabled { return true }
+    if m.last is .Some(f) { if f.quota() { m.last = .None; m.note = "" } }
+    let was = m.unavailable
+    m.retry = later(other, forced)
+    if m.retry > now { m.status = .Failing; m.unavailable = true } else if m.last is .None || !was || m.retry != 0 { let u = m.updated; clear_model(mut m, u) } else { m.retry = 0 }
+    true
+}
+
+/// The owner, or a check with the provider, says the account has usage again.
+pub fn Account.reset_quota(mut a: Account, clock: u64, now: i64) {
+    let whole = false
+    if a.quota.reason == "credential_quota" { lift_limit(mut a, now); whole = true }
+    let any = false
+    for m in mut a.models { if strip(mut m, now) { any = true } }
+    if a.models.is_empty() && a.quota.reason != CHALLENGE && (a.quota.exceeded || a.quota.recover != 0) {
+        whole = true
+        if a.forced_until == a.quota_forced_until { a.forced_until = 0 }
+        a.quota_forced_until = 0
+    }
+    if whole || any {
+        a.quota = Quota {}
+        sum_up(mut a, now)
+        if !a.off() && (match a.last { .Some(f) => f.quota(), .None => true }) {
+            let latest: Option<Model> = .None
+            for m in a.models { if m.last is .Some(_) { if (match latest { .Some(x) => m.updated > x.updated, .None => true }) { latest = .Some(m.clone()) } } }
+            if latest is .Some(m) { a.last = m.last.clone(); a.note = m.note.clone(); a.status = .Failing } else if !a.unavailable { a.last = .None; a.note = ""; a.status = .Active }
+        }
+    }
+    a.reset = std.num.max(a.reset, clock)
+    for m in mut a.models { m.reset = std.num.max(m.reset, clock) }
+    a.updated = now
+}
+
+/// What is left to rest for once a refused token is out of the picture: what to wait for, and the parts.
+priv fn spare(mut m: Model, now: i64) {
+    let other = if m.spare_other_until > now { m.spare_other_until } else { 0 }
+    let lasting = if m.spare_lasting_until > now { m.spare_lasting_until } else { 0 }
+    if m.forced_until > now && m.quota_forced_until != m.forced_until { other = later(other, m.forced_until); lasting = later(lasting, m.forced_until) }
+    m.other_until = other
+    m.lasting_until = lasting
+}
+priv fn at_least(until: i64, now: i64) -> i64 { if until > now { until } else { 0 } }
+
+/// A new token clears every rest that the old one's refusal caused.
+priv fn forgive(mut m: Model, limit_forced: i64, now: i64) {
+    let own_refused = !m.own.is_empty() && m.own[0].refused_token()
+    let refused = m.refused_token()
+    if !refused && !own_refused { return }
+    if m.limit() && (!m.quota.exceeded || (m.quota.recover != 0 && m.quota.recover <= now)) && !m.own.is_empty() && m.own[0].resting(now) {
+        let before = bare(m)
+        let own = bare(m.own[0])
+        m = own
+        m.name = before.name.clone()
+        keep_marks(mut m, before)
+        m.updated = now
+        refused = m.refused_token()
+        own_refused = false
+        if !refused { return }
+    }
+    if m.quota.exceeded && (m.quota.recover == 0 || m.quota.recover > now) {
+        if own_refused {
+            let own = m.own[0].clone()
+            let limit = own.quota.exceeded && own.quota.recover > now
+            let forced = own.forced_until > now
+            if limit || forced || own.spare_other_until > now {
+                own.last = .None
+                if refusal_note(own.note) { own.note = if limit { own.quota.reason.clone() } else if forced { router.fault.FORCED } else { "" } }
+                own.retry = later(later(if limit { own.quota.recover } else { 0 }, at_least(own.forced_until, now)), at_least(own.spare_other_until, now))
+                spare(mut own, now)
+                own.updated = now
+                m.own = [own]
+            } else { m.own = [] }
+        }
+        if refused { m.last = .None; if refusal_note(m.note) { m.note = m.quota.reason.clone() } }
+        if m.quota.recover != 0 {
+            let until = later(later(m.quota.recover, m.forced_until), m.spare_other_until)
+            if m.limit() { until = later(until, limit_forced) }
+            spare(mut m, now)
+            if !m.own.is_empty() && m.own[0].resting(now) {
+                until = later(until, m.own[0].retry)
+                m.other_until = later(m.other_until, m.own[0].other_until)
+                m.lasting_until = later(m.lasting_until, m.own[0].lasting_until)
+            }
+            m.retry = until
+        }
+        m.updated = now
+        return
+    }
+    if m.forced_until > now || m.spare_other_until > now {
+        m.last = .None
+        if refusal_note(m.note) { m.note = if m.forced_until > now { router.fault.FORCED } else { "" } }
+        m.retry = later(at_least(m.forced_until, now), at_least(m.spare_other_until, now))
+        spare(mut m, now)
+        m.updated = now
+        return
+    }
+    clear_model(mut m, now)
+}
+
+priv fn grant_words(s: str) -> bool {
+    let m = std.text.lower(s)
+    ["refresh_outcome_unknown", "refresh_token_reused", "refresh_token_expired", "refresh token expired", "refresh_token_invalidated", "token_revoked", "invalid_client"].any({ x => m.contains(x) })
+}
+priv fn about_token(a: Account) -> bool {
+    let .Some(f) = a.last else { return false }
+    f.unauthorized() || f.grant() || (a.runs_on() != "antigravity" && (grant_words(f.code) || grant_words(f.shown())))
+}
+
+/// A new access token: when it ends (0 for unknown), when another refresh is planned already (0 for not),
+/// and whether the refresh token changed with it.
+@derive(Copy, Eq, Hash)
+pub struct Renewal { pub until: i64 = 0, pub next: i64 = 0, pub rotated: bool = false }
+
+/// The account has a new access token. Rests the old one caused are over; usage limits and other rests are
+/// not. `clock` is the number of the last attempt.
+pub fn Account.renewed(mut a: Account, t: Renewal, clock: u64, never_cools: bool, now: i64) {
+    let token = a.signed_out() || a.sign_in || about_token(a)
+    a.version += 1
+    if t.rotated { a.grant += 1 }
+    a.token_until = t.until
+    a.refreshed = now
+    a.refresh_at = 0
+    a.updated = now
+    a.rejected = false
+    a.refusals = 0
+    a.refusal = .None
+    a.sign_in = false
+    let old = a.clone()
+    // What the token would leave on its own, of which the models and a clean bill count.
+    let first = a.clone()
+    let open = a.quota.exceeded && a.quota.recover > now
+    if !let_go(mut first, token, now) && first.rest_until <= now && first.forced_until <= now && !open {
+        first.last = .None
+        first.note = ""
+        first.unavailable = false
+        if first.status is .Failing { first.status = .Active }
+    }
+    forgive_all(mut first, now)
+    if first.rest_until > now || first.forced_until > now { sum_up(mut first, now) }
+    a.refresh_at = t.next
+    a.models = first.models.clone()
+    if a.off() {
+        a.disabled = true
+        a.status = .Disabled
+        clear_rests(mut a, now)
+        return
+    }
+    let limited = a.limited(now)
+    if !limited && !(a.unavailable && a.retry > now) && a.rest_until <= now && a.forced_until <= now && first.status is .Active {
+        a.last = .None
+        a.note = ""
+        a.unavailable = false
+        a.status = .Active
+    }
+    let cleared = let_go(mut a, token, now)
+    if cleared { a.recovered = std.num.max(a.recovered, clock) } else if a.quota.recover <= now && a.unavailable && a.retry <= now && a.rest_until <= now && a.forced_until <= now {
+        if a.quota.recover != 0 || a.retry != 0 || a.rest_until != 0 || a.forced_until != 0 { settle(mut a, now) } else { a.recovered = std.num.max(a.recovered, clock) }
+        let quota = a.quota.clone()
+        let forced = a.limit_forced_until
+        wipe(mut a)
+        a.quota = quota
+        a.limit_forced_until = forced
+    }
+    forgive_all(mut a, now)
+    if limited {
+        a.unavailable = old.unavailable
+        a.retry = later(if cleared { later(old.quota.recover, old.forced_until) } else { old.retry }, a.rest_until)
+        a.quota = old.quota.clone()
+        a.recorded = old.recorded
+        a.forced_until = old.forced_until
+        a.quota_forced_until = old.quota_forced_until
+        a.limit_forced_until = old.limit_forced_until
+        if !cleared {
+            a.rest_until = old.rest_until
+            a.token_moves_until = old.token_moves_until
+            a.other_rest_until = old.other_rest_until
+            a.other_last = old.other_last.clone()
+            a.other_moves_until = old.other_moves_until
+            a.other_until = old.other_until
+        }
+        if a.status is .Active { a.status = old.status }
+    }
+    if never_cools { if a.cool_off(now) { a.recovered = std.num.max(a.recovered, clock) } }
+    tidy(mut a, old)
+}
+
+/// An account that just came back rests for nothing any more.
+priv fn tidy(mut a: Account, old: Account) {
+    if (!old.unavailable && !old.quota.exceeded) || a.unavailable || a.retry != 0 || (a.quota.exceeded && a.quota.recover != 0) { return }
+    a.forced_until = 0
+    a.quota_forced_until = 0
+    a.limit_forced_until = 0
+    a.rest_until = 0
+    a.token_moves_until = 0
+    a.other_rest_until = 0
+    a.other_last = .None
+    a.other_moves_until = 0
+    a.other_until = 0
+}
+
+/// The owner turns the account off or on. Off ends its rests; on brings it back unless it must sign in first.
+pub fn Account.turn(mut a: Account, off: bool, clock: u64, never_cools: bool, now: i64) {
+    let old = a.clone()
+    a.updated = now
+    if off {
+        a.shut = false
+        a.disabled = true
+        a.status = .Disabled
+        if router.text.trim(a.note) == "" { a.note = "disabled via management API" }
+        clear_rests(mut a, now)
+        return
+    }
+    a.disabled = false
+    a.shut = false
+    if !old.off() { return }
+    a.status = .Active
+    a.note = ""
+    a.unavailable = false
+    a.last = .None
+    if old.note == ON_HOLD { a.refusal = .None }
+    for m in mut a.models { if m.status is .Disabled { clear_model(mut m, now); m.recovered = std.num.max(m.recovered, clock) } }
+    come_back(mut a, old, now)
+    if !a.unavailable { a.recovered = std.num.max(a.recovered, clock) }
+    if never_cools { if a.cool_off(now) { a.recovered = std.num.max(a.recovered, clock) }; come_back(mut a, old, now) }
+    tidy(mut a, old)
+}
+
+priv fn come_back(mut a: Account, old: Account, now: i64) {
+    if a.rejected || (a.sign_in && a.stale_token(now)) {
+        a.unavailable = true
+        a.status = .Failing
+        if a.note == "" || router.text.key(a.note).starts_with("disabled") { a.note = if old.note != "" && !router.text.key(old.note).starts_with("disabled") { old.note.clone() } else { DEAD } }
+        if a.last is .Some(_) { return }
+        let refused = a.refusal.clone()
+        if refused is .Some(f) { a.last = .Some(router.fault.Fault { code: "unauthorized", message: f.message, status: 401 }) } else if old.last is .Some(f) { if !f.terms() { a.last = .Some(f.clone()) } }
+        return
+    }
+    if !a.models.is_empty() { sum_up(mut a, now) } else if a.unavailable && a.retry <= now && !(a.quota.exceeded && a.quota.recover > now) && a.rest_until <= now && a.forced_until <= now { a.unavailable = false; a.retry = 0; a.quota = Quota {} }
+    if !a.unavailable && !a.has_fault(now) && a.forced_until <= now { a.status = .Active; a.note = ""; a.last = .None }
+}
+
+/// Ends the whole account's rest for a refused token. False when `token`, that the trouble was with the
+/// token, isn't so and no rest says otherwise.
+priv fn let_go(mut a: Account, token: bool, now: i64) -> bool {
+    let other = at_least(a.other_rest_until, now)
+    let moves = at_least(a.other_moves_until, now)
+    let open = a.quota.exceeded && a.quota.recover > now
+    if !token && a.rest_until <= other && a.token_moves_until <= now {
+        if other > now {
+            a.rest_until = later(a.rest_until, other)
+            a.other_moves_until = moves
+            a.other_until = later(a.other_until, other)
+            sum_up(mut a, now)
+        }
+        return false
+    }
+    a.rest_until = other
+    a.token_moves_until = 0
+    a.other_rest_until = other
+    a.other_moves_until = moves
+    if other == 0 { a.other_last = .None }
+    a.other_until = if a.forced_until > other && a.quota_forced_until != a.forced_until { a.forced_until } else { other }
+    if other > now || a.forced_until > now {
+        if about_token(a) || a.last is .None {
+            if a.other_last is .Some(f) { a.last = .Some(f.clone()); a.note = f.message.clone() } else {
+                a.last = .None
+                if open { a.note = a.quota.reason.clone() } else if a.note == "" || refusal_note(a.note) { a.note = "cooldown" }
+            }
+        }
+        a.status = .Failing
+        a.retry = 0
+        sum_up(mut a, now)
+    } else if open {
+        a.unavailable = true
+        a.retry = later(a.quota.recover, a.forced_until)
+        a.last = .None
+        a.note = a.quota.reason.clone()
+    } else {
+        a.unavailable = false
+        a.retry = 0
+        a.recorded = 0
+        a.last = .None
+        a.note = ""
+        a.status = .Active
+    }
+    true
+}
+priv fn forgive_all(mut a: Account, now: i64) {
+    let limit_forced = a.limit_forced_until
+    let any = a.models.find_index({ m => m.refused_token() || (!m.own.is_empty() && m.own[0].refused_token()) }) is .Some(_)
+    for m in mut a.models { forgive(mut m, limit_forced, now) }
+    if any { sum_up(mut a, now) }
+}
+
+/// Ends every rest, whatever its cause, but for a dead sign-in. True when there was one.
+priv fn clear_rests(mut a: Account, now: i64) -> bool {
+    if a.signed_out() { return false }
+    let changed = a.retry != 0 || a.quota.exceeded || a.quota.recover != 0 || (a.unavailable && !a.off())
+    a.forced_until = 0
+    a.quota_forced_until = 0
+    a.limit_forced_until = 0
+    a.rest_until = 0
+    a.token_moves_until = 0
+    a.other_rest_until = 0
+    a.other_last = .None
+    a.other_moves_until = 0
+    a.other_until = 0
+    a.recorded = 0
+    if changed {
+        a.retry = 0
+        a.quota = Quota {}
+        if !a.off() { a.unavailable = false }
+    }
+    for m in mut a.models { if rested(mut m, now) { changed = true } }
+    if !a.models.is_empty() { sum_up(mut a, now) }
+    if changed { a.updated = now }
+    changed
+}
+priv fn rested(mut m: Model, now: i64) -> bool {
+    let off = m.status is .Disabled
+    let had = (m.unavailable && !off) || m.retry != 0 || m.quota.exceeded || m.quota.recover != 0 || !m.own.is_empty() || m.covered
+    m.forced_until = 0
+    m.quota_forced_until = 0
+    m.other_until = 0
+    m.lasting_until = 0
+    m.spare_other_until = 0
+    m.spare_lasting_until = 0
+    m.recorded = 0
+    if had {
+        if !off { m.unavailable = false }
+        m.retry = 0
+        m.quota = Quota {}
+        m.own = []
+        m.covered = false
+        m.updated = now
+    }
+    had
+}
+
+/// Cuts a model's rest down to what a rule of the owner's forced; false when none did.
+priv fn clamp(mut m: Model, now: i64) -> (bool, bool) {
+    if m.forced_until <= now || m.retry <= now { return (false, false) }
+    let cut = m.retry > m.forced_until || (m.quota.exceeded && m.quota.recover > m.forced_until)
+    m.retry = std.num.min(m.retry, m.forced_until)
+    if m.quota.exceeded { m.quota.recover = std.num.min(m.quota.recover, m.forced_until) }
+    (true, cut)
+}
+
+/// For an account that never cools down: ends every rest but those a rule of the owner's forced. True when
+/// something ended.
+pub fn Account.cool_off(mut a: Account, now: i64) -> bool {
+    if a.signed_out() { return false }
+    let limit = a.limited(now) && a.limit_forced_until > now
+    let whole = a.unavailable && a.forced_until > now && a.retry > now
+    let until = later(if limit { a.limit_forced_until } else { 0 }, if whole { a.forced_until } else { 0 })
+    if a.off() || (a.models.is_empty() && !limit && !whole) { return clear_rests(mut a, now) }
+    let changed = a.rest_until != 0 || a.token_moves_until != 0 || a.other_rest_until != 0 || a.other_moves_until != 0
+    a.rest_until = 0
+    a.token_moves_until = 0
+    a.other_rest_until = 0
+    a.other_last = .None
+    a.other_moves_until = 0
+    let had = a.quota.clone()
+    let retry = a.retry
+    let out = a.unavailable
+    if a.models.is_empty() {
+        if (!limit && a.limit_forced_until != 0) || (!whole && a.forced_until != 0) { changed = true }
+        if !limit { a.limit_forced_until = 0 }
+        if !whole { a.forced_until = 0 }
+        if limit { a.quota.recover = a.limit_forced_until } else if a.quota.reason == "credential_quota" { a.quota = Quota {} } else if a.quota.exceeded && a.quota.recover > until { a.quota.recover = until }
+        a.retry = until
+    } else {
+        let kept = a.quota.clone()
+        if !limit { if kept.reason == "credential_quota" { kept = Quota {} } else if whole && kept.exceeded && kept.recover > a.forced_until { kept.recover = a.forced_until } }
+        if limit { a.quota.recover = a.limit_forced_until; a.retry = until }
+        let forced = a.limit_forced_until
+        for m in mut a.models { if loosen(mut m, limit, forced, now) { changed = true } }
+        if !limit { a.limit_forced_until = 0 }
+        if !whole { a.forced_until = 0; a.quota_forced_until = 0; a.other_until = 0 }
+        if !limit {
+            a.unavailable = false
+            a.retry = 0
+            a.quota = Quota {}
+            if !whole { a.recorded = 0 }
+            sum_up(mut a, now)
+        }
+        if whole {
+            a.unavailable = true
+            a.retry = later(a.retry, until)
+            if !limit && kept.exceeded && kept.recover > now && a.quota.recover <= kept.recover { a.quota = kept }
+        }
+    }
+    if a.unavailable != out || a.retry != retry || a.quota != had { changed = true }
+    if changed { a.updated = now }
+    changed
+}
+priv fn loosen(mut m: Model, limit: bool, forced: i64, now: i64) -> bool {
+    if m.limit() {
+        if limit {
+            let changed = false
+            let own: i64 = 0
+            if !m.own.is_empty() {
+                let (kept, cut) = clamp(mut m.own[0], now)
+                if kept { own = m.own[0].retry; changed = cut } else { m.own = []; changed = true }
+            }
+            let end = later(forced, own)
+            if m.quota.recover > forced { m.quota.recover = forced; changed = true }
+            if m.retry > end { m.retry = end; changed = true }
+            if changed { m.updated = now }
+            return changed
+        }
+        if !m.own.is_empty() {
+            let own = bare(m.own[0])
+            let (kept, _cut) = clamp(mut own, now)
+            if kept {
+                keep_marks(mut own, m)
+                own.name = m.name.clone()
+                own.covered = false
+                own.updated = now
+                m = own
+                return true
+            }
+        }
+    } else {
+        let (kept, cut) = clamp(mut m, now)
+        if kept { if cut { m.updated = now }; return cut }
+    }
+    if m.unavailable || m.retry != 0 || m.quota.exceeded || m.quota.recover != 0 || !m.own.is_empty() || m.covered || m.forced_until != 0 {
+        let _had = rested(mut m, now)
+        m.unavailable = false
+        m.quota = Quota {}
+        m.retry = 0
+        m.updated = now
+        return true
+    }
+    false
+}
+
+const ON_HOLD: str = "account_on_hold"
+
+/// Anthropic has put the account on hold, which it says when asked for a new token.
+priv fn on_hold(a: Account, f: router.failure.Failure) -> bool {
+    if a.runs_on() != "claude" || (f.status != 0 && f.status != 400) { return false }
+    if router.text.key(f.code) == ON_HOLD { return true }
+    let t = router.text.trim(f.shown())
+    let from = t.find("{") catch { NotFound {} => return false }
+    let to = t.len()
+    while to > from + 1 && t.byte(to - 1) != '}' { to -= 1 }
+    let whole = router.text.trim(router.text.part(t, from, t.len()))
+    let b = std.bytes.of_str(whole)
+    if !router.json.valid(b) { b = std.bytes.of_str(router.text.part(t, from, to)) }
+    if !router.json.valid(b) { return false }
+    let root = router.json.parse(b)
+    if word(b, root, "error") != "invalid_grant" { return false }
+    if word(b, root, "error_description") == ON_HOLD { return true }
+    let link = word(b, root, "error_uri")
+    for host in ["https://claude.ai/restricted", "https://claude.ai:443/restricted"] {
+        if router.text.without_prefix(link, host) is .Some(rest) { if rest == "" || rest.starts_with("/") || rest.starts_with("?") || rest.starts_with("#") { return true } }
+    }
+    false
+}
+
+priv fn word(b: [u8], root: router.json.Node, path: str) -> str { let v = router.json.get(b, root, path); if v.is_text() { router.text.key(router.json.text(b, v)) } else { "" } }
+
+/// The code kept with a refused refresh: the provider's own when it says something Blood acts on.
+priv fn refusal_code(f: router.failure.Failure, status: u32) -> str {
+    let k = router.text.key(f.code)
+    if status == 403 && k == "validation_required" { return k }
+    if status == 401 { return "unauthorized" }
+    if router.words.named(k) || k == router.fault.FINAL_401 || k == router.fault.OTHER_TOKEN || k == router.fault.UNREAD_401 || k == router.fault.POOL_PAUSED || k == router.fault.TRANSPORT { k } else { "" }
+}
+
+/// The provider shut the account out for good.
+priv fn shut(mut a: Account, f: router.fault.Fault, now: i64) {
+    a.updated = now
+    a.refusal = .Some(f.clone())
+    a.note = f.code.clone()
+    a.last = .Some(f.clone())
+    a.sign_in = false
+    a.status = .Disabled
+    a.disabled = true
+    a.shut = true
+    a.unavailable = true
+    a.retry = 0
+    a.refusals = 0
+    a.refresh_at = now + REFRESH_PAUSE
+}
+
+/// The provider refused the token, and a new one can't be had: the refresh token was refused before.
+pub fn Account.stuck(mut a: Account, now: i64) {
+    a.updated = now
+    a.unavailable = true
+    let said = match a.refusal { .Some(f) => if router.text.trim(f.message) == "" { DEAD } else { f.message.clone() }, .None => DEAD }
+    if a.off() { a.status = .Disabled; if a.note == "" { a.note = "disabled" } } else { a.status = .Failing; a.note = DEAD }
+    a.refresh_at = 0
+    a.retry = 0
+    a.refusals = 0
+    a.last = .Some(router.fault.Fault { code: "unauthorized", message: said, status: 401 })
+}
+const DEAD: str = "unauthorized (refresh token invalid)"
+
+/// A new token could not be had. The account goes on with its old one while that works; when the sign-in
+/// itself is dead, or the token already was, it is out until the owner signs in or a later try succeeds.
+pub fn Account.refresh_failed(mut a: Account, f: router.failure.Failure, now: i64) {
+    let google = a.runs_on() == "antigravity"
+    let raw = router.fault.Fault { message: f.shown(), status: f.status }
+    let refused = if google { f.status == 401 } else { raw.unauthorized() }
+    let dead = if google { f.status == 401 || f.code == router.fault.GRANT_GONE } else { refused || grant_words(f.code) || grant_words(raw.message) || (a.runs_on() == "codex" && raw.grant()) }
+    let grant = raw.grant() && (!google || dead)
+    if on_hold(a, f) { shut(mut a, router.fault.Fault { code: ON_HOLD, message: router.words.renewal(raw.message), status: 400 }, now); a.refresh_at = 0; return }
+    if f.fault().terms() { shut(mut a, router.fault.Fault { code: router.fault.TERMS, message: router.words.renewal(raw.message), status: 403 }, now); return }
+    if a.signed_out() { return }
+    let words = router.words.renewal(raw.message)
+    let status = if f.status == 0 && raw.unauthorized() { 401 } else { f.status }
+    a.updated = now
+    a.last = .Some(router.fault.Fault { code: refusal_code(f, status), message: words.clone(), status })
+    if dead || !a.sign_in || a.refusal is .None { a.refusal = .Some(router.fault.Fault { code: if f.code == router.fault.GRANT_GONE { f.code.clone() } else { "" }, message: words.clone(), status }) }
+    a.sign_in = a.sign_in || dead
+    if a.off() {
+        a.unavailable = true
+        a.status = .Disabled
+        if grant { a.note = "disabled (invalid grant)" } else if a.note == "" { a.note = "disabled" }
+        a.refresh_at = if grant { 0 } else if !dead { std.num.max(now + REFRESH_PAUSE, plus(now, f.retry_after ?? 0)) } else if a.rejected || a.token_until <= now { 0 } else { a.token_until }
+        return
+    }
+    let next = now + REFRESH_PAUSE
+    if grant && !dead {
+        a.refusals += 1
+        next = now + std.num.min(MINUTE << std.num.min(a.refusals - 1, 10).to_i64(), 30 * MINUTE)
+    } else { a.refusals = 0 }
+    if a.stale_token(now) {
+        a.unavailable = true
+        a.status = .Failing
+        if dead || (a.rejected && grant) {
+            a.refresh_at = 0
+            a.retry = 0
+            a.refusals = 0
+            a.last = .Some(router.fault.Fault { code: "unauthorized", message: words, status: 401 })
+            a.note = if refused && (!grant || !a.rejected) { "unauthorized" } else { DEAD }
+            return
+        }
+        a.note = if grant { "invalid grant (retrying)" } else { "token expired" }
+    } else if dead {
+        a.refresh_at = a.token_until
+        return
+    } else if a.token_until != 0 { next = std.num.min(next, a.token_until) }
+    a.refresh_at = std.num.max(next, plus(now, f.retry_after ?? 0))
+}

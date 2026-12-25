@@ -1,0 +1,323 @@
+/// The management API behind the owner's dashboard: accounts, config, client profiles, usage, logs and
+/// sign-in, answered as CLIProxyAPI answers them so its page and scripts work unchanged.
+///
+/// `Dashboard.answer` takes a request and gives the response. Everything outside the request comes in
+/// through the services in `effects.blood`, and accounts through `accounts.Keeper`. Someone also has to
+/// call `Dashboard.tend` every so often, because a sign-in goes on after the request that started it.
+namespace dashboard
+
+/// A request as the proxy received it. It has no `Show`: headers and body carry keys.
+pub struct Request {
+    pub method: str
+    /// The path as sent, still escaped.
+    pub path: str
+    pub query: str = ""
+    pub headers: Vec<accounts.Header> = []
+    pub body: Vec<u8> = []
+    /// The caller's address, after any trusted proxies.
+    pub client: str
+}
+
+pub struct Response { pub status: u32, pub headers: Vec<accounts.Header> = [], pub body: Vec<u8> = [] }
+
+pub struct Options {
+    pub version: str = "dev"
+    pub commit: str = "none"
+    pub built: str = "unknown"
+    /// `MANAGEMENT_PASSWORD`. Setting it also lets remote callers in.
+    pub password: str = ""
+    /// A GitHub token for the page's version check, or empty.
+    pub github_token: str = ""
+}
+
+/// The config as last read, so it's parsed only when it changes.
+priv struct Known { file: Vec<u8>, settings: settings.Settings }
+
+/// Give it back with `close`. Many threads may share one.
+pub linear struct Dashboard {
+    pub options: Options
+    priv gate: std.sync.Shared<std.sync.Mutex<settings.Gate>>
+    priv known: std.sync.Shared<std.sync.Mutex<Option<Known>>>
+    /// Held from reading the config to replacing it, so that no edit is lost to another.
+    priv editing: std.sync.Shared<std.sync.Mutex<u64>>
+    /// The same for account files.
+    priv filing: std.sync.Shared<std.sync.Mutex<u64>>
+    priv logins: std.sync.Shared<std.sync.Mutex<Vec<Session>>>
+    priv panel_tried: std.sync.Shared<std.sync.Mutex<i64>>
+}
+
+pub fn Dashboard.open(options: Options) -> Dashboard needs { std.sys.Random } fails { std.os.Errno } {
+    let salt: [u8; 32] = [0; 32]
+    let bytes = std.sys.Random.bytes(32)?
+    for i in 0..32 { salt[i] = bytes[i] }
+    Dashboard {
+        options: options.clone(), gate: std.sync.Shared.new_mutex(settings.Gate.new(salt)), known: std.sync.Shared.new_mutex<Option<Known>>(.None),
+        editing: std.sync.Shared.new_mutex<u64>(0), filing: std.sync.Shared.new_mutex<u64>(0), logins: std.sync.Shared.new_mutex<Vec<Session>>([]), panel_tried: std.sync.Shared.new_mutex<i64>(NEVER),
+    }
+}
+
+pub fn Dashboard.close(move d: Dashboard) {
+    let Dashboard { gate, known, editing, filing, logins, panel_tried, .. } = move d
+    std.sync.Shared.release_mutex(move gate)
+    std.sync.Shared.release_mutex(move known)
+    std.sync.Shared.release_mutex(move editing)
+    std.sync.Shared.release_mutex(move filing)
+    std.sync.Shared.release_mutex(move logins)
+    std.sync.Shared.release_mutex(move panel_tried)
+}
+
+/// Whether a path is this package's to answer. The proxy keeps the rest.
+pub fn owns(path: str) -> bool {
+    path == "/management.html" || path == "/v8/management" || path == "/v0/management" || path.starts_with("/v8/management/") || path.starts_with("/v0/management/")
+        || path == "/anthropic/callback" || path == "/codex/callback" || path == "/antigravity/callback"
+}
+
+/// A response being built.
+priv fn reply(status: u32, body: std.json.Value) -> Response {
+    Response { status, headers: [accounts.head("Content-Type", "application/json; charset=utf-8")], body: std.bytes.of_str(accounts.render(body)) }
+}
+priv fn refusal(status: u32, why: str) -> Response { reply(status, obj([("error", text(why))])) }
+priv fn explained(status: u32, error: str, message: str) -> Response { reply(status, obj([("error", text(error)), ("message", text(message))])) }
+priv fn empty(status: u32) -> Response { Response { status } }
+/// Sets a header, replacing one of that name.
+pub fn Response.with(move r: Response, name: str, value: str) -> Response {
+    r.headers.retain({ h => !std.text.eq_ignore_ascii_case(h.name, name) })
+    r.headers.push(accounts.head(name, value))
+    r
+}
+priv fn ok_reply() -> Response { reply(200, obj([("status", text("ok"))])) }
+
+/// A header by name, whatever its case, or empty.
+pub fn Request.header(r: Request, name: str) -> str {
+    for h in r.headers { if std.text.eq_ignore_ascii_case(h.name, name) { return h.value.clone() } }
+    ""
+}
+/// The first value of a query parameter, or empty.
+pub fn Request.asked(r: Request, name: str) -> str { let all = settings.query_values(r.query, name); if all.len() == 0 { "" } else { all[0].clone() } }
+/// The same without spaces around it.
+pub fn Request.asked_bare(r: Request, name: str) -> str { accounts.trimmed(r.asked(name)) }
+pub fn Request.has(r: Request, name: str) -> bool { settings.query_values(r.query, name).len() > 0 }
+
+/// The config as it is now. A file that can't be read or parsed leaves the last good one in force.
+priv fn current_config(d: Dashboard) -> Option<settings.Settings> needs { ConfigFile } {
+    let file: Option<Vec<u8>> = try { .Some(ConfigFile.read()?) } catch { std.sys.IoError { .. } => .None }
+    d.known.with_mutex({ mut k =>
+        if file is .Some(f) {
+            let same = match k { .Some(x) => x.file == f, .None => false }
+            if !same { if read_settings(f) is .Some(s) { k = .Some(Known { file: f.clone(), settings: s.clone() }) } }
+        }
+        match k { .Some(x) => Option<settings.Settings>.Some(x.settings.clone()), .None => Option<settings.Settings>.None }
+    })
+}
+
+/// Go also reads files in the flat layout from before v8, by moving their settings.
+priv fn read_settings(file: Vec<u8>) -> Option<settings.Settings> {
+    let moved = settings.normalize_layout(file, true) catch { settings.Refused { .. } => return .None }
+    .Some(settings.Settings.parse(moved.text) catch { settings.Refused { .. } => return .None })
+}
+
+/// What a request may use once it's let in.
+priv struct Seat { settings: settings.Settings, now: i64 }
+
+/// What an entry point needs. The proxy provides all of it once.
+pub bundle Needs = { ConfigFile, Traffic, Catalog, Outbound, LogFolder, Ports, Panel, Notes, accounts.Wire, accounts.Power, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+
+/// Answers one request.
+pub fn Dashboard.answer(d: Dashboard, k: accounts.Keeper, r: Request) -> Response needs { Needs } {
+    let out = route(d, k, r)
+    // Go sends these on before it gets to the headers below.
+    if out.status == 301 || out.status == 307 { return out }
+    out.headers.push(accounts.head("Access-Control-Allow-Origin", "*"))
+    out.headers.push(accounts.head("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS"))
+    out.headers.push(accounts.head("Access-Control-Allow-Headers", allowed_headers(r)))
+    out.headers.push(accounts.head("Access-Control-Expose-Headers", "X-CPA-TRACE-ID, X-CPA-VERSION, X-CPA-COMMIT, X-CPA-BUILD-DATE, X-CPA-SUPPORT-PLUGIN, X-CPA-SERVER-ID, X-CPA-HOME-VERSION, X-CPA-HOME-BUILD-DATE, X-SERVER-VERSION, X-SERVER-BUILD-DATE, Location, Retry-After, ETag, X-Request-Id, OpenAI-Request-Id"))
+    out
+}
+
+priv fn allowed_headers(r: Request) -> str {
+    let out: Vec<str> = []
+    for n in ["Authorization", "Content-Type", "X-Api-Key", "X-Goog-Api-Key", "Anthropic-Version", "Anthropic-Beta"] { out.push(n.clone()) }
+    if r.method == "OPTIONS" {
+        for n in r.header("Access-Control-Request-Headers").split(",") {
+            let name = header_case(accounts.trimmed(n))
+            if name != "" && !out.contains(name) { out.push(name) }
+        }
+    }
+    std.text.join(out, ", ")
+}
+
+/// `x-api-key` as `X-Api-Key`. A name with odd characters stays as it is, as in Go.
+priv fn header_case(name: str) -> str {
+    for i in 0..name.len() { if !settings.yml.one_of(name.byte(i), "!#$$%&'*+-.^_`|~") && !std.text.is_ascii_alnum(name.byte(i)) { return name.clone() } }
+    let out: str = ""
+    let first = true
+    for part in name.split("-") {
+        if !first { out.push("-") }
+        first = false
+        if part != "" { out.push(std.text.upper(part[0..1])); out.push(std.text.lower(part[1..part.len()])) }
+    }
+    out
+}
+
+priv fn route(d: Dashboard, k: accounts.Keeper, r: Request) -> Response needs { Needs } {
+    if r.method == "OPTIONS" { return empty(204) }
+    let path = { let p: str = ""; std.enc.push_percent_decode_lossy(mut p, r.path); p }
+    let now = accounts.now_ms()
+    let config = current_config(d)
+    if path == "/management.html" { return if r.method == "GET" { panel_page(d, config) } else { empty(404) } }
+    let sign_in = callback_provider(path)
+    if sign_in != "" { return if r.method == "GET" { browser_back(d, sign_in, r, now) } else { empty(404) } }
+    let .Some(s) = config else { return empty(404) }
+    // Go adds these routes when there is a key to guard them.
+    let rules = s.gate_rules(d.options.password)
+    if rules.secret == "" && rules.env_secret == "" { return empty(404) }
+    let place = find_route(r.method, path)
+    if place is .None {
+        let other = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { "$path/" }
+        if path != "" && find_route(r.method, other) is .Some(_) { return moved(r, if r.path.ends_with("/") { r.path[0..r.path.len() - 1].clone() } else { "${r.path}/" }) }
+        if !path.starts_with("/v0/management") { return empty(404) }
+    }
+    let key = settings.management_key(r.header("Authorization"), r.header("X-Management-Key"))
+    let refused = d.gate.with_mutex({ mut g => match try g.check(rules, r.client, key, now * 1_000_000) { .Ok(_) => Option<settings.Denied>.None, .Err(e) => Option<settings.Denied>.Some(e.clone()) } })
+    let out = match refused {
+        .Some(e) => refusal(e.status, e.message),
+        .None => {
+            // Go takes this one without the key. The page sends it anyway, and browsers use the callback pages.
+            if place is .Some(p) { if p.op is .Callback { return callback_request(d, r, now) } }
+            let seat = Seat { settings: s.clone(), now }
+            let done = match place { .Some(p) => serve(d, k, r, p, seat), .None => empty(404) }
+            if done.headers.find_index({ h => h.name == "X-CPA-SERVER-ID" }) is .None { done = done.with("X-CPA-SERVER-ID", s.server.id) }
+            done
+        },
+    }
+    out.with("X-CPA-VERSION", d.options.version).with("X-CPA-COMMIT", d.options.commit).with("X-CPA-BUILD-DATE", d.options.built).with("X-CPA-SUPPORT-PLUGIN", "0")
+}
+
+/// The same page without, or with, the slash at its end.
+priv fn moved(r: Request, to: str) -> Response {
+    let place = if r.query == "" { to.clone() } else { "$to?${r.query}" }
+    if r.method != "GET" { return Response { status: 307, headers: [accounts.head("Location", place)] } }
+    Response { status: 301, headers: [accounts.head("Location", place), accounts.head("Content-Type", "text/html; charset=utf-8")], body: std.bytes.of_str("<a href=\"${escape_html(place)}\">Moved Permanently</a>.\n\n") }
+}
+
+priv fn escape_html(s: str) -> str { s.replace("&", "&amp;").replace("'", "&#39;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&#34;") }
+
+@derive(Copy, Eq)
+priv enum Op {
+    Capabilities, Preview, Profiles, ProfileKeys, ProfileAccounts, Enroll,
+    Config, ConfigYaml, OldConfig, ServerId, LatestVersion, ApiCall, CooldownReset, SessionRelease, ModelDefinitions, ModelRefresh,
+    Logs, LogsClear, ErrorLogs, ErrorLog, RequestLog, KeyUsage, UsageQueue, InFlight,
+    Accounts, Upload, Delete, Models, Download, Status, Fields, Refresh, Verify,
+    Import, AuthUrl, SiwcStatus, SignInStatus, Cancel, Callback,
+    Plugins, PluginStore, PluginInstall, PluginDelete, PluginQuota, PluginRoute,
+}
+
+priv struct Place { op: Op, v8: bool = true, rest: str = "" }
+
+/// Method, path below `/v8/management/` and what it does. A path ending in `:` takes one more segment,
+/// and one ending in `*` takes everything after it.
+const ROUTES: [(str, str, Op); 57] = [
+    ("GET", "client-profiles/capabilities", .Capabilities), ("POST", "client-profiles/preview", .Preview),
+    ("GET", "client-profiles", .Profiles), ("POST", "client-profiles", .Profiles), ("PUT", "client-profiles/:", .Profiles), ("DELETE", "client-profiles/:", .Profiles),
+    ("GET", "client-profile-keys", .ProfileKeys), ("POST", "client-profile-keys", .ProfileKeys), ("PUT", "client-profile-keys/:", .ProfileKeys), ("DELETE", "client-profile-keys/:", .ProfileKeys),
+    ("GET", "client-profile-accounts", .ProfileAccounts), ("POST", "client-profile-accounts/enroll", .Enroll),
+    ("GET", "config", .Config), ("PUT", "config", .Config), ("PATCH", "config", .Config), ("GET", "config.yaml", .ConfigYaml), ("PUT", "config.yaml", .ConfigYaml),
+    ("GET", "config/*", .Config), ("PUT", "config/*", .Config), ("PATCH", "config/*", .Config), ("DELETE", "config/*", .Config),
+    ("GET", "server/server-id", .ServerId), ("GET", "server/latest-version", .LatestVersion), ("POST", "requests/api-call", .ApiCall),
+    ("POST", "routing/cooldown/reset", .CooldownReset), ("DELETE", "routing/session-affinity", .SessionRelease),
+    ("GET", "routing/model-definitions/:", .ModelDefinitions), ("POST", "routing/model-definitions/refresh", .ModelRefresh), ("POST", "models/refresh", .ModelRefresh),
+    ("GET", "observability/logs", .Logs), ("DELETE", "observability/logs", .LogsClear), ("GET", "observability/logs/errors", .ErrorLogs), ("GET", "observability/logs/errors/:", .ErrorLog),
+    ("GET", "observability/logs/requests/:", .RequestLog), ("GET", "observability/usage/api-keys", .KeyUsage), ("GET", "observability/usage/queue", .UsageQueue),
+    ("GET", "observability/requests/in-flight", .InFlight),
+    ("GET", "credentials", .Accounts), ("POST", "credentials", .Upload), ("DELETE", "credentials", .Delete), ("GET", "credentials/models", .Models), ("GET", "credentials/download", .Download),
+    ("PATCH", "credentials/status", .Status), ("PATCH", "credentials/fields", .Fields), ("POST", "credentials/refresh", .Refresh), ("POST", "credentials/verify", .Verify),
+    ("POST", "oauth/import", .Import), ("GET", "oauth/auth-url", .AuthUrl), ("POST", "oauth/auth-url", .AuthUrl), ("GET", "oauth/siwc/status", .SiwcStatus), ("GET", "credentials/siwc/status", .SiwcStatus),
+    ("GET", "oauth/status", .SignInStatus), ("DELETE", "oauth/session", .Cancel), ("GET", "oauth/callback", .Callback), ("POST", "oauth/callback", .Callback),
+    ("GET", "plugins", .Plugins), ("GET", "plugins/store", .PluginStore),
+]
+
+priv fn find_route(method: str, path: str) -> Option<Place> {
+    if path.starts_with("/v0/management/") {
+        let below: view str = path[15..path.len()]
+        if method == "POST" && below == "api-call" { return .Some(Place { op: .ApiCall, v8: false }) }
+        if method == "GET" && below == "auth-files" { return .Some(Place { op: .Accounts, v8: false }) }
+        if method == "GET" && below == "config" { return .Some(Place { op: .OldConfig, v8: false }) }
+        return .None
+    }
+    if !path.starts_with("/v8/management/") { return .None }
+    let below: view str = path[15..path.len()]
+    for i in 0..ROUTES.len() {
+        let (m, shape, op) = ROUTES[i]
+        if m != method { continue }
+        if shape == below { return .Some(Place { op }) }
+        let last = shape.len() - 1
+        if (shape.ends_with(":") || shape.ends_with("*")) && below.starts_with(shape[0..last]) {
+            let rest = below[last..below.len()].clone()
+            if shape.ends_with("*") || (rest != "" && !rest.contains("/")) { return .Some(Place { op, rest }) }
+        }
+    }
+    plugin_route(method, path[15..path.len()].clone())
+}
+
+priv fn serve(d: Dashboard, k: accounts.Keeper, r: Request, p: Place, s: Seat) -> Response needs { Needs } {
+    match p.op {
+        .Capabilities => capabilities(),
+        .Preview => preview_request(d, k, r, s),
+        .Profiles => profiles_request(d, k, r, p.rest, s),
+        .ProfileKeys => keys_request(d, r, p.rest),
+        .ProfileAccounts => private(reply(200, obj([("accounts", profile_accounts(k, s))]))),
+        .Enroll => enroll_request(d, k, r, s),
+        .Config => config_request(d, r, p.rest, false, s),
+        .ConfigYaml => config_request(d, r, "", true, s),
+        .OldConfig => old_config(s.settings),
+        .ServerId => private(reply(200, obj([("server-id", text(s.settings.server.id))]))),
+        .LatestVersion => latest_version(d, s),
+        .ApiCall => api_call(k, r, p.v8, s),
+        .CooldownReset => cooldown_reset(k, r, s),
+        .SessionRelease => session_release(k, r),
+        .ModelDefinitions => model_definitions(p.rest),
+        .ModelRefresh => model_refresh(),
+        .Logs => logs(r, s),
+        .LogsClear => logs_clear(s),
+        .ErrorLogs => error_logs(s),
+        .ErrorLog => error_log(p.rest),
+        .RequestLog => request_log(p.rest),
+        .KeyUsage => key_usage(s),
+        .UsageQueue => usage_queue(r),
+        .InFlight => in_flight(),
+        .Accounts => account_list(k, r, p.v8, s),
+        .Upload => upload_request(d, k, r),
+        .Delete => delete_request(d, k, r),
+        .Models => models_of(k, r),
+        .Download => download(k, r),
+        .Status => set_status(d, k, r),
+        .Fields => set_fields(d, k, r),
+        .Refresh => refresh(k, r, s),
+        .Verify => verify(k, r, s),
+        .Import => if r.asked_bare("provider") == "" { refusal(400, "provider is required") } else { refusal(404, "provider_not_found") },
+        .AuthUrl => auth_url(d, k, r, s),
+        .SiwcStatus => siwc_request(k, r, s),
+        .SignInStatus => sign_in_status(d, k, r, s),
+        .Cancel => cancel_request(d, r, s),
+        .Callback => empty(404),
+        .Plugins => plugins(),
+        .PluginStore => plugin_store(s),
+        .PluginInstall => plugin_install(p.rest),
+        .PluginDelete => plugin_delete(d, p.rest, s),
+        .PluginQuota => plugin_quota(k, r, s),
+        .PluginRoute => plugin_call(p.rest, r),
+    }
+}
+
+/// Browsers and proxies must not keep this answer.
+priv fn private(move r: Response) -> Response { r.with("Cache-Control", "no-store") }
+
+/// A random UUID, or `.None` when the system has no randomness to give.
+priv fn new_uuid() -> Option<str> needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return .None }
+    b[6] = (b[6] & 15) | 64
+    b[8] = (b[8] & 63) | 128
+    let h = std.enc.hex_str(b)
+    .Some("${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}")
+}
+priv fn no_randomness() -> Response { refusal(500, "no randomness available") }

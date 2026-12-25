@@ -1,0 +1,114 @@
+/// The seven ways an answer is carried from a provider to a client, behind one set of functions.
+namespace gateway
+
+@derive(Copy, Eq) pub enum Lane { Claude, ClaudeChat, ClaudeResponses, Codex, CodexChat, CodexMessages, Google }
+
+/// One answer being streamed. Exactly one of the lists has its one stream in it.
+pub struct Flow {
+    pub lane: Lane
+    priv claude: Vec<upstream.ClaudeStream> = []
+    priv claude_chat: Vec<upstream.ClaudeChatStream> = []
+    priv claude_responses: Vec<upstream.ClaudeResponsesStream> = []
+    priv codex: Vec<upstream.CodexStream> = []
+    priv codex_chat: Vec<upstream.CodexChatStream> = []
+    priv codex_messages: Vec<upstream.CodexMessagesStream> = []
+    priv google: Vec<google.response.Relay> = []
+    /// What ended Google's answer badly.
+    pub broken: Option<google.response.Broken> = .None
+    priv spoke: bool = false
+}
+
+pub fn Flow.new(lane: Lane, headers: Vec<(str, str)>, body: [u8], asked: str) -> Flow {
+    let f = Flow { lane }
+    match lane {
+        .Claude => f.claude.push(upstream.ClaudeStream.new()),
+        .ClaudeChat => f.claude_chat.push(upstream.ClaudeChatStream.new(body, asked)),
+        .ClaudeResponses => f.claude_responses.push(upstream.ClaudeResponsesStream.new(headers, body, asked)),
+        .Codex => f.codex.push(upstream.CodexStream.new(headers, body, asked)),
+        .CodexChat => f.codex_chat.push(upstream.CodexChatStream.new(body, asked)),
+        .CodexMessages => f.codex_messages.push(upstream.CodexMessagesStream.new(body, upstream.claude_tokens(body))),
+        .Google => {},
+    }
+    f
+}
+pub fn Flow.of_google(relay: google.response.Relay) -> Flow { let f = Flow { lane: .Google }; f.google.push(relay.clone()); f }
+
+priv fn take(mut f: Flow, step: google.response.Step, mut out: std.bytes.Bytes) -> bool {
+    for s in step.send { out.push_str(s); f.spoke = true }
+    if step.broken is .Some(b) { f.broken = .Some(b.clone()); return false }
+    true
+}
+
+/// Adds bytes from the provider and appends what the client gets. False once nothing more needs reading.
+pub fn Flow.feed(mut f: Flow, chunk: [u8], now_s: i64, mut out: std.bytes.Bytes) -> bool {
+    match f.lane {
+        .Claude => f.claude[0].feed(chunk, mut out),
+        .ClaudeChat => f.claude_chat[0].feed(chunk, now_s, mut out),
+        .ClaudeResponses => f.claude_responses[0].feed(chunk, now_s, mut out),
+        .Codex => f.codex[0].feed(chunk, now_s, mut out),
+        .CodexChat => f.codex_chat[0].feed(chunk, now_s, mut out),
+        .CodexMessages => f.codex_messages[0].feed(chunk, now_s, mut out),
+        .Google => { let step = f.google[0].push(chunk); take(mut f, step, mut out) },
+    }
+}
+
+/// The provider is done, or its connection broke with `broken`.
+pub fn Flow.finish(mut f: Flow, broken: Option<str>, now_s: i64, mut out: std.bytes.Bytes) {
+    match f.lane {
+        .Claude => f.claude[0].finish(broken, mut out),
+        .ClaudeChat => f.claude_chat[0].finish(now_s, mut out),
+        .ClaudeResponses => f.claude_responses[0].finish(now_s, mut out),
+        .Codex => f.codex[0].finish(now_s, mut out),
+        .CodexChat => f.codex_chat[0].finish(now_s, mut out),
+        .CodexMessages => f.codex_messages[0].finish(now_s, mut out),
+        .Google => { let step = f.google[0].finish(broken is .None); let _ = take(mut f, step, mut out) },
+    }
+}
+
+/// Something meant for the client has come, so a failure can't be an HTTP error any more.
+pub fn Flow.started(f: Flow) -> bool {
+    match f.lane {
+        .Claude => f.claude[0].started, .ClaudeChat => f.claude_chat[0].started, .ClaudeResponses => f.claude_responses[0].started,
+        .Codex => f.codex[0].started, .CodexChat => f.codex_chat[0].started, .CodexMessages => f.codex_messages[0].started, .Google => f.spoke,
+    }
+}
+pub fn Flow.failure(f: Flow) -> Option<upstream.Failure> {
+    match f.lane {
+        .Claude => f.claude[0].failure.clone(), .ClaudeChat => f.claude_chat[0].failure.clone(), .ClaudeResponses => f.claude_responses[0].failure.clone(),
+        .Codex => f.codex[0].failure.clone(), .CodexChat => f.codex_chat[0].failure.clone(), .CodexMessages => f.codex_messages[0].failure.clone(), .Google => .None,
+    }
+}
+pub fn use_of(u: upstream.Usage) -> Usage { Usage { input: u.input, output: u.output, cached: u.cached, reasoning: u.reasoning } }
+pub fn use_of_google(u: Option<google.response.Usage>) -> Usage { match u { .Some(x) => Usage { input: x.prompt, output: x.output, cached: x.cached, reasoning: x.thoughts }, .None => Usage {} } }
+pub fn Flow.used(f: Flow) -> Usage {
+    match f.lane {
+        .Claude => use_of(f.claude[0].usage), .ClaudeChat => use_of(f.claude_chat[0].usage), .ClaudeResponses => use_of(f.claude_responses[0].usage),
+        .Codex => use_of(f.codex[0].usage), .CodexChat => use_of(f.codex_chat[0].usage), .CodexMessages => use_of(f.codex_messages[0].usage), .Google => use_of_google(f.google[0].spent()),
+    }
+}
+/// The id of a Claude message, by which a thread goes on from it.
+pub fn Flow.message_id(f: Flow) -> str { if f.lane is .Claude { f.claude[0].message_id.clone() } else { "" } }
+pub fn Flow.continuation(f: Flow) -> str { if f.lane is .Google { f.google[0].continuation() } else { "" } }
+pub fn Flow.signatures(f: Flow) -> Vec<str> { if f.lane is .Google { f.google[0].signatures() } else { [] } }
+pub fn Flow.kept(f: Flow) -> Vec<(str, str)> { if f.lane is .Google { pairs_of(f.google[0].kept()) } else { [] } }
+pub fn pairs_of(k: Vec<google.chat.Kept>) -> Vec<(str, str)> { let out: Vec<(str, str)> = []; for x in k { out.push((x.call.clone(), x.signature.clone())) }; out }
+
+/// Puts the name the owner wants shown where an answer names its model.
+pub fn shown_in(json: str, name: str) -> str {
+    let d = upstream.doc(json)
+    for at in ["model", "message.model", "response.model", "modelVersion"] { if d.get(at).is_text() { let _ = d.put(at, name) } }
+    d.str()
+}
+/// The same for whole events of a stream.
+pub fn shown_in_events(text: [u8], name: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 32)
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let line = upstream.text_of(text[at..end])
+        let ends: str = if end < text.len() { "\n" } else { "" }
+        if line.starts_with("data: {") && line.contains("odel") && upstream.is_json(line[6..line.len()]) { out.push_str("data: ${shown_in(line[6..line.len()].clone(), name)}$ends") } else { out.push_bytes(text[at..end]); out.push_str(ends) }
+        at = end + 1
+    }
+    out
+}

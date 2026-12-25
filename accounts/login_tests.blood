@@ -1,0 +1,139 @@
+/// Signing in, from the page to the saved file.
+namespace accounts.login_tests
+
+const DIR: str = "/auth"
+const NOON: i64 = 1_798_113_600_000
+
+priv fn param(url: str, key: str) -> str { std.url.query_param(url[(url.find("?") ?? 0) + 1..url.len()].clone(), key) catch { NotFound { .. } => "", std.Malformed { .. } => "" } }
+
+test "each page asks for what Go's asks for, with a fresh state and a PKCE challenge" {
+    provide { std.sys.Host } {
+        let c = accounts.Login.begin(.Claude)?
+        assert c.url.starts_with("https://claude.ai/oauth/authorize?") && param(c.url, "redirect_uri") == "http://localhost:54545/callback" && param(c.url, "scope").starts_with("org:create_api_key user:profile")
+        assert c.state.len() == 43 && param(c.url, "state") == c.state && param(c.url, "code_challenge").len() == 43 && param(c.url, "code_challenge_method") == "S256"
+        let x = accounts.Login.begin(.Codex)?
+        assert x.url.starts_with("https://auth.openai.com/oauth/authorize?") && x.state.len() == 32 && param(x.url, "scope") == "openid email profile offline_access"
+        let g = accounts.Login.begin(.Antigravity, 40_000)?
+        assert param(g.url, "redirect_uri") == "http://localhost:40000/oauth-callback" && param(g.url, "access_type") == "offline"
+        assert accounts.Login.begin(.Codex)?.state != x.state
+    }
+    // RFC 7636, appendix B.
+    assert accounts.challenge_of("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+}
+
+/// Signs in with the made-up provider, whatever its code.
+priv fn sign_in(p: accounts.Provider) -> accounts.Account needs { accounts.Wire, std.sys.Clock, std.sys.Random } fails { accounts.LoginError, std.os.Errno } {
+    let l = accounts.Login.begin(p)?
+    l.finish(accounts.Callback { code: "the-code", state: l.state.clone() })?
+}
+
+test "a sign-in becomes a file named like Go's, and signing in again keeps the owner's settings" {
+    for p in [accounts.Provider.Claude, accounts.Provider.Codex, accounts.Provider.Antigravity] {
+        provide { std.sys.MemFs, std.sys.Random.Live, accounts.fakes.Control.Fake(accounts.fakes.Provider {}), accounts.fakes.Wired, accounts.keeper_tests.Dial.At(NOON), accounts.keeper_tests.Dialled, accounts.Power.Always } {
+            let f = accounts.Folder.at(DIR)
+            let first = f.save_login(sign_in(p)?)?.account
+            let expected: str = match p {
+                .Claude => "claude-${accounts.short_hash("org-1")}-me@example.com.json", .Codex => "codex-${accounts.short_hash("acct")}-me@example.com-plus.json"
+                .Antigravity => "antigravity-${accounts.google.binding("1234567890")}.json",
+            }
+            assert first.id == expected && first.email() == "me@example.com" && first.access_token() == "access-1" && first.refresh_token() == "login-1"
+            assert f.edit(first.id, [("note", .Some(accounts.text_value("mine"))), ("priority", .Some(std.json.Value.from_i64(3))), ("proxy_url", .Some(accounts.text_value("http://x")))]) is .Ok(_)
+            let again = f.save_login(sign_in(p)?)?.account
+            assert again.id == expected && again.refresh_token() == "login-2" && accounts.field(again.doc, "note") == "mine" && accounts.field(again.doc, "proxy_url") == "http://x"
+            let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            assert k.all().len() == 1 && k.bad_files().len() == 0
+            let renewed = k.force(expected)?
+            assert accounts.field(renewed.doc, "note") == "mine" && renewed.access_token() != "access-2"
+        }
+    }
+}
+
+test "what a Claude file holds is what Go would have written" {
+    provide { std.sys.MemFs, std.sys.Random.Live, accounts.fakes.Control.Fake(accounts.fakes.Provider {}), accounts.fakes.Wired, accounts.keeper_tests.Dial.At(NOON), accounts.keeper_tests.Dialled } {
+        let a = accounts.Folder.at(DIR).save_login(sign_in(.Claude)?)?.account
+        assert std.sys.Fs.read_text("$DIR/${a.id}")? == "{\"access_token\":\"access-1\",\"account_uuid\":\"acc-1\",\"disabled\":false,\"email\":\"me@example.com\",\"expired\":\"2026-12-24T20:00:00Z\",\"id_token\":\"\",\"last_refresh\":\"2026-12-24T12:00:00Z\",\"organization_name\":\"Mine\",\"organization_type\":\"claude_max\",\"organization_uuid\":\"org-1\",\"rate_limit_tier\":\"t20\",\"refresh_token\":\"login-1\",\"type\":\"claude\"}"
+    }
+}
+
+test "a damaged file in the way is left alone and the sign-in goes beside it" {
+    provide { std.sys.MemFs, std.sys.Random.Live, accounts.fakes.Control.Fake(accounts.fakes.Provider {}), accounts.fakes.Wired, accounts.keeper_tests.Dial.At(NOON), accounts.keeper_tests.Dialled } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let name = "claude-${accounts.short_hash("org-1")}-me@example.com"
+        std.sys.write_text("$DIR/$name.json", "{\"type\":\"claude\",\"refresh_tok")?
+        let s = accounts.Folder.at(DIR).save_login(sign_in(.Claude)?)?
+        assert s.account.id == "$name-2.json" && s.in_the_way == .Some(accounts.BadFile { id: "$name.json", trouble: .Malformed })
+        assert std.sys.Fs.read_text("$DIR/$name.json")? == "{\"type\":\"claude\",\"refresh_tok"
+    }
+}
+
+test "an earlier Claude file of the same account is replaced, and one that isn't is left" {
+    provide { std.sys.MemFs, std.sys.Random.Live, accounts.fakes.Control.Fake(accounts.fakes.Provider {}), accounts.fakes.Wired, accounts.keeper_tests.Dial.At(NOON), accounts.keeper_tests.Dialled } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let old = accounts.claude.file_name("me@example.com", "", "acc-1")
+        std.sys.write_text("$DIR/$old", "{\"type\":\"claude\",\"email\":\"me@example.com\",\"account_uuid\":\"acc-1\",\"note\":\"mine\",\"disabled\":true}")?
+        std.sys.write_text("$DIR/claude-me@example.com.json", "{\"type\":\"claude\",\"email\":\"me@example.com\",\"organization_uuid\":\"org-2\"}")?
+        let a = accounts.Folder.at(DIR).save_login(sign_in(.Claude)?)?.account
+        assert accounts.field(a.doc, "note") == "mine" && a.is_disabled() && !std.sys.Fs.exists("$DIR/$old")? && std.sys.Fs.exists("$DIR/claude-me@example.com.json")?
+    }
+}
+
+test "an old Antigravity file is reused only once its own token proves whose it is" {
+    provide { std.sys.MemFs, std.sys.Random.Live, accounts.fakes.Control.Fake(accounts.fakes.Provider {}), accounts.fakes.Wired, accounts.keeper_tests.Dial.At(NOON), accounts.keeper_tests.Dialled } {
+        std.sys.Fs.make_dir_all(DIR)?
+        std.sys.write_text("$DIR/antigravity-me@example.com.json", accounts.fakes.file(.Antigravity, "old", "2020-01-01T00:00:00Z"))?
+        let fresh = sign_in(.Antigravity)?
+        let p = accounts.fakes.Control.look()
+        p.subject = "999"
+        accounts.fakes.Control.set(p)
+        let refused: Result<accounts.Saved, accounts.LoginError> = try accounts.Folder.at(DIR).save_login(fresh)
+        assert refused is .Err(.Ambiguous(_))
+        p.subject = "1234567890"
+        accounts.fakes.Control.set(p)
+        let a = accounts.Folder.at(DIR).save_login(fresh)?.account
+        assert a.id == "antigravity-me@example.com.json" && a.refresh_token() == "login-1" && accounts.google.is_unified(a.doc)
+    }
+}
+
+test "the wrong state, a refusal and a stranger's request end nothing and get nothing" {
+    provide { std.sys.Random.Live, accounts.fakes.Control.Fake(accounts.fakes.Provider {}), accounts.fakes.Wired, std.sys.Clock.Fixed } {
+        let l = accounts.Login.begin(.Codex)?
+        let wrong: Result<accounts.Account, accounts.LoginError> = try l.finish(accounts.Callback { code: "c", state: "x" })
+        assert wrong is .Err(.WrongState)
+        let denied: Result<accounts.Account, accounts.LoginError> = try l.finish(accounts.Callback { error: "access_denied", state: l.state.clone() })
+        assert denied is .Err(.Denied(_)) && accounts.fakes.Control.look().urls.len() == 0
+        for t in ["/auth/callback?code=c&state=x", "/auth/callback?code=c", "/favicon.ico", "/?code=c&state=${l.state}"] { let (page, got) = l.receive("GET", t); assert got is .None && page.status >= 400 }
+        let (page, got) = l.receive("GET", "/auth/callback?code=a%2Fb+c&state=${l.state}")
+        assert page.status == 200 && got == .Some(accounts.Callback { code: "a/b c", state: l.state.clone() })
+    }
+}
+
+test "the browser's visit is heard on this machine" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = accounts.Login.begin(.Antigravity, 51_987)?
+        let got: Result<accounts.Callback, accounts.LoginError> = .Err(.TimedOut)
+        let reply = std.bytes.Bytes.new()
+        scope {
+            let waiting = fork { l.wait(20_000)? }
+            for tries in 0..200u64 {
+                let up = visit("GET /nope HTTP/1.1\r\nHost: x\r\n\r\n") != ""
+                if up || tries == 199 { break }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+            reply.push_str(visit("GET /oauth-callback?code=abc&state=${l.state} HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+            got = std.tasks.Task.join(move waiting)
+        }
+        assert got is .Ok(c) && c.code == "abc"
+        assert reply.to_str()?.contains("Signed in")
+    }
+}
+priv fn visit(ask: str) -> str needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(51_987), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, ask)?
+        let b = std.bytes.Bytes.new()
+        while std.sys.Net.recv(fd, mut b)? > 0 {}
+        std.text.from_utf8_lossy(b)
+    } catch { std.sys.IoError { .. } => "" }
+}

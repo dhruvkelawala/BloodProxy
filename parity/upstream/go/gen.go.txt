@@ -1,0 +1,98 @@
+package buildinfo
+
+import (
+	"fmt"
+	"math/rand"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// Bits are the awkward pieces random strings are made of.
+var Bits = []string{"a", "text", " ", "\\\"", "\\\\", "\\n", "\\u0069", "\\ud83d\\ude42", "\\ud800", "\\u0000", "<", ">", "&", "\u2028", "🙂", "é", "\\/", "\\t", "/", "{", "}", "[", "]", ":", ",", "1", "\u00a0", "\\u003c", "\x7f"}
+
+func Soup(r *rand.Rand, n int) string {
+	var b strings.Builder
+	for i := r.Intn(n); i > 0; i-- {
+		b.WriteString(Bits[r.Intn(len(Bits))])
+	}
+	return b.String()
+}
+
+func Pick[T any](r *rand.Rand, xs ...T) T { return xs[r.Intn(len(xs))] }
+
+func gap(r *rand.Rand) string {
+	if r.Intn(6) == 0 {
+		return Pick(r, " ", "\n", "\t ", "  ")
+	}
+	return ""
+}
+
+// Value is a random JSON value whose object keys come from keys.
+func Value(r *rand.Rand, depth int, keys []string) string {
+	k := r.Intn(10)
+	if depth <= 0 && k >= 6 {
+		k = r.Intn(6)
+	}
+	switch k {
+	case 0:
+		return Pick(r, "true", "false", "null")
+	case 1, 2:
+		return Pick(r, "0", "1", "-1", "12", "1.5", "1e3", "-0.25", "0.1", "9007199254740993", "1.0", "1E-7", "12345678901234567890", "3.14159")
+	case 3, 4, 5:
+		return `"` + Soup(r, 5) + `"`
+	case 6, 7:
+		var b strings.Builder
+		b.WriteString("[" + gap(r))
+		for i, n := 0, r.Intn(4); i < n; i++ {
+			if i > 0 {
+				b.WriteString(gap(r) + "," + gap(r))
+			}
+			b.WriteString(Value(r, depth-1, keys))
+		}
+		return b.String() + gap(r) + "]"
+	}
+	var b strings.Builder
+	b.WriteString("{" + gap(r))
+	for i, n := 0, r.Intn(5); i < n; i++ {
+		if i > 0 {
+			b.WriteString(gap(r) + "," + gap(r))
+		}
+		fmt.Fprintf(&b, "%q%s:%s%s", Pick(r, keys...), gap(r), gap(r), Value(r, depth-1, keys))
+	}
+	return b.String() + gap(r) + "}"
+}
+
+// Diff counts differences per function and prints the first few of each.
+type Diff struct {
+	T   *testing.T
+	Bad map[string]int
+	N   map[string]int
+}
+
+func NewDiff(t *testing.T) *Diff { return &Diff{T: t, Bad: map[string]int{}, N: map[string]int{}} }
+
+func (d *Diff) Same(what, in, a, b string) {
+	d.N[what]++
+	if a == b {
+		return
+	}
+	if d.Bad[what]++; d.Bad[what] <= 3 {
+		if len(in) > 1500 {
+			in = in[:1500] + "..."
+		}
+		d.T.Errorf("%s\n   in    %s\n   go    %s\n   blood %s", what, in, a, b)
+	}
+}
+
+func (d *Diff) Done() { d.T.Logf("compared: %v differences: %v", d.N, d.Bad) }
+
+// N is how many random inputs each comparison runs.
+func N() int {
+	if n, err := strconv.Atoi(os.Getenv("BLOOD_N")); err == nil {
+		return n
+	}
+	return 100000
+}
+

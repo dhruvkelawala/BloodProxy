@@ -1,0 +1,393 @@
+package executor
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"math/rand"
+	"net/http"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/MoeForge/moego/ojson"
+	blood "github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	sigcompat "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+)
+
+var chatNames = []string{"shell", "apply_patch", "mcp__server__" + strings.Repeat("very_long_name", 6), "mcp__other__" + strings.Repeat("very_long_name", 6), strings.Repeat("n", 70), "with space", "é.name", "x"}
+
+func chatName(r *rand.Rand) string { return blood.Pick(r, chatNames...) }
+
+func chatTool(r *rand.Rand) string {
+	fn := object(r, `"name":"`+chatName(r)+`"`, maybe(r, 6, `"description":`+blood.Pick(r, text(r), `null`)), maybe(r, 8, `"parameters":`+codexSchema(r)), maybe(r, 4, `"strict":`+blood.Pick(r, "true", "false", "null")))
+	full := object(r, `"type":"function"`, `"function":`+fn, maybe(r, 1, `"cache_control":{"type":"ephemeral"}`))
+	return blood.Pick(r, full, full, full, full, `{"type":"web_search"}`, `{"type":"custom","custom":{"name":"`+chatName(r)+`","description":"d","format":{"type":"grammar","grammar":{"syntax":"lark","definition":"x"}}}}`, `{"type":"custom","name":"apply_patch","format":{"type":"text"}}`, `{"type":"function"}`, `{"name":"x"}`)
+}
+
+func chatPart(r *rand.Rand) string {
+	return blood.Pick(r, `{"type":"text","text":`+text(r)+`}`, `{"type":"text","text":`+text(r)+`}`, `{"type":"text","text":""}`, `{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA","detail":"high"}}`, `{"type":"image_url","image_url":{"url":"https://a/b.png"}}`, `{"type":"file","file":{"file_data":"data:application/pdf;base64,AAAA","filename":"a.pdf"}}`, `{"type":"file","file":{}}`, `{"type":"input_audio","input_audio":{"data":"AAAA","format":"wav"}}`, `{"type":"input_image","image_url":"u","detail":"low"}`)
+}
+
+func chatMessage(r *rand.Rand) string {
+	id := func() string {
+		return blood.Pick(r, "c1", "c2", "c3", "c1", "", "call_"+strings.Repeat("long", 20))
+	}
+	call := func(r *rand.Rand) string {
+		name := chatName(r)
+		args := blood.Pick(r, `"{}"`, `"{\"input\":\"*** Begin Patch\\n\"}"`, `""`, `"{\"a\": 1}"`, `"{\"input\":\"a\",\"b\":1}"`)
+		if r.Intn(6) == 0 {
+			return object(r, `"id":"`+id()+`"`, `"type":"custom"`, `"custom":{"name":"`+name+`","input":"p"}`)
+		}
+		return object(r, maybe(r, 9, `"id":"`+id()+`"`), `"type":"`+blood.Pick(r, "function", "function", "function", "other")+`"`, `"function":{"name":"`+name+`","arguments":`+args+`}`)
+	}
+	switch r.Intn(9) {
+	case 0:
+		return object(r, `"role":"`+blood.Pick(r, "system", "developer")+`"`, `"content":`+blood.Pick(r, text(r), many(r, 2, chatPart)))
+	case 1, 2, 3:
+		return object(r, `"role":"user"`, `"content":`+blood.Pick(r, text(r), many(r, 3, chatPart), many(r, 3, chatPart)))
+	case 4, 5, 6:
+		return object(r, `"role":"assistant"`, maybe(r, 7, `"content":`+blood.Pick(r, text(r), "null", many(r, 2, chatPart))), maybe(r, 6, `"tool_calls":`+many(r, 3, call)), maybe(r, 2, `"reasoning_content":"why"`))
+	}
+	return object(r, `"role":"tool"`, `"tool_call_id":"`+id()+`"`, `"content":`+blood.Pick(r, text(r), many(r, 3, chatPart), `"[{\"type\":\"image_url\",\"image_url\":{\"url\":\"u\"}}]"`, `{"a":1}`, "null"))
+}
+
+func chatRequest(r *rand.Rand, model string) string {
+	choice := blood.Pick(r, `"auto"`, `"none"`, `"required"`, `{"type":"function","function":{"name":"`+chatName(r)+`"}}`, `{"type":"custom","custom":{"name":"`+chatName(r)+`"}}`, `{"type":"allowed_tools"}`, `{"type":"function","function":{}}`)
+	format := blood.Pick(r, `{"type":"text"}`, `{"type":"json_object"}`, `{"type":"json_schema","json_schema":{"name":"n","strict":true,"schema":{"type":"object","properties":{"a":{"type":"string"}},"additionalProperties":false}}}`, `{"type":"json_schema"}`)
+	return object(r, `"model":"`+model+`"`, `"messages":`+many(r, 8, chatMessage), maybe(r, 6, `"tools":`+many(r, 4, chatTool)), maybe(r, 4, `"tool_choice":`+choice), maybe(r, 3, `"parallel_tool_calls":`+blood.Pick(r, "true", "false")),
+		maybe(r, 5, `"reasoning_effort":`+blood.Pick(r, `"low"`, `"high"`, `" medium "`, `""`, `"none"`, `null`, `"xhigh"`, `"max"`, `"minimal"`, `"auto"`, `"ultra"`)), maybe(r, 3, `"max_tokens":`+blood.Pick(r, "100", "0", "5", "70000", "null")), maybe(r, 2, `"max_completion_tokens":2048`),
+		maybe(r, 3, `"temperature":`+blood.Pick(r, "0.5", "0", "2", "1")), maybe(r, 2, `"top_p":0.9`), maybe(r, 2, `"stop":`+blood.Pick(r, `"END"`, `["a","b"]`, `null`)), maybe(r, 3, `"response_format":`+format), maybe(r, 2, `"service_tier":`+blood.Pick(r, `"fast"`, `"flex"`, `"Ultrafast"`, `"default"`)),
+		maybe(r, 2, `"user":"u1"`), maybe(r, 2, `"text":{"verbosity":"low"}`), maybe(r, 1, `"prompt_cache_key":" k "`), maybe(r, 1, `"verbosity":"high"`), `"stream":true`, maybe(r, 3, `"stream_options":{"include_usage":true}`))
+}
+
+// toCodex sends src through Go's Codex executor and Blood, and compares the bodies.
+func toCodex(d *blood.Diff, r *rand.Rand, ex *CodexExecutor, name string, from sdktranslator.Format, model, src string) {
+	stream := r.Intn(2) == 0
+	plan := blood.Pick(r, "pro", "free")
+	wire := &captureWire{}
+	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(wire))
+	auth := &cliproxyauth.Auth{ID: "a", Provider: "codex", Attributes: map[string]string{"plan_type": plan}, Metadata: map[string]any{"access_token": "test-token", "account_id": "acct_1"}}
+	req := listed(cliproxyexecutor.Request{Model: model, Payload: []byte(src)}, plan)
+	opts := cliproxyexecutor.Options{SourceFormat: from, OriginalRequest: bytes.Clone([]byte(src)), Headers: http.Header{"User-Agent": {"curl/8"}}, Stream: stream}
+	var err error
+	if stream {
+		_, err = ex.ExecuteStream(ctx, auth, req, opts)
+	} else {
+		_, err = ex.Execute(ctx, auth, req, opts)
+	}
+	msg := ""
+	if err != nil && !strings.Contains(err.Error(), "captured") {
+		msg = err.Error()
+	}
+	got := blood.Call("to.codex", []byte(name), []byte(src), []byte(model), []byte(plan), []byte(map[bool]string{true: "1"}[stream]), []byte("User-Agent"), []byte("curl/8"))
+	in := fmt.Sprintf("%s plan=%s stream=%v\n     %s", model, plan, stream, src)
+	d.Same(name+".codex.error", in, msg, string(got[0]))
+	if msg == "" && len(got) > 1 {
+		d.Same(name+".codex.body", in, string(wire.body), string(got[1]))
+		// Known difference: Go says "codex-tui" for a client that isn't Codex. Blood says nothing.
+		wire.headers.Del("Originator")
+		d.Same(name+".codex.headers", in, headerText(wire.headers), bloodHeaders(got[2:]))
+	}
+}
+
+func gptModel(r *rand.Rand) string {
+	return blood.Pick(r, "gpt-6.3-astra", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.5") + maybe(r, 1, "(high)")
+}
+
+func codexWithoutDisguise() *CodexExecutor {
+	cfg := &config.Config{}
+	cfg.Codex.DisableCodexCloaking = true
+	return NewCodexExecutor(cfg)
+}
+
+func TestBloodToCodex(t *testing.T) {
+	d := blood.NewDiff(t)
+	r := rand.New(rand.NewSource(21))
+	ex := codexWithoutDisguise()
+	for i := 0; i < blood.N(); i++ {
+		model := gptModel(r)
+		toCodex(d, r, ex, "chat", sdktranslator.FormatOpenAI, model, chatRequest(r, model))
+	}
+	d.Done()
+}
+
+// foreignRequest is a Claude request with the things only a translation has to deal with.
+func foreignRequest(r *rand.Rand, model string) string {
+	names := []string{"shell", "Read", "mcp__srv__" + strings.Repeat("long_name", 8), "mcp__cluster__abc-1a2b3c4d-9f_" + strings.Repeat("tool", 10), strings.Repeat("n", 70), "web_search", "with space"}
+	name := func() string { return blood.Pick(r, names...) }
+	schema := func(r *rand.Rand) string {
+		return blood.Pick(r, `{"type":"object","properties":{"b":{"type":"string","pattern":"^\\p{L}$"},"a":{"$id":"x","type":"number","minimum":1.0}},"$schema":"http://x"}`, `{"properties":{"a":true}}`, `{"type":["object","null"]}`, `{"type":"","patternProperties":{"\\p{L}":{},"<k>":{"$schema":"y"}}}`, `null`, `{"type":"object","properties":null,"required":["é<"]}`, `{"type":"string"}`, codexSchema(r))
+	}
+	tool := func(r *rand.Rand) string {
+		if r.Intn(8) == 0 {
+			return blood.Pick(r, `{"type":"web_search_20250305","name":"web_search","max_uses":5,"allowed_domains":["a.com"]}`, `{"type":"web_search_20260209","name":"web_search","user_location":{"type":"approximate","city":"X"}}`)
+		}
+		return object(r, `"name":"`+name()+`"`, maybe(r, 5, `"description":"d<1>"`), maybe(r, 9, `"input_schema":`+schema(r)), maybe(r, 1, `"type":"custom"`), maybe(r, 1, `"type":"function"`), maybe(r, 2, `"defer_loading":true`), cacheControl(r, 2), maybe(r, 2, `"strict":`+blood.Pick(r, "true", "false")))
+	}
+	id := func() string {
+		return blood.Pick(r, "toolu_1", "toolu_2", "toolu_3", "", "toolu_"+strings.Repeat("x", 70))
+	}
+	image := func() string {
+		return `{"type":"image","source":` + blood.Pick(r, `{"type":"base64","media_type":"image/png","data":"AAAA"}`, `{"type":"url","url":" https://a/b.png "}`, `{"type":"url","url":"ftp://a"}`, `{"type":"file","file_id":"f1"}`, `{"base64":"BB","mime_type":"image/gif"}`, `{"data":"CC"}`) + `}`
+	}
+	document := func() string {
+		return object(r, `"type":"document"`, `"source":`+blood.Pick(r, `{"type":"base64","media_type":"application/pdf","data":"AAAA"}`, `{"type":"base64","media_type":"text/csv","data":"AAAA"}`, `{"type":"text","media_type":"text/plain","data":"words"}`, `{"type":"url","url":"http://a/b.pdf"}`, `{"type":"content","content":[{"type":"text","text":"p1"},`+image()+`]}`, `{"type":"content","content":"text"}`, `{"type":"content","content":[]}`), maybe(r, 4, `"title":"T"`), maybe(r, 3, `"context":" C "`), maybe(r, 1, `"filename":"f.pdf"`))
+	}
+	reference := func() string {
+		return `{"type":"tool_reference","` + blood.Pick(r, "tool_name", "name") + `":"` + name() + `"}`
+	}
+	result := func(r *rand.Rand) string {
+		return blood.Pick(r, `{"type":"text","text":`+text(r)+`}`, `{"type":"text","text":`+text(r)+`}`, image(), document(), reference(), reference(), `{"type":"other"}`)
+	}
+	block := func(r *rand.Rand) string {
+		switch r.Intn(14) {
+		case 0, 1, 2:
+			return object(r, `"type":"text"`, `"text":`+text(r), cacheControl(r, 1))
+		case 3:
+			return image()
+		case 4:
+			return document()
+		case 5, 6:
+			return object(r, `"type":"tool_use"`, `"id":"`+id()+`"`, `"name":"`+name()+`"`, maybe(r, 9, `"input":`+blood.Pick(r, `{}`, `{"a": 1}`, `{"cmd":"é<"}`)))
+		case 7, 8, 9:
+			return object(r, `"type":"tool_result"`, `"tool_use_id":"`+id()+`"`, maybe(r, 9, `"content":`+blood.Pick(r, text(r), many(r, 3, result), many(r, 3, result), image(), document(), `{"type":"x"}`, `null`)), maybe(r, 1, `"is_error":true`))
+		case 10, 11:
+			return object(r, `"type":"thinking"`, `"thinking":`+text(r), fmt.Sprintf(`"signature":%q`, blood.Pick(r, gptSignature(r), gptSignature(r), "cpa:commentary:v1", "EgA=")))
+		case 12:
+			return blood.Pick(r, reference(), `{"type":"tool_search_tool_result","tool_use_id":"x","content":{"type":"tool_search_tool_search_result","tool_references":[`+reference()+`,`+reference()+`]}}`, `{"type":"container_upload","file_id":"f"}`, `{"type":"redacted_thinking","data":"x"}`)
+		}
+		return `{"type":"text","text":"x-anthropic-billing-header: a=b"}`
+	}
+	addition := func(r *rand.Rand) string {
+		return blood.Pick(r, `{"type":"text","text":`+text(r)+`}`, `{"type":"tool_addition","tool":{"type":"tool_definition","definition":`+tool(r)+`}}`, `{"type":"tool_addition","tool":{"type":"tool_reference","name":"`+name()+`"}}`, `{"type":"tool_addition","tool":{"definition":`+tool(r)+`}}`)
+	}
+	message := func(r *rand.Rand) string {
+		role := blood.Pick(r, "user", "user", "user", "assistant", "assistant", "assistant", "system")
+		if role == "system" {
+			return `{"role":"system","content":` + blood.Pick(r, text(r), many(r, 3, addition)) + `}`
+		}
+		return object(r, `"role":"`+role+`"`, `"content":`+blood.Pick(r, text(r), many(r, 4, block), many(r, 4, block), many(r, 4, block)))
+	}
+	format := `"format":{"type":"json_schema",` + maybe(r, 5, `"name":"n",`) + maybe(r, 3, `"strict":false,`) + `"schema":` + blood.Pick(r, `{"type":"object","properties":{"a":{}},"required":["a"]}`, `{"type":"object","properties":{"a":{}}}`, `{"items":{"anyOf":[{"properties":{"a":{}},"required":[]}]}}`, `{}`) + `}`
+	return object(r, `"model":"`+model+`"`, maybe(r, 8, `"max_tokens":`+blood.Pick(r, "1", "32000")), maybe(r, 6, `"system":`+blood.Pick(r, text(r), `"x-anthropic-billing-header: cc_version=1;"`, `[{"type":"text","text":"x-anthropic-billing-header: a"},{"type":"text","text":"You are"},{"type":"text","text":""}]`)),
+		`"messages":`+many(r, 7, message), maybe(r, 7, `"tools":`+many(r, 5, tool)), maybe(r, 4, `"tool_choice":`+blood.Pick(r, `{"type":"auto"}`, `{"type":"any","disable_parallel_tool_use":true}`, `{"type":"none"}`, `{"type":"tool","name":"`+name()+`"}`, `"any"`, `null`)),
+		maybe(r, 5, `"thinking":`+blood.Pick(r, `{"type":"adaptive"}`, `{"type":"adaptive","display":"summarized"}`, `{"type":"enabled","budget_tokens":4096}`, `{"type":"disabled"}`, `{"type":"enabled"}`, `null`, `{"type":"enabled","budget_tokens":100000,"display":"omitted"}`)),
+		maybe(r, 4, `"output_config":{`+blood.Pick(r, `"effort":"high"`, `"effort":" Max "`, format, `"effort":"low",`+format)+`}`), maybe(r, 1, `"speed":"fast"`), maybe(r, 2, `"service_tier":`+blood.Pick(r, `"auto"`, `"priority"`, `"standard_only"`)), maybe(r, 2, `"temperature":1`), `"stream":true`, maybe(r, 5, nativeUser), maybe(r, 1, `"prompt_cache_key":"k"`))
+}
+
+func TestBloodMessagesToCodex(t *testing.T) {
+	d := blood.NewDiff(t)
+	r := rand.New(rand.NewSource(23))
+	ex := codexWithoutDisguise()
+	for i := 0; i < blood.N(); i++ {
+		model := gptModel(r)
+		toCodex(d, r, ex, "claude", sdktranslator.FormatClaude, model, foreignRequest(r, model))
+	}
+	d.Done()
+}
+
+func claudeUnionTool(r *rand.Rand) string {
+	value := func(r *rand.Rand) string {
+		return blood.Pick(r, `"a"`, `"b"`, `1`, `1.0`, `10e-1`, `null`, `{"x":1,"y":[2]}`, `{"y":[2.0],"x":1}`, `"<b>"`, `true`)
+	}
+	prop := func(r *rand.Rand) string {
+		return blood.Pick(r, `true`, `false`, object(r, maybe(r, 7, `"type":`+blood.Pick(r, `"string"`, `"number"`, `["string","null"]`)), maybe(r, 4, `"description":"d<1>"`), maybe(r, 3, `"title":"t"`), maybe(r, 4, `"enum":`+many(r, 3, value)), maybe(r, 3, `"const":`+value(r)), maybe(r, 3, `"minLength":`+blood.Pick(r, "1", "1.0", "2"))))
+	}
+	props := func(r *rand.Rand) string {
+		return object(r, maybe(r, 7, `"a": `+prop(r)), maybe(r, 7, `"b":`+prop(r)), maybe(r, 2, `"c <&":{}`))
+	}
+	branch := func(r *rand.Rand) string {
+		return blood.Pick(r, object(r, maybe(r, 7, `"type":`+blood.Pick(r, `"object"`, `"string"`, `["object","null"]`, `5`)), maybe(r, 8, `"properties":`+props(r)), maybe(r, 5, `"required":`+blood.Pick(r, `["a"]`, `["b","a"]`, `[1]`, `[]`))), `true`)
+	}
+	schema := object(r, maybe(r, 7, `"type":"object"`), maybe(r, 7, `"properties":`+props(r)), maybe(r, 3, `"required":["a"]`), maybe(r, 4, `"anyOf":`+many(r, 3, branch)), maybe(r, 4, `"oneOf":`+many(r, 3, branch)), maybe(r, 4, `"allOf":`+many(r, 3, branch)), maybe(r, 3, `"additionalProperties": false`))
+	return object(r, `"type":"function"`, `"function":`+object(r, `"name":"`+chatName(r)+`"`, maybe(r, 5, `"description":"d"`), `"`+blood.Pick(r, "parameters", "parameters", "parameters", "parametersJsonSchema")+`":`+schema), cacheControl(r, 2), maybe(r, 2, `"strict":true`))
+}
+
+func chatForClaude(r *rand.Rand, model string) string {
+	s := chatRequest(r, model)
+	if r.Intn(2) == 0 {
+		s = strings.Replace(s, "{", `{"tools":`+many(r, 3, claudeUnionTool)+`,`, 1)
+	}
+	if r.Intn(3) == 0 {
+		// Cache marks on messages and parts.
+		s = strings.Replace(s, `{"type":"text"`, `{`+cacheControl(r, 10)+`,"type":"text"`, 1+r.Intn(3))
+		s = strings.Replace(s, `{"role":`, `{`+cacheControl(r, 10)+`,"role":`, 1+r.Intn(3))
+	}
+	if r.Intn(8) == 0 {
+		s = strings.Replace(s, "{", `{"tool_choice":{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"`+chatName(r)+`"},{"function":{"name":"`+chatName(r)+`"}}]},`, 1)
+	}
+	if r.Intn(8) == 0 {
+		s = strings.Replace(s, "{", `{`+blood.Pick(r, `"include_reasoning":true`, `"reasoning":{"exclude":true}`, `"reasoning":{"summary":"auto"}`, `"metadata":{"user_id":"me"}`)+`,`, 1)
+	}
+	return s
+}
+
+// sameIDs hides the ids given to calls that came without one: Go draws them at random, Blood counts.
+func sameIDs(s string) string { return madeUpID.ReplaceAllString(s, `"toolu_made_up"`) }
+
+var madeUpID = regexp.MustCompile(`"toolu_([A-Za-z0-9]{24}|[0-9]{15,}_[0-9]+|missing_[0-9_]+)"`)
+
+// toClaude sends src through Go's Claude executor and Blood, and compares the bodies.
+func toClaude(d *blood.Diff, r *rand.Rand, ex *ClaudeExecutor, name string, from sdktranslator.Format, model, src string) {
+	stream := r.Intn(2) == 0
+	wire := &captureWire{}
+	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(wire))
+	auth := &cliproxyauth.Auth{ID: "a", Provider: "claude", Attributes: map[string]string{"api_key": "sk-ant-api-test"}}
+	sent := src
+	if from == sdktranslator.FormatOpenAIResponse {
+		// The handler repairs orphan outputs before it hands the request over.
+		pre := ojson.NewDocString(src)
+		translatorcommon.SanitizeOrphanResponsesToolOutputsDoc(pre)
+		sent = pre.String()
+	}
+	req := cliproxyexecutor.Request{Model: model, Payload: []byte(sent)}
+	opts := cliproxyexecutor.Options{SourceFormat: from, OriginalRequest: bytes.Clone([]byte(sent)), Headers: http.Header{"User-Agent": {"curl/8"}}, Stream: stream}
+	var err error
+	if stream {
+		_, err = ex.ExecuteStream(ctx, auth, req, opts)
+	} else {
+		_, err = ex.Execute(ctx, auth, req, opts)
+	}
+	msg := ""
+	if err != nil && !strings.Contains(err.Error(), "captured") {
+		msg = err.Error()
+	}
+	got := blood.Call("to.claude", []byte(name), []byte(src), []byte(model), []byte("sk-ant-api-test"), []byte("User-Agent"), []byte("curl/8"))
+	in := fmt.Sprintf("%s stream=%v\n     %s", model, stream, src)
+	d.Same(name+".claude.error", in, msg, string(got[0]))
+	if msg != "" || len(got) < 2 {
+		return
+	}
+	want, have := ojson.NewDoc(wire.body), ojson.NewDoc(got[1])
+	// Go makes a user id up when the client names none; Blood doesn't.
+	if !ojson.Get(src, "user").Exists() && !ojson.Get(src, "metadata.user_id").Exists() {
+		_ = want.Delete("metadata")
+	}
+	for _, w := range []*ojson.Doc{want, have} {
+		if id := w.Get("metadata.user_id"); id.Exists() {
+			// Where the field stands differs, as Go's template has it from the start.
+			raw := id.Raw
+			_ = w.Delete("metadata")
+			_ = w.SetRaw("metadata.user_id", raw)
+		}
+	}
+	d.Same(name+".claude.body", in, sameIDs(want.String()), sameIDs(have.String()))
+	d.Same(name+".claude.headers", in, headerText(wire.headers), bloodHeaders(got[2:]))
+}
+
+func claudeModel(r *rand.Rand) string {
+	return blood.Pick(r, "claude-opus-5-6", "claude-haiku-4-5-20251001", "claude-haiku-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-sonnet-4-5-20250929") + maybe(r, 1, "(high)")
+}
+
+func withClaudeModels(t *testing.T) {
+	registry.GetGlobalRegistry().RegisterClient("blood", "claude", registry.GetStaticModelDefinitionsByChannel("claude"))
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient("blood") })
+}
+
+func TestBloodToClaude(t *testing.T) {
+	withClaudeModels(t)
+	d := blood.NewDiff(t)
+	r := rand.New(rand.NewSource(22))
+	ex := NewClaudeExecutor(&config.Config{DisableClaudeCloakMode: true})
+	for i := 0; i < blood.N(); i++ {
+		model := claudeModel(r)
+		toClaude(d, r, ex, "chat", sdktranslator.FormatOpenAI, model, chatForClaude(r, model))
+	}
+	d.Done()
+}
+
+// claudeSealed are signatures Go accepts as Claude's own.
+var claudeSealed = func() (out []string) {
+	r := rand.New(rand.NewSource(1))
+	for len(out) < 6 {
+		s := randomSignature(r)
+		if _, ok := sigcompat.CompatibleSignatureForProvider(sigcompat.SignatureProviderClaude, s); ok && !strings.ContainsAny(s, "\"\\\n") {
+			out = append(out, s)
+		}
+	}
+	return out
+}()
+
+// codexSession is a Responses request such as Codex sends, meant for Claude.
+func codexSession(r *rand.Rand, model string) string {
+	names := []string{"shell", "apply_patch", "exec", "mcp__srv__" + strings.Repeat("long_name", 8), strings.Repeat("n", 70), strings.Repeat("n", 71), "with space", "with_space", "web_search"}
+	name := func() string { return blood.Pick(r, names...) }
+	id := func() string {
+		return blood.Pick(r, "call_1", "call_2", "call_3", "call.1", "call_1_2", "", "call_"+strings.Repeat("x", 70))
+	}
+	function := func(r *rand.Rand) string {
+		return object(r, maybe(r, 9, `"type":"function"`), `"name":"`+name()+`"`, maybe(r, 6, `"description":"d<1>"`), maybe(r, 8, `"parameters":`+codexSchema(r)), maybe(r, 3, `"strict":true`), cacheControl(r, 1))
+	}
+	custom := func(r *rand.Rand) string {
+		return object(r, `"type":"custom"`, `"name":"`+name()+`"`, maybe(r, 7, `"description":"Freeform. This is a FREEFORM tool, so do not wrap the patch in JSON. \n"`), maybe(r, 8, `"format":`+blood.Pick(r, `{"type":"grammar","syntax":"lark","definition":"start: x"}`, `{"type":"grammar","definition":"*** Environment ID: y"}`, `{"type":"grammar","grammar":{"syntax":"regex","definition":"a+"}}`, `{"type":"text"}`)))
+	}
+	child := func(r *rand.Rand) string { return blood.Pick(r, function, function, custom)(r) }
+	tool := func(r *rand.Rand) string {
+		switch r.Intn(9) {
+		case 0, 1, 2, 3:
+			return function(r)
+		case 4, 5:
+			return custom(r)
+		case 6:
+			return `{"type":"namespace","name":"` + blood.Pick(r, "exec", "ns", "ns__", "mcp__srv") + `","tools":` + many(r, 3, child) + `}`
+		case 7:
+			return blood.Pick(r, `{"type":"web_search","filters":{"allowed_domains":["a.com"]},"user_location":{"type":"approximate"}}`, `{"type":"web_search","external_web_access":false}`, `{"type":"web_search","name":"look","max_uses":3,"external_web_access":true}`)
+		}
+		return blood.Pick(r, `{"type":"image_generation"}`, `{"type":"tool_search","name":"find","execution":"client"}`, `{"type":"tool_search","execution":"client"}`, `{"type":"local_shell"}`, `{"type":"mcp","name":"m","server_url":"x"}`)
+	}
+	part := func(r *rand.Rand) string {
+		return blood.Pick(r, object(r, `"type":"`+blood.Pick(r, "input_text", "input_text", "output_text", "text")+`"`, `"text":`+text(r), cacheControl(r, 1)), object(r, `"type":"input_text"`, `"text":`+text(r), cacheControl(r, 2)), `{"type":"input_image","image_url":"data:image/png;base64,AAAA"}`, `{"type":"input_image","image_url":"https://a/b.png","detail":"high"}`, `{"type":"input_image","image_url":"data:,x"}`,
+			`{"type":"input_file","filename":"a.pdf","file_data":"data:application/pdf;base64,AAAA"}`, `{"type":"input_file","filename":"`+blood.Pick(r, "a.txt", "a.PDF", "a.docx", "a", "b.weird")+`","file_data":"`+blood.Pick(r, "aGVsbG8=", "aGVsbG8", "JVBERi0x", "!!")+`"}`, `{"type":"input_file","file_url":"https://a/b.pdf"}`, `{"type":"input_file","file_data":"data:text/plain;base64,aGk="}`, `{"type":"input_audio","input_audio":{"data":"A"}}`)
+	}
+	answer := func(r *rand.Rand) string {
+		return blood.Pick(r, object(r, `"type":"output_text"`, `"text":`+text(r), maybe(r, 3, `"annotations":[{"type":"web_search_result_location","url":"https://a","encrypted_index":"E1"},{"type":"char_location","encrypted_index":"x"},{"type":"url_citation"}]`), cacheControl(r, 1)), `{"type":"refusal","refusal":"no"}`)
+	}
+	output := func(r *rand.Rand) string {
+		return blood.Pick(r, text(r), text(r), many(r, 3, part), many(r, 2, part), `{"a": 1}`, `null`, `{"type":"input_text","text":"one"}`)
+	}
+	item := func(r *rand.Rand) string {
+		switch r.Intn(17) {
+		case 0, 1, 2:
+			return object(r, maybe(r, 8, `"type":"message"`), `"role":"user"`, `"content":`+blood.Pick(r, text(r), many(r, 3, part)), cacheControl(r, 1))
+		case 3, 4:
+			return object(r, `"type":"message"`, `"role":"assistant"`, `"content":`+blood.Pick(r, text(r), many(r, 2, answer), many(r, 2, answer)))
+		case 5:
+			return object(r, `"type":"message"`, `"role":"`+blood.Pick(r, "developer", "system")+`"`, `"content":`+blood.Pick(r, text(r), many(r, 3, part)), cacheControl(r, 1))
+		case 6, 7, 8:
+			return object(r, `"type":"function_call"`, maybe(r, 9, `"call_id":"`+id()+`"`), `"name":"`+name()+`"`, maybe(r, 2, `"namespace":"ns"`), `"arguments":`+blood.Pick(r, `"{}"`, `"{\"cmd\": [\"ls\"]}"`, `""`, `"[1]"`))
+		case 9:
+			return object(r, `"type":"custom_tool_call"`, `"call_id":"`+id()+`"`, `"name":"`+name()+`"`, `"input":"*** Begin Patch\n"`)
+		case 10, 11, 12:
+			return object(r, `"type":"`+blood.Pick(r, "function_call_output", "custom_tool_call_output")+`"`, maybe(r, 9, `"call_id":"`+id()+`"`), maybe(r, 1, `"name":"shell"`), maybe(r, 1, `"status":"incomplete"`), `"output":`+output(r), cacheControl(r, 1))
+		case 13, 14:
+			sealed := blood.Pick(r, claudeSealed...)
+			return object(r, `"type":"reasoning"`, `"id":"`+blood.Pick(r, "rs_msg_1_0", "rs_msg_1_1", "rs_msg_2_0", "rs_x", "rs__1", "")+`"`, `"summary":`+blood.Pick(r, `[]`, `[{"type":"summary_text","text":"why"}]`, `["s"]`), maybe(r, 2, `"content":[{"type":"reasoning_text","text":"deep"}]`), `"encrypted_content":"`+blood.Pick(r, sealed, sealed, sealed, "claude-redacted-thinking:abc", "claude-redacted-thinking: ", "gAAAA", "")+`"`)
+		case 15:
+			return object(r, `"type":"web_search_call"`, `"id":"`+blood.Pick(r, "ws_srvtoolu_1", "ws_srvtoolu_1", "ws_2-x", "")+`"`, maybe(r, 8, `"status":"`+blood.Pick(r, "completed", "in_progress")+`"`), maybe(r, 8, `"action":`+blood.Pick(r, `{"type":"search","query":"q"}`, `{"queries":["a"]}`, `{"url":"https://u"}`)), maybe(r, 5, `"results":`+blood.Pick(r, `[{"url":"https://a","title":"t","encrypted_content":"e"},{"url":"b"}]`, `[]`, `{"type":"web_search_tool_result_error","error_code":"x"}`, `null`)))
+		}
+		return blood.Pick(r, `{"type":"additional_tools","role":"developer","tools":`+many(r, 2, tool)+`}`, `{"type":"agent_message","author":"a","content":[{"type":"encrypted_content","encrypted_content":"secret"},{"type":"input_text","text":"x"}]}`, `{"type":"compaction","encrypted_content":"x"}`, `{"type":"local_shell_call","call_id":"c"}`)
+	}
+	choice := blood.Pick(r, `"auto"`, `"none"`, `"required"`, `{"type":"function","name":"`+name()+`"}`, `{"type":"custom","name":"`+name()+`"}`, `{"type":"function","name":"shell","namespace":"ns"}`, `{"type":"allowed_tools","mode":"`+blood.Pick(r, "auto", "required", "none", "odd")+`","tools":[{"type":"function","name":"`+name()+`"},{"type":"custom","name":"`+name()+`"},{"type":"namespace","name":"ns"},{"type":"web_search"}]}`, `{"type":"web_search"}`, `null`)
+	return object(r, `"model":"`+model+`"`, maybe(r, 7, `"instructions":`+blood.Pick(r, `"You are Codex"`, `" "`, `null`)), `"input":`+blood.Pick(r, many(r, 9, item), many(r, 9, item), many(r, 9, item), many(r, 9, item), text(r)),
+		maybe(r, 8, `"tools":`+many(r, 5, tool)), maybe(r, 6, `"tool_choice":`+choice), maybe(r, 5, `"parallel_tool_calls":`+blood.Pick(r, "true", "false")), maybe(r, 6, `"reasoning":{"effort":"`+blood.Pick(r, "low", "high", "xhigh", "max", "none", "minimal", "auto")+`"`+maybe(r, 5, `,"summary":"`+blood.Pick(r, "auto", "none", "detailed")+`"`)+`}`),
+		maybe(r, 3, `"max_output_tokens":`+blood.Pick(r, "100", "9999999", "null", "0")), maybe(r, 2, `"service_tier":`+blood.Pick(r, `"priority"`, `"flex"`)), maybe(r, 3, `"text":{"format":`+blood.Pick(r, `{"type":"json_schema","name":"n","description":"about","strict":true,"schema":{"type":"object"}}`, `{"type":"json_object"}`, `{"type":"text"}`)+`,"verbosity":"low"}`), maybe(r, 3, `"prompt_cache_key":"k"`), maybe(r, 1, `"user":"me"`), maybe(r, 1, `"temperature":0.5`), maybe(r, 1, `"stream":true`), `"store":false`)
+}
+
+func TestBloodResponsesToClaude(t *testing.T) {
+	withClaudeModels(t)
+	d := blood.NewDiff(t)
+	r := rand.New(rand.NewSource(24))
+	ex := NewClaudeExecutor(&config.Config{DisableClaudeCloakMode: true})
+	for i := 0; i < blood.N(); i++ {
+		model := claudeModel(r)
+		toClaude(d, r, ex, "responses", sdktranslator.FormatOpenAIResponse, model, codexSession(r, model))
+	}
+	d.Done()
+}

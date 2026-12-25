@@ -1,0 +1,186 @@
+/// Repairs to tool schemas that make Codex's backend fail a request outright.
+namespace upstream
+
+const SCHEMA_MAPS: str = " properties $$defs definitions dependentSchemas dependencies "
+const SCHEMA_VALUES: str = " items prefixItems contains additionalProperties propertyNames unevaluatedProperties unevaluatedItems additionalItems contentSchema anyOf oneOf allOf not if then else "
+
+/// `\p{..}`, `\P{..}` and `\0`, which the backend's regex engine lacks.
+priv fn has_odd_escape(p: str) -> bool {
+    let i: u64 = 0
+    while i + 1 < p.len() {
+        if p.byte(i) != '\\' { i += 1; continue }
+        let n = p.byte(i + 1)
+        if n == '0' || ((n == 'p' || n == 'P') && i + 2 < p.len() && p.byte(i + 2) == '{') { return true }
+        i += 2
+    }
+    false
+}
+
+priv fn strip_zeros(s: str, left: bool, right: bool) -> str {
+    let from: u64 = 0
+    let to = s.len()
+    if left { while from < to && s.byte(from) == '0' { from += 1 } }
+    if right { while to > from && s.byte(to - 1) == '0' { to -= 1 } }
+    s[from..to].clone()
+}
+
+/// A JSON number as its sign, significant digits and power of ten.
+priv fn decimal(raw: str) -> (bool, str, i64) {
+    let neg = raw.starts_with("-")
+    let body: str = if neg { raw[1..].clone() } else { raw.clone() }
+    let cut = body.len()
+    for i in 0..body.len() { if body.byte(i) == 'e' || body.byte(i) == 'E' { cut = i; break } }
+    let power: i64 = 0
+    if cut < body.len() {
+        let e = body[cut + 1..].clone()
+        let sign = e.starts_with("-")
+        if sign || e.starts_with("+") { e = e[1..].clone() }
+        e = strip_zeros(e, true, false)
+        power = if e.len() > 15 { 1_000_000_000_000_000 } else if e == "" { 0 } else { wrapped(e) }
+        if sign { power = 0 - power }
+    }
+    let mantissa = body[..cut].clone()
+    let dot = mantissa.find(".") catch { NotFound => mantissa.len() }
+    let all: str = mantissa[..dot].clone()
+    if dot < mantissa.len() { all.push(mantissa[dot + 1..]); power -= (mantissa.len() - dot - 1).to_i64() }
+    let sig = strip_zeros(all, true, false)
+    let bare = strip_zeros(sig, false, true)
+    if bare == "" { return (false, "", 0) }
+    let tail = (sig.len() - bare.len()).to_i64()
+    (neg, bare, power + tail)
+}
+
+/// Whether a bound is a whole number too big for 64 bits.
+priv fn is_huge(v: Json) -> bool {
+    if !v.is_number() { return false }
+    let (neg, sig, power) = decimal(text_of(v.raw))
+    if sig == "" || power < 0 { return false }
+    let n = sig.len().to_i64() + power
+    if n > 19 { return true }
+    if n < 19 { return false }
+    let whole = sig
+    for _i in 0..power { whole.push("0") }
+    whole.cmp(if neg { "9223372036854775808" } else { "9223372036854775807" }) is .Greater
+}
+
+/// Writes a value with its keys sorted, as Go does after decoding it, leaving out what the backend
+/// can't take. `schema` says this value is itself a schema. Answers whether anything was left out.
+priv fn scrub(v: Json, schema: bool, mut out: std.bytes.Bytes) -> bool {
+    let changed = false
+    if v.is_text() { push_string(mut out, decoded(contents(v), true), false); return false }
+    if v.is_array() {
+        out.push_byte('[')
+        let items = v.items()
+        for i in 0..items.len() {
+            if i > 0 { out.push_byte(',') }
+            if scrub(items[i], schema, mut out) { changed = true }
+        }
+        out.push_byte(']')
+        return changed
+    }
+    if !v.is_object() { out.push_bytes(v.raw); return false }
+    let names: Vec<str> = []
+    for m in v.members() { let n = decoded(m.key, true); if !names.contains(n) { names.push(n) } }
+    names.sort_by { a, b => a.cmp(b) }
+    out.push_byte('{')
+    let n: u64 = 0
+    for name in names {
+        let x = v.last(name)
+        if schema {
+            let bound = name == "minimum" || name == "maximum" || name == "exclusiveMinimum" || name == "exclusiveMaximum"
+            if name == "uniqueItems" || (name == "pattern" && x.is_text() && has_odd_escape(x.text())) || (bound && is_huge(x)) { changed = true; continue }
+        }
+        if n > 0 { out.push_byte(',') }
+        n += 1
+        push_string(mut out, name, false)
+        out.push_byte(':')
+        if schema && x.is_object() && (name == "patternProperties" || SCHEMA_MAPS.contains(" $name ")) {
+            if scrub_map(x, name == "patternProperties", mut out) { changed = true }
+        } else if scrub(x, schema && (x.is_object() || x.is_array()) && SCHEMA_VALUES.contains(" $name "), mut out) { changed = true }
+    }
+    out.push_byte('}')
+    changed
+}
+
+/// A map from names, or from patterns, to schemas.
+priv fn scrub_map(v: Json, patterns: bool, mut out: std.bytes.Bytes) -> bool {
+    let changed = false
+    let names: Vec<str> = []
+    for m in v.members() { let n = decoded(m.key, true); if !names.contains(n) { names.push(n) } }
+    names.sort_by { a, b => a.cmp(b) }
+    out.push_byte('{')
+    let n: u64 = 0
+    for name in names {
+        if patterns && has_odd_escape(name) { changed = true; continue }
+        if n > 0 { out.push_byte(',') }
+        n += 1
+        push_string(mut out, name, false)
+        out.push_byte(':')
+        if scrub(v.last(name), true, mut out) { changed = true }
+    }
+    out.push_byte('}')
+    changed
+}
+
+/// A constant's identity, so that `1` and `1.0` count as the same one.
+priv fn constant_key(v: Json) -> Option<str> {
+    if v.is_text() { return .Some("s:${v.text()}") }
+    if v.is_number() { let (neg, sig, power) = decimal(text_of(v.raw)); return .Some("n:$neg $sig $power") }
+    if v.is_bool() || (v.exists() && v.is_null()) { return .Some("b:${v.text()}${text_of(v.raw[0..1])}") }
+    .None
+}
+
+/// Eight or more `oneOf` branches that are only constants become an `enum`.
+priv fn flatten_constants(mut d: Doc, path: str) {
+    let p = d.get(path)
+    let one = p.get("oneOf").exists()
+    let any = p.get("anyOf").exists()
+    if !p.is_object() || one == any { return }
+    let name: str = if one { "oneOf" } else { "anyOf" }
+    let branches = p.get(name).items()
+    if !p.get(name).is_array() || branches.len() < 8 { return }
+    let keys: Vec<str> = []
+    let values: Vec<Json> = []
+    for b in branches {
+        let c = b.get("const")
+        if !b.is_object() || !c.exists() { return }
+        for m in b.members() { let k = m.name(); if k != "const" && k != "description" && k != "title" { return } }
+        let .Some(key) = constant_key(c) else { return }
+        if keys.contains(key) { return }
+        keys.push(key)
+        values.push(c.clone())
+    }
+    let old = p.get("enum")
+    let made = array_of(values)
+    if old.is_array() {
+        let have: Vec<str> = []
+        for v in old.items() { let .Some(k) = constant_key(v) else { return }; have.push(k) }
+        if have.len() != keys.len() { return }
+        for k in keys { if !have.contains(k) { return } }
+    } else { let _ = Doc.put_raw(mut d, "$path.enum", made) }
+    let _ = Doc.delete(mut d, "$path.$name")
+}
+
+priv fn may_need_scrub(raw: [u8]) -> bool {
+    for w in ["\\p{", "\\P{", "\\u", "\\\\0", "inimum", "aximum", "\"uniqueItems\""] { if std.bytes.find(raw, 0, raw.len(), w) != raw.len() { return true } }
+    false
+}
+
+/// Applies the repairs to every function in a tool list, and in the namespaces inside it.
+priv fn fix_schemas(mut d: Doc, path: str) {
+    let n = d.get(path).count()
+    if !d.get(path).is_array() { return }
+    for i in 0..n {
+        let kind = d.get("$path.$i.type").text()
+        if kind == "namespace" { fix_schemas(mut d, "$path.$i.tools"); continue }
+        let at: str = "$path.$i.parameters"
+        if !(kind == "function" || kind == "custom") || !d.get(at).is_object() { continue }
+        if may_need_scrub(d.get(at).raw) {
+            let clean = std.bytes.Bytes.new()
+            if scrub(d.get(at), true, mut clean) { let _ = Doc.put_raw(mut d, at, clean) }
+        }
+        let paths: Vec<str> = []
+        for m in d.get("$at.properties").members() { if m.value.is_object() { paths.push("$at.properties.${path_key(m.name())}") } }
+        for p in paths { flatten_constants(mut d, p) }
+    }
+}

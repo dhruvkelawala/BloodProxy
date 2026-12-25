@@ -1,0 +1,1028 @@
+/// Rewrites a tool's or an answer's JSON Schema into the part of it Antigravity accepts. What has to
+/// go is kept as a hint in the description, where the model still reads it.
+///
+/// The passes run in the Go proxy's order, because each sees what the last one left.
+namespace google.schema
+
+// A path here is a list of member names and list positions from the top of the schema.
+
+const REASON: str = "Brief explanation of why you are calling this tool"
+
+/// Members whose keys are names the author chose, not schema words.
+priv fn names_inside(key: str) -> bool {
+    key == "properties" || key == "patternProperties" || key == "dependentSchemas" || key == "dependencies" || key == "$$defs" || key == "definitions"
+}
+
+/// Members that hold the client's own data, never a schema.
+priv fn is_data(key: str) -> bool { key == "default" || key == "example" || key == "examples" || key == "const" || key == "enum" }
+
+/// Whether the keys at `path` are names the author chose. `properties.properties` is the schema of a
+/// property called `properties`, so it is the length of the run at the end that decides.
+priv fn is_names(path: Vec<str>) -> bool {
+    let run: u64 = 0
+    while run < path.len() && names_inside(path[path.len() - 1 - run]) { run += 1 }
+    run % 2 == 1
+}
+
+priv fn plus(path: Vec<str>, key: str) -> Vec<str> {
+    let out = path.clone()
+    out.push(key.clone())
+    out
+}
+
+priv fn parent(path: Vec<str>) -> Vec<str> { path.slice(0, path.len() - 1) }
+
+priv fn walk(j: google.json.J, path: Vec<str>, wanted: [str], mut out: Vec<Vec<str>>) {
+    for i in 0..j.items.len() {
+        let key = if j.is_object() { j.keys[i].name.clone() } else { "$i" }
+        let here = plus(path, key)
+        if j.is_object() && wanted.any({ w => w == key }) { out.push(here.clone()) }
+        if is_data(key) && !is_names(path) { continue }
+        walk(j.items[i], here, wanted, mut out)
+    }
+}
+
+/// Every place one of `wanted` is a member, in document order.
+priv fn places(j: google.json.J, wanted: [str]) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    walk(j, [], wanted, mut out)
+    out
+}
+
+/// As [[places]], grouped by word in the order the words are given.
+priv fn by_word(j: google.json.J, words: Vec<str>) -> Vec<Vec<str>> {
+    let all = places(j, words)
+    let out: Vec<Vec<str>> = []
+    for w in words { for p in all { if p[p.len() - 1] == w { out.push(p.clone()) } } }
+    out
+}
+
+/// Deepest first, otherwise in the order given.
+priv fn deepest(move paths: Vec<Vec<str>>) -> Vec<Vec<str>> {
+    paths.sort_by { a, b => b.len().cmp(a.len()) }
+    paths
+}
+
+/// Where a word is used as a schema word, not as an author's name.
+priv fn uses(j: google.json.J, word: str) -> Vec<Vec<str>> { places(j, [word.clone()]).filter { p => !is_names(parent(p)) } }
+
+priv fn text_at(j: google.json.J, path: Vec<str>) -> str { match j.at(path) { .Some(v) => v.show(), .None => "" } }
+
+priv fn joined_hint(old: str, hint: str) -> str {
+    if old == "" { return hint.clone() }
+    if old == hint || old.starts_with("$hint (") || old.contains("($hint)") { old.clone() } else { "$old ($hint)" }
+}
+
+/// Adds a hint to the description of the schema at `path`, once.
+priv fn hint(mut j: google.json.J, path: Vec<str>, words: str) {
+    let home = plus(path, "description")
+    let merged = joined_hint(text_at(j, home), words)
+    j.set_at(home, google.json.text(merged))
+}
+
+priv fn strings(j: google.json.J, path: Vec<str>) -> Vec<str> {
+    match j.at(path) { .Some(v) => if v.is_list() { v.items.map { x => x.show() } } else { [] }, .None => [] }
+}
+
+/// Google's numbers for schema types.
+priv fn type_name(n: str) -> str {
+    for (num, name) in [("1", "string"), ("2", "number"), ("3", "integer"), ("4", "boolean"), ("5", "array"), ("6", "object"), ("7", "null")] {
+        if num == n { return name.clone() }
+    }
+    ""
+}
+
+priv fn is_word(key: str) -> bool {
+    if key.starts_with("x-") || names_inside(key) { return true }
+    for w in [
+        "additionalProperties", "items", "prefixItems", "dependentRequired", "if", "then", "else", "not", "contains", "propertyNames",
+        "unevaluatedProperties", "unevaluatedItems", "contentSchema", "additionalItems", "default", "const", "example", "examples",
+        "discriminator", "xml", "externalDocs", "enumDescriptions", "enumTitles",
+    ] { if w == key { return true } }
+    false
+}
+
+/// Whether the declared type rules out an object.
+priv fn not_object(t: Option<google.json.J>) -> bool {
+    let .Some(v) = t else { return false }
+    if v.is_text() { return v.show() != "" && !std.text.eq_ignore_ascii_case(v.show(), "object") }
+    if v.is_number() { return type_name(v.encode()) != "" && type_name(v.encode()) != "object" }
+    if v.is_list() { return v.items.len() > 0 && !v.items.any({ x => x.is_text() && std.text.eq_ignore_ascii_case(x.show(), "object") }) }
+    false
+}
+
+priv fn promote(mut node: google.json.J, move names: Vec<str>) {
+    if names.len() == 0 { return }
+    names.sort()
+    let all: Vec<str> = []
+    if node.member("required") is .Some(r) && r.is_list() {
+        for x in r.items { if x.is_text() && x.show() != "" && !all.contains(x.show()) { all.push(x.show()) } }
+    }
+    for n in names { if n != "" && !all.contains(n) { all.push(n.clone()) } }
+    node.put("required", google.json.texts(all))
+}
+
+/// Repairs a map of property schemas. Names marked `required: true` inside themselves come back.
+priv fn repair_names(mut props: google.json.J, mut wanted: Vec<str>) -> bool {
+    let changed = false
+    for i in 0..props.items.len() {
+        if props.items[i].kind() == .True {
+            props.items[i] = google.json.object()
+            changed = true
+            continue
+        }
+        if !props.items[i].is_object() { continue }
+        let flag = match props.items[i].member("required") { .Some(r) => r.kind(), .None => google.json.Kind.Null }
+        if flag == .True || flag == .False {
+            let _ = props.items[i].drop_all("required")
+            changed = true
+            if flag == .True { wanted.push(props.keys[i].name.clone()) }
+        }
+        if repair(mut props.items[i]) { changed = true }
+    }
+    changed
+}
+
+/// Mends the shapes some tool servers send: properties written straight into the schema, `true` for
+/// "anything", and `required: true` on the property itself. Says whether anything changed.
+priv fn repair(mut node: google.json.J) -> bool {
+    let changed = false
+    if !not_object(node.copy_at("type")) {
+        let loose = google.json.object()
+        let i: u64 = 0
+        while i < node.items.len() {
+            if node.items[i].is_object() && !is_word(node.keys[i].name) {
+                loose.put(node.keys[i].name, node.items[i].clone())
+                node.remove(i)
+            } else { i += 1 }
+        }
+        if !loose.is_bare() {
+            let wanted: Vec<str> = []
+            let _ = repair_names(mut loose, mut wanted)
+            if node.object_at("properties") {
+                let had = node.copy_at("properties") ?? google.json.object()
+                for k in 0..loose.items.len() { had.put(loose.keys[k].name, loose.items[k].clone()) }
+                node.put("properties", move had)
+            } else {
+                node.put("properties", move loose)
+                if !node.has("type") { node.put("type", google.json.text("object")) }
+            }
+            promote(mut node, move wanted)
+            changed = true
+        }
+    }
+    if node.find("properties") is .Some(p) && node.items[p].is_object() {
+        let wanted: Vec<str> = []
+        if repair_names(mut node.items[p], mut wanted) { changed = true }
+        if wanted.len() > 0 {
+            promote(mut node, move wanted)
+            changed = true
+        }
+    }
+    for key in ["items", "if", "then", "else", "not", "contains", "propertyNames", "unevaluatedProperties", "unevaluatedItems", "contentSchema", "additionalItems"] {
+        let .Some(i) = node.find(key) else { continue }
+        if node.items[i].is_object() { if repair(mut node.items[i]) { changed = true } }
+        else if node.items[i].kind() == .True {
+            node.items[i] = google.json.object()
+            changed = true
+        }
+        else if key == "items" && node.items[i].is_list() { if repair_list(mut node.items[i]) { changed = true } }
+    }
+    if node.find("additionalProperties") is .Some(i) && node.items[i].is_object() { if repair(mut node.items[i]) { changed = true } }
+    if node.find("patternProperties") is .Some(i) && node.items[i].is_object() {
+        let ignored: Vec<str> = []
+        if repair_names(mut node.items[i], mut ignored) { changed = true }
+    }
+    for key in ["anyOf", "oneOf", "allOf", "prefixItems"] {
+        if node.find(key) is .Some(i) && node.items[i].is_list() { if repair_list(mut node.items[i]) { changed = true } }
+    }
+    for key in ["$$defs", "definitions", "dependentSchemas", "dependencies"] {
+        if node.find(key) is .Some(i) && node.items[i].is_object() {
+            // Both the map and the list are a run of schemas here: `required: true` stays put.
+            if repair_list(mut node.items[i]) { changed = true }
+        }
+    }
+    changed
+}
+
+priv fn repair_list(mut all: google.json.J) -> bool {
+    let changed = false
+    for i in 0..all.items.len() {
+        if all.items[i].is_object() { if repair(mut all.items[i]) { changed = true } }
+        else if all.items[i].kind() == .True {
+            all.items[i] = google.json.object()
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Visits each schema below `node`, `node` included, without going into anyone's data.
+priv fn each_schema(mut node: google.json.J, what: u8) {
+    if !node.is_object() { return }
+    let i: u64 = 0
+    while i < node.items.len() {
+        let key = node.keys[i].name.clone()
+        if what == 0 && key == "required" && node.items[i].is_list() && node.items[i].items.len() > 0 {
+            let all = node.items[i].items.len()
+            let once: Vec<str> = []
+            for x in node.items[i].items { if x.is_text() && !once.contains(x.show()) { once.push(x.show()) } }
+            if once.len() == 0 {
+                node.remove(i)
+                continue
+            }
+            if once.len() != all { node.items[i] = google.json.texts(once) }
+        }
+        if what == 1 && key == "type" && node.items[i].is_number() && type_name(node.items[i].encode()) != "" {
+            node.items[i] = google.json.text(type_name(node.items[i].encode()))
+        }
+        if what == 1 && (key == "minLength" || key == "maxLength" || key == "minItems" || key == "maxItems" || key == "minProperties" || key == "maxProperties") && node.items[i].is_text() {
+            let n = std.num.parse_i64(node.items[i].show()) catch { Malformed => -1, std.Overflow => -1 }
+            if n >= 0 && "$n" == node.items[i].show() { node.items[i] = google.json.int(n) }
+        }
+        if what == 2 && key == "required" && node.items[i].is_list() && node.items[i].items.len() > 1 && node.items[i].items.all({ x => x.is_text() }) {
+            let once: Vec<str> = []
+            for x in node.items[i].items { if !once.contains(x.show()) { once.push(x.show()) } }
+            if once.len() != node.items[i].items.len() { node.items[i] = google.json.texts(once) }
+        }
+        if names_inside(key) && node.items[i].is_object() {
+            for k in 0..node.items[i].items.len() { each_schema(mut node.items[i].items[k], what) }
+        } else if key == "additionalProperties" || key == "additionalItems" || key == "unevaluatedProperties" || key == "unevaluatedItems" || key == "if" || key == "then" || key == "else" || key == "not" || key == "contains" || key == "propertyNames" || key == "contentSchema" {
+            each_schema(mut node.items[i], what)
+        } else if key == "items" && node.items[i].is_object() { each_schema(mut node.items[i], what) }
+        else if (key == "items" || key == "prefixItems" || key == "anyOf" || key == "oneOf" || key == "allOf") && node.items[i].is_list() {
+            for k in 0..node.items[i].items.len() { each_schema(mut node.items[i].items[k], what) }
+        }
+        i += 1
+    }
+}
+
+/// Google's own number types and string-typed limits become ordinary JSON Schema.
+pub fn plain_numbers(mut j: google.json.J) { each_schema(mut j, 1) }
+
+priv fn only_names(mut j: google.json.J) {
+    if j.is_object() && j.items.len() == 1 && j.keys[0].name == "schema" && j.items[0].is_object() { each_schema(mut j.items[0], 0) } else { each_schema(mut j, 0) }
+}
+
+// References.
+
+const BUDGET: u64 = 262_144
+
+priv fn quoted_size(s: str) -> u64 {
+    let n: u64 = 2
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\n' || c == '\r' || c == '\t' || c == '"' || c == '\\' { n += 2 }
+        else if c < 32 || c == '<' || c == '>' || c == '&' { n += 6 }
+        else if c == 0xE2 && i + 2 < s.len() && s.byte(i + 1) == 0x80 && (s.byte(i + 2) == 0xA8 || s.byte(i + 2) == 0xA9) {
+            n += 6
+            i += 2
+        }
+        else { n += 1 }
+        i += 1
+    }
+    n
+}
+
+/// What copying a value costs. Definitions inside it are free, because they are never copied.
+priv fn size_of(j: google.json.J, names: bool, data: bool) -> u64 {
+    if j.is_text() { return quoted_size(j.show()) }
+    if !j.is_object() && !j.is_list() { return if j.kind() == .True || j.kind() == .False { 5 } else { j.encode().len() } }
+    let n: u64 = 2
+    for i in 0..j.items.len() {
+        if j.is_list() { n += size_of(j.items[i], false, data) + 1 }
+        else {
+            let key = j.keys[i].name
+            if !data && !names && (key == "$$defs" || key == "definitions") { continue }
+            let inside = data || (!names && is_data(key))
+            n += quoted_size(key) + 1 + size_of(j.items[i], !names && names_inside(key), inside) + 1
+        }
+        if !data && n > BUDGET + 1 { return BUDGET + 1 }
+    }
+    n
+}
+
+priv fn pointer(root: google.json.J, ref_text: str) -> Option<google.json.J> {
+    let steps = ref_text[2..].clone().split("/").map { s => s.replace("~1", "/").replace("~0", "~") }
+    match root.at(steps) { .Some(v) => .Some(v.to_owned()), .None => .None }
+}
+
+priv fn ref_name(r: str) -> str {
+    let parts = r.split("/")
+    let last = parts[parts.len() - 1].clone()
+    if parts.len() > 1 && last != "" { last.replace("~1", "/").replace("~0", "~") } else { r.clone() }
+}
+
+priv fn conjoin(target: google.json.J, beside: google.json.J) -> google.json.J {
+    let out = beside.clone()
+    let branches: Vec<google.json.J> = [target.clone()]
+    if beside.member("allOf") is .Some(old) && old.is_list() { for x in old.items { branches.push(x.clone()) } }
+    out.put("allOf", google.json.list(move branches))
+    out
+}
+
+priv fn set(j: google.json.J, key: str) -> bool { match j.member(key) { .Some(v) => !v.is_null(), .None => false } }
+
+/// Joins a definition with what was written beside its `$ref`. When the two could disagree both are
+/// kept whole under `allOf`.
+priv fn merge(target: google.json.J, beside: google.json.J) -> google.json.J {
+    if !beside.is_bare() && (set(target, "unevaluatedProperties") || set(target, "unevaluatedItems")) { return conjoin(target, beside) }
+    for (a, b) in [
+        ("additionalProperties", "properties"), ("additionalProperties", "patternProperties"), ("additionalProperties", "additionalProperties"),
+        ("items", "prefixItems"), ("contains", "contains"), ("contains", "minContains"), ("contains", "maxContains"),
+    ] { if (set(target, a) && set(beside, b)) || (set(beside, a) && set(target, b)) { return conjoin(target, beside) } }
+    let out = target.clone()
+    for i in 0..beside.items.len() {
+        let key = beside.keys[i].name
+        let note = key == "title" || key == "description" || key == "default" || key == "example" || key == "examples" || key == "$$comment" || key == "deprecated" || key == "readOnly" || key == "writeOnly"
+        if !note && target.member(key) is .Some(old) && old.sorted(true).encode() != beside.items[i].sorted(true).encode() { return conjoin(target, beside) }
+        out.put(key, beside.items[i].clone())
+    }
+    out
+}
+
+/// What is left of a reference that can't be followed: its type and a hint.
+priv fn give_up(root: google.json.J, node: google.json.J, target: google.json.J, r: str, mut active: Vec<str>, mut left: u64) -> google.json.J {
+    let out = google.json.object()
+    if target.is_object() {
+        for key in ["type", "nullable", "description"] {
+            if target.member(key) is .Some(v) {
+                if key == "description" && v.is_text() && v.show().len() > 512 { continue }
+                out.put(key, v.to_owned())
+            }
+        }
+    }
+    for i in 0..node.items.len() { if node.keys[i].name != "$$ref" { out.put(node.keys[i].name, node.items[i].clone()) } }
+    let note = "See: ${ref_name(r)}"
+    let old = match out.member("description") { .Some(d) => if d.is_text() { d.show() } else { "" }, .None => "" }
+    out.put("description", google.json.text(joined_hint(old, note)))
+    if target.is_object() && target.member("description") is .Some(d) && d.is_text() && !node.has("description") {
+        let s = d.show()
+        if s != "" && s.len() <= 512 {
+            if quoted_size(s) > left { out.put("description", google.json.text(note)) } else { left -= quoted_size(s) }
+        }
+    }
+    for i in in_order(node) {
+        let key = node.keys[i].name
+        if key == "$$ref" || key == "description" { continue }
+        if key == "$$defs" || key == "definitions" {
+            let _ = out.drop_all(key)
+            continue
+        }
+        out.put(key, entry(root, key, node.items[i], mut active, mut left))
+    }
+    out
+}
+
+/// Positions of an object's members, sorted by key.
+priv fn in_order(j: google.json.J) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..j.keys.len() { out.push(i) }
+    out.sort_by { a, b => std.text.cmp(j.keys[a].name, j.keys[b].name) }
+    out
+}
+
+priv fn entry(root: google.json.J, key: str, item: google.json.J, mut active: Vec<str>, mut left: u64) -> google.json.J {
+    if is_data(key) { return item.clone() }
+    if names_inside(key) && item.is_object() {
+        let out = google.json.object()
+        for i in in_order(item) { out.put(item.keys[i].name, follow(root, item.items[i], mut active, mut left)) }
+        return out
+    }
+    follow(root, item, mut active, mut left)
+}
+
+/// A copy of `node` with every local reference replaced by what it points at, as long as the budget
+/// lasts and it doesn't point at itself.
+priv fn follow(root: google.json.J, node: google.json.J, mut active: Vec<str>, mut left: u64) -> google.json.J {
+    if node.is_list() {
+        let out: Vec<google.json.J> = []
+        for x in node.items { out.push(follow(root, x, mut active, mut left)) }
+        return google.json.list(move out)
+    }
+    if !node.is_object() { return node.clone() }
+    if node.member("$$ref") is .Some(link) && link.is_text() && link.show().starts_with("#/") {
+        let r = link.show()
+        if pointer(root, r) is .Some(target) {
+            if active.contains(r) || size_of(target, false, false) > left { return give_up(root, node, target, r, mut active, mut left) }
+            left -= size_of(target, false, false)
+            active.push(r.clone())
+            let whole = follow(root, target, mut active, mut left)
+            let _ = active.try_pop()
+            if whole.is_object() {
+                let beside = google.json.object()
+                for i in in_order(node) {
+                    let key = node.keys[i].name
+                    if key == "$$ref" || key == "$$defs" || key == "definitions" { continue }
+                    beside.put(key, entry(root, key, node.items[i], mut active, mut left))
+                }
+                return merge(whole, beside)
+            }
+        }
+    }
+    let out = google.json.object()
+    for i in in_order(node) {
+        let key = node.keys[i].name
+        if key == "$$defs" || key == "definitions" { continue }
+        out.put(key, entry(root, key, node.items[i], mut active, mut left))
+    }
+    out
+}
+
+priv fn inline_root(root: google.json.J) -> google.json.J {
+    let left = BUDGET
+    let active: Vec<str> = []
+    if !root.is_object() { return follow(root, root, mut active, mut left) }
+    let out = google.json.object()
+    for i in in_order(root) {
+        let key = root.keys[i].name
+        if key == "$$defs" || key == "definitions" { continue }
+        if key == "$$ref" { out.put(key, root.items[i].clone()) } else { out.put(key, entry(root, key, root.items[i], mut active, mut left)) }
+    }
+    if root.member("$$ref") is .Some(link) && link.is_text() && link.show().starts_with("#/") {
+        let r = link.show()
+        if pointer(root, r) is .Some(target) {
+            let cost = size_of(target, false, false)
+            let done = false
+            if cost <= left {
+                left -= cost
+                let inside: Vec<str> = [r.clone()]
+                let whole = follow(root, target, mut inside, mut left)
+                if whole.is_object() {
+                    for key in ["$$ref", "$$schema"] { let _ = out.drop_all(key) }
+                    out = merge(whole, out)
+                    if root.member("$$schema") is .Some(s) { out.put("$$schema", s.to_owned()) }
+                    done = true
+                }
+            }
+            if !done { out = give_up(root, out, target, r, mut active, mut left) }
+            let _ = out.drop_all("$$ref")
+        }
+    }
+    out
+}
+
+/// Follows local references. The result is written the way Go writes a decoded value, so its keys
+/// come out sorted whenever there was a reference at all.
+priv fn inline(j: google.json.J) -> google.json.J {
+    if !j.encode().contains("\"$$ref\"") { return j.clone() }
+    if j.is_object() && j.items.len() == 1 && j.keys[0].name == "schema" && j.items[0].is_object() {
+        let out = google.json.object()
+        out.put("schema", inline_root(j.items[0]))
+        return out.sorted(true)
+    }
+    inline_root(j).sorted(true)
+}
+
+// The passes.
+
+priv fn refs_to_hints(mut j: google.json.J) {
+    for p in deepest(places(j, ["$$ref"])) {
+        if is_names(parent(p)) { continue }
+        let name = ref_name(text_at(j, p))
+        let _ = j.drop_at(p)
+        hint(mut j, parent(p), "See: $name")
+    }
+}
+
+/// How Go writes a number after reading it as a float.
+priv fn floated(v: google.json.J) -> google.json.J { if v.is_number() { google.json.raw(google.json.plain_number(v.encode())) } else { v.sorted(true) } }
+
+priv fn const_to_enum(mut j: google.json.J) {
+    for p in uses(j, "const") {
+        let home = plus(parent(p), "enum")
+        if j.at(home) is .Some(_) { continue }
+        let .Some(v) = j.at(p) else { continue }
+        let made = google.json.list([floated(v)])
+        j.set_at(home, move made)
+    }
+}
+
+/// Enum members become strings, and blank ones go, with a note for later.
+priv fn enum_to_text(mut j: google.json.J, mut notes: Vec<(Vec<str>, str)>) {
+    for p in uses(j, "enum") {
+        let .Some(v) = j.at(p) else { continue }
+        if !v.is_list() || v.items.len() == 0 { continue }
+        let home = parent(p)
+        let kept: Vec<str> = []
+        let blank = false
+        let null = false
+        for x in v.items {
+            if x.is_null() { null = true }
+            else if x.show().trim() == "" { blank = true }
+            else { kept.push(x.show()) }
+        }
+        let typed = j.at(plus(home, "type")) is .Some(_)
+        if kept.len() == 0 {
+            let _ = j.drop_at(p)
+            if blank && !typed { j.set_at(plus(home, "type"), google.json.text("string")) }
+            else if !blank && null && !typed { j.set_at(plus(home, "type"), google.json.text("null")) }
+        } else { j.set_at(p, google.json.texts(kept)) }
+        if blank { notes.push((home.clone(), if kept.len() == 0 { "Allowed: \"\"" } else { "Empty string \"\" allowed" })) }
+        if null {
+            j.set_at(plus(home, "nullable"), google.json.boolean(true))
+            notes.push((move home, "(nullable)"))
+        }
+    }
+}
+
+priv fn enum_hints(mut j: google.json.J) {
+    for p in uses(j, "enum") {
+        let all = strings(j, p)
+        if all.len() > 1 && all.len() <= 10 { hint(mut j, parent(p), "Allowed: ${std.text.join(all, ", ")}") }
+    }
+}
+
+priv fn drop_enums(mut j: google.json.J, every: bool) {
+    for p in uses(j, "enum") {
+        if !every && text_at(j, plus(parent(p), "type")) != "boolean" { continue }
+        let all = strings(j, p)
+        if all.len() == 1 { hint(mut j, parent(p), "Allowed: ${all[0]}") }
+        let _ = j.drop_at(p)
+    }
+}
+
+const LIMITS: [str; 17] = [
+    "minLength", "maxLength", "exclusiveMinimum", "exclusiveMaximum", "pattern", "minItems", "maxItems", "minProperties", "maxProperties",
+    "uniqueItems", "contains", "format", "default", "examples", "minimum", "maximum", "multipleOf",
+]
+
+priv fn limits_to_hints(mut j: google.json.J) {
+    let words: Vec<str> = []
+    for w in LIMITS { words.push(w.clone()) }
+    for p in by_word(j, words) {
+        if is_names(parent(p)) { continue }
+        let .Some(v) = j.at(p) else { continue }
+        let said = v.show()
+        hint(mut j, parent(p), "${p[p.len() - 1]}: $said")
+    }
+    for p in uses(j, "not") {
+        let .Some(v) = j.at(p) else { continue }
+        let said = v.encode()
+        hint(mut j, parent(p), "not: $said")
+    }
+}
+
+/// Keeps the properties of `then` and `else`; the condition itself can't be said.
+priv fn merge_conditions(mut j: google.json.J) {
+    for p in deepest(by_word(j, ["then", "else"]).filter { p => !is_names(parent(p)) }) {
+        let .Some(props) = j.at(plus(p, "properties")) else { continue }
+        if !props.is_object() { continue }
+        let copy = props.to_owned()
+        for i in 0..copy.items.len() {
+            let to = plus(plus(parent(p), "properties"), copy.keys[i].name)
+            if j.at(to) is .None { j.set_at(to, copy.items[i].clone()) }
+        }
+    }
+}
+
+/// Fills gaps in what is at `path` and never replaces anything there.
+priv fn fill(mut j: google.json.J, path: Vec<str>, more: google.json.J) {
+    let both: Option<bool> = match j.at(path) { .Some(old) => .Some(old.is_object() && more.is_object()), .None => .None }
+    match both {
+        .None => j.set_at(path, more.clone()),
+        .Some(deep) => if deep { for i in 0..more.items.len() { fill(mut j, plus(path, more.keys[i].name), more.items[i]) } },
+    }
+}
+
+priv fn merge_all_of(mut j: google.json.J) {
+    for p in deepest(places(j, ["allOf"])) {
+        let .Some(v) = j.at(p) else { continue }
+        if !v.is_list() { continue }
+        let all = v.to_owned()
+        for branch in all.items {
+            if !branch.is_object() { continue }
+            for i in 0..branch.items.len() {
+                let key = branch.keys[i].name
+                if key == "if" || key == "then" || key == "else" || key == "allOf" { continue }
+                let to = plus(parent(p), key)
+                if key == "required" {
+                    if !branch.items[i].is_list() { continue }
+                    let names = strings(j, to)
+                    for n in branch.items[i].items { if !names.contains(n.show()) { names.push(n.show()) } }
+                    // Go writes a list it never added to as null.
+                    j.set_at(to, if names.len() == 0 { google.json.raw("null") } else { google.json.texts(names) })
+                } else { fill(mut j, to, branch.items[i]) }
+            }
+        }
+        let _ = j.drop_at(p)
+    }
+}
+
+priv fn null_only(x: google.json.J) -> bool {
+    if x.has("properties") || x.has("items") { return false }
+    let .Some(t) = x.member("type") else { return false }
+    if t.is_text() { return t.show() == "null" }
+    t.is_list() && t.items.len() > 0 && t.items.all({ e => e.show() == "null" })
+}
+
+priv fn only_required(x: google.json.J) -> bool {
+    if !x.has("required") { return false }
+    for key in ["type", "properties", "items", "enum", "anyOf", "oneOf", "allOf"] { if x.has(key) { return false } }
+    true
+}
+
+pub struct Branches {
+    priv real: Vec<google.json.J> = []
+    priv null: bool = false
+    /// Something was dropped or rewritten on the way.
+    priv altered: bool = false
+}
+
+/// Sorts a union's branches into the ones that can stand alone and the rest. `props` are the
+/// properties of the schema the union sits in.
+priv fn sort_out(items: Vec<google.json.J>, props: Option<google.json.J>) -> Branches {
+    let out = Branches {}
+    for x in items {
+        if x.kind() == .True {
+            out.real.push(google.json.object())
+            out.altered = true
+        }
+        else if !x.is_object() { out.altered = true }
+        else if null_only(x) { out.null = true }
+        else if only_required(x) {
+            out.altered = true
+            let names = strings(x, ["required"])
+            let made = x.clone()
+            let whole = names.len() > 0
+            for n in names {
+                let found: Option<google.json.J> = match props { .Some(ps) => ps.copy_member(n), .None => .None }
+                match found { .Some(v) => made.set_at(["properties", n.clone()], move v), .None => { whole = false } }
+            }
+            if whole {
+                made.put("type", google.json.text("object"))
+                out.real.push(move made)
+            }
+        }
+        else { out.real.push(x.clone()) }
+    }
+    out
+}
+
+/// The fullest branch: an object beats a list beats anything else. Also every type seen.
+priv fn best(items: Vec<google.json.J>) -> (u64, Vec<str>) {
+    let types: Vec<str> = []
+    let top: i64 = -1
+    let at: u64 = 0
+    for i in 0..items.len() {
+        let x = items[i]
+        let score: i64 = 0
+        let seen: Vec<str> = []
+        let listed = match x.member("type") { .Some(t) => t.is_list(), .None => false }
+        if listed {
+            let some: Vec<str> = []
+            for e in (x.copy_at("type") ?? google.json.object()).items {
+                if !e.is_text() || e.show() == "" { continue }
+                seen.push(e.show())
+                if e.show() != "null" { some.push(e.show()) }
+            }
+            let t = if some.len() > 0 {
+                if x.has("items") && some.contains("array") { "array" } else if x.has("properties") && some.contains("object") { "object" } else { some[0].clone() }
+            } else if seen.len() > 0 { "null" } else { "" }
+            if t == "" {
+                if x.has("properties") { t = "object"; seen.push("object") }
+                else if x.has("items") { t = "array"; seen.push("array") }
+            }
+            score = if t == "object" { 3 } else if t == "array" { 2 } else if t != "" && t != "null" { 1 } else { 0 }
+        } else {
+            let t = x.str_at("type")
+            if t == "object" || x.has("properties") { score = 3; if t == "" { t = "object" } }
+            else if t == "array" || x.has("items") { score = 2; if t == "" { t = "array" } }
+            else if t != "" && t != "null" { score = 1 }
+            if t != "" { seen.push(move t) }
+        }
+        for t in seen { if !types.contains(t) { types.push(t.clone()) } }
+        if score > top {
+            top = score
+            at = i
+        }
+    }
+    (at, types)
+}
+
+priv fn put_text(mut j: google.json.J, path: Vec<str>, s: str) { j.set_at(path, google.json.text(s)) }
+
+/// A union of two or more real branches stays, as `anyOf`. Anything less is folded into its parent.
+priv fn flatten_unions(mut j: google.json.J) {
+    for p in deepest(by_word(j, ["oneOf", "anyOf"])) {
+        let word = p[p.len() - 1].clone()
+        let .Some(v) = j.at(p) else { continue }
+        if !v.is_list() || v.items.len() == 0 { continue }
+        let home = parent(p)
+        if is_names(home) { continue }
+        let items = v.items.clone()
+        let raw_union = v.encode()
+        let whole = match j.at(home) { .Some(h) => h.to_owned(), .None => google.json.object() }
+        if word == "oneOf" && whole.list_at("anyOf") {
+            hint(mut j, home, "oneOf: $raw_union")
+            let _ = j.drop_at(p)
+            continue
+        }
+        let props = whole.copy_at("properties")
+        let b = sort_out(items, props)
+        let nullable = b.null || whole.true_at("nullable")
+        if b.real.len() >= 2 {
+            if word == "oneOf" || b.null || b.altered {
+                j.set_at(plus(home, "anyOf"), google.json.list(b.real.map { x => x.safe() }))
+                if word == "oneOf" { let _ = j.drop_at(p) }
+            }
+            if b.null {
+                j.set_at(plus(home, "nullable"), google.json.boolean(true))
+                hint(mut j, home, "(nullable)")
+            }
+            continue
+        }
+        if whole.object_at("properties") {
+            for x in b.real {
+                if x.member("properties") is .Some(more) && more.is_object() {
+                    for i in 0..more.items.len() { fill(mut j, plus(plus(home, "properties"), more.keys[i].name), more.items[i]) }
+                }
+            }
+            if nullable { j.set_at(plus(home, "nullable"), google.json.boolean(true)) }
+            if whole.str_at("type") == "" { put_text(mut j, plus(home, "type"), "object") }
+            let _ = j.drop_at(p)
+            continue
+        }
+        if b.real.len() == 0 && !b.null {
+            let _ = j.drop_at(p)
+            continue
+        }
+        let about = text_at(j, plus(home, "description"))
+        let pick = google.json.known("{\"type\":\"null\"}")
+        if b.real.len() > 0 {
+            let choices = if b.altered { b.real.clone() } else { items.clone() }
+            if b.altered && b.null { choices.push(google.json.known("{\"type\":\"null\"}")) }
+            let types = best(choices).1
+            pick = b.real[0].clone()
+            if nullable { pick.put("nullable", google.json.boolean(true)) }
+            describe(mut pick, about)
+            if choices.len() > 1 && types.len() > 1 { hint(mut pick, [], "Accepts: ${std.text.join(types, " | ")}") }
+            else if nullable { hint(mut pick, [], "(nullable)") }
+        } else { describe(mut pick, about) }
+        j.set_at(home, move pick)
+    }
+}
+
+/// Puts the parent's description in front of the branch's own.
+priv fn describe(mut pick: google.json.J, about: str) {
+    if about == "" { return }
+    let own = pick.str_at("description")
+    if own == "" { pick.put("description", google.json.text(about)) }
+    else if own != about { pick.put("description", google.json.text("$about ($own)")) }
+}
+
+priv fn flatten_types(mut j: google.json.J) {
+    for p in deepest(places(j, ["type"])) {
+        let .Some(v) = j.at(p) else { continue }
+        if !v.is_list() || v.items.len() == 0 { continue }
+        let null = v.items.any { x => x.show() == "null" }
+        let some = v.items.map({ x => x.show() }).filter { t => t != "null" && t != "" }
+        let home = parent(p)
+        let items = plus(home, "items")
+        let first = "string"
+        if some.len() > 0 {
+            first = if j.at(items) is .Some(_) && some.contains("array") { "array" }
+                else if j.at(plus(home, "properties")) is .Some(_) && some.contains("object") { "object" }
+                else { some[0].clone() }
+        } else if null { first = "null" }
+        put_text(mut j, p, first)
+        if first != "array" { let _ = j.drop_at(items) }
+        if some.len() > 1 { hint(mut j, home, "Accepts: ${std.text.join(some, " | ")}") }
+        if null {
+            j.set_at(plus(home, "nullable"), google.json.boolean(true))
+            hint(mut j, home, "(nullable)")
+        }
+    }
+}
+
+const REFUSED: [str; 39] = [
+    "$$schema", "$$defs", "definitions", "const", "$$ref", "$$id", "id", "additionalProperties", "$$anchor", "$$vocabulary", "$$dynamicRef",
+    "$$dynamicAnchor", "propertyNames", "patternProperties", "dependentRequired", "dependentSchemas", "dependencies", "if", "then", "else",
+    "$$comment", "enumDescriptions", "enumTitles", "prefill", "deprecated", "encrypted", "discriminator", "readOnly", "writeOnly",
+    "additionalItems", "unevaluatedProperties", "unevaluatedItems", "contentSchema", "contentMediaType", "contentEncoding", "not",
+    "minimum", "maximum", "multipleOf",
+]
+
+priv fn drop_words(mut j: google.json.J, words: Vec<str>, keep_closed: bool) {
+    let gone: Vec<Vec<str>> = []
+    for p in by_word(j, words) {
+        if is_names(parent(p)) { continue }
+        if keep_closed && p[p.len() - 1] == "additionalProperties" && j.at(p) is .Some(v) && v.kind() == .False { continue }
+        gone.push(p.clone())
+    }
+    for p in deepest(move gone) { let _ = j.drop_at(p) }
+}
+
+/// Removes `x-…` members, which are other people's extensions.
+priv fn drop_extensions(mut j: google.json.J, path: Vec<str>) {
+    let names = is_names(path)
+    let i: u64 = 0
+    while i < j.items.len() {
+        let key = if j.is_object() { j.keys[i].name.clone() } else { "$i" }
+        if j.is_object() && !names && key.starts_with("x-") {
+            j.remove(i)
+            continue
+        }
+        if !(j.is_object() && !names && is_data(key)) { drop_extensions(mut j.items[i], plus(path, key)) }
+        i += 1
+    }
+}
+
+priv fn check_required(mut j: google.json.J) {
+    for p in places(j, ["required"]) {
+        let .Some(v) = j.at(p) else { continue }
+        if !v.is_list() { continue }
+        let had = v.items.len()
+        let names: Vec<str> = []
+        let home = parent(p)
+        let known = false
+        if j.at(plus(home, "properties")) is .Some(props) && props.is_object() {
+            known = true
+            for x in v.items { if x.is_text() && !names.contains(x.show()) && props.member(x.show()) is .Some(_) { names.push(x.show()) } }
+        }
+        if !known || (names.len() == 0 && had > 0) { let _ = j.drop_at(p) }
+        else if names.len() != had { j.set_at(p, google.json.texts(names)) }
+    }
+}
+
+priv fn type_objects(mut j: google.json.J) {
+    for p in deepest(places(j, ["properties"])) {
+        let home = parent(p)
+        if is_names(home) { continue }
+        let .Some(v) = j.at(p) else { continue }
+        if !v.is_object() { continue }
+        if !std.text.eq_ignore_ascii_case(text_at(j, plus(home, "type")), "object") { put_text(mut j, plus(home, "type"), "object") }
+    }
+}
+
+/// Whether a type is a list, and whether that was said with Google's number.
+priv fn is_list_type(t: google.json.J) -> (bool, bool) {
+    if t.is_text() { return (std.text.eq_ignore_ascii_case(t.show(), "array"), false) }
+    if t.is_number() {
+        let yes = type_name(t.encode()) == "array"
+        return (yes, yes)
+    }
+    (t.is_list() && t.items.any({ x => is_list_type(x).0 }), false)
+}
+
+priv fn type_lists(mut j: google.json.J, add_missing: bool) {
+    let blank = if add_missing { "{\"type\":\"string\"}" } else { "{}" }
+    for p in deepest(places(j, ["items"])) {
+        let home = parent(p)
+        if is_names(home) { continue }
+        let kind = plus(home, "type")
+        let missing = match j.at(kind) { .Some(t) => t.is_null() || (t.is_text() && t.show() == ""), .None => true }
+        let (list, numbered) = match j.at(kind) { .Some(t) => is_list_type(t), .None => (false, false) }
+        if missing || numbered { put_text(mut j, kind, "array") }
+        else if !list {
+            let _ = j.drop_at(p)
+            continue
+        }
+        let .Some(v) = j.at(p) else { continue }
+        if v.is_object() { continue }
+        let was = v.kind()
+        if was == .True {
+            j.set_at(p, google.json.object())
+            continue
+        }
+        if was == .List {
+            let made = one_schema(v.items, blank)
+            j.set_at(p, move made)
+            continue
+        }
+        if was == .False {
+            let more = match j.at(plus(home, "prefixItems")) { .Some(x) => x.is_list() && x.items.len() > 0, .None => false }
+            hint(mut j, home, if more { "No additional items allowed" } else { "No items allowed" })
+        }
+        j.set_at(p, google.json.known(blank))
+    }
+    if !add_missing { return }
+    for p in deepest(places(j, ["type"])) {
+        let home = parent(p)
+        if is_names(home) { continue }
+        let .Some(t) = j.at(p) else { continue }
+        let (list, numbered) = is_list_type(t)
+        if !list { continue }
+        if numbered { put_text(mut j, p, "array") }
+        if j.at(plus(home, "items")) is .Some(_) || j.at(plus(home, "$$ref")) is .Some(_) { continue }
+        j.set_at(plus(home, "items"), google.json.known(blank))
+    }
+}
+
+/// One schema for a tuple's many.
+priv fn one_schema(items: Vec<google.json.J>, blank: str) -> google.json.J {
+    let b = sort_out(items, .None)
+    let real: Vec<google.json.J> = []
+    let seen: Vec<str> = []
+    for x in b.real {
+        let same = x.sorted(false).encode()
+        if seen.contains(same) { continue }
+        seen.push(move same)
+        real.push(x.clone())
+    }
+    if real.len() == 1 {
+        let choices = real.clone()
+        if b.null { choices.push(google.json.known("{\"type\":\"null\"}")) }
+        let types = best(choices).1
+        let out = real[0].clone()
+        if b.null { out.put("nullable", google.json.boolean(true)) }
+        if types.len() > 1 { hint(mut out, [], "Accepts: ${std.text.join(types, " | ")}") }
+        else if b.null { hint(mut out, [], "(nullable)") }
+        return out
+    }
+    let out = google.json.known(if real.len() == 0 { blank } else { "{}" })
+    if real.len() > 1 { out.put("anyOf", google.json.list(real.map { x => x.safe() })) }
+    if b.null {
+        out.put("nullable", google.json.boolean(true))
+        hint(mut out, [], "(nullable)")
+    }
+    out
+}
+
+/// Some models refuse a tool whose object has nothing required, so one harmless property is added.
+priv fn placeholders(mut j: google.json.J) {
+    for p in deepest(places(j, ["type"])) {
+        if !std.text.eq_ignore_ascii_case(text_at(j, p), "object") { continue }
+        let home = parent(p)
+        let here = match j.at(home) { .Some(h) => h.to_owned(), .None => google.json.object() }
+        if here.list_at("anyOf") || here.list_at("oneOf") { continue }
+        let props = here.member("properties")
+        let empty = match props { .Some(x) => x.is_object() && x.is_bare(), .None => true }
+        if empty {
+            put_text(mut j, plus(plus(plus(home, "properties"), "reason"), "type"), "string")
+            put_text(mut j, plus(plus(plus(home, "properties"), "reason"), "description"), REASON)
+            j.set_at(plus(home, "required"), google.json.texts(["reason"]))
+            continue
+        }
+        let some = match here.member("required") { .Some(r) => r.is_list() && r.items.len() > 0, .None => false }
+        if here.object_at("properties") && !some && home.len() > 0 {
+            let spare = plus(plus(home, "properties"), "_")
+            if j.at(spare) is .None { put_text(mut j, plus(spare, "type"), "boolean") }
+            j.set_at(plus(home, "required"), google.json.texts(["_"]))
+        }
+    }
+}
+
+priv fn clean(given: google.json.J, tool: bool, placeholder: bool) -> google.json.J {
+    let j = given.clone()
+    let request = ["tools", "contents", "messages", "functionDeclarations", "function_declarations"].any { k => j.list_at(k) }
+    if j.kind() == .True { return google.json.object() }
+    if j.is_object() && !request {
+        let wrapped = j.items.len() == 1 && j.keys[0].name == "schema" && (j.items[0].is_object() || j.items[0].kind() == .True)
+        let changed = if wrapped { repair_list(mut j) } else { repair(mut j) }
+        if changed { j = j.sorted(false) }
+    }
+    only_names(mut j)
+    plain_numbers(mut j)
+    let flat = inline(j)
+    if flat.encode() != j.encode() {
+        j = move flat
+        only_names(mut j)
+    }
+    refs_to_hints(mut j)
+    const_to_enum(mut j)
+    let notes: Vec<(Vec<str>, str)> = []
+    enum_to_text(mut j, mut notes)
+    enum_hints(mut j)
+    drop_enums(mut j, tool)
+    for n in notes { hint(mut j, n.0, n.1) }
+    if tool {
+        for p in uses(j, "additionalProperties") {
+            if j.at(p) is .Some(v) && v.kind() == .False { hint(mut j, parent(p), "No extra properties allowed") }
+        }
+    }
+    limits_to_hints(mut j)
+    merge_conditions(mut j)
+    merge_all_of(mut j)
+    flatten_unions(mut j)
+    flatten_types(mut j)
+    let words: Vec<str> = []
+    for w in LIMITS { words.push(w.clone()) }
+    for w in REFUSED { if !words.contains(w) { words.push(w.clone()) } }
+    drop_words(mut j, words, !tool)
+    drop_extensions(mut j, [])
+    if tool && !placeholder { drop_words(mut j, ["title"], false) }
+    check_required(mut j)
+    type_objects(mut j)
+    type_lists(mut j, tool)
+    drop_words(mut j, ["prefixItems"], false)
+    if tool && placeholder { placeholders(mut j) }
+    j
+}
+
+/// Cleans the schema of a tool's parameters or result. `placeholder` is for the 3 Pro models.
+pub fn for_tool(schema: google.json.J, placeholder: bool) -> google.json.J { clean(schema, true, placeholder) }
+
+/// Cleans the schema an answer must follow. Nothing is added that would change the client's contract.
+pub fn for_answer(schema: google.json.J) -> google.json.J { clean(schema, false, false) }
+
+/// Cleans a schema as part of a declaration, where even the top of it may need a placeholder.
+pub fn for_declaration(schema: google.json.J, placeholder: bool) -> google.json.J {
+    let inner = schema.clone()
+    each_schema(mut inner, 2)
+    plain_numbers(mut inner)
+    let wrapped = google.json.object()
+    wrapped.put("schema", move inner)
+    for_tool(wrapped, placeholder).copy_at("schema") ?? google.json.object()
+}

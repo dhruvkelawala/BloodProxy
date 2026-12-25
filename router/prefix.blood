@@ -1,0 +1,547 @@
+/// Conversations recognised by their turns: a request whose turns begin like an earlier one's belongs to
+/// it, and one that shares a beginning and then differs is a fork. Clients that compact their history are
+/// recognised by its end instead.
+namespace router.prefix
+
+const OVERLAP: u64 = 2
+const CROWD: u64 = 16
+
+@derive(Eq, Hash)
+pub struct Group {
+    pub space: str
+    pub account: str
+    last_account: str
+    unbound_at: u64 = 0
+    pub session: str
+    parent: str
+    least: u64
+    fork: bool
+    compaction: bool
+    pub moved: bool
+    kind: str
+    setting: str
+    marks: Vec<str>
+    tail: Vec<str>
+    pub expires: i64
+    pub touched: u64
+}
+
+/// The most recent things let go, each with when; anything older than what was dropped counts as recent.
+@derive(Eq, Hash)
+pub struct Fence { rows: Vec<Release> = [], dropped: u64 = 0 }
+@derive(Eq, Hash)
+struct Release { key: str, at: u64, spared: Vec<str> = [] }
+
+pub fn Fence.record(mut f: Fence, key: str, at: u64, most: u64) {
+    if key == "" || at == 0 { return }
+    f.rows.retain({ r => r.key != key })
+    f.rows.push(Release { key: key.clone(), at })
+    f.trim(most)
+}
+pub fn Fence.record_sparing(mut f: Fence, key: str, at: u64, spared: Vec<str>, most: u64) {
+    if key == "" || at == 0 { return }
+    f.rows.push(Release { key: key.clone(), at, spared: spared.clone() })
+    f.trim(most)
+}
+priv fn Fence.trim(mut f: Fence, most: u64) {
+    while f.rows.len() > most {
+        f.dropped = std.num.max(f.dropped, f.rows[0].at)
+        f.rows.drop_front(1)
+    }
+}
+pub fn Fence.forget(mut f: Fence, key: str) { f.rows.retain({ r => r.key != key }) }
+pub fn Fence.at(f: Fence, key: str) -> u64 {
+    if key == "" { return 0 }
+    for r in f.rows { if r.key == key { return std.num.max(r.at, f.dropped) } }
+    f.dropped
+}
+pub fn Fence.spares(f: Fence, key: str, model: str, since: u64) -> bool {
+    if f.dropped > since { return false }
+    for r in f.rows { if r.key == key && r.at > since && !(model != "" && r.spared.contains(model)) { return false } }
+    true
+}
+
+/// Who served a conversation before its binding was let go.
+@derive(Eq, Hash)
+pub struct Past { rows: Vec<Served> = [] }
+@derive(Eq, Hash)
+pub struct Served { key: str, pub account: str, pub moved: bool }
+
+pub fn Past.record(mut p: Past, key: str, account: str, moved: bool, most: u64) {
+    if key == "" || account == "" { return }
+    let crossed = moved
+    if p.at(key) is .Some(old) { crossed = moved || old.moved || (old.account != "" && old.account != account) }
+    p.forget(key)
+    p.rows.push(Served { key: key.clone(), account: account.clone(), moved: crossed })
+    if p.rows.len() > most { p.rows.drop_front(p.rows.len() - most) }
+}
+pub fn Past.forget(mut p: Past, key: str) { p.rows.retain({ r => r.key != key }) }
+pub fn Past.at(p: Past, key: str) -> Option<Served> {
+    for r in p.rows { if key != "" && r.key == key { return .Some(r.clone()) } }
+    .None
+}
+
+/// Groups are kept oldest use first.
+@derive(Eq, Hash)
+pub struct Matcher {
+    pub ttl: i64
+    most_turns: u64 = 1024
+    most_groups: u64 = 4096
+    most_marks: u64 = 262_144
+    pub groups: Vec<Group> = []
+    pub clock: u64 = 0
+    operations: u64 = 0
+    sessions: Fence = Fence {}
+    accounts: Fence = Fence {}
+    sparing: Fence = Fence {}
+    past: Past = Past {}
+}
+
+pub struct Match {
+    pub account: str = ""
+    pub last_account: str = ""
+    pub session: str = ""
+    pub bound_session: str = ""
+    pub parent: str = ""
+    pub length: u64 = 0
+    pub fork: bool = false
+    pub compaction: bool = false
+    pub moved: bool = false
+    pub kind: str = ""
+    pub touched: u64 = 0
+}
+
+pub struct Bound {
+    pub session: str = ""
+    pub parent: str = ""
+    pub fork: bool = false
+    pub compaction: bool = false
+    pub moved: bool = false
+    pub kind: str = ""
+    pub touched: u64 = 0
+}
+
+pub fn matcher(ttl: i64) -> Matcher { Matcher { ttl } }
+
+pub fn sized(ttl: i64, turns: u64, groups: u64, marks: u64) -> Matcher {
+    let most_turns = if turns == 0 { 1024 } else { turns }
+    let most_marks = if marks == 0 { 262_144 } else { marks }
+    Matcher { ttl, most_turns, most_groups: if groups == 0 { 4096 } else { groups }, most_marks: std.num.max(most_marks, most_turns) }
+}
+
+priv fn tick(mut m: Matcher) -> u64 { m.clock += 1; m.clock }
+
+priv fn begin(mut m: Matcher, now: i64) {
+    m.operations += 1
+    if m.operations % 128 == 0 { m.groups.retain({ g => now < g.expires }) }
+}
+
+/// Keys that name each prefix of `marks`: a chain, so equal keys mean equal beginnings.
+priv fn chain(marks: Vec<str>, to: u64) -> str {
+    let last: [u8; 32] = [0; 32]
+    for i in 0..to {
+        let h = std.crypto.Sha256.new()
+        h.update(last)
+        h.update(b"\x00")
+        h.update(std.bytes.of_str(marks[i]))
+        last = h.finish()
+    }
+    "$to:${router.text.hex(last)}"
+}
+
+priv fn named(kind: str, rest: str) -> str {
+    let b: Vec<u8> = std.bytes.of_str(kind)
+    b.push(0)
+    router.json.push(mut b, rest)
+    "lcp:v1:${router.text.hex(std.crypto.sha256(b))}"
+}
+
+priv fn own_session(space: str, marks: Vec<str>, to: u64) -> str { named("cli-proxy-api:lcp-session:v1", "$space\0${chain(marks, to)}") }
+priv fn compacted_session(space: str, parent: str, marks: Vec<str>, to: u64) -> str {
+    named("cli-proxy-api:lcp-compaction-session:v1", "$space\0$parent\0${chain(marks, to)}")
+}
+
+priv fn opening(least: u64, n: u64) -> u64 { if least > 0 && least <= n { least } else { 1 } }
+
+/// The trail with its gaps filled in and its length capped, or nothing when it can't be matched.
+priv fn usable(m: Matcher, t: router.turns.Trail) -> Option<router.turns.Trail> {
+    if t.marks.is_empty() || t.least == 0 || t.least > t.marks.len() { return .None }
+    let u = t.clone()
+    if u.tail.is_empty() { u.tail = router.turns.ending(t.marks) }
+    if u.setting == "" { u.setting = router.turns.setting(t.marks, t.least) }
+    if u.marks.len() > m.most_turns {
+        u.marks.truncate(m.most_turns)
+        if u.least > u.marks.len() { return .None }
+    }
+    .Some(u)
+}
+
+priv fn shared(a: Vec<str>, b: Vec<str>) -> u64 {
+    let n: u64 = 0
+    while n < a.len() && n < b.len() && a[n] == b[n] { n += 1 }
+    n
+}
+
+/// Moves a group to the back of the line for eviction.
+priv fn refresh(mut m: Matcher, i: u64, now: i64) -> u64 {
+    let g = m.groups.remove(i) catch { NotFound {} => return i }
+    g.expires = now.saturating_add(m.ttl)
+    g.touched = tick(mut m)
+    m.groups.push(g)
+    m.groups.len() - 1
+}
+
+priv fn seek(m: Matcher, space: str, t: router.turns.Trail, now: i64) -> Option<(u64, u64)> {
+    let alike: Vec<(u64, u64)> = []
+    for i in 0..m.groups.len() {
+        if m.groups[i].space != space || now >= m.groups[i].expires { continue }
+        let n = shared(m.groups[i].marks, t.marks)
+        if n > 0 { alike.push((i, n)) }
+    }
+    let found: Option<(u64, u64)> = .None
+    let low = t.least
+    let high = t.marks.len()
+    while low <= high {
+        let middle = low + (high - low) / 2
+        let best: Option<u64> = .None
+        for (i, n) in alike {
+            if n < middle || m.groups[i].least > middle { continue }
+            let better = match best {
+                .None => true,
+                .Some(k) => {
+                    let (a, b) = (m.groups[i].marks.len(), m.groups[k].marks.len())
+                    a > b || (a == b && (m.groups[i].touched > m.groups[k].touched || (m.groups[i].touched == m.groups[k].touched && m.groups[i].expires > m.groups[k].expires)))
+                },
+            }
+            if better { best = .Some(i) }
+        }
+        match best {
+            .Some(i) => { found = .Some((i, middle)); low = middle + 1 },
+            .None => { if middle == 0 { break }; high = middle - 1 },
+        }
+    }
+    found
+}
+
+priv fn lookup(mut m: Matcher, space: str, t: router.turns.Trail, now: i64, touch: bool) -> Option<Match> {
+    let .Some((at, length)) = seek(m, space, t, now) else { return compacted(mut m, space, t, 0, now, touch) }
+    let i = if touch { refresh(mut m, at, now) } else { at }
+    let r = Match { account: m.groups[i].account.clone(), last_account: m.groups[i].last_account.clone(), session: m.groups[i].session.clone(),
+        bound_session: m.groups[i].session.clone(), parent: m.groups[i].parent.clone(), length, compaction: m.groups[i].compaction,
+        moved: m.groups[i].moved, kind: m.groups[i].kind.clone(), touched: m.groups[i].touched }
+    if length < m.groups[i].marks.len() && t.marks.len() > length {
+        if compacted(mut m, space, t, length, now, touch) is .Some(c) { return .Some(c) }
+        r.fork = true
+        r.compaction = false
+        r.kind = "fork"
+        r.parent = own_session(space, t.marks, length)
+        r.session = own_session(space, t.marks, length + 1)
+    }
+    .Some(r)
+}
+
+priv fn compacted(mut m: Matcher, space: str, t: router.turns.Trail, length: u64, now: i64, touch: bool) -> Option<Match> {
+    let tail = t.tail
+    if tail.len() < OVERLAP { return .None }
+    let best: Vec<u64> = []
+    let most: u64 = 0
+    for back in 0..tail.len() - (OVERLAP - 1) {
+        let end = tail.len() - 1 - back
+        let near: Vec<u64> = []
+        for i in 0..m.groups.len() {
+            if m.groups[i].space != space || now >= m.groups[i].expires || m.groups[i].tail.len() < OVERLAP { continue }
+            let n = m.groups[i].tail.len()
+            if m.groups[i].tail[n - 1] == tail[end] && m.groups[i].tail[n - 2] == tail[end - 1] { near.push(i) }
+        }
+        if near.len() > CROWD { return .None }
+        for i in near {
+            if m.groups[i].setting != t.setting { continue }
+            let theirs = m.groups[i].tail.len()
+            let n: u64 = 0
+            while n < router.turns.TAIL && n <= end && n < theirs && tail[end - n] == m.groups[i].tail[theirs - 1 - n] { n += 1 }
+            if n < OVERLAP { continue }
+            let cut = end + 1 > n
+            if cut && (t.marks.len() + end + 1) > n + tail.len() + std.num.max(t.least, length + 1) { continue }
+            if !cut && m.groups[i].marks.len() <= n { continue }
+            if n > most { most = n; best = [i] }
+            else if n == most && best.find_index({ k => m.groups[k].session == m.groups[i].session }) is .None { best.push(i) }
+        }
+    }
+    let leaves: Vec<u64> = []
+    for i in best {
+        let above = false
+        for k in best { if m.groups[k].session != m.groups[i].session && descends(m, space, m.groups[k].session, m.groups[i].session) { above = true } }
+        if !above { leaves.push(i) }
+    }
+    if leaves.len() != 1 { return .None }
+    let i = if touch { refresh(mut m, leaves[0], now) } else { leaves[0] }
+    let parent = m.groups[i].session.clone()
+    let anchor = if length >= t.least && length < t.marks.len() { length + 1 } else { t.least }
+    .Some(Match { account: m.groups[i].account.clone(), last_account: m.groups[i].last_account.clone(), session: compacted_session(space, parent, t.marks, anchor),
+        bound_session: parent.clone(), parent, length: most, compaction: true, moved: m.groups[i].moved, kind: "compaction", touched: m.groups[i].touched })
+}
+
+priv fn descends(m: Matcher, space: str, session: str, from: str) -> bool {
+    let at = session.clone()
+    for _depth in 0..32u64 {
+        let up = ""
+        for g in m.groups { if g.space == space && g.session == at && g.parent != "" { up = g.parent.clone(); break } }
+        if up == "" { return false }
+        if up == from { return true }
+        at = up
+    }
+    false
+}
+
+/// The conversation this trail continues. Finding it counts as using it.
+pub fn Matcher.find(mut m: Matcher, space: str, trail: router.turns.Trail, now: i64) -> Option<Match> {
+    if space == "" { return .None }
+    let t = usable(m, trail)?
+    begin(mut m, now)
+    lookup(mut m, space, t, now, true)
+}
+
+/// `find`, leaving the binding's age alone.
+pub fn Matcher.peek(mut m: Matcher, space: str, trail: router.turns.Trail, now: i64) -> Option<Match> {
+    if space == "" { return .None }
+    let t = usable(m, trail)?
+    lookup(mut m, space, t, now, false)
+}
+
+priv fn same_group(m: Matcher, space: str, marks: Vec<str>) -> Option<u64> { m.groups.find_index({ g => g.space == space && g.marks == marks }) }
+
+priv fn insert(mut m: Matcher, move g: Group) -> u64 {
+    g.touched = tick(mut m)
+    let at = g.touched
+    m.groups.push(g)
+    let marks: u64 = 0
+    for x in m.groups { marks += x.marks.len() }
+    let drop: u64 = 0
+    while m.groups.len() - drop > m.most_groups || marks > m.most_marks { marks -= m.groups[drop].marks.len(); drop += 1 }
+    if drop > 0 { m.groups.drop_front(drop) }
+    at
+}
+
+pub fn Matcher.mark_moved(mut m: Matcher, space: str, session: str) {
+    if session == "" { return }
+    for g in mut m.groups { if g.space == space && g.session == session { g.moved = true } }
+}
+
+/// Marks the conversation with exactly these turns, and its session, as having changed account.
+pub fn Matcher.mark_moved_trail(mut m: Matcher, space: str, trail: router.turns.Trail) {
+    let marks = trail.marks.clone()
+    if marks.len() > m.most_turns { marks.truncate(m.most_turns) }
+    let .Some(i) = same_group(m, space, marks) else { return }
+    m.groups[i].moved = true
+    let session = m.groups[i].session.clone()
+    m.mark_moved(space, session)
+}
+
+priv fn put(mut m: Matcher, space: str, t: router.turns.Trail, account: str, session: str, now: i64) -> Bound {
+    let r = Bound {}
+    let last = account.clone()
+    let least = t.least
+    let old = same_group(m, space, t.marks)
+    let live = match old { .Some(i) => now < m.groups[i].expires, .None => false }
+    let gone: Option<Group> = match old { .Some(i) => .Some(m.groups.remove(i) catch { NotFound {} => return r }), .None => .None }
+    if live && gone is .Some(g) {
+        let before = if g.account != "" { g.account.clone() } else { g.last_account.clone() }
+        r = Bound { session: if session != "" { session.clone() } else { g.session.clone() }, parent: g.parent.clone(), compaction: g.compaction,
+            fork: g.fork, moved: g.moved || (before != "" && before != account), kind: g.kind.clone() }
+    } else {
+        if lookup(mut m, space, t, now, true) is .Some(f) {
+            let before = if f.account != "" { f.account.clone() } else { f.last_account.clone() }
+            r = Bound { session: f.session.clone(), parent: f.parent.clone(), fork: f.fork, compaction: f.compaction
+                moved: f.moved || (before != "" && before != account), kind: f.kind.clone() }
+        }
+        if session != "" { r.session = session.clone() }
+        if r.session == "" { r.session = own_session(space, t.marks, opening(least, t.marks.len())) }
+    }
+    let _first = tick(mut m)
+    let n = opening(least, t.marks.len())
+    r.touched = insert(mut m, Group { space: space.clone(), account: account.clone(), last_account: last, session: r.session.clone(), parent: r.parent.clone(), least
+        fork: r.fork, compaction: r.compaction, moved: r.moved, kind: r.kind.clone(), setting: t.setting.clone(), marks: t.marks.clone(), tail: t.tail.clone(), expires: now.saturating_add(m.ttl), touched: 0 })
+    if !live {
+        m.past.forget("$space\0${r.session}")
+        m.past.forget("$space\0${own_session(space, t.marks, n)}")
+    }
+    if r.moved { m.mark_moved(space, r.session) }
+    r
+}
+
+priv fn model_of(space: str) -> str {
+    let parts = space.split("::")
+    if parts.len() < 4 { "" } else { std.text.lower(parts[2]) }
+}
+
+priv fn released(m: Matcher, space: str, t: router.turns.Trail, account: str, session: str, since: u64) -> bool {
+    if m.accounts.at(account) > since || !m.sparing.spares(account, model_of(space), since) { return true }
+    if session != "" && m.sessions.at(session) > since { return true }
+    if same_group(m, space, t.marks) is .Some(i) { if m.groups[i].session != "" && m.sessions.at(m.groups[i].session) > since { return true } }
+    session == "" && m.sessions.at(own_session(space, t.marks, opening(t.least, t.marks.len()))) > since
+}
+
+/// Binds a conversation to an account, unless either was let go after `since`; 0 skips that check.
+pub fn Matcher.bind(mut m: Matcher, space: str, trail: router.turns.Trail, account: str, session: str, since: Option<u64>, now: i64) -> Option<Bound> {
+    if space == "" || account == "" { return .None }
+    let t = usable(m, trail)?
+    begin(mut m, now)
+    if since is .Some(at) { if released(m, space, t, account, session, at) { return .None } }
+    .Some(put(mut m, space, t, account, session, now))
+}
+
+/// Keeps a binding alive after the account answered. False when the conversation is another account's.
+pub fn Matcher.touch(mut m: Matcher, space: str, trail: router.turns.Trail, account: str, session: str, since: Option<u64>, now: i64) -> bool {
+    if space == "" || account == "" { return false }
+    let .Some(t) = usable(m, trail) else { return false }
+    begin(mut m, now)
+    if since is .Some(at) { if released(m, space, t, account, session, at) { return false } }
+    let old = same_group(m, space, t.marks)
+    let live = match old { .Some(i) => now < m.groups[i].expires, .None => false }
+    let .Some(i) = old else { let _new = put(mut m, space, t, account, session, now); return true }
+    if !live { let _new = put(mut m, space, t, account, session, now); return true }
+    if m.groups[i].account != account {
+        if m.groups[i].account != "" { return false }
+        if m.groups[i].last_account != "" && m.groups[i].last_account != account {
+            m.groups[i].moved = true
+            let s = m.groups[i].session.clone()
+            m.mark_moved(space, s)
+        }
+        m.groups[i].account = account.clone()
+        m.groups[i].unbound_at = 0
+        m.groups[i].last_account = account.clone()
+    }
+    if session != "" && m.groups[i].session == "" { m.groups[i].session = session.clone() }
+    m.groups[i].setting = t.setting.clone()
+    let k = refresh(mut m, i, now)
+    if !t.tail.is_empty() && m.groups[k].tail != t.tail {
+        m.groups[k].tail = t.tail.clone()
+        m.groups[k].touched = tick(mut m)
+    }
+    true
+}
+
+/// Forgets exactly these turns if `account` still holds them and nothing has used them since `since`.
+pub fn Matcher.remove(mut m: Matcher, space: str, trail: router.turns.Trail, account: str, since: u64, now: i64) -> bool {
+    if space == "" || account == "" || trail.marks.is_empty() { return false }
+    begin(mut m, now)
+    let marks = trail.marks.clone()
+    if marks.len() > m.most_turns { marks.truncate(m.most_turns) }
+    let .Some(i) = same_group(m, space, marks) else { return false }
+    if m.groups[i].account != account || (since > 0 && m.groups[i].touched > since) { return false }
+    let _gone = m.groups.remove(i) catch { NotFound {} => return false }
+    true
+}
+
+/// Takes a session off `account` but remembers that it was there.
+pub fn Matcher.unbind(mut m: Matcher, space: str, session: str, account: str, since: u64, now: i64) -> bool {
+    if space == "" || session == "" || account == "" { return false }
+    begin(mut m, now)
+    let at: u64 = 0
+    for i in 0..m.groups.len() {
+        let hit = m.groups[i].space == space && m.groups[i].session == session && m.groups[i].account == account && !(since > 0 && m.groups[i].touched > since)
+        if !hit { continue }
+        if at == 0 { at = tick(mut m) }
+        let g = m.groups[i].clone()
+        remember(mut m, g)
+        m.groups[i].last_account = account.clone()
+        m.groups[i].account = ""
+        m.groups[i].unbound_at = at
+    }
+    at > 0
+}
+
+priv fn remember(mut m: Matcher, g: Group) {
+    if g.account == "" { return }
+    if g.session != "" { m.past.record("${g.space}\0${g.session}", g.account, g.moved, m.most_groups) }
+    let own = own_session(g.space, g.marks, opening(g.least, g.marks.len()))
+    if own != g.session { m.past.record("${g.space}\0$own", g.account, g.moved, m.most_groups) }
+}
+
+/// Who held a conversation with these turns before it was let go.
+pub fn Matcher.past(m: Matcher, space: str, trail: router.turns.Trail) -> Option<Served> {
+    if space == "" { return .None }
+    let t = usable(m, trail)?
+    m.past.at("$space\0${own_session(space, t.marks, opening(t.least, t.marks.len()))}")
+}
+
+/// Drops an account's bindings, all of them or all but the spared models'.
+pub fn Matcher.release_account(mut m: Matcher, account: str, spared: Vec<str>, now: i64) -> u64 {
+    if account == "" { return 0 }
+    begin(mut m, now)
+    let gone: Vec<Group> = []
+    for g in m.groups { if g.account == account && (spared.is_empty() || !spared.contains(model_of(g.space))) { gone.push(g.clone()) } }
+    for g in gone { remember(mut m, g) }
+    m.groups.retain({ g => !(g.account == account && (spared.is_empty() || !spared.contains(model_of(g.space)))) })
+    let at = tick(mut m)
+    if spared.is_empty() { m.accounts.record(account, at, m.most_groups); m.sparing.forget(account) } else { m.sparing.record_sparing(account, at, spared, m.most_groups) }
+    gone.len()
+}
+
+pub fn Matcher.release_sessions(mut m: Matcher, sessions: Vec<str>, now: i64) -> u64 {
+    begin(mut m, now)
+    let at: u64 = 0
+    let seen: Vec<str> = []
+    let removed: u64 = 0
+    for raw in sessions {
+        let s = router.text.trim(raw)
+        if s == "" || seen.contains(s) { continue }
+        seen.push(s.clone())
+        if at == 0 { at = tick(mut m) }
+        let gone: Vec<Group> = []
+        for g in m.groups { if g.session == s { gone.push(g.clone()) } }
+        for g in gone { remember(mut m, g) }
+        m.groups.retain({ g => g.session != s })
+        removed += gone.len()
+        m.sessions.record(s, at, m.most_groups)
+    }
+    removed
+}
+
+/// The accounts a session is bound to, best first by name, and the namespace they were found in.
+pub fn Matcher.holders(mut m: Matcher, session: str, now: i64) -> (Vec<str>, str) {
+    m.groups.retain({ g => g.session != session || now < g.expires })
+    let accounts: Vec<str> = []
+    let space = ""
+    let bound: u64 = 0
+    let unbound: u64 = 0
+    for g in m.groups {
+        if g.session != session { continue }
+        if space == "" { space = g.space.clone() }
+        if g.account == "" { unbound = std.num.max(unbound, g.unbound_at); continue }
+        bound = std.num.max(bound, g.touched)
+        router.text.add(mut accounts, g.account)
+    }
+    if unbound > 0 && bound < unbound { return ([], "") }
+    accounts.sort()
+    (accounts, space)
+}
+
+/// The account a session was last bound to, looking in one namespace or in all of them (`""`).
+pub struct Holder { pub account: str = "", pub moved: bool = false }
+
+/// None when the session is unbound, or when two accounts used it at the same moment and neither is the last.
+pub fn Matcher.holder(m: Matcher, space: str, session: str, now: i64) -> Option<Holder> {
+    if session == "" { return .None }
+    let best: Option<u64> = .None
+    let tied = false
+    let moved = false
+    let unbound: u64 = 0
+    for i in 0..m.groups.len() {
+        let g = m.groups[i].clone()
+        if g.session != session || (space != "" && g.space != space) || now >= g.expires { continue }
+        moved = moved || g.moved
+        if g.account == "" { unbound = std.num.max(unbound, g.unbound_at); continue }
+        let .Some(k) = best else { best = .Some(i); continue }
+        let (at, end) = (m.groups[k].touched, m.groups[k].expires)
+        if m.groups[k].account != g.account { moved = true }
+        if g.touched > at || (g.touched == at && g.expires > end) { best = .Some(i); tied = false }
+        else if g.touched == at && g.expires == end && g.account != m.groups[k].account { tied = true }
+    }
+    let i = best?
+    if tied || (unbound > 0 && m.groups[i].touched < unbound) { return .None }
+    .Some(Holder { account: m.groups[i].account.clone(), moved })
+}
+
+/// Forgets every binding. The clock goes on, so releases already made still count.
+pub fn Matcher.clear(mut m: Matcher) { m.groups.clear() }

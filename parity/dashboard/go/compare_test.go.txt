@@ -1,0 +1,758 @@
+package management
+
+import (
+	"bytes"
+	stdjson "encoding/json"
+	"fmt"
+	"math/rand"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"net/textproto"
+	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	bloodcall "github.com/router-for-me/CLIProxyAPI/v8/docs"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
+	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
+)
+
+func trials() int {
+	n, err := strconv.Atoi(os.Getenv("BP_TRIALS"))
+	if err != nil {
+		return 100000
+	}
+	return n
+}
+
+type side struct {
+	in, goSays, bloodSays any
+}
+
+// compared runs one rule on many inputs, on eight goroutines, and reports each difference.
+func compared(t *testing.T, name string, n int, one func(r *rand.Rand) side) {
+	t.Run(name, func(t *testing.T) {
+		seed, _ := strconv.ParseInt(os.Getenv("BP_SEED"), 10, 64)
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		bad := 0
+		for w := range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				r := rand.New(rand.NewSource(seed*1000 + int64(w)))
+				for range (n + 7) / 8 {
+					s := one(r)
+					if reflect.DeepEqual(plain(s.goSays), plain(s.bloodSays)) {
+						continue
+					}
+					mu.Lock()
+					if bad++; bad <= 5 {
+						apart(&s)
+						t.Errorf("%s\n   input %.900q\n   go    %.1500v\n   blood %.1500v", name, fmt.Sprint(s.in), plain(s.goSays), plain(s.bloodSays))
+					}
+					mu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+		t.Logf("BLOOD-COMPARE %s: %d inputs, %d differences", name, (n+7)/8*8, bad)
+	})
+}
+
+// apart leaves only the fields that differ.
+func apart(s *side) {
+	g, okG := plain(s.goSays).(map[string]any)
+	b, okB := plain(s.bloodSays).(map[string]any)
+	if !okG || !okB {
+		return
+	}
+	for k, v := range g {
+		if w, ok := b[k]; ok && reflect.DeepEqual(v, w) {
+			delete(g, k)
+			delete(b, k)
+		}
+	}
+	if x, ok := g["body"].(string); ok {
+		if y, ok := b["body"].(string); ok {
+			i := 0
+			for i < len(x) && i < len(y) && x[i] == y[i] {
+				i++
+			}
+			g["body"], b["body"] = fmt.Sprintf("%q", x[max(0, i-40):]), fmt.Sprintf("%q", y[max(0, i-40):])
+		}
+	}
+	s.goSays, s.bloodSays = g, b
+}
+
+// plain is a value as JSON holds it, so that types don't matter.
+func plain(v any) any {
+	b, err := stdjson.Marshal(v)
+	if err != nil {
+		return fmt.Sprint(v)
+	}
+	d := stdjson.NewDecoder(bytes.NewReader(b))
+	d.UseNumber()
+	var out any
+	_ = d.Decode(&out)
+	return out
+}
+
+func one(r *rand.Rand, xs ...string) string { return xs[r.Intn(len(xs))] }
+func soup(r *rand.Rand, max int, bits ...string) string {
+	s := ""
+	for i := r.Intn(max + 1); i > 0; i-- {
+		s += bits[r.Intn(len(bits))]
+	}
+	return s
+}
+func ask(op string, args bm) any { return stdjson.RawMessage(bloodcall.Raw(op, args)) }
+
+var noise = []string{"a", "B", "7", "0", "-", "_", ".", "..", "/", "\\", " ", "\t", "é", "%", "%41", "%2", "+", "\x01", "=", ":", ",", ";", "\"", "'", "@", "?", "&", "#", "[", "]", "~", "\u00a0", "日"}
+
+func TestBloodCompareText(t *testing.T) {
+	n := trials()
+	compared(t, "a sign-in's state", n, func(r *rand.Rand) side {
+		s := soup(r, 9, noise...)
+		if r.Intn(9) == 0 {
+			s = strings.Repeat("a", 126+r.Intn(5))
+		}
+		return side{s, ValidateOAuthState(s) == nil, ask("state", bm{"s": s})}
+	})
+	compared(t, "a provider's name", n, func(r *rand.Rand) side {
+		s := soup(r, 1, " ", "\n") + one(r, "claude", "Anthropic", "openai", "codex", "CODEX", "antigravity", "anti-gravity", "Anti-Gravity", soup(r, 6, "q", "Z", "-", "3", "é", " ", "_")) + soup(r, 1, " ")
+		got, err := NormalizeOAuthCallbackProvider(s)
+		var want any = got
+		if err != nil {
+			want = nil
+		}
+		return side{s, want, ask("provider", bm{"s": s})}
+	})
+	compared(t, "an If-Match header", n, func(r *rand.Rand) side {
+		hash := one(r, "abc", "a,b", "")
+		vs := []string{}
+		for range r.Intn(4) {
+			vs = append(vs, soup(r, 7, "\""+hash+"\"", "\"x\"", ",", " ", "W/", "*", "\"", hash))
+		}
+		return side{vs, ifMatchSatisfied(vs, hash), ask("etag", bm{"values": vs, "tag": configV8ETag(hash)})}
+	})
+	compared(t, "a page's bounds", n, func(r *rand.Rand) side {
+		p := authFilesPagination{enabled: true, page: 1 + r.Intn(9), pageSize: 1 + r.Intn(9)}
+		if r.Intn(9) == 0 {
+			p.page = int(r.Int63())
+		}
+		if r.Intn(9) == 0 {
+			p.pageSize = int(r.Int63())
+		}
+		total := r.Intn(40)
+		a, b := p.bounds(total)
+		return side{fmt.Sprint(p, total), []int{a, b}, ask("bounds", bm{"page": p.page, "size": p.pageSize, "total": total})}
+	})
+	compared(t, "a page number in a query", n, func(r *rand.Rand) side {
+		q := soup(r, 5, "page", "=", "&", "3", "0", "-", "+", "%20", "x", "page=", "page=12", ";", "99999999999999999999", "_")
+		values, _ := url.ParseQuery(q)
+		var want any = 50
+		if values.Has("page") {
+			if v, err := strconv.Atoi(strings.TrimSpace(values.Get("page"))); err == nil && v > 0 {
+				want = v
+			} else {
+				want = nil
+			}
+		}
+		return side{q, want, ask("positive", bm{"query": q, "name": "page", "otherwise": 50})}
+	})
+	compared(t, "an account file's name", n, func(r *rand.Rand) side {
+		s := soup(r, 5, noise...)
+		return side{s, isUnsafeAuthFileName(s), ask("unsafe", bm{"s": s})}
+	})
+	compared(t, "names without repeats", n, func(r *rand.Rand) side {
+		s := []string{}
+		for range r.Intn(7) {
+			s = append(s, soup(r, 2, "a", " ", "b", "A"))
+		}
+		want := uniqueAuthFileNames(s)
+		if want == nil {
+			want = []string{}
+		}
+		return side{s, want, ask("unique", bm{"names": s})}
+	})
+	compared(t, "a whole number", n, func(r *rand.Rand) side {
+		s := soup(r, 6, "1", "0", "9", "-", "+", "_", " ", "99999", "0x", "e", ".")
+		v, err := strconv.Atoi(s)
+		var want any = v
+		if err != nil {
+			want = nil
+		}
+		return side{s, want, ask("atoi", bm{"s": s})}
+	})
+	compared(t, "a time", n, func(r *rand.Rand) side {
+		ns := r.Int63n(4102444800000000000)
+		for range r.Intn(4) {
+			ns = ns / 1000 * 1000
+		}
+		if r.Intn(3) == 0 {
+			ns = ns / 1000000000 * 1000000000
+		} else if r.Intn(3) == 0 {
+			ns = ns / 10000000 * 10000000
+		}
+		return side{ns, time.Unix(0, ns).UTC(), ask("time", bm{"ns": ns})}
+	})
+	compared(t, "a header's name", n, func(r *rand.Rand) side {
+		s := soup(r, 6, "x", "CPA", "-", "aUTH", "3", "é", " ", "_", "!")
+		return side{s, textproto.CanonicalMIMEHeaderKey(s), ask("canonical", bm{"s": s})}
+	})
+	compared(t, "a plugin's id", n, func(r *rand.Rand) side {
+		s := soup(r, 5, "a", "Z", "9", ".", "-", "_", "/", "é", " ")
+		if r.Intn(9) == 0 {
+			s = strings.Repeat("a", 126+r.Intn(5))
+		}
+		return side{s, pluginhost.ValidatePluginID(s), ask("plugin.id", bm{"s": s})}
+	})
+}
+
+func address(r *rand.Rand) string {
+	if r.Intn(3) == 0 {
+		return soup(r, 12, append([]string{"http://", "https:", "socks5://", "host.example", "[::1]", "[fe80::1%25en0]", ":80", "127.0.0.1", "u:p@"}, noise...)...)
+	}
+	return one(r, "http", "https", "HTTPS", "socks5", "socks5h", "ftp", "h2+x", "1x", "") + one(r, "://", "://", "://", ":", ":/", "//", "") +
+		one(r, "", "", "", "u@", "u:p@", "u:p:q@", "%75@", "u%zz@", "a b@", "é@") +
+		one(r, "host.example", "HOST", "127.0.0.1", "1.2.3", "256.1.1.1", "[::1]", "[::g]", "[1:2:3:4:5:6:7:8]", "[::1", "[::ffff:1.2.3.4]", "[fe80::1%25en0]", "[fe80::1%en0]", "a%20b", "a%41b", "é.example", "a b", "", "a_b", "x!y", "a<b", "%zz") +
+		one(r, "", "", ":80", ":", ":x", ":99999", ":-1", ":8:9") + one(r, "", "/", "/a/b", "/a%2Fb", "/%zz", "/é", "/a b", "/v1internal:x", "a", "/;p", "//x") + one(r, "", "?", "?a=b", "?%zz", "?a?b", "? ") + one(r, "", "#", "#f", "#%zz", "#a#b")
+}
+
+func TestBloodCompareAddresses(t *testing.T) {
+	n := trials()
+	compared(t, "an address", n, func(r *rand.Rand) side {
+		s := address(r)
+		var want any
+		if u, err := url.Parse(s); err == nil {
+			want = bm{"scheme": u.Scheme, "host": u.Host, "name": u.Hostname(), "port": u.Port(), "path": u.Path, "user": u.User != nil, "query": u.RawQuery}
+		}
+		return side{s, want, ask("url", bm{"s": s})}
+	})
+	compared(t, "a proxy's address", n, func(r *rand.Rand) side {
+		s := one(r, "", "", " ") + one(r, address(r), address(r), address(r), "direct", "NONE", "") + one(r, "", " ")
+		var want any
+		if p, err := proxyutil.Parse(s); err == nil {
+			want = ""
+			if p.Mode == proxyutil.ModeProxy {
+				want = p.Raw
+			}
+		}
+		return side{s, want, ask("proxy", bm{"s": s})}
+	})
+	compared(t, "a Cloud Code host", n, func(r *rand.Rand) side {
+		s := one(r, "", "", "x", "x-", "x.", "daily-", "a.b-", ".", "-", "évil") + one(r, "cloudcode-pa.googleapis.com", "CloudCode-PA.googleapis.com", "cloudcode-pa.sandbox.googleapis.com", "cloudcode-pa.googleapis.com.evil", "googleapis.com") + one(r, "", "", ".", "..", " ")
+		return side{s, antigravity.IsCloudCodeV1InternalHost(s), ask("cloud", bm{"s": s})}
+	})
+}
+
+func jsonText(r *rand.Rand, depth int) string {
+	if r.Intn(12) == 0 {
+		return soup(r, 5, "{", "}", "[", "]", ",", ":", "\"", "\\", "u00", "e", "tru", "null", "1", "-", ".", " ", "\n", "\x02", "é", "\xff")
+	}
+	k := r.Intn(9)
+	if depth > 3 && k > 5 {
+		k = 0
+	}
+	switch k {
+	case 0:
+		return one(r, "null", "true", "false", "nul", "True")
+	case 1, 2:
+		return one(r, "0", "-0", "12", "1.5", "1e3", "1E+3", "-1.25e-2", "01", "1.", ".5", "-", "1e", "+1", "12345678901234567890")
+	case 3, 4, 5:
+		return "\"" + soup(r, 4, "a", "é", "\\n", "\\u00e9", "\\ud83d\\ude00", "\\ud83d", "\\x", "\\u12", "\t", "<", " ", "\\\"", "\xff", "\\/") + "\""
+	case 6, 7:
+		s := "["
+		for i := range r.Intn(4) {
+			if i > 0 {
+				s += one(r, ",", ",", ", ", ",,", "")
+			}
+			s += jsonText(r, depth+1)
+		}
+		return s + one(r, "]", "]", "]", "", "}")
+	default:
+		s := "{"
+		for i := range r.Intn(4) {
+			if i > 0 {
+				s += one(r, ",", ",", " ,")
+			}
+			s += one(r, "\"a\"", "\"b\"", "\"\"", "\"a\"", "a", "1") + one(r, ":", ":", " : ", "") + jsonText(r, depth+1)
+		}
+		return s + one(r, "}", "}", "}", "", ",}", "]")
+	}
+}
+
+func TestBloodCompareBodies(t *testing.T) {
+	n := trials()
+	compared(t, "what is wrong with a JSON body", n, func(r *rand.Rand) side {
+		s := one(r, "", "", " ", "\n") + jsonText(r, 0) + one(r, "", "", " ", " x", "{}", "\n")
+		// Only whether it's wrong: the words are Go's library's, and only a person reads them.
+		var said any
+		bloodcall.Into(&said, "fault", bm{"body": bloodcall.B64([]byte(s))})
+		return side{s, stdjson.Valid([]byte(s)), said == nil}
+	})
+	compared(t, "a header's parameter", n, func(r *rand.Rand) side {
+		v := "form-data"
+		for range r.Intn(4) {
+			v += one(r, "; ", ";", " ; ") + one(r, "name", "filename", "NAME", "x") + "=" + one(r, "a", "a.json", "\"a b\"", "\"\"", "\"a\\\"b\"", "\"C:\\\\x\\\\y.json\"", "\"a;b=c\"", "\"é\"")
+		}
+		_, params, err := mime.ParseMediaType(v)
+		if err != nil {
+			return side{v, nil, nil} // A name given twice: Go refuses the whole form, and so does nobody's browser send it.
+		}
+		var want any
+		if p, ok := params["name"]; ok {
+			want = p
+		}
+		return side{v, want, ask("disposition", bm{"s": v, "name": "name"})}
+	})
+	compared(t, "the files of a form", n, func(r *rand.Rand) side {
+		var b bytes.Buffer
+		w := multipart.NewWriter(&b)
+		_ = w.SetBoundary(one(r, "xx", "a-b", "----WebKitFormBoundary7"))
+		for range r.Intn(4) {
+			data := soup(r, 6, "a", "\r\n", "--xx", "\r\n--x", "\n", "{}", "\x00", "-", "\r")
+			if r.Intn(4) == 0 {
+				_ = w.WriteField(one(r, "file", "x"), data)
+				continue
+			}
+			f, _ := w.CreateFormFile(one(r, "file", "files", "a", "é"), one(r, "a.json", "b c.json", "d\"q.json", "x/y.json", "é.json", "back\\s.json"))
+			_, _ = f.Write([]byte(data))
+		}
+		_ = w.Close()
+		body := b.Bytes()
+		if r.Intn(6) == 0 && len(body) > 3 {
+			body = body[:r.Intn(len(body))]
+		}
+		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+		req.Header.Set("Content-Type", w.FormDataContentType())
+		var want any
+		if err := req.ParseMultipartForm(1 << 20); err == nil {
+			all := []any{}
+			for _, field := range slices.Sorted(func(yield func(string) bool) {
+				for k := range req.MultipartForm.File {
+					if !yield(k) {
+						return
+					}
+				}
+			}) {
+				for _, h := range req.MultipartForm.File[field] {
+					f, _ := h.Open()
+					var c bytes.Buffer
+					_, _ = c.ReadFrom(f)
+					all = append(all, []any{field, h.Filename, bloodcall.B64(c.Bytes())})
+				}
+			}
+			want = all
+		}
+		return side{string(body), want, ask("form", bm{"kind": w.FormDataContentType(), "body": bloodcall.B64(body)})}
+	})
+}
+
+func value(r *rand.Rand, depth int) any {
+	switch k := r.Intn(8); {
+	case k == 0:
+		return nil
+	case k == 1:
+		return r.Intn(2) == 0
+	case k == 2:
+		return r.Intn(2000) - 1000
+	case k == 3:
+		return stdjson.Number(one(r, "1.5", "-3", "0", "1000001", "1e2", "12345678901234567890", "2.0"))
+	case k < 6 || depth > 1:
+		return soup(r, 3, "a", " ", "1", "true", "0", "-", "<", "é", "none", "/")
+	case k == 6:
+		l := []any{}
+		for range r.Intn(3) {
+			l = append(l, value(r, depth+1))
+		}
+		return l
+	default:
+		m := bm{}
+		for range r.Intn(3) {
+			m[one(r, "a", "access_token", "accessToken", "X-A", " X-B ", "x")] = value(r, depth+1)
+		}
+		return m
+	}
+}
+
+func TestBloodCompareAccountFiles(t *testing.T) {
+	n := trials()
+	compared(t, "the token in an account file", n, func(r *rand.Rand) side {
+		doc := bm{}
+		for range r.Intn(5) {
+			doc[one(r, "accessToken", "access_token", "token", "id_token", "api_key", "session_token", "cookie", "x")] = value(r, 0)
+		}
+		return side{doc, tokenValueFromMetadata(clone(doc)), ask("token", bm{"doc": doc})}
+	})
+	compared(t, "a change to an account file", n, func(r *rand.Rand) side {
+		doc, body := bm{"type": one(r, "claude", "codex", "antigravity")}, bm{}
+		names := []string{"priority", "weight", "request_retry", "request-retry", "note", "headers", "disabled", "excluded_models", "excluded-models", "model_aliases", "auth_kind", "a.b", "a.b.c", "a", "headers.X-A", "weight.x", "", "x..y", " a . b ", "disable-cooling", "disable_cooling", "proxy-url", "websockets", "prefix"}
+		for range r.Intn(5) {
+			doc[one(r, names[:14]...)] = value(r, 0)
+		}
+		for range r.Intn(4) {
+			k := one(r, names...)
+			body[k] = value(r, 0)
+			switch {
+			case k == "headers" && r.Intn(3) > 0:
+				body[k] = bm{one(r, "X-A", " X-A ", "", "X-B"): one(r, "", "v", " w "), one(r, "X-C", "X-B"): one(r, "", "v")}
+			case strings.HasPrefix(k, "excluded") && r.Intn(3) > 0:
+				body[k] = []any{one(r, "m", " ", "M*")}
+			case k == "model_aliases" && r.Intn(3) > 0:
+				body[k] = []any{bm{"name": one(r, "a", ""), "alias": one(r, "b", " ")}}
+			}
+		}
+		raw := map[string]stdjson.RawMessage{}
+		for k, v := range body {
+			raw[k], _ = stdjson.Marshal(v)
+		}
+		var want any
+		if patch, err := sdkAuth.ParseCredentialFieldPatch(raw); err != nil {
+			want = bm{"error": err.Error()}
+		} else {
+			a := &coreauth.Auth{Provider: doc["type"].(string), Metadata: clone(doc), Attributes: map[string]string{}}
+			patch.Apply(a)
+			// Saving an account writes this one out whether it was there or not.
+			a.Metadata["disabled"] = a.Disabled || a.Status == coreauth.StatusDisabled
+			if v, ok := coreauth.ParseCredentialBool(doc["disabled"]); ok && !touches(body, "disabled") {
+				a.Metadata["disabled"] = v
+			}
+			want = bm{"doc": a.Metadata}
+		}
+		return side{fmt.Sprint(plain(doc), " <- ", plain(body)), want, ask("patch", bm{"doc": doc, "body": body})}
+	})
+}
+
+func touches(body bm, name string) bool { _, ok := body[name]; return ok }
+func clone(m bm) map[string]any {
+	b, _ := stdjson.Marshal(m)
+	d := stdjson.NewDecoder(bytes.NewReader(b))
+	d.UseNumber()
+	out := map[string]any{}
+	_ = d.Decode(&out)
+	return out
+}
+
+func TestBloodCompareLogs(t *testing.T) {
+	n := trials()
+	stamp := func(r *rand.Rand, day, mid, sep string) string {
+		s := time.Unix(1700000000+r.Int63n(90000000), 0).Format("2006-01-02")
+		if r.Intn(8) == 0 {
+			s = one(r, "2026-02-30", "2026-13-01", "0000-00-00", "2024-02-29", "2023-02-29", "202-01-011", "2026-1-01x")
+		}
+		return s + mid + fmt.Sprintf("%02d%s%02d%s%02d", r.Intn(26), sep, r.Intn(62), sep, r.Intn(62)) + day
+	}
+	name := func(r *rand.Rand) string {
+		return one(r, "v1-messages", "error-v1-x", "", "é", "a_b") + one(r, "-", "-", "") + one(r, stamp(r, "", "T", ""), stamp(r, "", "T", ""), "2026", "") + one(r, "", "", "_2", "_10", "_x", "_-1") + one(r, "-", "") + one(r, "abcd1234", "", "x-y") + one(r, ".log", ".log", "", ".log.gz")
+	}
+	compared(t, "a request log's name", n, func(r *rand.Rand) side {
+		s := name(r)
+		m := parseLogMetadata(s)
+		at := ""
+		if m.hasTime {
+			at = m.time.Format("2006-01-02T150405")
+		}
+		return side{s, bm{"prefix": m.prefix, "time": at, "seq": m.seq}, ask("log.name", bm{"s": s})}
+	})
+	compared(t, "the newer of two logs", n, func(r *rand.Rand) side {
+		a, b := name(r), name(r)
+		if r.Intn(2) == 0 {
+			b = strings.Replace(a, "_2", "_10", 1)
+		}
+		x, y := time.Unix(1700000000, int64(r.Intn(3))), time.Unix(1700000000, int64(r.Intn(3)))
+		return side{[]any{a, b, x, y}, logFileIsNewer(a, x, b, y), ask("newer", bm{"a": bm{"name": a, "modified": x.UnixNano()}, "b": bm{"name": b, "modified": y.UnixNano()}})}
+	})
+	compared(t, "the times in logs", n, func(r *rand.Rand) side {
+		line := one(r, "[", "[", "", "[[") + stamp(r, "", " ", ":") + one(r, "] x", "", " é")
+		file := one(r, "main-", "main-", "main-", "main.log.", "main.log", "other-") + one(r, stamp(r, "", "T", "-"), stamp(r, "", "T", "-"), "3", "-1", "x", "") + one(r, ".log", ".log", ".log.gz", ".1.log", "", ".gz", ",5.log")
+		if r.Intn(6) == 0 {
+			file = "main.log" + one(r, "", ".1", ".12", ".x", ".")
+		}
+		var age any
+		if file == defaultLogFileName {
+			age = 0
+		} else if o, ok := rotationOrder(file); ok {
+			age = o
+		}
+		return side{line + " | " + file, []any{parseTimestamp(line), age}, ask("log.times", bm{"line": line, "name": file})}
+	})
+	compared(t, "a log cursor", n, func(r *rand.Rand) side {
+		raw := soup(r, 6, "e30", "a", "=", "-", "_", "+", "!", "eyJ2IjoxfQ")
+		if r.Intn(4) > 0 {
+			c := logCursor{Version: logCursorVersion + r.Intn(5)/4, File: one(r, "main.log", "main-2026-06-15T10-00-00.log", "main.log.1", "../x", "x.log", ""), Offset: int64(r.Intn(40) - 3), Size: int64(r.Intn(40) - 3), ModTime: int64(r.Intn(9) - 1), ModTimeUnixNano: int64(r.Intn(9) - 1), LatestTimestamp: int64(r.Intn(9) - 1), Fingerprint: one(r, "f", "f", "f", "")}
+			raw, _ = encodeLogCursor(c)
+		}
+		var want any
+		if c, err := decodeLogCursor(raw); err == nil {
+			want, _ = encodeLogCursor(c)
+		}
+		return side{raw, want, ask("cursor", bm{"s": raw})}
+	})
+	compared(t, "a request id's end", n, func(r *rand.Rand) side {
+		s := soup(r, 14, "a", "3", "-", "B", "f0")
+		return side{s, logging.ShortRequestID(s), ask("short", bm{"s": s})}
+	})
+}
+
+var bases = struct {
+	sync.Mutex
+	all map[string]*coreauth.Auth
+}{all: map[string]*coreauth.Auth{}}
+
+// anAccount is an account as Go loads it from a file, in a random state.
+func anAccount(r *rand.Rand, h *Handler, dir string, now time.Time) *coreauth.Auth {
+	p := one(r, "claude", "codex", "antigravity")
+	path := filepath.Join(dir, p+"-x.json")
+	exp := now.Add(time.Duration(r.Intn(400)-100) * time.Minute).Truncate(time.Second)
+	doc := bm{"type": p, "email": one(r, "a@example.com", "a@example.com", ""), "access_token": one(r, "tok", "tok", "tok", ""), "refresh_token": one(r, "ref", "ref", ""), "expired": exp.UTC().Format(time.RFC3339)}
+	opt := func(k string, vs ...any) {
+		if r.Intn(4) == 0 {
+			doc[k] = vs[r.Intn(len(vs))]
+		}
+	}
+	opt("priority", 3, -2, "7", " 8 ", "x", 2.0, 2.5, true)
+	opt("weight", 3, 0, "7")
+	opt("note", " hey ", "", 5)
+	opt("websockets", true, false, "true", "0", "maybe", 1)
+	opt("http_to_websockets", true, "false")
+	opt("request_retry", 2, 0, -1, "3", "x")
+	opt("project_id", "proj-1", " p ")
+	opt("organization_type", "claude_max", " x ")
+	opt("rate_limit_tier", "t20", "")
+	opt("oauth_provider", "Portal", "")
+	opt("portal", "P2")
+	opt("tos_appeal_url", "https://x.example/a", " ")
+	opt("tos_appeal_url_text", "Appeal")
+	opt("quota_probe", bm{"url": "x"}, nil)
+	opt("account_id", "acct")
+	opt("plan_type", "plus")
+	opt("disabled", true, false)
+	if p == "codex" {
+		doc["id_token"] = "e30." + strings.TrimRight(b64url(one(r, `{"https://api.openai.com/auth":{"chatgpt_account_id":"acct","chatgpt_plan_type":"plus","chatgpt_subscription_active_until":"2027-01-01","chatgpt_subscription_active_start":1}}`, `{}`, `x`, `{"https://api.openai.com/auth":{"chatgpt_plan_type":" "}}`)), "=") + ".s"
+		opt("use_siwc", true, false)
+		opt("siwc", bm{"access_token": "s", "refresh_token": "r", "client_id": "c", "expired": exp.UTC().Format(time.RFC3339)}, bm{"access_token": "s"}, bm{})
+	}
+	raw, _ := stdjson.Marshal(doc)
+	a, err := h.buildAuthFromFileData(path, raw)
+	if err != nil {
+		panic(err)
+	}
+	when := func(zero int) time.Time {
+		if r.Intn(zero) == 0 {
+			return now.Add(time.Duration(r.Intn(7200)-2400) * time.Second).UTC()
+		}
+		return time.Time{}
+	}
+	fault := func() *coreauth.Error {
+		if r.Intn(2) == 0 {
+			return nil
+		}
+		return &coreauth.Error{Code: one(r, "", "unauthorized", "model_not_supported", "transient_rate_limit", "cloudflare_challenge", "x", "quota"), Message: one(r, "", "boom", "invalid_grant", "quota exhausted"), HTTPStatus: []int{0, 400, 401, 402, 403, 404, 408, 429, 500, 503, 524}[r.Intn(11)]}
+	}
+	quota := func() coreauth.QuotaState {
+		q := coreauth.QuotaState{Exceeded: r.Intn(3) == 0, Reason: one(r, "", "quota", "credential_quota", "cloudflare challenge", "x"), NextRecoverAt: when(2), BackoffLevel: r.Intn(4), ObservedAt: when(3)}
+		if r.Intn(3) == 0 {
+			q.Signals = map[string]string{"x-a": "1", "x-b": "<2>"}
+		}
+		return q
+	}
+	said := []string{"", "", "token expired", "quota exhausted", "unauthorized", "not_found", "something else", "transient upstream error"}
+	if !a.Disabled {
+		a.Status = []coreauth.Status{coreauth.StatusActive, coreauth.StatusError}[r.Intn(2)]
+	}
+	a.StatusMessage, a.Unavailable, a.NextRetryAfter, a.LastError, a.Quota = one(r, said...), r.Intn(2) == 0, when(2), fault(), quota()
+	a.Success, a.Failed, a.RequiresSignIn = int64(r.Intn(9)), int64(r.Intn(9)), r.Intn(8) == 0
+	a.NextRefreshAfter = when(4)
+	if a.RequiresSignIn {
+		a.RenewalEventAt = when(2)
+	}
+	if r.Intn(4) == 0 {
+		a.RefreshError = &coreauth.Error{Code: one(r, "refresh_failed", "invalid_grant"), Message: "it was refused", HTTPStatus: 400 + r.Intn(2)}
+	}
+	a.LastRefreshedAt = time.Time{}
+	if r.Intn(3) == 0 {
+		a.LastRefreshedAt = now.Add(-time.Duration(r.Intn(9000)) * time.Second).UTC()
+	}
+	a.RenewalVerified, a.LastRenewalVerifiedAt = !a.LastRefreshedAt.IsZero(), a.LastRefreshedAt
+	if r.Intn(4) == 0 {
+		a.InferenceVerified, a.LastInferenceVerifiedAt = true, now.Add(-time.Hour).UTC()
+	}
+	if r.Intn(2) == 0 {
+		a.ModelStates = map[string]*coreauth.ModelState{}
+		for range r.Intn(4) {
+			a.ModelStates[one(r, "m1", "m2", "M1", "m1(high)", "m2(8192)", "x(y", "(z)", " m3")] = &coreauth.ModelState{Status: []coreauth.Status{coreauth.StatusActive, coreauth.StatusError, coreauth.StatusError, coreauth.StatusDisabled}[r.Intn(4)], StatusMessage: one(r, said...), Unavailable: r.Intn(2) == 0, NextRetryAfter: when(2), LastError: fault(), Quota: quota()}
+		}
+	}
+	return a
+}
+func b64url(s string) string { return strings.NewReplacer("+", "-", "/", "_").Replace(bloodcall.B64([]byte(s))) }
+
+func TestBloodCompareAccounts(t *testing.T) {
+	n := trials()
+	dir := t.TempDir()
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: dir}, nil)
+	for _, p := range []string{"claude", "codex", "antigravity"} {
+		if err := os.WriteFile(filepath.Join(dir, p+"-x.json"), []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	compared(t, "how an account stands", n, func(r *rand.Rand) side {
+		now := time.UnixMilli(time.Now().UnixMilli())
+		a := anAccount(r, h, dir, now)
+		off, status, message, next := reconcileAuthFileCooldownState(a, now)
+		return side{plain(a), bm{"unavailable": off, "status": status, "message": message, "next_retry": bloodcall.Ms(next)}, ask("shown", bm{"account": bloodAccount(a), "live": bloodLive(a, now), "now": now.UnixMilli()})}
+	})
+	compared(t, "an account's cooldowns", n, func(r *rand.Rand) side {
+		now := time.UnixMilli(time.Now().UnixMilli())
+		a := anAccount(r, h, dir, now)
+		return side{plain(a), coreauth.CooldownSnapshotForAuth(a, now), ask("cooldowns", bm{"account": bloodAccount(a), "live": bloodLive(a, now), "now": now.UnixMilli()})}
+	})
+	compared(t, "an account in the list", n, func(r *rand.Rand) side {
+		now := time.UnixMilli(time.Now().UnixMilli())
+		a := anAccount(r, h, dir, now)
+		path := authAttribute(a, "path")
+		info, _ := os.Stat(path)
+		a.AdoptedAt, a.CreatedAt, a.UpdatedAt = now, info.ModTime(), info.ModTime()
+		v8 := r.Intn(3) > 0
+		want := h.buildAuthFileEntryLocked(a, authFileQuotaContext{v8: v8})
+		var got bm
+		if want != nil {
+			bloodcall.Into(&got, "entry", bm{"account": bloodAccount(a), "live": bloodLive(a, now), "now": now.UnixMilli(), "v8": v8, "path": path, "size": info.Size(), "modified": info.ModTime().UnixNano(), "index": a.Index})
+		}
+		// Blood has one time for the file and one for the refresh, and shows the later one.
+		for _, m := range []map[string]any{want, got} {
+			for _, k := range []string{"adopted_at", "updated_at", "modtime", "created_at"} {
+				if m != nil && m[k] != nil {
+					m[k] = "a time"
+				}
+			}
+		}
+		if s, ok := want["status_message"]; !v8 && ok && s == "" && got["status_message"] == "" {
+			delete(want, "status_message")
+			delete(got, "status_message")
+		}
+		return side{plain(a), want, got}
+	})
+	compared(t, "an account's index", n, func(r *rand.Rand) side {
+		p := filepath.Join(dir, soup(r, 4, "a", "B", "é", " ", "-x")+".json")
+		a := &coreauth.Auth{ID: filepath.Base(p), FileName: filepath.Base(p), Provider: one(r, "claude", "codex", "antigravity"), Metadata: bm{"access_token": "t"}, Attributes: map[string]string{"path": p}}
+		return side{p, a.EnsureIndex(), ask("index", bm{"account": bloodAccount(a), "path": p})}
+	})
+}
+
+func scalar(r *rand.Rand) string {
+	return one(r, "a", "\"q\"", "'s'", "1", "1.0", "1.5", "0x1f", "0o17", "1_000", "true", "yes", "null", "~", "\"\"", "2026-12-24", "!!str 5", "!!binary aGk=", "!!binary '?'", "[]", "{}", "[a, 1, [b]]", "{k: v, 2: 3}", "1e3", "1e20", "1e21", "-1e22", "1e-7", "1.5e-5", "1e-6", "-0.1", "1234567.891", "-0.0", "1.7976931348623157e308", "123456789012345678901", "é", "|\n%s  text\n%s  more", ">\n%s  text\n")
+}
+
+func aConfig(r *rand.Rand) string {
+	s := one(r, "config-version: 8\n", "config-version: 8\n", "# top\nconfig-version: 8\n", "")
+	if r.Intn(2) == 0 {
+		s += "server:\n  port: 8317\n" + one(r, "", "  server-id: 6f1c1a52-3f7e-4a57-9d0e-0a3b8f1f2c11\n", "  server-id: x\n") + one(r, "", "  host: \"\"\n")
+	}
+	if r.Intn(2) == 0 {
+		s += "access:\n  api-keys: [k1, 'k2'] # both\n" + one(r, "", "  client-profile-keys:\n    - key_ref: 6f1c1a52-3f7e-4a57-9d0e-0a3b8f1f2c12\n      label: L\n      profile_ref: 6f1c1a52-3f7e-4a57-9d0e-0a3b8f1f2c13\n      fingerprint: "+strings.Repeat("a", 64)+"\n      revision: 1\n") + one(r, "", "  revoked-client-profile-keys: ["+strings.Repeat("b", 64)+"]\n")
+	}
+	if r.Intn(2) == 0 {
+		s += "routing:\n  strategy: " + one(r, "fill-first", "round-robin") + "\n" + one(r, "", "  retry: {request-retry: 3}\n")
+	}
+	if r.Intn(2) == 0 {
+		s += "oauth:\n  model-alias:\n    claude:\n      - {name: a, alias: b}\n" + one(r, "", "  providers:\n    codex:\n      live-media-relay:\n        ice-servers:\n          - urls: [\"turn:x\"]\n            username: u\n            credential: secret\n") + one(r, "", "  excluded-models: {claude: [x]}\n")
+	}
+	if r.Intn(2) == 0 {
+		s += "upstream:\n  codex:\n    model-level-cooling: true\n" + one(r, "", "  claude:\n    header-defaults:\n      os: x\n")
+	}
+	if r.Intn(4) == 0 {
+		s += "plugins:\n  configs:\n    p1:\n      x: " + strings.ReplaceAll(scalar(r), "%s", "      ") + "\n"
+	}
+	if r.Intn(4) > 0 {
+		s += "api-keys:\n"
+		for _, fam := range []string{"claude", "codex", "gemini"} {
+			if r.Intn(3) == 0 {
+				continue
+			}
+			s += "  " + fam + ":\n"
+			for range 1 + r.Intn(2) {
+				s += "    - name: g\n      base-url: " + one(r, "http://up.example", "http://other.example/", "\"\"") + "\n" + one(r, "", "", "      headers: {X-B: '2', X-A: one}\n") + one(r, "", "", "      prefix: pre\n") + one(r, "", "", "      proxy-url: http://127.0.0.1:1\n") + "      keys:\n"
+				for range 1 + r.Intn(3) {
+					s += "        - api-key: " + one(r, "k1", "k1", "k2", "' k3 '") + "\n" + one(r, "", "", "          prefix: x\n") + one(r, "", "", "          proxy-url: direct\n") + one(r, "", "", "          priority: 2\n") + one(r, "", "", "          connection-pool: {enabled: true, idle-conn-timeout: 30s}\n") + one(r, "", "", "          headers: {X-A: two}\n")
+				}
+			}
+		}
+	}
+	if r.Intn(8) == 0 {
+		s += "---\nsecond: document\n"
+	}
+	if s == "" {
+		s = "port: 8317\nrequest-retry: 2\n"
+	}
+	return s
+}
+
+func TestBloodCompareConfig(t *testing.T) {
+	const id = "6f1c1a52-3f7e-4a57-9d0e-0a3b8f1f2caa"
+	gin.SetMode(gin.TestMode)
+	dir := t.TempDir()
+	var mu sync.Mutex
+	files := 0
+	compared(t, "reading the config", trials(), func(r *rand.Rand) side {
+		text := aConfig(r)
+		mu.Lock()
+		files++
+		path := filepath.Join(dir, strconv.Itoa(files)+".yaml")
+		mu.Unlock()
+		defer func() { _ = os.Remove(path) }()
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			panic(err)
+		}
+		h := NewHandlerWithoutConfigFilePath(&config.Config{ServerID: id}, nil)
+		h.configFilePath = path
+		rest := one(r, "", "", "", "access", "access/api-keys", "server/port", "api-keys", "api-keys/claude", "oauth", "oauth/providers", "oauth/providers/codex", "oauth/providers/codex/model-level-cooling", "upstream/codex", "plugins/configs/p1", "nope", "access//api-keys", "routing/")
+		yaml := rest == "" && r.Intn(4) == 0
+		route, target := "/v8/management/config/*path", "/v8/management/config/"+rest
+		query := ""
+		if yaml {
+			route, target, query = "/v8/management/config.yaml", "/v8/management/config.yaml", one(r, "", "raw=true", "raw=1", "raw=x")
+		}
+		router := gin.New()
+		router.GET(route, func(c *gin.Context) { c.Set(managementIdentityKey, managementIdentity{id: id}); h.ConfigV8(c) })
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, target+"?"+query, nil))
+		var b bloodcall.Response
+		bloodcall.Into(&b, "config.read", bm{"yaml": bloodcall.B64([]byte(text)), "rest": strings.Trim(rest, "/"), "raw_yaml": yaml, "query": query, "server_id": id})
+		body := func(raw []byte) any {
+			if yaml {
+				return string(raw)
+			}
+			return stdjson.RawMessage(raw)
+		}
+		heads := map[string]string{}
+		for _, h := range b.Headers {
+			heads[h[0]] = h[1]
+		}
+		pick := func(get func(string) string) bm {
+			out := bm{}
+			for _, k := range []string{"Content-Type", "ETag", "Cache-Control", "X-Content-Type-Options"} {
+				out[k] = get(k)
+			}
+			return out
+		}
+		return side{text + "| " + target + "?" + query, bm{"status": rec.Code, "body": body(rec.Body.Bytes()), "headers": pick(rec.Header().Get)}, bm{"status": b.Status, "body": body(b.Bytes()), "headers": pick(func(k string) string { return heads[k] })}}
+	})
+}

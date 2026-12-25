@@ -1,0 +1,127 @@
+/// The ways out of the proxy that aren't a client's request: small fetches, the dashboard's calls and
+/// the machine's power state.
+namespace gateway
+
+pub const VERSION: str = "0.1.0"
+/// What this proxy calls itself.
+pub const AGENT: str = "blood-proxy/0.1.0"
+
+pub struct Fetched { pub status: u32, pub headers: Vec<(str, str)> = [], pub body: Vec<u8> = [], pub whole: bool = true }
+
+/// An account's own proxy, or else the config's.
+pub fn way_for(own: str) -> pipe.Way needs { Desk } { let p = Desk.plan(); pipe.Way { ca: p.ca.clone(), proxy: if own.trim() != "" { own.clone() } else { p.proxy.clone() } } }
+
+const LONGEST_ANSWER: u64 = 268_435_456
+
+/// One request and its whole answer, or nothing when it didn't come in time.
+pub fn fetch(method: str, url: str, headers: Vec<(str, str)>, body: Vec<u8>, proxy: str, timeout_ms: i64) -> Option<Fetched> needs { Desk, pipe.Bridge, std.sys.Clock } { fetch_by(method, url, headers, body, way_for(proxy), timeout_ms) }
+
+pub fn fetch_by(method: str, url: str, headers: Vec<(str, str)>, body: Vec<u8>, way: pipe.Way, timeout_ms: i64) -> Option<Fetched> needs { pipe.Bridge, std.sys.Clock } {
+    let .Some(up) = pipe.Upstream.ask(method, url, headers, body, way) else { return .None }
+    defer pipe.Upstream.close(move up)
+    let end = accounts.now_ms() + timeout_ms
+    let out = Fetched { status: 0 }
+    while out.status == 0 {
+        match up.head(-1, 250) { .Status(s) => out.status = s, .Waiting => if accounts.now_ms() > end { return .None }, .ClientGone | .Failed(_) => return .None }
+    }
+    out.headers = up.headers()
+    if method == "HEAD" { return .Some(out) }
+    let buf: [u8; 65_536] = [0; 65_536]
+    let all = std.bytes.Bytes.new()
+    loop {
+        match up.pull(-1, 250, mut buf) {
+            .Bytes(n) => { all.push_bytes(buf[0..n]); if all.len() > LONGEST_ANSWER { out.whole = false; break } },
+            .Waiting => if accounts.now_ms() > end { out.whole = false; break },
+            .End => break,
+            .ClientGone | .Failed(_) => { out.whole = false; break },
+        }
+    }
+    out.body = std.bytes.Bytes.into_vec(move all)
+    .Some(out)
+}
+
+/// The host in an address, lower case, with its port if it names one.
+priv fn authority(url: str) -> str {
+    let at = url.find("://") ?? return ""
+    let rest = url[at + 3..url.len()].clone()
+    let end = rest.len()
+    for m in ["/", "?", "#"] { let i = rest.find(m) ?? end; if i < end { end = i } }
+    let host = rest[0..end].clone()
+    if host.contains("@") { host = host[(host.rfind("@") ?? 0) + 1..host.len()].clone() }
+    std.text.lower(host)
+}
+priv fn bare_host(h: str) -> str { if h.starts_with("[") { h.clone() } else { h.split(":")[0].clone() } }
+
+/// Where a redirect leads, from the address it came from.
+pub fn follow(from: str, to: str) -> str {
+    let t = to.trim().clone()
+    if t.starts_with("http://") || t.starts_with("https://") { return t }
+    let cut = from.find("://") ?? return ""
+    if t.starts_with("//") { return "${from[0..cut]}:$t" }
+    let root = from.find_from("/", cut + 3) ?? from.len()
+    let mark = from.find_from("?", cut + 3) ?? from.len()
+    let hash = from.find_from("#", cut + 3) ?? from.len()
+    let stop = std.num.min(mark, hash)
+    if root > stop { root = stop }
+    if t == "" { return from[0..hash].clone() }
+    if t.starts_with("/") { return "${from[0..root]}$t" }
+    if t.starts_with("?") { return "${from[0..stop]}$t" }
+    let dir = from[root..stop].clone()
+    let last = dir.rfind("/") catch { NotFound { .. } => return "${from[0..root]}/$t" }
+    "${from[0..root]}${dir[0..last + 1]}$t"
+}
+/// Whether a header may go along to another host: Go keeps secrets to the first host and what is below it.
+pub fn stays_with(first: str, next: str) -> bool { let (a, b) = (bare_host(first), bare_host(next)); a == b || b.ends_with(".$a") }
+
+priv fn is_cloud_code(h: str) -> bool { let b = bare_host(h); b.ends_with("cloudcode-pa.googleapis.com") || b.ends_with("cloudcode-pa.sandbox.googleapis.com") }
+
+/// The dashboard's requests, with Go's rules for redirects: ten at most, a POST becomes a GET unless the
+/// answer is a 307 or 308, and secrets stay with the first host.
+pub layer Outbound.Curl: dashboard.Outbound needs { Desk, pipe.Bridge, std.sys.Clock } { fn call(c: dashboard.Call) -> dashboard.Answer fails { dashboard.Unreached } { call_out(c)? } }
+
+priv fn call_out(c: dashboard.Call) -> dashboard.Answer needs { Desk, pipe.Bridge, std.sys.Clock } fails { dashboard.Unreached } {
+    let (method, url, body) = (c.method.clone(), c.url.clone(), c.body.clone())
+    let headers = gateway.seam.from_accounts(c.headers)
+    let asked = value_of(headers, "Accept-Encoding") != ""
+    let first = authority(url)
+    let host = c.host.clone()
+    let end = accounts.now_ms() + c.timeout
+    for _hop in 0..11u64 {
+        let mine = headers.clone()
+        if host != "" { mine.push(("Host", host.clone())) }
+        let way = pipe.Way { ca: Desk.plan().ca, proxy: if c.proxy == "" { "direct" } else { c.proxy.clone() }, unpack: !asked }
+        let .Some(r) = fetch_by(method, url, mine, body, way, std.num.max(end - accounts.now_ms(), 1)) else { fail dashboard.Unreached {} }
+        if !r.whole { fail dashboard.Unreached { partial: true } }
+        let to = value_of(r.headers, "Location")
+        let moves = r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308
+        if !moves || to == "" { return dashboard.Answer { status: r.status, headers: gateway.seam.to_accounts(r.headers), body: r.body.clone() } }
+        let next = follow(url, to)
+        if !next.starts_with("http://") && !next.starts_with("https://") { fail dashboard.Unreached {} }
+        if r.status < 307 && method != "GET" && method != "HEAD" { method = "GET"; body = []; headers.retain({ h => !std.text.lower(h.0).starts_with("content-") }) }
+        let there = authority(next)
+        if !stays_with(first, there) { headers.retain({ h => let n = std.text.lower(h.0); n != "authorization" && n != "cookie" && n != "cookie2" && n != "www-authenticate" && n != "proxy-authorization" }) }
+        if !is_cloud_code(there) { for name in c.cloud_code_only { headers.retain({ h => !std.text.eq_ignore_ascii_case(h.0, name) }) } }
+        if there != authority(url) { host = "" }
+        url = next
+    }
+    fail dashboard.Unreached {}
+}
+
+/// Sign-ins and refreshes, over the proxy the config names at that moment.
+pub layer Wire.Configured: accounts.Wire needs { Desk, pipe.Bridge, std.sys.Clock } {
+    fn send(req: accounts.Request) -> accounts.Response fails { accounts.WireError } { let p = Desk.plan(); let to = p.proxy.trim().clone(); let low = std.text.lower(to); pipe.send_once(req, p.ca, if low == "direct" || low == "none" { "" } else { to })? }
+}
+
+/// Whether this Mac is awake enough to renew a token and see the answer.
+pub layer Power.Mac: accounts.Power needs { std.sys.Process } { fn hold_off() -> Option<str> { ask_pmset() } }
+priv fn ask_pmset() -> Option<str> needs { std.sys.Process } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let c = std.sys.command("/usr/bin/pmset")
+    c.args = ["-g", "systemstate"]
+    c.timeout_ns = 3_000_000_000
+    let r = std.sys.run_bytes(c, 65_536) catch { std.sys.IoError { .. } => return .None }
+    // A system that can't say isn't asleep.
+    let said = std.text.from_utf8_lossy(r.stdout)
+    if !said.contains("Current System Capabilities are:") { return .None }
+    accounts.read_pmset(said)
+}

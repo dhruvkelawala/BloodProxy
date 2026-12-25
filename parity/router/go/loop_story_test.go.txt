@@ -1,0 +1,894 @@
+package PKG
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"math/rand"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clientprofiles"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+	log "github.com/sirupsen/logrus"
+)
+
+type sLine struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+type sFailure struct {
+	Status   int     `json:"status"`
+	Text     string  `json:"text"`
+	Code     string  `json:"code"`
+	Retry    *int64  `json:"retry_after"`
+	Whole    bool    `json:"whole"`
+	Request  bool    `json:"request"`
+	Busy     bool    `json:"busy"`
+	CutShort bool    `json:"cut_short"`
+	Stop     bool    `json:"stop"`
+	Sent     bool    `json:"sent"`
+	Headers  []sLine `json:"headers"`
+}
+type sAct struct {
+	Ok      bool     `json:"ok"`
+	How     string   `json:"how"`
+	Wait    int64    `json:"wait"`
+	Failure sFailure `json:"failure"`
+	RanAs   string   `json:"ran_as"`
+}
+type sRenewal struct {
+	Ok    bool     `json:"ok"`
+	Until int64    `json:"until"`
+	Rotated bool  `json:"rotated"`
+	Why   sFailure `json:"why"`
+}
+type sUsage struct {
+	Recovered bool   `json:"recovered"`
+	Failed    bool   `json:"failed"`
+	Retry     *int64 `json:"retry"`
+}
+type sScript struct {
+	Account  string     `json:"account"`
+	Acts     []sAct     `json:"acts"`
+	Renewals []sRenewal `json:"renewals"`
+	Usage    []sUsage   `json:"usage"`
+	n        [3]int
+}
+type sWho struct {
+	Headers   []sLine `json:"headers"`
+	Format    string  `json:"format"`
+	Scope     string  `json:"scope"`
+	Execution string  `json:"execution"`
+}
+type sPolicy struct {
+	Provider string `json:"provider"`
+	Only     string `json:"only"`
+}
+type sProfile struct {
+	Rules []sPolicy `json:"rules"`
+	Stale bool      `json:"stale"`
+}
+type sWish struct {
+	Gap     int64     `json:"gap"`
+	Who     sWho      `json:"who"`
+	Body    string    `json:"body"`
+	Model   string    `json:"model"`
+	Count   bool      `json:"count"`
+	Compact bool      `json:"compact"`
+	Stream  bool      `json:"stream"`
+	Pin     string    `json:"pin"`
+	Profile *sProfile `json:"profile"`
+	Thread  string    `json:"thread"`
+	Token   string    `json:"token"`
+	Reset   string    `json:"reset"`
+	Toggle  string    `json:"toggle"`
+	key     string
+}
+type sRule struct {
+	Status int      `json:"status"`
+	Has    []string `json:"has"`
+	Like   []string `json:"like"`
+	Action string   `json:"action"`
+}
+type sRules struct {
+	Provider string  `json:"provider"`
+	Rules    []sRule `json:"rules"`
+}
+type sAlias struct {
+	Name  string `json:"name"`
+	Alias string `json:"alias"`
+	Force bool   `json:"force"`
+}
+type sAccount struct {
+	ID         string   `json:"id"`
+	Provider   string   `json:"provider"`
+	Priority   int      `json:"priority"`
+	Weight     int      `json:"weight"`
+	Offers     []string `json:"offers"`
+	Prefix     string   `json:"prefix"`
+	Aliases    []sAlias `json:"aliases"`
+	AccountRef string   `json:"account_ref"`
+	NeverCools *bool    `json:"never_cools"`
+	Rounds     *int     `json:"rounds"`
+	CanRefresh bool     `json:"can_refresh"`
+	TokenUntil int64    `json:"token_until"`
+}
+type sConfig struct {
+	Rounds         int      `json:"rounds"`
+	MostAccounts   int      `json:"most_accounts"`
+	LongestWait    int64    `json:"longest_wait"`
+	NeverCools     bool     `json:"never_cools"`
+	PassingSeconds int      `json:"passing_seconds"`
+	CooldownStatus int      `json:"cooldown_status"`
+	Sticky         bool     `json:"sticky"`
+	Rules          []sRules `json:"rules"`
+}
+type sStory struct {
+	Config    sConfig    `json:"config"`
+	Strategy  string     `json:"strategy"`
+	TTL       int64      `json:"ttl"`
+	Rebind    string     `json:"rebind"`
+	Fixed     []string   `json:"fixed"`
+	Subagents bool       `json:"subagents"`
+	Accounts  []sAccount `json:"accounts"`
+	Scripts   []*sScript `json:"scripts"`
+	Start     int64      `json:"start"`
+	Overlap   bool       `json:"overlap"`
+	Wishes    []sWish    `json:"wishes"`
+}
+type sSent struct {
+	At       int64  `json:"at"`
+	Account  string `json:"account"`
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+	Session  string `json:"session"`
+	Parent   string `json:"parent"`
+	Moved    bool   `json:"moved"`
+}
+type sTold struct {
+	Sent    []sSent `json:"sent"`
+	At      int64   `json:"at"`
+	Status  int     `json:"status"`
+	Body    string  `json:"body"`
+	Headers []sLine `json:"headers"`
+	Stuck   bool    `json:"stuck"`
+}
+
+type sError struct{ f sFailure }
+
+func (e sError) Error() string {
+	if e.f.Text != "" {
+		return e.f.Text
+	}
+	if e.f.Status != 0 {
+		return fmt.Sprintf("status %d", e.f.Status)
+	}
+	return e.f.Code
+}
+func (e sError) StatusCode() int              { return e.f.Status }
+func (e sError) ErrorCode() string            { return e.f.Code }
+func (e sError) IsCredentialScoped() bool     { return e.f.Whole }
+func (e sError) IsRequestScoped() bool        { return e.f.Request }
+func (e sError) IsTransientRateLimit() bool   { return e.f.Busy }
+func (e sError) IsStreamTruncated() bool      { return e.f.CutShort }
+func (e sError) IsRequestStop() bool          { return e.f.Stop }
+func (e sError) IsTerminalUnauthorized() bool { return e.f.Code == coreauth.ErrorCodeTerminalUnauthorized }
+func (e sError) IsUnclassifiedUnauthorized() bool { return e.f.Code == coreauth.ErrorCodeUnclassifiedUnauthorized }
+func (e sError) IsAlternateTokenUnauthorized() bool { return e.f.Code == coreauth.ErrorCodeAlternateTokenUnauthorized }
+func (e sError) RetryAfter() *time.Duration {
+	if e.f.Retry == nil {
+		return nil
+	}
+	d := time.Duration(*e.f.Retry)
+	return &d
+}
+func (e sError) Headers() http.Header {
+	if e.f.Status != 429 || len(e.f.Headers) == 0 {
+		return nil
+	}
+	h := http.Header{}
+	for _, l := range e.f.Headers {
+		if strings.HasPrefix(strings.ToLower(l.Name), "anthropic-ratelimit-") {
+			h.Add(l.Name, l.Value)
+		}
+	}
+	return h
+}
+
+// The request an attempt belongs to.
+type sCall struct {
+	told *sTold
+	wish *sWish
+}
+
+// A provider that answers from a script kept per account.
+type sProvider struct {
+	name    string
+	mu      *sync.Mutex
+	scripts map[string]*sScript
+	start   time.Time
+	renewed *int
+}
+
+func (p *sProvider) Identifier() string { return p.name }
+func (p *sProvider) script(id string, kind int) (*sScript, int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s := p.scripts[id]
+	n := s.n[kind]
+	s.n[kind]++
+	return s, n
+}
+func (p *sProvider) Execute(ctx context.Context, a *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (coreexecutor.Response, error) {
+	s, n := p.script(a.ID, 0)
+	act := s.Acts[n%len(s.Acts)]
+	text := func(k string) string { v, _ := opts.Metadata[k].(string); return v }
+	moved, _ := opts.Metadata[coreexecutor.CrossAccountFailoverMetadataKey].(bool)
+	now := ctx.Value(sCall{}).(*sCall)
+	now.told.Sent = append(now.told.Sent, sSent{int64(time.Since(p.start)), a.ID, p.name, req.Model, text(coreexecutor.CanonicalSessionIDMetadataKey), text(coreexecutor.ParentSessionIDMetadataKey), moved})
+	if act.Failure.Sent || act.Ok {
+		coreexecutor.MarkUpstreamAttempt(ctx)
+	}
+	if act.Wait > 0 {
+		time.Sleep(time.Duration(act.Wait))
+	}
+	h := http.Header{}
+	for _, l := range act.Failure.Headers {
+		h.Add(l.Name, l.Value)
+	}
+	logging.SetResponseHeaders(ctx, h)
+	if act.Ok {
+		if w := now.wish; w.Token != "" && p.name == "antigravity" {
+			cliproxysession.RememberAntigravityContinuationAuth(cliproxysession.AntigravityContinuationCallerScope(w.key), w.Token, a.ID)
+		}
+		if w := now.wish; w.Thread != "" {
+			cliproxysession.RememberClaudeThreadAuth(cliproxysession.ClaudeThreadCallerScope(w.key), w.Thread, a.ID)
+		}
+		return coreexecutor.Response{Payload: []byte("{}")}, nil
+	}
+	return coreexecutor.Response{}, sError{act.Failure}
+}
+func (p *sProvider) CountTokens(ctx context.Context, a *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (coreexecutor.Response, error) {
+	return p.Execute(ctx, a, req, opts)
+}
+func (p *sProvider) ExecuteStream(ctx context.Context, a *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+	how := p.how(a.ID)
+	_, err := p.Execute(ctx, a, req, opts)
+	if how == "" && err != nil {
+		return nil, err
+	}
+	ch := make(chan coreexecutor.StreamChunk, 2)
+	if how != "empty" && (err == nil || how == "late") {
+		ch <- coreexecutor.StreamChunk{Payload: []byte("data: {}\n\n")}
+	}
+	if how != "empty" && err != nil {
+		ch <- coreexecutor.StreamChunk{Err: err}
+	}
+	close(ch)
+	h := http.Header{"Content-Type": {"text/event-stream"}}
+	if e, ok := err.(sError); ok {
+		for k, v := range e.Headers() {
+			h[k] = v
+		}
+	}
+	return &coreexecutor.StreamResult{Headers: h, Chunks: ch}, nil
+}
+
+// How the account's next answer goes wrong, when it is streamed: at once, in the first piece, after a piece,
+// or by saying nothing.
+func (p *sProvider) how(id string) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s := p.scripts[id]
+	return s.Acts[s.n[0]%len(s.Acts)].How
+}
+func (p *sProvider) HttpRequest(context.Context, *coreauth.Auth, *http.Request) (*http.Response, error) {
+	return nil, fmt.Errorf("not in this story")
+}
+func (p *sProvider) Refresh(_ context.Context, a *coreauth.Auth) (*coreauth.Auth, error) {
+	s, n := p.script(a.ID, 1)
+	x := s.Renewals[n%len(s.Renewals)]
+	if !x.Ok {
+		if x.Why.Text == "" {
+			return nil, context.Canceled // An error that leaves no mark on the account.
+		}
+		return nil, sError{x.Why}
+	}
+	p.mu.Lock()
+	*p.renewed++
+	k := *p.renewed
+	p.mu.Unlock()
+	b := a.Clone()
+	b.Metadata["access_token"] = fmt.Sprintf("token-%d", k)
+	if x.Rotated {
+		b.Metadata["refresh_token"] = fmt.Sprintf("refresh-%d", k)
+	}
+	delete(b.Metadata, "expired")
+	if x.Until != 0 {
+		b.Metadata["expired"] = time.Now().Add(time.Duration(x.Until)).UTC().Format(time.RFC3339Nano)
+	}
+	if p.name == "antigravity" {
+		coreauth.RecordAntigravityOAuthRefresh(a, b)
+	}
+	return b, nil
+}
+func (p *sProvider) SupportsAntigravityCrossAccountSignatureScrubbing() bool { return true }
+
+type sClaude struct{ *sProvider }
+
+func (p sClaude) QuotaRecovered(_ context.Context, a *coreauth.Auth) (bool, error) {
+	s, n := p.script(a.ID, 2)
+	x := s.Usage[n%len(s.Usage)]
+	if x.Failed {
+		return false, sError{sFailure{Status: 500, Text: "usage lookup failed", Retry: x.Retry}}
+	}
+	return x.Recovered, nil
+}
+
+// A store that keeps nothing. Its accounts can be given to client profiles.
+type sStore struct{}
+
+func (sStore) List(context.Context) ([]*coreauth.Auth, error)                       { return nil, nil }
+func (sStore) Save(_ context.Context, a *coreauth.Auth) (string, error)             { return a.ID, nil }
+func (sStore) Delete(context.Context, string) error                                 { return nil }
+func (sStore) SaveEnrollment(_ context.Context, a *coreauth.Auth) (string, error)   { return a.ID, nil }
+
+func sGo(t *testing.T, s sStory) (out []sTold) {
+	for _, x := range s.Scripts {
+		x.n = [3]int{}
+	}
+	cliproxysession.BloodForgetThreads()
+	synctest.Test(t, func(t *testing.T) {
+		var fallback coreauth.Selector = &coreauth.RoundRobinSelector{}
+		if s.Strategy == "Weighted" {
+			fallback = &coreauth.WeightedRoundRobinSelector{}
+		} else if s.Strategy == "FillFirst" {
+			fallback = &coreauth.FillFirstSelector{}
+		}
+		selector := fallback
+		if s.Config.Sticky {
+			sticky := coreauth.NewSessionAffinitySelectorWithConfig(coreauth.SessionAffinityConfig{Fallback: fallback, TTL: time.Duration(s.TTL), SubagentAffinity: &s.Subagents, RebindOn: s.Rebind, RebindOnModels: s.Fixed})
+			defer sticky.Stop()
+			selector = sticky
+		}
+		m := coreauth.NewManager(sStore{}, selector, nil)
+		cfg := &internalconfig.Config{DisableCooling: s.Config.NeverCools, RequestRetry: s.Config.Rounds}
+		cfg.OAuthRequestScopedErrors = map[string][]internalconfig.RequestScopedErrorRule{}
+		for _, x := range s.Config.Rules {
+			for _, y := range x.Rules {
+				cfg.OAuthRequestScopedErrors[x.Provider] = append(cfg.OAuthRequestScopedErrors[x.Provider], internalconfig.RequestScopedErrorRule{Status: y.Status, Match: y.Has, MatchRegexr: y.Like, Action: y.Action})
+			}
+		}
+		for _, w := range s.Wishes {
+			if w.Profile == nil {
+				continue
+			}
+			profile, key := sBinding(w)
+			cfg.ClientProfiles = append(cfg.ClientProfiles, profile)
+			cfg.ClientProfileKeys = append(cfg.ClientProfileKeys, key)
+			cfg.APIKeys = append(cfg.APIKeys, w.key)
+		}
+		m.SetConfig(cfg)
+		m.SetRetryConfig(s.Config.Rounds, time.Duration(s.Config.LongestWait), s.Config.MostAccounts)
+		coreauth.SetTransientErrorCooldownSeconds(s.Config.PassingSeconds)
+		defer coreauth.SetTransientErrorCooldownSeconds(0)
+		aliases := map[string][]internalconfig.OAuthModelAlias{}
+		offers := map[string][]*registry.ModelInfo{}
+		start, renewed := time.Now(), 0
+		scripts := map[string]*sScript{}
+		for _, x := range s.Scripts {
+			scripts[x.Account] = x
+		}
+		mu := &sync.Mutex{}
+		for _, name := range []string{"claude", "codex", "antigravity"} {
+			p := &sProvider{name, mu, scripts, start, &renewed}
+			if name == "claude" {
+				m.RegisterExecutor(sClaude{p})
+			} else {
+				m.RegisterExecutor(p)
+			}
+		}
+		for _, a := range s.Accounts {
+			meta := map[string]any{"access_token": "token-0", "type": a.Provider}
+			if a.CanRefresh {
+				meta["refresh_token"] = "refresh-0"
+			}
+			if a.TokenUntil != 0 {
+				meta["expired"] = start.Add(time.Duration(a.TokenUntil - s.Start)).UTC().Format(time.RFC3339Nano)
+			}
+			if a.AccountRef != "" {
+				meta[clientprofiles.AccountRefMetadataKey] = a.AccountRef
+			}
+			if a.NeverCools != nil {
+				meta["disable_cooling"] = *a.NeverCools
+			}
+			if a.Rounds != nil {
+				meta["request_retry"] = *a.Rounds
+			}
+			auth := &coreauth.Auth{ID: a.ID, Provider: a.Provider, Status: coreauth.StatusActive, Prefix: a.Prefix, Metadata: meta, Attributes: map[string]string{"priority": strconv.Itoa(a.Priority), "weight": strconv.Itoa(a.Weight), "auth_kind": "oauth"}}
+			models := []*registry.ModelInfo{}
+			for _, o := range a.Offers {
+				models = append(models, &registry.ModelInfo{ID: o})
+			}
+			offers[a.ID] = models
+			registry.GetGlobalRegistry().RegisterClient(a.ID, a.Provider, models)
+			defer registry.GetGlobalRegistry().UnregisterClient(a.ID)
+			if _, err := m.Register(context.Background(), auth); err != nil {
+				t.Fatal(err)
+			}
+			m.RefreshSchedulerEntry(a.ID)
+			aliases[a.Provider] = nil
+			for _, x := range a.Aliases {
+				aliases[a.Provider] = append(aliases[a.Provider], internalconfig.OAuthModelAlias{Name: x.Name, Alias: x.Alias, ForceMapping: x.Force})
+			}
+		}
+		m.SetOAuthModelAlias(aliases)
+		base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{PassthroughHeaders: true, CooldownStatusCode: s.Config.CooldownStatus}, m)
+		h := NewClaudeCodeAPIHandler(base)
+		out = make([]sTold, len(s.Wishes))
+		serve := func(i int) {
+			w := s.Wishes[i]
+			if w.Reset != "" {
+				_, _, _ = m.ResetQuota(context.Background(), w.Reset)
+			}
+			if w.Toggle != "" {
+				_, _, _ = m.Modify(context.Background(), w.Toggle, 0, func(a *coreauth.Auth) error {
+					off := !a.Disabled && a.Status != coreauth.StatusDisabled
+					sdkauth.SetCredentialDisabled(a, off)
+					return nil
+				})
+				// Go's service takes an account's models off the list while it is off.
+				if a, _ := m.GetByID(w.Toggle); a.Disabled {
+					registry.GetGlobalRegistry().UnregisterClient(a.ID)
+				} else {
+					registry.GetGlobalRegistry().RegisterClient(a.ID, a.Provider, offers[a.ID])
+				}
+				m.RefreshSchedulerEntry(w.Toggle)
+			}
+			told := &sTold{Sent: []sSent{}}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader([]byte(w.Body)))
+			for _, l := range w.Who.Headers {
+				c.Request.Header.Add(l.Name, l.Value)
+			}
+			if w.key != "" {
+				c.Set("userApiKey", w.key)
+			}
+			ctx, cancel := context.WithCancel(context.WithValue(context.WithValue(context.Background(), sCall{}, &sCall{told, &w}), "gin", c))
+			if w.Profile != nil {
+				profile, key := sBinding(w)
+				snap := clientprofiles.Snapshot{Bound: true, ProfileRef: profile.Ref, KeyRef: key.Ref, KeyFingerprint: key.Fingerprint, KeyRevision: key.Revision, ProfileRevision: profile.Revision, Policies: clientprofiles.WithDefaultPolicies(profile.Policies)}
+				if w.Profile.Stale {
+					snap.KeyRevision++
+				}
+				ctx = clientprofiles.WithBinding(ctx, snap)
+			}
+			if w.Pin != "" {
+				ctx = handlers.WithPinnedAuthID(ctx, w.Pin)
+			}
+			alt := ""
+			if w.Compact {
+				alt = "responses/compact"
+			}
+			if w.Count {
+				_, _, msg := base.ExecuteCountWithAuthManager(ctx, w.Who.Format, w.Model, []byte(w.Body), alt)
+				told.Status = 200
+				if msg != nil {
+					sWrite(h, base, c, w, msg)
+				}
+			} else if w.Stream {
+				data, _, errs := base.ExecuteStreamWithAuthManager(ctx, w.Who.Format, w.Model, []byte(w.Body), alt)
+				told.Status = 200
+				said := false
+				for data != nil || errs != nil {
+					select {
+					case _, open := <-data:
+						if !open {
+							data = nil
+						} else {
+							said = true
+						}
+					case msg, open := <-errs:
+						if !open {
+							errs = nil
+						} else if msg != nil && !said {
+							sWrite(h, base, c, w, msg)
+						}
+					}
+				}
+			} else {
+				_, _, msg := base.ExecuteWithAuthManager(ctx, w.Who.Format, w.Model, []byte(w.Body), alt)
+				told.Status = 200
+				if msg != nil {
+					sWrite(h, base, c, w, msg)
+				}
+			}
+			cancel()
+			if c.Writer.Written() {
+				told.Status, told.Body = rec.Code, rec.Body.String()
+				for k, vs := range rec.Header() {
+					for _, v := range vs {
+						told.Headers = append(told.Headers, sLine{k, v})
+					}
+				}
+			}
+			told.At = int64(time.Since(start))
+			out[i] = *told
+		}
+		done := sync.WaitGroup{}
+		for i := range s.Wishes {
+			time.Sleep(time.Duration(s.Wishes[i].Gap))
+			if s.Overlap {
+				done.Go(func() { serve(i) })
+				synctest.Wait()
+			} else {
+				serve(i)
+				synctest.Wait()
+			}
+		}
+		done.Wait()
+	})
+	return out
+}
+
+func sWrite(h *ClaudeCodeAPIHandler, base *handlers.BaseAPIHandler, c *gin.Context, w sWish, msg *interfaces.ErrorMessage) {
+	if w.Who.Format == "claude" {
+		h.WriteErrorResponse(c, msg)
+	} else {
+		base.WriteErrorResponse(c, msg)
+	}
+}
+
+func sRef(s string) string {
+	h := clientprofiles.Fingerprint(s)
+	return h[:8] + "-" + h[8:12] + "-4" + h[13:16] + "-8" + h[17:20] + "-" + h[20:32]
+}
+
+func sBinding(w sWish) (clientprofiles.Profile, clientprofiles.Key) {
+	b, _ := json.Marshal(w.Profile)
+	ref := sRef(w.key + string(b))
+	policies := map[string]clientprofiles.Policy{"claude": {Mode: "automatic"}, "codex": {Mode: "automatic"}, "antigravity": {Mode: "automatic"}}
+	for _, r := range w.Profile.Rules {
+		if r.Only != "" {
+			policies[r.Provider] = clientprofiles.Policy{Mode: "only", AccountRef: r.Only}
+		}
+	}
+	return clientprofiles.Profile{Ref: ref, Label: ref, Revision: 1, Policies: policies}, clientprofiles.Key{Ref: sRef("key" + w.key), Label: "k", ProfileRef: ref, Fingerprint: clientprofiles.Fingerprint(w.key), Revision: 1}
+}
+
+func sPick[T any](r *rand.Rand, xs ...T) T { return xs[r.Intn(len(xs))] }
+
+func sFail(r *rand.Rand, provider string) sFailure {
+	f := sFailure{Sent: r.Intn(12) > 0, Headers: []sLine{}}
+	wait := func(xs ...int64) { d := sPick(r, xs...) * int64(time.Second); f.Retry = &d }
+	switch k := r.Intn(20); {
+	case k < 5: // A usage limit.
+		f.Status = 429
+		f.Whole = r.Intn(2) == 0
+		if r.Intn(3) > 0 {
+			wait(1, 5, 12, 25, 45, 600, 18000)
+		}
+		switch provider {
+		case "claude":
+			f.Text = `{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit. Please try again later."}}`
+			f.Headers = append(f.Headers, sLine{"Anthropic-Ratelimit-Unified-Status", sPick(r, "rejected", "allowed")}, sLine{"Anthropic-Ratelimit-Unified-5h-Status", sPick(r, "rejected", "allowed")}, sLine{"Anthropic-Ratelimit-Unified-5h-Reset", "946702800"})
+		case "codex":
+			f.Text = `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":45}}`
+		default:
+			f.Text = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You have exhausted your capacity on this model."}}`
+			if r.Intn(4) == 0 {
+				wait(300, 241, 240)
+			}
+		}
+	case k < 7:
+		f.Status, f.Busy, f.Text = 429, true, `{"error":{"message":"Selected model is at capacity"}}`
+		if r.Intn(2) == 0 {
+			wait(0, 1, 7, 40)
+		}
+	case k < 10:
+		f.Status, f.Text = sPick(r, 500, 502, 503, 503, 504, 529, 408), sPick(r, "upstream error", `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`, `{"error":{"message":"No capacity available for model x","status":"UNAVAILABLE"}}`, "")
+		if r.Intn(3) == 0 {
+			wait(1, 3, 20, 90)
+		}
+	case k < 13:
+		f.Status, f.Text = 401, sPick(r, `{"type":"error","error":{"type":"authentication_error","message":"Invalid bearer token abc"}}`, "Unauthorized")
+		f.Code = sPick(r, "", "", "", "", "terminal_unauthorized", "unclassified_unauthorized", "alternate_token_unauthorized")
+	case k == 13:
+		f.Status, f.Text = sPick(r, 402, 403), sPick(r, "payment required", `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"no access"}}`, `{"error":{"code":403,"message":"x","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED"}]}}`, `{"error":{"code":403,"message":"x","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}]}}`)
+	case k == 14:
+		f.Status, f.Text = 404, sPick(r, `{"type":"error","error":{"type":"not_found_error","message":"model: m1"}}`, `{"error":{"code":"model_not_found","message":"The model m1 does not exist"}}`, "not found")
+	case k == 15:
+		f.Status, f.Text = sPick(r, 400, 413, 422), sPick(r, `{"type":"error","error":{"type":"invalid_request_error","message":"messages: at least one message is required"}}`, `{"error":{"message":"Your credit balance is too low to access the Anthropic API."}}`, "invalid_grant", "requested model is not supported", "The input token count (9) exceeds the maximum number of tokens allowed (8).")
+	case k == 16:
+		f.Text = sPick(r, "dial tcp: connection refused", "unexpected EOF", "read: connection reset by peer", "something odd", "context deadline exceeded")
+		f.Code = sPick(r, "", "", "transient_transport")
+	case k == 17:
+		f.Status, f.Text = sPick(r, 403, 429), "<html>Just a moment... cloudflare</html>"
+	case k == 18:
+		f.CutShort, f.Text = true, "stream closed before the end"
+	default:
+		f.Status, f.Text, f.Stop, f.Request = sPick(r, 400, 503), "stopped", r.Intn(2) == 0, r.Intn(2) == 0
+	}
+	return f
+}
+
+var sSerial int
+
+func sMake(r *rand.Rand) sStory {
+	sSerial++
+	n := strconv.Itoa(sSerial)
+	s := sStory{TTL: int64(time.Hour), Rebind: sPick(r, "any", "any", "any", "any", "quota", "never"), Fixed: []string{}, Subagents: true, Strategy: sPick(r, "RoundRobin", "RoundRobin", "Weighted", "FillFirst"),
+		Config: sConfig{Rounds: sPick(r, 0, 1, 2, 3), MostAccounts: sPick(r, 0, 0, 0, 1, 2), LongestWait: int64(sPick(r, 0, 5, 30, 30, 120)) * int64(time.Second), NeverCools: r.Intn(12) == 0, PassingSeconds: sPick(r, 0, 0, 0, 4, -1), CooldownStatus: sPick(r, 0, 0, 0, 503, 529, 200), Sticky: r.Intn(4) > 0, Rules: []sRules{}}}
+	if r.Intn(8) == 0 {
+		s.Fixed = append(s.Fixed, "m1")
+	}
+	if r.Intn(4) == 0 {
+		for _, p := range []string{"claude", "antigravity"} {
+			s.Config.Rules = append(s.Config.Rules, sRules{p, []sRule{{sPick(r, 429, 503, 403, 400, 401), []string{sPick(r, "limit", "apacity", "o", "VALIDATION_REQUIRED")}, []string{}, sPick(r, "stop", "stop-and-cooldown", "continue", "continue-and-cooldown")}}})
+		}
+	}
+	aliased := map[string][]sAlias{}
+	for _, p := range []string{"claude", "codex", "antigravity"} {
+		aliased[p] = []sAlias{}
+		if r.Intn(6) == 0 {
+			aliased[p] = append(aliased[p], sAlias{"real-" + p, "nick", r.Intn(2) == 0})
+		}
+	}
+	only := sPick(r, "claude", "claude", "codex", "antigravity", "")
+	s.Overlap = r.Intn(2) == 0
+	// When requests overlap, no two things happen at the same moment.
+	odd := func(d int64) int64 {
+		if s.Overlap {
+			return d + 1 + r.Int63n(int64(time.Millisecond))
+		}
+		return d
+	}
+	for i := range 1 + r.Intn(4) {
+		p := only
+		if p == "" {
+			p = sPick(r, "claude", "codex", "antigravity")
+		}
+		a := sAccount{ID: fmt.Sprintf("%s-%s-%d", p, n, i), Provider: p, Priority: sPick(r, 0, 0, 0, 1), Weight: sPick(r, 1, 1, 2, 3), Offers: []string{"m1", "m2"}, Aliases: aliased[p], CanRefresh: r.Intn(5) > 0, AccountRef: sRef(n + p + strconv.Itoa(i))}
+		if len(aliased[p]) > 0 {
+			a.Offers = append(a.Offers, "nick")
+		}
+		if r.Intn(5) == 0 {
+			a.Offers = a.Offers[:1]
+		}
+		if r.Intn(8) == 0 {
+			a.Prefix = "team"
+			for _, o := range a.Offers {
+				a.Offers = append(a.Offers, "team/"+o)
+			}
+		}
+		if s.Config.Sticky && r.Intn(8) == 0 {
+			a.TokenUntil = int64(946684800+sPick(r, 5, 50, 900)) * int64(time.Second)
+		}
+		if r.Intn(12) == 0 {
+			b := r.Intn(2) == 0
+			a.NeverCools = &b
+		}
+		if r.Intn(10) == 0 {
+			b := r.Intn(3)
+			a.Rounds = &b
+		}
+		x := &sScript{Account: a.ID}
+		good := sPick(r, 0, 1, 2, 5)
+		for range 12 {
+			act := sAct{Ok: r.Intn(6) < good, Wait: odd(int64(sPick(r, 0, 0, 1, 1, 3, 40)) * int64(time.Second)), Failure: sFailure{Headers: []sLine{}, Sent: true}}
+			if !act.Ok {
+				act.Failure = sFail(r, p)
+			}
+			act.How = sPick(r, "", "first", "late", "")
+			if r.Intn(12) == 0 {
+				act.How = "empty"
+			}
+			if act.How == "empty" || act.Ok {
+				act.Failure.Sent = true
+			}
+			x.Acts = append(x.Acts, act)
+			x.Renewals = append(x.Renewals, sRenewal{r.Intn(3) > 0, int64(sPick(r, 0, 3600, 60)) * int64(time.Second), p != "antigravity" || r.Intn(3) == 0, sPick(r, sFailure{Headers: []sLine{}}, sFailure{Headers: []sLine{}, Status: 401, Text: "Unauthorized"}, sFailure{Headers: []sLine{}, Status: 400, Text: "invalid_grant"}, sFailure{Headers: []sLine{}, Status: 500, Text: "boom"})})
+			if !s.Config.Sticky {
+				// Go's scheduler keeps the time it noted when an account went to rest, even if the token runs out
+				// meanwhile. Blood looks again, as Go itself does with sticky conversations.
+				x.Renewals[len(x.Renewals)-1].Until = 0
+			}
+			u := sUsage{Recovered: r.Intn(3) == 0, Failed: r.Intn(4) == 0}
+			if u.Failed && r.Intn(2) == 0 {
+				d := int64(sPick(r, 5, 300)) * int64(time.Second)
+				u.Retry = &d
+			}
+			x.Usage = append(x.Usage, u)
+		}
+		s.Accounts, s.Scripts = append(s.Accounts, a), append(s.Scripts, x)
+	}
+	for i := range 1 + r.Intn(7) {
+		w := sWish{Gap: odd(int64(sPick(r, 0, 0, 1, 10, 16, 61, 700, 4000)) * int64(time.Second)), key: sPick(r, "key-a", "key-a", "key-b"), Model: sPick(r, "m1", "m1", "m1", "m2", "m1(high)", "nick", "nope", "team/m1")}
+		if w.Model == "nope" && r.Intn(3) > 0 {
+			w.Model = "m1"
+		}
+		w.Who = sWho{Headers: []sLine{}, Format: sPick(r, "claude", "claude", "openai", "openai-response"), Scope: cliproxysession.CallerScope(w.key)}
+		talk := `"messages":[{"role":"user","content":"` + sPick(r, "one", "two") + `"}` + sPick(r, "", `,{"role":"assistant","content":"yes"},{"role":"user","content":"more"}`) + `]`
+		if w.Who.Format == "openai-response" {
+			talk = strings.Replace(talk, "messages", "input", 1)
+		}
+		w.Body = "{" + talk + "}"
+		if r.Intn(2) == 0 {
+			w.Who.Headers = append(w.Who.Headers, sLine{sPick(r, "X-Claude-Code-Session-Id", "Session-Id", "X-Session-ID"), sPick(r, "s1", "s2")})
+			if r.Intn(4) == 0 {
+				w.Who.Headers = append(w.Who.Headers, sLine{"X-Claude-Code-Agent-Id", "a1"})
+			}
+		}
+		if only == "antigravity" && r.Intn(5) == 0 {
+			w.Body = `{"request":{"sessionId":"s1","labels":{"cascade_id":"c1","request_id":"q-keepalive-1"},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`
+		}
+		if only == "antigravity" && r.Intn(5) == 0 {
+			w.Body = `{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]},{"role":"model","parts":[{"text":"x","` + sPick(r, "thoughtSignature", "signature") + `":"CtDab12"}]},{"role":"user","parts":[{"text":"on"}]}]` + sPick(r, "", "", `,"continuationToken":"unknown"`) + `}}`
+		}
+		if only == "antigravity" && r.Intn(3) == 0 {
+			w.Token = "go-on-" + n + "-" + strconv.Itoa(i)
+		}
+		if only == "antigravity" && i > 0 && r.Intn(3) == 0 {
+			w.Body = `{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"continuationToken":"go-on-` + n + "-" + strconv.Itoa(r.Intn(i)) + `"}}`
+		}
+		w.Count = r.Intn(7) == 0
+		w.Compact = !w.Count && r.Intn(9) == 0
+		w.Stream = !w.Count && r.Intn(2) == 0
+		if r.Intn(9) == 0 {
+			w.Pin = s.Accounts[r.Intn(len(s.Accounts))].ID
+		}
+		if r.Intn(7) == 0 {
+			w.key = fmt.Sprintf("bound-%d", i)
+			w.Who.Scope = cliproxysession.CallerScope(w.key)
+			a := s.Accounts[r.Intn(len(s.Accounts))]
+			w.Profile = &sProfile{Stale: r.Intn(12) == 0}
+			for _, p := range []string{"claude", "codex", "antigravity"} {
+				x := sPolicy{Provider: p}
+				if p == a.Provider && r.Intn(5) > 0 {
+					x.Only = a.AccountRef
+					if r.Intn(10) == 0 {
+						x.Only = sRef("nobody")
+					}
+				}
+				w.Profile.Rules = append(w.Profile.Rules, x)
+			}
+		}
+		if w.Who.Format == "claude" && r.Intn(4) == 0 {
+			w.Thread = "msg-" + n + "-" + strconv.Itoa(i)
+		}
+		if w.Who.Format == "claude" && i > 0 && r.Intn(4) == 0 {
+			w.Body = `{"thread":{"previous_message_id":"msg-` + n + "-" + strconv.Itoa(r.Intn(i)) + `"},` + w.Body[1:]
+		}
+		if r.Intn(15) == 0 {
+			w.Reset = s.Accounts[r.Intn(len(s.Accounts))].ID
+		}
+		if r.Intn(20) == 0 {
+			w.Toggle = s.Accounts[r.Intn(len(s.Accounts))].ID
+		}
+		s.Wishes = append(s.Wishes, w)
+	}
+	return s
+}
+
+// Without sticky conversations Go's scheduler may quote an older error than the account's last: it only
+// updates its copy of an account for the model that failed. The quote is left out of the comparison then.
+var sQuote = regexp.MustCompile(`; last upstream error: .*?(\)(?:; check|"[,}]))|"last_upstream_error":"(?:[^"\\]|\\.)*",| \(last error: .*?\)(","model")`)
+
+func sNorm(sticky bool, x []sTold) []string {
+	var out []string
+	for _, t := range x {
+		if !sticky {
+			t.Body = sQuote.ReplaceAllString(t.Body, "$1$2")
+		}
+		sort.Slice(t.Headers, func(i, j int) bool { return t.Headers[i].Name+t.Headers[i].Value < t.Headers[j].Name+t.Headers[j].Value })
+		if len(t.Headers) == 0 {
+			t.Headers = nil
+		}
+		if len(t.Sent) == 0 {
+			t.Sent = nil
+		}
+		b, _ := json.Marshal(t)
+		out = append(out, string(b))
+	}
+	return out
+}
+
+func TestBloodStory(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	log.SetLevel(log.PanicLevel)
+	trials, _ := strconv.Atoi(os.Getenv("BP_TRIALS"))
+	seed, _ := strconv.ParseInt(os.Getenv("BP_SEED"), 10, 64)
+	r := rand.New(rand.NewSource(seed + 7))
+	requests, sends, bad, varies := 0, 0, 0, 0
+	statuses := map[int]int{}
+	for requests < max(trials, 100) && bad < 3 {
+		s := sMake(r)
+		s.Start = int64(946684800) * int64(time.Second) // The moment a synctest clock begins.
+		first := sGo(t, s)
+		var told []sTold
+		bloodJSON("story", s, nil, &told)
+		got := sNorm(s.Config.Sticky, told)
+		want := sNorm(s.Config.Sticky, first)
+		same := func() int {
+			for i := range want {
+				if i >= len(got) || want[i] != got[i] {
+					return i
+				}
+			}
+			return -1
+		}
+		at := same()
+		for try := 0; at >= 0 && try < 25; try++ {
+			w := sNorm(s.Config.Sticky, sGo(t, s))
+			old := want
+			want = w
+			if k := same(); k < 0 {
+				varies++
+				at = -1
+			} else if k > at {
+				at = k
+			} else {
+				want = old
+			}
+		}
+		requests += len(s.Wishes)
+		for _, x := range first {
+			sends += len(x.Sent)
+			statuses[x.Status]++
+		}
+		if at >= 0 {
+			bad++
+			cfg, _ := json.Marshal(s.Config)
+			text := fmt.Sprintf("overlap %v %s rebind %s fixed %v %s\n", s.Overlap, s.Strategy, s.Rebind, s.Fixed, cfg)
+			for i, a := range s.Accounts {
+				b, _ := json.Marshal(a)
+				text += string(b) + "\n"
+				count := 0
+				for _, g := range want[:at+1] {
+					count += strings.Count(g, `"account":"`+a.ID+`"`)
+				}
+				for k := range min(count+2, 12) {
+					f, _ := json.Marshal(s.Scripts[i].Acts[k])
+					w, _ := json.Marshal(s.Scripts[i].Renewals[k])
+					text += "   act " + string(f) + "\n     new token " + string(w) + "\n"
+				}
+			}
+			for i, w := range s.Wishes {
+				b, _ := json.Marshal(w)
+				g := "nothing"
+				if i < len(got) {
+					g = got[i]
+				}
+				if want[i] == g {
+					text += fmt.Sprintf(" %d %s\n   both  %s\n", i, b, g)
+					continue
+				}
+				text += fmt.Sprintf(" %d %s\n   go    %s\n   blood %s\n", i, b, want[i], g)
+			}
+			t.Error(text)
+		}
+	}
+	t.Logf("%d requests, %d attempts, %d stories where Go's own answer varies, answers %v", requests, sends, varies, statuses)
+}

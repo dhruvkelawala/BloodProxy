@@ -1,0 +1,232 @@
+/// Client profiles, request keys, bcrypt and the management gate. The Go originals are in
+/// `internal/clientprofiles`, `internal/access/config_access`, `sdk/access`, `golang.org/x/crypto/bcrypt`
+/// and `internal/api/handlers/management`.
+namespace settings
+
+priv fn get_policies(mut r: Unwire) -> Map<str, Policy> {
+    let m: Map<str, Policy> = Map.new()
+    let n = r.num()
+    for i in 0..n {
+        let _ = i
+        let name = r.text()
+        let mode = r.text()
+        m.insert(move name, Policy { mode: move mode, account_ref: r.text() })
+    }
+    m
+}
+
+priv fn put_policies(mut w: Wire, m: Map<str, Policy>) {
+    w.num(m.len().to_i64())
+    for name in m.keys_view() {
+        let p = m.lookup(name) ?? Policy {}
+        w.text(name)
+        w.text(p.mode)
+        w.text(p.account_ref)
+    }
+}
+
+priv fn get_u64(mut r: Unwire) -> u64 { std.num.parse_u64(r.text()) ?? 0 }
+
+priv fn get_profiles(mut r: Unwire) -> Vec<Profile> {
+    let out: Vec<Profile> = []
+    let n = r.num()
+    for i in 0..n {
+        let _ = i
+        let p = Profile { profile_ref: r.text(), label: r.text() }
+        p.revision = get_u64(mut r)
+        p.policies = get_policies(mut r)
+        out.push(move p)
+    }
+    out
+}
+
+priv fn get_keys(mut r: Unwire) -> Vec<ProfileKey> {
+    let out: Vec<ProfileKey> = []
+    let n = r.num()
+    for i in 0..n {
+        let _ = i
+        let k = ProfileKey { key_ref: r.text(), label: r.text(), profile_ref: r.text(), fingerprint: r.text() }
+        k.revision = get_u64(mut r)
+        out.push(move k)
+    }
+    out
+}
+
+priv fn put_problem(mut w: Wire, e: ProfileError) { w.b.push_byte('E'); w.text(e.code); w.text(e.field) }
+
+priv fn put_binding(mut w: Wire, b: Binding) {
+    w.flag(b.bound)
+    w.text(b.profile_ref)
+    w.text(b.key_ref)
+    w.text("${b.profile_revision}")
+    w.text(b.key_fingerprint)
+    w.text("${b.key_revision}")
+    put_policies(mut w, b.policies)
+}
+
+priv fn get_binding(mut r: Unwire) -> Binding {
+    let b = Binding { bound: r.flag(), profile_ref: r.text(), key_ref: r.text() }
+    b.profile_revision = get_u64(mut r)
+    b.key_fingerprint = r.text()
+    b.key_revision = get_u64(mut r)
+    b.policies = get_policies(mut r)
+    b
+}
+
+@export("bp_set_profiles")
+pub fn go_profiles(src: [u8], mut out: [u8]) -> i64 {
+    let r = unwire(src)
+    let what = r.text()
+    let w = wire()
+    let problem: Option<ProfileError> = .None
+    if what == "check" {
+        let profiles = get_profiles(mut r)
+        let keys = get_keys(mut r)
+        check_profiles(profiles, keys, r.texts()) catch { e => { problem = .Some(e) } }
+    } else if what == "revocations" {
+        let keys = get_keys(mut r)
+        check_revocations(keys, r.texts()) catch { e => { problem = .Some(e) } }
+    } else if what == "binding" {
+        let b = get_binding(mut r)
+        let profiles = get_profiles(mut r)
+        let keys = get_keys(mut r)
+        check_binding(b, profiles, keys, r.texts()) catch { e => { problem = .Some(e) } }
+    }
+    if problem is .Some(e) { put_problem(mut w, e); return w.give(mut out) }
+    w.b.push_byte('O')
+    if what == "default" { put_policies(mut w, with_default_policies(get_policies(mut r))) }
+    if what == "saved" {
+        let update = get_policies(mut r)
+        put_policies(mut w, with_saved_policies(update, get_policies(mut r)))
+    }
+    if what == "bind" {
+        let profiles = get_profiles(mut r)
+        let keys = get_keys(mut r)
+        let b = bind_key(profiles, keys, r.text())
+        put_binding(mut w, b.binding)
+        match b.problem { .Some(e) => put_problem(mut w, e), .None => w.b.push_byte('O') }
+        w.text(b.binding.json())
+        w.flag(b.binding.is_strict())
+    }
+    if what == "resolve" {
+        let provider = r.text()
+        let policy = Policy { mode: r.text(), account_ref: r.text() }
+        let accounts: Vec<Account> = []
+        let n = r.num()
+        for i in 0..n { let _ = i; accounts.push(Account { account_ref: r.text(), provider: r.text(), available: r.flag(), target_supported: r.flag() }) }
+        w.text(resolve_policy(provider, policy, accounts))
+    }
+    if what == "fingerprint" { w.text(fingerprint(r.text())) }
+    if what == "ref" { w.flag(is_ref(r.text())) }
+    w.give(mut out)
+}
+
+/// A request against a config: keys, profiles, bindings, revocations, then what the request carries.
+@export("bp_set_authenticate")
+pub fn go_authenticate(src: [u8], mut out: [u8]) -> i64 {
+    let r = unwire(src)
+    let whole = r.flag()
+    let api_keys = r.texts()
+    let profiles = get_profiles(mut r)
+    let keys = get_keys(mut r)
+    let a = Access.new(api_keys, profiles, keys, r.texts())
+    let c = Credentials { authorization: r.texts(), goog_api_key: r.texts(), api_key: r.texts(), query: r.text() }
+    let w = wire()
+    let found = try { if whole { a.authenticate(c)? } else { Option.Some(inventory(a, c)?) } } catch {
+        Denied { code, message, status } => {
+            w.b.push_byte('E')
+            w.text(code)
+            w.text(message)
+            w.num(status.to_i64())
+            return w.give(mut out)
+        }
+    }
+    let .Some(client) = found else { return give("N", mut out) }
+    w.b.push_byte('O')
+    w.text(client.provider)
+    w.text(client.key)
+    w.text(client.source)
+    w.text(if client.binding.bound { client.binding.json() } else { "" })
+    w.give(mut out)
+}
+
+@export("bp_set_bcrypt")
+pub fn go_bcrypt(src: [u8], mut out: [u8]) -> i64 {
+    let r = unwire(src)
+    let what = r.text()
+    let w = wire()
+    w.b.push_byte('O')
+    if what == "digits" {
+        let password = r.bytes()
+        let cost = r.num().to_u32()
+        let .Some(salt) = bytes_of(r.text()) else { return wire_error("salt", mut out) }
+        w.text(bcrypt_digits(password, cost, salt))
+    } else if what == "hash" {
+        let password = r.bytes()
+        let cost = r.num().to_u32()
+        let raw = r.bytes()
+        let salt: [u8; 16] = [0; 16]
+        for i in 0..16 { salt[i] = raw[i] }
+        w.text(bcrypt_hash(password, cost, salt) catch { e => return wire_error("$e", mut out) })
+    } else if what == "matches" {
+        let hash = r.text()
+        w.flag(bcrypt_matches(hash, r.bytes()))
+    } else if what == "cost" {
+        w.num((bcrypt_cost(r.text()) catch { e => return wire_error("$e", mut out) }).to_i64())
+    } else {
+        w.flag(is_bcrypt(r.text()))
+    }
+    w.give(mut out)
+}
+
+/// A run of management requests against one gate, so that its state is tested and not only its answers.
+@export("bp_set_gate")
+pub fn go_gate(src: [u8], mut out: [u8]) -> i64 {
+    let r = unwire(src)
+    let g = Gate.new([7; 32])
+    let n = r.num()
+    let w = wire()
+    w.b.push_byte('O')
+    for i in 0..n {
+        let _ = i
+        let rules = GateRules { allow_remote: r.flag(), secret: r.text(), env_secret: r.text() }
+        let ip = r.text()
+        let key = r.text()
+        let now = r.num()
+        if r.flag() { g.purge(now) }
+        let denied: Option<Denied> = .None
+        g.check(rules, ip, key, now) catch { e => { denied = .Some(e) } }
+        match denied {
+            .None => { w.num(0); w.text("") },
+            .Some(d) => { w.num(d.status.to_i64()); w.text(d.message) },
+        }
+    }
+    w.give(mut out)
+}
+
+/// Small pure functions by name, one text in and one out.
+@export("bp_set_text")
+pub fn go_text(src: [u8], mut out: [u8]) -> i64 {
+    let r = unwire(src)
+    let what = r.text()
+    let s = r.text()
+    let w = wire()
+    w.b.push_byte('O')
+    if what == "trim" { w.text(trimmed(s)) }
+    else if what == "lower" { w.text(lowered(s)) }
+    else if what == "duration" { w.text(match duration(s) { .Some(d) => "$d", .None => "none" }) }
+    else if what == "ip" { w.num(ip_bits(s).to_i64()) }
+    else if what == "proxy" { let ok = true; check_proxies([s.clone()]) catch { Refused { .. } => { ok = false } }; w.flag(ok) }
+    else if what == "url" { w.flag(is_http_url(s)) }
+    else if what == "json" { w.flag(is_json(s)) }
+    else if what == "uuid" { w.text(uuid_text(s) ?? "none") }
+    else if what == "bearer" { w.text(bearer(s)) }
+    else if what == "strategy" { w.num(match strategy_named(s) { .RoundRobin => 0, .WeightedRoundRobin => 1, .FillFirst => 2 }) }
+    else if what == "management" { w.text(management_key(s, r.text())) }
+    else if what == "query" {
+        let v = query_values(s, r.text())
+        w.num(v.len().to_i64())
+        for x in v { w.text(x) }
+    }
+    w.give(mut out)
+}

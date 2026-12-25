@@ -1,0 +1,211 @@
+/// Go's reading of IP addresses, URLs and query strings.
+namespace settings
+
+/// `net.ParseIP`, as a yes or no and the address length in bits.
+priv fn ip_bits(s: str) -> u64 {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '.' { return if is_ipv4(s) { 32 } else { 0 } }
+        if c == ':' { return if is_ipv6(s) { 128 } else { 0 } }
+        if c == '%' { return 0 }
+    }
+    0
+}
+
+priv fn is_ipv4(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() != 4 { return false }
+    for p in parts {
+        if p.len() == 0 || p.len() > 3 || p.len() > 1 && p.byte(0) == '0' { return false }
+        let v: u64 = 0
+        for i in 0..p.len() {
+            if p.byte(i) < '0' || p.byte(i) > '9' { return false }
+            v = v * 10 + (p.byte(i) - '0').to_u64()
+        }
+        if v > 255 { return false }
+    }
+    true
+}
+
+priv fn is_hex_digit(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F' }
+
+/// Without a zone.
+priv fn is_ipv6(s: str) -> bool {
+    let n = s.len()
+    let at: u64 = 0
+    let bytes: u64 = 0
+    let gap = false
+    if s.starts_with("::") {
+        gap = true
+        at = 2
+        if n == 2 { return true }
+    }
+    while bytes < 16 {
+        let from = at
+        while at < n && is_hex_digit(s.byte(at)) { at += 1; if at - from > 4 { return false } }
+        if at == from { return false }
+        if at < n && s.byte(at) == '.' {
+            if !gap && bytes != 12 || bytes + 4 > 16 { return false }
+            if !is_ipv4(s[from..]) { return false }
+            bytes += 4
+            at = n
+            break
+        }
+        bytes += 2
+        if at == n { break }
+        if s.byte(at) != ':' || at + 1 == n { return false }
+        at += 1
+        if s.byte(at) == ':' {
+            if gap { return false }
+            gap = true
+            at += 1
+            if at == n { break }
+        }
+    }
+    if at != n { return false }
+    // A `::` must stand for at least one group.
+    if bytes < 16 { gap } else { !gap }
+}
+
+/// Entries must be an IP address or a CIDR range, with nothing around them.
+priv fn check_proxies(list: Vec<str>) fails { Refused } {
+    for p in list {
+        if p == "" || trimmed(p) != p { fail Refused { message: "invalid trusted-proxies entry: expected an IP address or CIDR" } }
+        if ip_bits(p) > 0 { continue }
+        let cut = p.find("/") ?? p.len()
+        let bits = ip_bits(p[..cut])
+        let good = bits > 0 && cut + 1 < p.len()
+        let size: u64 = 0
+        for i in cut + 1..std.num.max(p.len(), cut + 1) {
+            let c = p.byte(i)
+            if c < '0' || c > '9' || size > 1000 { good = false; break }
+            size = size * 10 + (c - '0').to_u64()
+        }
+        if !good || size > bits { fail Refused { message: "invalid trusted-proxies entry: invalid CIDR address" } }
+    }
+}
+
+priv fn good_escapes(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' {
+            if i + 2 >= s.len() || !is_hex_digit(s.byte(i + 1)) || !is_hex_digit(s.byte(i + 2)) { return false }
+            i += 2
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn good_port(s: str) -> bool {
+    if s == "" { return true }
+    if s.byte(0) != ':' { return false }
+    for i in 1..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    true
+}
+
+/// Host bytes Go takes as they are; other ASCII must not appear, and only non-ASCII may be escaped.
+priv fn good_host(s: str) -> bool {
+    if !good_escapes(s) { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' {
+            if s.byte(i + 1) < '8' && s[i..i + 3] != "%25" { return false }
+            i += 3
+            continue
+        }
+        let fine = c >= 0x80 || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || settings.yml.one_of(c, "-_.~!$$&'()*+,;=:[]<>\"")
+        if !fine { return false }
+        i += 1
+    }
+    true
+}
+
+/// The scheme and the host of an address `url.Parse` accepts. An address with no `//` has no host.
+priv fn url_parts(whole: str) -> Option<(str, str)> {
+    let hash = whole.find("#") ?? whole.len()
+    let url: view str = whole[..hash]
+    for i in 0..url.len() { if url.byte(i) < 32 || url.byte(i) == 127 { return .None } }
+    if hash < whole.len() && !good_escapes(whole[hash + 1..]) { return .None }
+    let colon = url.find(":") ?? 0
+    if colon == 0 { return .None }
+    for i in 0..colon {
+        let c = url.byte(i)
+        let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+        if !letter && (i == 0 || !(c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.')) { return .None }
+    }
+    let scheme = lowered(url[..colon])
+    let from = colon + 1
+    let to = url.find_from("?", from) ?? url.len()
+    let rest: view str = url[from..to]
+    if !rest.starts_with("/") { return .Some((scheme, "")) }
+    if !rest.starts_with("//") { return if good_escapes(rest) { .Some((scheme, "")) } else { .None } }
+    let slash = rest.find_from("/", 2) ?? rest.len()
+    let authority: view str = rest[2..slash]
+    if !good_escapes(rest[slash..]) { return .None }
+    let host_from: u64 = 0
+    if authority.contains("@") {
+        let i = authority.rfind("@") ?? 0
+        host_from = i + 1
+        for c in authority[..i].chars() {
+            let fine = c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c < 128 && settings.yml.one_of(c.to_u8(), "-._:~!$$&'()*+,;=%@")
+            if !fine { return .None }
+        }
+        if !good_escapes(authority[..i]) { return .None }
+    }
+    let host: view str = authority[host_from..]
+    if host.contains("[") {
+        if (host.rfind("[") ?? 0) > 0 { return .None }
+        let close = host.rfind("]") ?? 0
+        if close == 0 { return .None }
+        let name: view str = host[1..close]
+        let zone = name.find("%") ?? name.len()
+        if zone < name.len() && (!name[zone..].starts_with("%25") || name.len() == zone + 3 || !good_escapes(name[zone..])) { return .None }
+        if !good_port(host[close + 1..]) || ip_bits(name[..zone]) != 128 { return .None }
+        return .Some((scheme, name.to_owned()))
+    }
+    // Only http and https are strict about a second colon.
+    let strict = scheme == "http" || scheme == "https"
+    let port = (if strict { host.find(":") ?? host.len() } else { host.rfind(":") ?? host.len() })
+    if !good_port(host[port..]) || !good_host(host) { return .None }
+    .Some((scheme, host[..port].clone()))
+}
+
+priv fn is_http_url(s: str) -> bool {
+    match url_parts(s) { .Some(p) => (p.0 == "http" || p.0 == "https") && p.1 != "", .None => false }
+}
+
+priv fn unescape_query(s: str) -> Option<str> {
+    if !good_escapes(s) { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' {
+            out.push(((settings.yml.as_hex(s.byte(i + 1)) << 4) + settings.yml.as_hex(s.byte(i + 2))).to_u8())
+            i += 3
+        } else {
+            out.push(if c == '+' { ' ' } else { c })
+            i += 1
+        }
+    }
+    // A key in the config is always text, so bytes that are not must never look like one.
+    if !out.view_of().is_valid_utf8() { return .Some("\0not text: ${std.enc.hex_str(out)}") }
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+/// The values of one parameter, skipping the malformed pairs Go skips.
+pub fn query_values(query: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pairs = query.split("&")
+    if pairs.len() > 10000 { return out }
+    for pair in pairs {
+        if pair == "" || pair.contains(";") { continue }
+        let cut = pair.find("=") ?? pair.len()
+        let key = unescape_query(pair[..cut])
+        let value = if cut < pair.len() { unescape_query(pair[cut + 1..]) } else { Option.Some("") }
+        if key == .Some(name.clone()) && value is .Some(v) { out.push(v.clone()) }
+    }
+    out
+}

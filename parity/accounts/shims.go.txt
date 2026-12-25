@@ -1,0 +1,841 @@
+Which Go functions Blood answers for. `overlay.py` puts each piece of code at the start of the function it
+names; the original stays underneath, unreached, or for the cases Blood doesn't serve.
+
+// file: internal/auth/claude/filename.go
+// func: func CredentialFileName(
+	return bloodcall.Text("claude.file", email, organizationUUID, accountUUID)
+// func: func FindMatchingLegacyCredential(
+	if store != nil && target != nil && strings.EqualFold(strings.TrimSpace(target.Provider), "claude") {
+		records, errList := store.List(ctx)
+		if errList == nil {
+			name := func(a *coreauth.Auth) string {
+				if s := strings.TrimSpace(a.FileName); s != "" {
+					return filepath.Base(s)
+				}
+				return filepath.Base(strings.TrimSpace(a.ID))
+			}
+			sent, kept := []any{}, map[string]*coreauth.Auth{}
+			for i, a := range records {
+				if a != nil && a.Metadata != nil {
+					id := fmt.Sprintf("%d/%s", i, name(a))
+					kept[id] = a
+					sent = append(sent, map[string]any{"id": id, "provider": a.Provider, "doc": a.Metadata})
+				}
+			}
+			return kept[bloodcall.Text("claude.predecessor", sent, map[string]any{"id": name(target), "doc": target.Metadata})], nil
+		}
+	}
+
+// file: internal/auth/claude/pkce.go
+// func: func generateCodeChallenge(
+	return bloodcall.Text("challenge", codeVerifier)
+
+// file: internal/auth/claude/anthropic_auth.go
+// func: func parseClaudeRetryAfter(
+	if resp != nil {
+		h := map[string]string{}
+		for k := range resp.Header {
+			h[k] = resp.Header.Get(k)
+		}
+		var ms int64
+		bloodcall.Into(&ms, "claude.wait", map[string]any{"headers": h}, time.Now().UnixMilli())
+		return time.Duration(ms) * time.Millisecond
+	}
+// func: func (o *ClaudeAuth) GenerateAuthURL(
+	if pkceCodes != nil {
+		console := o == nil || o.authorizeScope == "" || o.authorizeScope == claudeOAuthAuthorizeScope
+		return bloodcall.Text("claude.url", state, pkceCodes.CodeChallenge, console), state, nil
+	}
+// swap: |req, err := http.NewRequestWithContext(ctx, "POST", TokenURL, strings.NewReader(string(jsonBody)))
+	var asked struct{ Body string }
+	bloodcall.Into(&asked, "claude.exchange", code, state, pkceCodes.CodeVerifier)
+	_ = jsonBody
+	req, err := http.NewRequestWithContext(ctx, "POST", TokenURL, strings.NewReader(asked.Body))
+// swap: |req, err := http.NewRequestWithContext(ctx, "POST", RefreshTokenURL, strings.NewReader(string(jsonBody)))
+	_ = jsonBody
+	req, err := http.NewRequestWithContext(ctx, "POST", RefreshTokenURL, strings.NewReader(bloodRefreshBody(refreshToken)))
+// swap: ||return nil, fmt.Errorf("failed to read refresh response: %w", err)
+		return nil, fmt.Errorf("failed to read refresh response: %w", err)
+	}
+	if o != nil {
+		td, errBlood := bloodRefresh(resp, body, refreshToken)
+		if errBlood == nil {
+			clearClaudeRefreshBlockedUntil(refreshToken)
+			o.bloodProfile(ctx, td)
+		}
+		return td, errBlood
+// also:
+// bloodRefresh reads a refresh answer with Blood.
+func bloodRefresh(resp *http.Response, body []byte, refreshToken string) (*ClaudeTokenData, error) {
+	h := map[string]string{}
+	for k := range resp.Header {
+		h[k] = resp.Header.Get(k)
+	}
+	var said struct {
+		Value   map[string]string
+		Failure struct {
+			Kind, Stage string
+			Wait        int64
+		}
+		Again bool
+	}
+	bloodcall.Into(&said, "claude.read", map[string]any{"status": resp.StatusCode, "body": string(body), "headers": h}, refreshToken, time.Now().UnixMilli())
+	if v := said.Value; v != nil {
+		return &ClaudeTokenData{AccessToken: v["access_token"], RefreshToken: v["refresh_token"], Email: v["email"], AccountUUID: v["account_uuid"], OrganizationUUID: v["organization_uuid"],
+			OrganizationName: v["organization_name"], OrganizationType: v["organization_type"], RateLimitTier: v["rate_limit_tier"], Expire: v["expired"]}, nil
+	}
+	if said.Failure.Kind == "FailKind.Unknown" {
+		return nil, fmt.Errorf("failed to parse token response: outcome unknown (%s)", said.Failure.Stage)
+	}
+	if said.Failure.Wait >= 0 {
+		setClaudeRefreshBlockedUntil(refreshToken, time.Now().Add(time.Duration(said.Failure.Wait)*time.Millisecond))
+	}
+	return nil, &refreshHTTPError{status: resp.StatusCode, message: string(body), retryable: said.Again}
+}
+
+// bloodProfile is the lookup that follows a refresh, read by Blood.
+func (o *ClaudeAuth) bloodProfile(ctx context.Context, td *ClaudeTokenData) {
+	body, err := o.fetchOAuthControlPlaneJSON(ctx, ProfileURL, td.AccessToken, "profile")
+	if err != nil {
+		return
+	}
+	doc := map[string]string{"email": td.Email, "account_uuid": td.AccountUUID, "organization_uuid": td.OrganizationUUID, "organization_name": td.OrganizationName}
+	var out map[string]string
+	if !bloodcall.Into(&out, "claude.profile", map[string]any{"status": 200, "body": string(body)}, doc) {
+		return
+	}
+	td.ProfileResolved = true
+	td.Email, td.AccountUUID, td.OrganizationUUID, td.OrganizationName = out["email"], out["account_uuid"], out["organization_uuid"], out["organization_name"]
+	td.OrganizationType, td.RateLimitTier = out["organization_type"], out["rate_limit_tier"]
+}
+
+func bloodRefreshBody(refreshToken string) string {
+	var asked struct{ Body string }
+	bloodcall.Into(&asked, "claude.refresh", refreshToken)
+	return asked.Body
+}
+// func: func (o *ClaudeAuth) UpdateTokenStorage(
+	{
+		doc := map[string]any{"access_token": storage.AccessToken, "refresh_token": storage.RefreshToken, "email": storage.Email, "account_uuid": storage.AccountUUID, "organization_uuid": storage.OrganizationUUID,
+			"organization_name": storage.OrganizationName, "organization_type": storage.OrganizationType, "rate_limit_tier": storage.RateLimitTier}
+		var out map[string]string
+		bloodcall.Into(&out, "claude.apply", doc, tokenData, time.Now().UnixMilli())
+		if tokenData.ProfileResolved {
+			delete(out, "organization_type")
+			delete(out, "rate_limit_tier")
+			bloodcall.Into(&out, "plan", out, tokenData.OrganizationType, tokenData.RateLimitTier, true)
+		}
+		storage.AccessToken, storage.RefreshToken, storage.LastRefresh, storage.Expire = out["access_token"], out["refresh_token"], out["last_refresh"], out["expired"]
+		storage.Email, storage.AccountUUID, storage.OrganizationUUID, storage.OrganizationName = out["email"], out["account_uuid"], out["organization_uuid"], out["organization_name"]
+		storage.OrganizationType, storage.RateLimitTier = out["organization_type"], out["rate_limit_tier"]
+		return
+	}
+
+// file: internal/auth/claude/token.go
+// swap: |if errWrite := misc.WriteFileAtomic(authFilePath, buf.Bytes(), 0o600); errWrite != nil {
+	errWrite := error(nil)
+	if said := bloodcall.Raw("disk.write", authFilePath, bloodcall.Text("render", json.RawMessage(buf.Bytes()))); said != `["done"]` {
+		errWrite = fmt.Errorf("blood: %s", said)
+	}
+	if errWrite != nil {
+
+// file: internal/auth/codex/filename.go
+// func: func CredentialFileName(
+	if includeProviderPrefix {
+		return bloodcall.Text("codex.file", email, planType, hashAccountID)
+	}
+
+// file: internal/auth/codex/pkce.go
+// func: func generateCodeChallenge(
+	return bloodcall.Text("challenge", codeVerifier)
+
+// file: internal/auth/codex/jwt_parser.go
+// func: func ParseJWTToken(
+	{
+		var who []string
+		if !bloodcall.Into(&who, "claims", token) {
+			return nil, fmt.Errorf("invalid JWT token")
+		}
+		return &JWTClaims{Email: who[0], CodexAuthInfo: CodexAuthInfo{ChatgptAccountID: who[1], ChatgptPlanType: who[2]}}, nil
+	}
+
+// file: internal/auth/codex/openai_auth.go
+// func: func (o *CodexAuth) GenerateAuthURL(
+	if pkceCodes != nil {
+		return bloodcall.Text("codex.url", state, pkceCodes.CodeChallenge), nil
+	}
+// func: func (o *CodexAuth) refreshTokensSingleFlight(
+	{
+		var asked struct{ URL, Body string }
+		bloodcall.Into(&asked, "codex.refresh", refreshToken)
+		req, errReq := http.NewRequestWithContext(ctx, "POST", asked.URL, strings.NewReader(asked.Body))
+		if errReq != nil {
+			return nil, &RefreshPreSendError{Stage: "request-create", Cause: errReq}
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Accept", "application/json")
+		resp, errDo := o.doRefreshRequest(req)
+		if errDo != nil {
+			return nil, errDo
+		}
+		defer resp.Body.Close()
+		body, errRead := io.ReadAll(resp.Body)
+		if errRead != nil {
+			return nil, &RefreshOutcomeUnknownError{Stage: "response-read", Cause: errRead}
+		}
+		var said struct {
+			Value    map[string]string
+			Failure  struct{ Stage string }
+			Rejected string
+		}
+		bloodcall.Into(&said, "codex.read", map[string]any{"status": resp.StatusCode, "body": string(body)}, time.Now().UnixMilli())
+		if v := said.Value; v != nil {
+			return &CodexTokenData{IDToken: v["id_token"], AccessToken: v["access_token"], RefreshToken: v["refresh_token"], AccountID: v["account_id"], Email: v["email"], PlanType: v["plan_type"], Expire: v["expired"]}, nil
+		}
+		answered := fmt.Errorf("token refresh failed with status %d: %s", resp.StatusCode, string(body))
+		if said.Rejected != "" {
+			return nil, answered
+		}
+		return nil, &RefreshOutcomeUnknownError{Stage: said.Failure.Stage, Cause: answered}
+	}
+// func: func isNonRetryableRefreshErr(
+	if err != nil && !IsRefreshPreSendError(err) && !IsRefreshOutcomeUnknown(err) {
+		return bloodcall.Raw("codex.rejection", 0, err.Error()) != "null"
+	}
+
+// file: internal/auth/codex/siwc_auth.go
+// import: "github.com/MoeForge/moego/json"
+// swap: |tokenResp := ojson.ParseBytes(body)
+	if form.Get("grant_type") == "refresh_token" {
+		var v map[string]any
+		if !bloodcall.Into(&v, "siwc.tokens", string(body), clientID, deviceID, time.Now().UnixMilli()) {
+			return nil, fmt.Errorf("OpenAI OAuth token response is invalid (%s)", bloodSIWCReason(body))
+		}
+		raw, errRaw := json.Marshal(v)
+		if errRaw != nil {
+			return nil, errRaw
+		}
+		return decodeSIWCRefreshReceipt(ojson.ParseBytes(raw))
+	}
+	tokenResp := ojson.ParseBytes(body)
+// also:
+// bloodSIWCReason names the field at fault the way Go's messages do; Blood only says the answer is no use.
+func bloodSIWCReason(body []byte) string {
+	doc := ojson.ParseBytes(body)
+	for _, k := range []string{"access_token", "refresh_token"} {
+		if strings.TrimSpace(doc.Get(k).String()) == "" {
+			return "invalid " + k
+		}
+	}
+	return "invalid scope or expires_in"
+}
+
+// file: internal/auth/codex/refresh_journal.go
+// import: "github.com/MoeForge/moego/json"
+// func: func refreshGrantKey(
+	return bloodcall.Text("claim.key", clientID, token)
+// func: func refreshRejectionCode(
+	return bloodcall.Text("codex.rejection", 401, err.Error())
+// func: func journalRefresh[
+	if value, err, served := bloodRotation(ctx, journal, clientID, grant, run, decode); served {
+		return value, err
+	}
+// also:
+// bloodRotation is journalRefresh with every decision made by Blood's `Rotation`: this only carries out its
+// steps on Go's journal and Go's exchange. There is no account file at this level, so one is made up in
+// memory; it takes the new token only if the journal did.
+func bloodRotation[T any](ctx context.Context, journal RefreshJournal, clientID, grant string, run func() (T, error), decode func(ojson.Result) (T, error)) (value T, err error, served bool) {
+	var zero T
+	if _, isText := any(zero).(string); isText {
+		return zero, nil, false // Only a test of the journal itself does this, with a value that isn't tokens.
+	}
+	kind, file := "codex", map[string]any{"type": "codex", "refresh_token": grant}
+	if clientID != ClientID {
+		kind, file = "siwc", map[string]any{"type": "codex", "siwc": map[string]any{"refresh_token": grant, "client_id": clientID}}
+	}
+	raw, _ := json.Marshal(file)
+	text, heard := string(raw), []map[string]any{}
+	var cause error
+	var asked, noteFailed bool
+	key := refreshGrantKey(clientID, grant)
+	hear := func(kind string, more map[string]any) {
+		h := map[string]any{"kind": kind, "now": time.Now().UnixMilli()}
+		for k, v := range more {
+			h[k] = v
+		}
+		heard = append(heard, h)
+	}
+	done := func(e error) {
+		if e != nil {
+			cause = e
+			hear("failed", nil)
+		} else {
+			hear("done", nil)
+		}
+	}
+	late, cancel := context.WithTimeout(context.WithoutCancel(ctx), codexRefreshTimeout)
+	defer cancel()
+	for {
+		var next struct {
+			Step, Key, Token, Text, End string
+			Value                       json.RawMessage
+			Failure                     struct{ Kind, Stage, Code string }
+		}
+		bloodcall.Into(&next, "rotate", kind, grant, heard)
+		switch next.Step {
+		case "read":
+			hear("text", map[string]any{"text": text})
+		case "claim":
+			if next.Key != key {
+				return zero, &RefreshOutcomeUnknownError{Stage: "receipt-expired"}, true // The next token isn't this caller's to send.
+			}
+			claimed, e := journal.RefreshClaim(ctx, next.Key)
+			switch {
+			case e != nil && IsRefreshPreSendError(e):
+				return zero, e, true
+			case e != nil:
+				cause = e
+				hear("unsure", nil)
+			case claimed:
+				hear("done", nil)
+			default:
+				hear("taken", nil)
+			}
+		case "look":
+			receipt, e := journal.RefreshRead(ctx, next.Key)
+			if e != nil {
+				cause = e
+				hear("failed", nil)
+			} else if len(receipt) == 0 {
+				hear("text", nil)
+			} else {
+				hear("text", map[string]any{"text": string(receipt)})
+			}
+		case "ask":
+			asked = true
+			value, err = run()
+			var outcome *RefreshOutcomeUnknownError
+			switch {
+			case err == nil:
+				full := map[string]any{}
+				b, _ := json.Marshal(value)
+				_ = json.Unmarshal(b, &full)
+				at, _ := time.Parse(time.RFC3339, fmt.Sprint(full["expired"]))
+				full["expires_in"] = int64(time.Until(at).Seconds()) + 1
+				b, _ = json.Marshal(full)
+				hear("answer", map[string]any{"status": 200, "body": string(b)})
+			case IsRefreshPreSendError(err):
+				hear("not-sent", nil)
+			case errors.As(err, &outcome) && outcome.Stage == "response-status":
+				hear("answer", map[string]any{"status": 500, "body": ""})
+			case errors.As(err, &outcome) && outcome.Stage == "response-decode":
+				hear("answer", map[string]any{"status": 200, "body": ""})
+			case errors.As(err, &outcome):
+				hear("lost", nil)
+			default:
+				hear("answer", map[string]any{"status": 401, "body": err.Error()})
+			}
+		case "note":
+			receipt := next.Text
+			if asked && err == nil {
+				doc := ojson.NewDoc(nil) // The whole of Go's record, which has a field or two more.
+				if e := doc.Set("value", value); e == nil {
+					receipt = string(doc.Bytes())
+				}
+			} else if outcome := (*RefreshOutcomeUnknownError)(nil); errors.As(err, &outcome) {
+				receipt = fmt.Sprintf(`{"stage":%q}`, outcome.Stage)
+			}
+			e := journal.RefreshComplete(late, next.Key, []byte(receipt))
+			noteFailed = e != nil
+			done(e)
+		case "drop", "forget":
+			done(journal.RefreshRelease(late, next.Key))
+		case "save":
+			if noteFailed {
+				hear("failed", nil)
+			} else {
+				text = next.Text
+				hear("done", nil)
+			}
+		default: // rest, stop
+			if noteFailed || next.End == "unsaved" {
+				return zero, errors.Join(err, &RefreshOutcomeUnknownError{Stage: "receipt-write", Cause: cause}), true
+			}
+			if len(next.Value) > 0 {
+				if asked {
+					return value, nil, true
+				}
+				value, err = decode(ojson.ParseBytes(next.Value))
+				return value, err, true
+			}
+			if asked && err != nil && next.Failure.Stage != "claim-release" {
+				return zero, err, true
+			}
+			switch next.Failure.Kind {
+			case "FailKind.NotSent":
+				return zero, errors.Join(err, &RefreshPreSendError{Stage: next.Failure.Stage}), true
+			case "FailKind.Unknown":
+				return zero, errors.Join(err, &RefreshOutcomeUnknownError{Stage: next.Failure.Stage, Cause: cause}), true
+			}
+			return zero, fmt.Errorf("token refresh rejected: %s", next.Failure.Code), true
+		}
+	}
+}
+
+// file: internal/auth/codex/refresh_journal_file.go
+// func: func (j *FileRefreshJournal) RefreshClaim(
+	if path, errPath := j.path(key); errPath == nil && ctx.Err() == nil {
+		// An account's folder exists before its first refresh; a bare journal's may not.
+		if errMkdir := os.MkdirAll(j.Dir, 0o700); errMkdir != nil {
+			return false, &RefreshPreSendError{Stage: "claim", Cause: errMkdir}
+		}
+		switch said := bloodcall.Raw("disk.claim", filepath.Dir(path), j.Dir, key); said {
+		case `["done"]`:
+			return true, nil
+		case `["taken"]`:
+			return false, nil
+		case `["failed"]`:
+			return false, &RefreshPreSendError{Stage: "claim", Cause: errors.New("blood: no claim was made")}
+		default:
+			return false, fmt.Errorf("blood: the claim is %s", said)
+		}
+	}
+// func: func (j *FileRefreshJournal) RefreshRead(
+	if path, errPath := j.path(key); errPath == nil && ctx.Err() == nil {
+		var said []string
+		bloodcall.Into(&said, "disk.look", filepath.Dir(path), key)
+		switch said[0] {
+		case "text":
+			return []byte(said[1]), nil
+		case "none":
+			return nil, nil
+		}
+		return nil, errors.New("blood: the receipt can't be read")
+	}
+// func: func (j *FileRefreshJournal) RefreshComplete(
+	if path, errPath := j.path(key); errPath == nil && ctx.Err() == nil {
+		if said := bloodcall.Raw("disk.note", filepath.Dir(path), key, string(receipt)); said != `["done"]` {
+			return fmt.Errorf("blood: the receipt is %s", said)
+		}
+		return nil
+	}
+// func: func (j *FileRefreshJournal) RefreshRelease(
+	if path, errPath := j.path(key); errPath == nil && ctx.Err() == nil {
+		if said := bloodcall.Raw("disk.drop", filepath.Dir(path), key); said != `["done"]` {
+			return fmt.Errorf("blood: the claim is %s", said)
+		}
+		return nil
+	}
+
+// file: internal/auth/antigravity/filename.go
+// func: func NormalizeCredentialEmail(
+	return bloodcall.Text("google.email", email)
+// func: func LoginAccountBinding(
+	return bloodcall.Text("google.binding", subject)
+
+// file: internal/auth/antigravity/constants.go
+// func: func IsUnifiedOAuthMetadata(
+	return bloodcall.Bool("google.unified", metadata)
+// func: func HasRequiredAntigravityScopes(
+	{
+		var got []bool
+		bloodcall.Into(&got, "google.scopes", scope)
+		return got[0]
+	}
+
+// file: internal/auth/antigravity/login_eligibility.go
+// func: func ValidLoginProjectID(
+	return bloodcall.Bool("google.is_project", id)
+// func: func HasAICodeScope(
+	{
+		var got []bool
+		bloodcall.Into(&got, "google.scopes", scope)
+		return got[1]
+	}
+// func: func loginTierID(
+	return bloodcall.Text("google.tier", data)
+// func: func loginRegion(
+	return bloodcall.Text("google.region", data)
+// func: func validateLoginEligibility(
+	if !bloodcall.Bool("google.ineligible", data, tierID) {
+		return nil
+	}
+
+// file: internal/auth/antigravity/oauth_grant.go
+// func: func ParseTerminalOAuthGrantError(
+	return TerminalOAuthGrantError(bloodcall.Text("google.ended", status, string(body)))
+
+// file: internal/auth/antigravity/auth.go
+// func: func ValidateAntigravityDynamicEndpointURL(
+	{
+		host := bloodcall.Text("google.host", raw)
+		return host, host != ""
+	}
+// func: func NormalizeQuotaProjectID(
+	return bloodcall.Text("google.project", raw)
+// func: func extractCloudaicompanionProject(
+	return bloodcall.Text("google.project_in", data)
+// func: func buildAntigravityAuthURL(
+	if clientID == UnifiedClientID && scope == FlexibleAPIScope {
+		return bloodcall.Text("google.url", state, redirectURI, codeChallenge)
+	}
+// func: func ParseRetryAfterHeaders(
+	{
+		h := map[string]string{}
+		for k := range header {
+			h[k] = header.Get(k)
+		}
+		var ms int64
+		if !bloodcall.Into(&ms, "google.wait", map[string]any{"headers": h}, now.UnixMilli()) {
+			return nil
+		}
+		d := time.Duration(ms) * time.Millisecond
+		return &d
+	}
+// func: func buildOnboardLROPollURL(
+	if link := bloodcall.Text("google.poll", baseURL, rawOpName); link != "" {
+		return link, nil
+	}
+
+// file: internal/misc/oauth.go
+// func: func ParseOAuthCallback(
+	if strings.TrimSpace(input) != "" && !strings.Contains(input, "client_id") {
+		var got []string
+		if !bloodcall.Into(&got, "callback", input) {
+			return nil, fmt.Errorf("invalid callback URL: missing code")
+		}
+		return &OAuthCallback{Code: got[0], State: got[1], Error: got[2], ErrorDescription: got[3]}, nil
+	}
+
+// file: sdk/auth/antigravity_grant.go
+// swap: |if rpcErr, hasRPC := antigravity.ParseGoogleInBandRPCError(bodyBytes); hasRPC {
+	{
+		var said struct{ Value map[string]any }
+		bloodcall.Into(&said, "google.read", map[string]any{"status": httpResp.StatusCode, "body": string(bodyBytes)}, reqStart.UnixMilli())
+		if v := said.Value; v != nil {
+			return &AntigravityGrant{AccessToken: v["access_token"].(string), RefreshToken: v["refresh_token"].(string), ExpiresIn: int64(v["expires_in"].(float64)), Scope: v["scope"].(string), RequestedAt: reqStart}, nil
+		}
+	}
+	if rpcErr, hasRPC := antigravity.ParseGoogleInBandRPCError(bodyBytes); hasRPC {
+// func: func antigravityRefreshFormForMetadata(
+	{
+		var asked struct{ Body string }
+		bloodcall.Into(&asked, "google.refresh", grant, antigravity.IsUnifiedOAuthMetadata(metadata))
+		form, _ := url.ParseQuery(asked.Body)
+		return form
+	}
+
+// file: sdk/cliproxy/auth/metadata_keys.go
+// func: func CanonicalCredentialMetadataKey(
+	return bloodcall.Text("key", key)
+
+// file: sdk/cliproxy/auth/types.go
+// func: func parseTimeValue(
+	switch v.(type) {
+	case string, float64, int, int64, json.Number:
+		var at int64
+		if !bloodcall.Into(&at, "time", v) {
+			return time.Time{}, false
+		}
+		return bloodcall.Time(at), true
+	}
+// func: func parseJWTExp(
+	{
+		var at int64
+		if !bloodcall.Into(&at, "jwt.expiry", token) {
+			return time.Time{}, false
+		}
+		return bloodcall.Time(at), true
+	}
+// func: func expirationFromMap(
+	if meta != nil {
+		var at int64
+		if !bloodcall.Into(&at, "expiry", meta) {
+			return time.Time{}, false
+		}
+		return bloodcall.Time(at), true
+	}
+// func: func CodexOuterNeedsRefresh(
+	if a != nil && strings.EqualFold(strings.TrimSpace(a.Provider), "codex") && bloodServes(a) {
+		return bloodDue("outer.due", a, now)
+	}
+// func: func codexSIWCNeedsRefresh(
+	if a != nil && strings.EqualFold(strings.TrimSpace(a.Provider), "codex") && !managedByHome && bloodServes(a) {
+		return bloodDue("siwc.due", a, now)
+	}
+// also:
+// bloodServes reports whether Blood can judge a: one of its three providers, with the lead times it knows and
+// nothing of Go's own attached.
+func bloodServes(a *Auth) bool {
+	p := strings.ToLower(strings.TrimSpace(a.Provider))
+	lead, known := map[string]time.Duration{"claude": 4 * time.Hour, "codex": 96 * time.Hour, "antigravity": 30 * time.Minute}[p]
+	if !known || a.Runtime != nil {
+		return false
+	}
+	for _, k := range []string{"refresh_interval_seconds", "refreshIntervalSeconds", "refresh_interval", "refreshInterval", "last_refresh", "lastRefresh", "last_refreshed_at", "lastRefreshedAt", "use_siwc", AttributeAuthKind, AttributeAPIKey} {
+		if a.Attributes[k] != "" {
+			return false // Blood keeps all of an account in its file.
+		}
+	}
+	got := ProviderRefreshLead(p, nil)
+	return got != nil && *got == lead
+}
+
+// bloodWhen is a time Blood answered. When it's one the account came with, that's given back to the last
+// nanosecond, which Blood's milliseconds would lose.
+func bloodWhen(ms int64, now time.Time, a *Auth) time.Time {
+	for _, t := range []time.Time{a.NextRefreshAfter, a.LastRefreshedAt} {
+		if !t.IsZero() && t.UnixMilli() == ms {
+			return t
+		}
+	}
+	return bloodcall.Near(ms, now)
+}
+
+func bloodFault(e *Error) any {
+	if e == nil {
+		return nil
+	}
+	return map[string]any{"code": e.Code, "message": e.Message, "status": e.HTTPStatus, "retryable": e.Retryable}
+}
+
+func bloodAccount(a *Auth) map[string]any {
+	status := map[Status]string{StatusError: "Error", StatusDisabled: "Disabled"}[a.Status]
+	if status == "" {
+		status = "Active"
+	}
+	doc := a.Metadata
+	if doc == nil {
+		doc = map[string]any{}
+	}
+	return map[string]any{"provider": a.Provider, "doc": doc, "standing": map[string]any{"status": status, "status_message": a.StatusMessage, "disabled": a.Disabled, "unavailable": a.Unavailable,
+		"last_error": bloodFault(a.LastError), "refresh_error": bloodFault(a.RefreshError), "last_refreshed": bloodcall.Ms(a.LastRefreshedAt), "next_refresh": bloodcall.Ms(a.NextRefreshAfter),
+		"next_retry": bloodcall.Ms(a.NextRetryAfter), "refresh_failures": a.RefreshFailures, "needs_sign_in": a.RequiresSignIn, "sign_in_since": bloodcall.Ms(a.RenewalEventAt),
+		"rejected_access": a.RejectedAccessToken, "rejected_siwc_access": a.RejectedSIWCAccessToken, "rejected_refresh": a.RejectedRefreshToken, "rejected_siwc_refresh": a.RejectedSIWCRefreshToken,
+		"warned_for": a.RenewalWarnedRefreshToken}}
+}
+
+func bloodDue(op string, a *Auth, now time.Time) (time.Time, bool, bool) {
+	var v []any
+	bloodcall.Into(&v, op, bloodAccount(a), now.UnixMilli())
+	if v == nil || !v[1].(bool) {
+		return time.Time{}, false, false
+	}
+	return bloodcall.Near(int64(v[0].(float64)), now), true, v[2].(bool)
+}
+
+// file: sdk/cliproxy/auth/credential_refresh_policy.go
+// func: func NextTokenRefresh(
+	if preferred > 0 || lead != nil {
+		wait := int64(0)
+		if lead != nil {
+			wait = lead.Milliseconds()
+		}
+		var at int64
+		bloodcall.Into(&at, "next", now.UnixMilli(), bloodcall.Ms(last), bloodcall.Ms(expiry), preferred.Milliseconds(), wait)
+		return bloodcall.Near(at, now), true
+	}
+
+// file: sdk/cliproxy/auth/auto_refresh_loop.go
+// import: "strings"
+// func: func (m *Manager) nextRefreshCheckAt(
+	if auth != nil && bloodServes(auth) && !m.HomeEnabled() && !m.codexAutoRefreshUnavailable(auth, now) {
+		p := m.antigravityRefreshPolicy(auth)
+		var at int64
+		if !bloodcall.Into(&at, "check", bloodAccount(auth), now.UnixMilli(), map[string]any{"lazy": p.mode == "lazy", "lead": p.lead.Milliseconds(), "skip": m.skipAntigravityTOSRefresh()}) {
+			return time.Time{}, false
+		}
+		return bloodWhen(at, now, auth), true
+	}
+// func: func nextRefreshCheckAt(
+	// Blood never schedules a Codex account without a refresh token. Go leaves that to its Manager.
+	if auth != nil && bloodServes(auth) && (!strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") || authMetadataString(auth, "refresh_token") != "") {
+		var at int64
+		if !bloodcall.Into(&at, "check", bloodAccount(auth), now.UnixMilli(), map[string]any{}) {
+			return time.Time{}, false
+		}
+		return bloodWhen(at, now, auth), true
+	}
+
+// file: sdk/cliproxy/auth/conductor_cooldown.go
+// func: func IsClaudeAccountOnHoldOAuthBody(
+	return bloodcall.Bool("claude.hold", raw)
+// func: func isStructuredAntigravityTOSPayload(
+	return bloodcall.Bool("google.tos", httpStatus, raw)
+
+// file: sdk/cliproxy/auth/conductor_refresh.go
+// import: "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+// func: func parseDurationString(
+	{
+		var ns int64
+		bloodcall.Into(&ns, "span", raw)
+		return time.Duration(ns)
+	}
+// func: func invalidGrantBackoffDuration(
+	if failures >= 0 {
+		var ms int64
+		bloodcall.Into(&ms, "grant.wait", failures)
+		return time.Duration(ms) * time.Millisecond
+	}
+// func: func ApplyCredentialRefreshFailure(
+	if current != nil && err != nil && bloodServes(current) && opts.RejectedAccessToken == strings.TrimSpace(opts.RejectedAccessToken) && !opts.ActiveAccessRejected {
+		return bloodFailure(current, err, now, opts)
+	}
+// also:
+// bloodCode is the error's own code, or the one Go gives a 403 by its type.
+func bloodCode(a *Auth, e error) string {
+	if isTypedValidationRequiredError(e) {
+		return "validation_required"
+	}
+	return errorCodeFromError(e)
+}
+
+// bloodFailure is ApplyCredentialRefreshFailure decided by Blood. The wording of messages stays Go's: Blood
+// never passes a provider's text on.
+func bloodFailure(a *Auth, err error, now time.Time, opts RefreshFailureOptions) (d RefreshFailureDecision) {
+	one := func(e error) map[string]any {
+		kind := "refused"
+		if codex.IsRefreshPreSendError(e) {
+			kind = "not-sent"
+		} else if codex.IsRefreshOutcomeUnknown(e) {
+			kind = "unknown"
+		}
+		_, ended := errors.AsType[antigravity.TerminalOAuthGrantError](e)
+		f := map[string]any{"kind": kind, "stage": "x", "status": statusCodeFromError(e), "code": bloodCode(a, e), "text": e.Error(), "ended": ended, "tos": isTOSViolationResultError(sanitizeRenewalError(a, e)), "siwc": isSIWCRefreshFailure(e)}
+		if wait := retryAfterFromError(e); wait != nil {
+			f["wait"] = wait.Milliseconds()
+		}
+		return f
+	}
+	fs := []map[string]any{}
+	var both interface {
+		OuterRefreshError() error
+		SIWCRefreshError() error
+	}
+	if errors.As(err, &both) && both != nil {
+		for _, e := range []error{both.OuterRefreshError(), both.SIWCRefreshError()} {
+			if e != nil {
+				fs = append(fs, one(e))
+			}
+		}
+	} else {
+		fs = append(fs, one(err))
+	}
+	wasDead := hasUnauthorizedAuthFailure(a)
+	said := sanitizeRenewalError(a, err)
+	plain := refreshErrorFromError(err)
+	var got struct {
+		Standing struct {
+			Status, Status_message                                              string
+			Disabled, Unavailable                                               bool
+			Last_error, Refresh_error                                           *struct{ Code, Message string; Status int; Retryable bool }
+			Next_refresh, Next_retry, Sign_in_since                             int64
+			Refresh_failures                                                    int
+			Needs_sign_in                                                       bool
+			Rejected_access, Rejected_siwc_access                               string
+			Rejected_refresh, Rejected_siwc_refresh, Warned_for                 string
+		}
+		Doc   map[string]any
+		After struct{ Final, Keeps_access, Save, Warn bool }
+	}
+	before := bloodAccount(a)["standing"].(map[string]any)
+	bloodcall.Into(&got, "fail", bloodAccount(a), fs, now.UnixMilli(), map[string]any{"skip": opts.SkipAntigravityTOS}, opts.RejectedAccessToken, opts.Force)
+	s := got.Standing
+	changed := s.Rejected_access != a.RejectedAccessToken || s.Rejected_siwc_access != a.RejectedSIWCAccessToken
+	a.Status = map[string]Status{"Active": StatusActive, "Error": StatusError, "Disabled": StatusDisabled}[s.Status]
+	a.Disabled, a.Unavailable, a.RequiresSignIn, a.RefreshFailures = s.Disabled, s.Unavailable, s.Needs_sign_in, s.Refresh_failures
+	a.RejectedAccessToken, a.RejectedSIWCAccessToken, a.RejectedRefreshToken, a.RejectedSIWCRefreshToken, a.RenewalWarnedRefreshToken = s.Rejected_access, s.Rejected_siwc_access, s.Rejected_refresh, s.Rejected_siwc_refresh, s.Warned_for
+	at := func(ms int64, old time.Time) time.Time {
+		if ms == bloodcall.Ms(old) {
+			return old
+		}
+		return bloodcall.Near(ms, now)
+	}
+	a.NextRefreshAfter, a.NextRetryAfter, a.RenewalEventAt = at(s.Next_refresh, a.NextRefreshAfter), at(s.Next_retry, a.NextRetryAfter), at(s.Sign_in_since, a.RenewalEventAt)
+	d.Terminal, d.RetainAccess, d.warningMessage = got.After.Final, got.After.Keeps_access, said.Message
+	d.accountOnHold = got.After.Save && s.Status_message == claudeAccountOnHoldCode
+	d.tosViolation = got.After.Save && !d.accountOnHold
+	d.disabled = got.After.Save
+	if wasDead && !opts.Force && !got.After.Save {
+		if changed {
+			a.Generation++
+			a.UpdatedAt = now
+			d.notify = true
+		}
+		return d
+	}
+	a.Generation++
+	a.UpdatedAt = now
+	word := func(e *struct{ Code, Message string; Status int; Retryable bool }, old *Error, old2 any) *Error {
+		if e == nil {
+			return nil
+		}
+		if o, _ := old2.(map[string]any); o != nil && o["code"] == e.Code && o["message"] == e.Message && o["status"] == e.Status {
+			return old
+		}
+		from := said
+		if e.Code == "" {
+			from = plain
+		}
+		out := from.Clone()
+		out.Code, out.HTTPStatus = e.Code, e.Status
+		if out.Code == "" {
+			out.Code = plain.Code
+		}
+		return out
+	}
+	oldLast, oldRefresh := a.LastError, a.RefreshError
+	a.LastError, a.RefreshError = word(s.Last_error, oldLast, before["last_error"]), word(s.Refresh_error, oldRefresh, before["refresh_error"])
+	a.StatusMessage = s.Status_message
+	if a.LastError != nil && a.LastError.Code == "refresh_outcome_unknown" && a.Unavailable && !wasDead {
+		a.StatusMessage = a.LastError.Message
+	}
+	if got.After.Save {
+		if a.Metadata == nil {
+			a.Metadata = map[string]any{}
+		}
+		a.Metadata["disabled"], a.Metadata["disabled_reason"] = got.Doc["disabled"], got.Doc["disabled_reason"]
+		if d.tosViolation {
+			persistTOSViolationMetadata(a, said)
+		}
+	}
+	if d.Terminal || got.After.Save {
+		a.RenewalVerified, a.LastRenewalVerifiedAt = false, time.Time{} // Blood doesn't keep this one.
+	}
+	d.Reschedule = !a.NextRefreshAfter.IsZero() || (d.Terminal && d.RetainAccess && !authHasUnchangedRejectedRefreshToken(a))
+	d.Unschedule = !d.Reschedule
+	if got.After.Warn && d.RetainAccess {
+		d.warning = "retaining active credential as access token is unexpired"
+	} else if d.accountOnHold {
+		d.warning = "disabling restricted credential"
+	}
+	d.notify = d.Unschedule || got.After.Save || hasUnauthorizedAuthFailure(a) || wasDead || (a.LastError != nil && a.LastError.Code == "refresh_outcome_unknown" && a.Unavailable)
+	return d
+}
+
+// file: sdk/cliproxy/auth/metadata_merge.go
+// func: func MergeExistingAuthMetadata(
+	if target != nil && len(existingMap) > 0 && bloodServes(target) && target.AuthKind() != AuthKindAPIKey {
+		if target.Metadata == nil {
+			target.Metadata = map[string]any{}
+		}
+		if _, set := target.Metadata["disabled"]; !set {
+			if disabled, ok := existingMap["disabled"].(bool); ok {
+				target.Disabled = disabled
+			}
+		}
+		var kept map[string]any
+		bloodcall.Into(&kept, "keep", target.Metadata, existingMap, target.Provider)
+		for k, v := range kept {
+			if _, had := target.Metadata[k]; !had {
+				if old, there := existingMap[k]; there {
+					v = old // The same value, as the type Go had it in.
+				}
+				target.Metadata[k] = v
+			}
+		}
+		if setter, ok := target.Storage.(interface{ SetMetadata(map[string]any) }); ok {
+			setter.SetMetadata(target.Metadata)
+		}
+		return
+	}

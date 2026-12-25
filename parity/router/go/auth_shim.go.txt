@@ -1,0 +1,325 @@
+package PKG
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"sort"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+)
+
+// Go's functions answered by Blood, so that Go's own tests check Blood's answers.
+//
+// What only reads is asked of Blood and Go's body never runs. What changes an account runs in Go for the
+// parts Blood doesn't keep (what the scheduler is told, observed headers, the owner's files) and then every
+// field Blood keeps is set to Blood's value.
+
+var bAsked, bDiffer atomic.Int64
+
+// Accounts whose rules Blood leaves out: Codex's second credential, Copilot's and Devin's own model lists.
+func bForeign(a *Auth) bool {
+	return a == nil || IsCodexUseSIWC(a) || isCopilotAuth(a) || UsesPublishedCredentialModels(a.Provider) || strings.EqualFold(strings.TrimSpace(a.Provider), "devin")
+}
+
+var bBits = map[string]int{"harmless": 0, "no_model": 1, "challenge": 2, "grant": 3, "no_credit": 4, "request_scoped": 6, "moves": 7, "refreshable": 8, "quota": 9, "full_model": 10, "missing_model": 11, "closed": 12, "transport": 13, "terms": 14}
+
+func bBit(name string, e *Error, model string) bool {
+	if e == nil {
+		return false
+	}
+	bAsked.Add(1)
+	var bits []bool
+	bloodJSON("bits", map[string]any{"fault": bError(e), "model": model}, nil, &bits)
+	return bits[bBits[name]]
+}
+
+func shouldSkipCredentialCooldown(e *Error) bool             { return bBit("harmless", e, "") }
+func isModelSupportResultError(e *Error) bool                { return bBit("no_model", e, "") }
+func isCloudflareChallengeResultError(e *Error) bool         { return bBit("challenge", e, "") }
+func isInvalidGrantResultError(e *Error) bool                { return bBit("grant", e, "") }
+func isCreditBalanceTooLowResultError(e *Error) bool         { return bBit("no_credit", e, "") }
+func isRequestScopedResultError(e *Error) bool               { return bBit("request_scoped", e, "") }
+func isRefreshClearableCredentialError(e *Error) bool        { return bBit("refreshable", e, "") }
+func isQuotaCooldownResultError(e *Error) bool               { return bBit("quota", e, "") }
+func isNonForcedAntigravityCapacity503ResultError(e *Error) bool { return bBit("full_model", e, "") }
+func isConnectionLifecycleResultError(e *Error) bool         { return bBit("closed", e, "") }
+func isTransientTransportResultError(e *Error) bool          { return bBit("transport", e, "") }
+func isTOSViolationResultError(e *Error) bool                { return bBit("terms", e, "") }
+func shouldRebindSessionAffinityOnError(e *Error) bool {
+	if e == nil {
+		return goshouldRebindSessionAffinityOnError(e)
+	}
+	return bBit("moves", e, "")
+}
+
+func MatchRequestScopedErrorRules(rules []internalconfig.RequestScopedErrorRule, err error) (string, bool) {
+	e, plain := err.(*Error)
+	if !plain || e == nil || len(rules) == 0 {
+		return goMatchRequestScopedErrorRules(rules, err)
+	}
+	bAsked.Add(1)
+	sent := []map[string]any{}
+	list := func(x []string) []string { return append([]string{}, x...) }
+	for _, x := range rules {
+		sent = append(sent, map[string]any{"status": max(x.Status, 0), "has": list(x.Match), "like": list(x.MatchRegexr), "action": x.Action})
+	}
+	var act string
+	bloodJSON("rule", map[string]any{"fault": bError(e), "model": "", "rules": sent}, nil, &act)
+	return act, act != ""
+}
+
+func ExtractUpstreamErrorSummary(raw string) string {
+	bAsked.Add(1)
+	var out []string
+	bloodJSON("summary", map[string]any{"s": []string{raw}}, nil, &out)
+	return out[0]
+}
+
+func resolveUpstreamModelFromAliases(aliases []internalconfig.OAuthModelAlias, asked string) (OAuthModelAliasResult, bool) {
+	bAsked.Add(1)
+	sent := []map[string]any{}
+	for _, a := range aliases {
+		sent = append(sent, map[string]any{"name": a.Name, "alias": a.Alias, "force": a.ForceMapping})
+	}
+	var got struct {
+		Upstream string `json:"upstream"`
+		Force    bool   `json:"force"`
+		Shown    string `json:"shown"`
+	}
+	bloodJSON("alias", map[string]any{"rules": sent, "asked": asked}, nil, &got)
+	if got.Upstream == "" { // Blood doesn't tell "no rule" from "a rule that changes nothing".
+		_, ok := goresolveUpstreamModelFromAliases(aliases, asked)
+		return OAuthModelAliasResult{}, ok
+	}
+	return OAuthModelAliasResult{UpstreamModel: got.Upstream, ForceMapping: got.Force, OriginalAlias: got.Shown}, true
+}
+
+// Blood keeps one record for a model however it was spelled; Go's tests also build several by hand.
+func bTidy(a *Auth) *Auth {
+	for k := range a.ModelStates {
+		if k != canonicalModelKey(k) || k != strings.ToLower(k) {
+			c := a.Clone()
+			normalizeModelStates(c)
+			return c
+		}
+	}
+	return a
+}
+
+func bLook(a *Auth, model string, now time.Time) bStage {
+	bAsked.Add(1)
+	account := bAccountOf(bTidy(a))
+	if account.Rejected || hasExpiredAccessToken(a, now) || (a.RequiresSignIn && !a.HasValidAccessToken(now)) {
+		account.TokenUntil = 1
+	}
+	var got []bStage
+	bloodJSON("life", map[string]any{"account": account, "ops": []bChange{{Op: "look", Now: bTime(now), Ask: []string{model}, Signals: []bHeader{}}}}, nil, &got)
+	return got[0]
+}
+
+func hasExpiredAccessToken(a *Auth, now time.Time) bool {
+	exp, ok := a.AccessTokenExpirationTime()
+	return ok && !exp.After(now)
+}
+func bBack(n int64) time.Time {
+	if n == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, n)
+}
+
+func isAuthBlockedForModelWithOptions(ctx context.Context, a *Auth, model string, now time.Time, fresh bool, h ...http.Header) (bool, blockReason, time.Time) {
+	if bForeign(a) {
+		return goisAuthBlockedForModelWithOptions(ctx, a, model, now, fresh, h...)
+	}
+	b := bLook(a, model, now).Blocks[map[bool]int{false: 0, true: 1}[fresh]]
+	why := map[string]blockReason{"Free": blockReasonNone, "Cooldown": blockReasonCooldown, "Disabled": blockReasonDisabled, "Other": blockReasonOther}[b.Why]
+	return b.Why != "Free", why, bBack(b.Until)
+}
+func retryRoundAvailabilityForAuthForRequest(ctx context.Context, a *Auth, model string, now time.Time, h ...http.Header) (bool, time.Time) {
+	if bForeign(a) {
+		return goretryRoundAvailabilityForAuthForRequest(ctx, a, model, now, h...)
+	}
+	r := bLook(a, model, now).Views[0].Round
+	if r == nil {
+		return false, time.Time{}
+	}
+	return true, bBack(*r)
+}
+func hasLiveQuotaCooldown(a *Auth, model string, now time.Time) bool {
+	if bForeign(a) {
+		return gohasLiveQuotaCooldown(a, model, now)
+	}
+	return bLook(a, model, now).Views[0].Limit
+}
+func hasTransientZeroWaitEligibility(a *Auth, model string) bool {
+	if bForeign(a) {
+		return gohasTransientZeroWaitEligibility(a, model)
+	}
+	return bLook(a, model, time.Unix(1, 0)).Views[0].Busy
+}
+func isAuthBlockedByQuotaOrAuthForModel(a *Auth, model string, now time.Time) bool {
+	if bForeign(a) {
+		return goisAuthBlockedByQuotaOrAuthForModel(a, model, now)
+	}
+	return bLook(a, model, now).Views[0].Lost
+}
+
+// Runs Go's change, then puts Blood's account in the place of Go's.
+func bChangeOf(a *Auth, c bChange, change func()) {
+	before := bAccountOf(bTidy(a))
+	exp := before.TokenUntil
+	if before.Rejected {
+		before.TokenUntil = 0
+	}
+	before.Rejected = before.Rejected || c.refused
+	if c.Op == "refused" && authAccessToken(a) == "" { // No token at all is as good as one that ran out.
+		before.TokenUntil = 1
+	}
+	c.Ask = []string{}
+	if c.Signals == nil {
+		c.Signals = []bHeader{}
+	}
+	change()
+	bAsked.Add(1)
+	var got []bStage
+	bloodJSON("life", map[string]any{"account": before, "ops": []bChange{c}}, nil, &got)
+	b := got[0].Account
+	want := bAccountOf(a)
+	b.TokenUntil, want.TokenUntil = exp, exp
+	sort.Slice(b.Models, func(i, j int) bool { return b.Models[i].Name < b.Models[j].Name })
+	if authAccessToken(a) == "" { // Some of Go's tests have accounts without a token, which none can refuse.
+		b.Rejected = false
+	}
+	if c.Op == "reset" { // The caller sets the time in Go.
+		b.Updated = want.Updated
+	}
+	if bNorm(want) == bNorm(b) {
+		return
+	}
+	bDiffer.Add(1)
+	if f := os.Getenv("BP_DIFFS"); f != "" {
+		if out, err := os.OpenFile(f, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+			x, _ := json.Marshal(before)
+			y, _ := json.Marshal(c)
+			fmt.Fprintf(out, "%s\n%s\n%s\n\n", x, y, bDiff(want, b))
+			_ = out.Close()
+		}
+	}
+	bWrite(a, b)
+}
+
+func bErrorBack(old *Error, f *bFault) *Error {
+	if f == nil {
+		return nil
+	}
+	if g := bError(old); g != nil && g.Code == f.Code && g.Message == f.Message && g.Status == f.Status {
+		return old
+	}
+	return &Error{Code: f.Code, Message: f.Message, HTTPStatus: f.Status, Retryable: f.Retryable}
+}
+func bQuotaBack(q *QuotaState, b bQuota) {
+	signals := map[string]string{}
+	for _, s := range b.Signals {
+		signals[s.Name] = s.Value
+	}
+	if len(signals) == 0 {
+		signals = nil
+	}
+	applyCooldownFields(q, QuotaState{Exceeded: b.Exceeded, Reason: b.Reason, NextRecoverAt: bBack(b.Recover), BackoffLevel: b.Level, cooldownSignals: signals, cooldownEvaluated: q.cooldownEvaluated})
+}
+func bStatusBack(s string) Status {
+	return map[string]Status{"Active": StatusActive, "Failing": StatusError, "Disabled": StatusDisabled}[s]
+}
+func bModelBack(s *ModelState, b bModel) *ModelState {
+	if s == nil {
+		s = &ModelState{}
+	}
+	s.Status, s.StatusMessage, s.Unavailable, s.NextRetryAfter = bStatusBack(b.Status), b.Note, b.Unavailable, bBack(b.Retry)
+	s.LastError = bErrorBack(s.LastError, b.Last)
+	bQuotaBack(&s.Quota, b.Quota)
+	s.UpdatedAt = bBack(b.Updated)
+	s.forceCooldownUntil, s.quotaForceCooldownUntil = bBack(b.ForcedUntil), bBack(b.QuotaForcedUntil)
+	s.nonQuotaCooldownUntil, s.nonAuthNonQuotaCooldownUntil = bBack(b.OtherUntil), bBack(b.SpareOtherUntil)
+	s.nonCapacityCooldownUntil, s.nonAuthNonCapacityCooldownUntil = bBack(b.LastingUntil), bBack(b.SpareLastingUntil)
+	s.credentialQuotaPropagated = b.Covered
+	s.cooldownRecordedSeq, s.availabilityRecoveredSeq, s.quotaResetSeq, s.cooldownExpiredSeq = b.Recorded, b.Recovered, b.Reset, b.Expired
+	if len(b.Own) == 0 {
+		s.credentialQuotaShadow = nil
+	} else {
+		s.credentialQuotaShadow = bModelBack(s.credentialQuotaShadow, b.Own[0])
+	}
+	return s
+}
+func bWrite(a *Auth, b bAccount) {
+	a.Disabled, a.Status, a.StatusMessage, a.Unavailable, a.NextRetryAfter = b.Disabled, bStatusBack(b.Status), b.Note, b.Unavailable, bBack(b.Retry)
+	a.LastError = bErrorBack(a.LastError, b.Last)
+	bQuotaBack(&a.Quota, b.Quota)
+	a.credentialRetryAfter, a.authCredentialRebindUntil = bBack(b.RestUntil), bBack(b.TokenMovesUntil)
+	a.nonAuthCredentialRetryAfter, a.nonAuthCredentialRebindUntil = bBack(b.OtherRestUntil), bBack(b.OtherMovesUntil)
+	a.nonAuthCredentialLastError = bErrorBack(a.nonAuthCredentialLastError, b.OtherLast)
+	a.forceCooldownUntil, a.forceCooldownSeeded = bBack(b.ForcedUntil), true
+	a.quotaForceCooldownUntil, a.credQuotaForceUntil, a.nonQuotaCooldownUntil = bBack(b.QuotaForcedUntil), bBack(b.LimitForcedUntil), bBack(b.OtherUntil)
+	a.cooldownRecordedSeq, a.availabilityRecoveredSeq, a.quotaResetSeq, a.cooldownExpiredSeq = b.Recorded, b.Recovered, b.Reset, b.Expired
+	a.NextRefreshAfter, a.RequiresSignIn, a.RefreshFailures = bBack(b.RefreshAt), b.SignIn, b.Refusals
+	kept := map[string]*ModelState{}
+	for _, m := range b.Models {
+		key := m.Name
+		for k := range a.ModelStates {
+			if strings.EqualFold(k, m.Name) {
+				key = k
+			}
+		}
+		kept[key] = bModelBack(a.ModelStates[key], m)
+	}
+	if len(kept) > 0 || a.ModelStates != nil {
+		a.ModelStates = kept
+	}
+}
+
+func applyCredentialResult(ctx context.Context, a *Auth, r Result, key string, now time.Time, h http.Header, p CredentialResultPolicy, rejects bool, seq func() uint64) (e credentialResultEffect) {
+	if bForeign(a) || r.OperatorVerify || p.DevinModelLevelCooling || (r.Error == nil && !r.Success) || (rejects && r.AccessToken != "" && r.AccessToken != authAccessToken(a)) {
+		return goapplyCredentialResult(ctx, a, r, key, now, h, p, rejects, seq)
+	}
+	c := bChange{Op: "outcome", Now: bTime(now), Model: key, Whole: r.CredentialScope, Seq: r.ExecutionSeq, Signals: bSignals(rejectedClaudeSignalsForCooldown(a.Provider, h)), Never: p.DisableCooling, Seconds: p.TransientErrorCooldownSeconds}
+	if seq != nil {
+		c.Clock = seq()
+	}
+	if !r.Success {
+		c.Fault = bError(r.Error)
+		if r.RetryAfter != nil {
+			n := int64(*r.RetryAfter)
+			c.Retry = &n
+		}
+	}
+	bChangeOf(a, c, func() { e = goapplyCredentialResult(ctx, a, r, key, now, h, p, rejects, seq) })
+	return e
+}
+
+func ResetCredentialQuota(a *Auth, models []string, now time.Time) (e CredentialQuotaReset) {
+	if bForeign(a) || len(models) > 0 || now.IsZero() {
+		return goResetCredentialQuota(a, models, now)
+	}
+	c := bChange{Op: "reset", Now: bTime(now)}
+	bChangeOf(a, c, func() { e = goResetCredentialQuota(a, models, now) })
+	return e
+}
+
+func ApplyCredentialRefreshFailure(a *Auth, err error, now time.Time, o RefreshFailureOptions) (d RefreshFailureDecision) {
+	if bForeign(a) || err == nil || o.Force || o.SkipAntigravityTOS || (o.RejectedAccessToken != "" && o.RejectedAccessToken != authAccessToken(a)) || o.ActiveAccessRejected {
+		return goApplyCredentialRefreshFailure(a, err, now, o)
+	}
+	c := bChange{refused: o.RejectedAccessToken != "", Op: "refused", Now: bTime(now), Fault: &bFault{Code: errorCodeFromError(err), Message: err.Error(), Status: statusCodeFromError(err)}}
+	if r := retryAfterFromError(err); r != nil {
+		n := int64(*r)
+		c.Retry = &n
+	}
+	bChangeOf(a, c, func() { d = goApplyCredentialRefreshFailure(a, err, now, o) })
+	return d
+}

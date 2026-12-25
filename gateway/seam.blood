@@ -1,0 +1,129 @@
+/// Where the pieces meet. Each has its own way to write a header, a moment and an account, and all of
+/// the turning of one into another happens here.
+///
+/// Moments: `router` counts nanoseconds since 1970 with 0 for "not set", `accounts` and `dashboard`
+/// milliseconds with `NEVER`, and `upstream` and `google` whole seconds. An account goes by its file's
+/// name everywhere, and an upstream key by the id `dashboard.up_keys` gives it.
+namespace gateway.seam
+
+pub const NEVER: i64 = accounts.NEVER
+const MS: i64 = 1_000_000
+const SECOND: i64 = 1_000_000_000
+/// The last moment that can be counted in nanoseconds.
+const END: i64 = 9_223_372_036_854_775_807
+
+pub fn now_ns() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns }
+pub fn seconds(ns: i64) -> i64 { ns.div_floor(SECOND) }
+
+/// Milliseconds as the router counts. A moment too far off is the last there is.
+pub fn ns_of_ms(ms: i64) -> i64 { if ms == NEVER || ms <= 0 { 0 } else if ms > END / MS { END } else { ms * MS } }
+/// Rounded up, so that nothing is said to be over before it is.
+pub fn ms_of_ns(ns: i64) -> i64 { if ns <= 0 { NEVER } else if ns % MS == 0 { ns / MS } else { ns / MS + 1 } }
+pub fn ns_of_seconds(s: i64) -> i64 { if s <= 0 { 0 } else if s > END / SECOND { END } else { s * SECOND } }
+
+pub fn to_router(h: Vec<(str, str)>) -> Vec<router.text.Header> {
+    let out: Vec<router.text.Header> = []
+    for x in h { out.push(router.text.Header { name: x.0.clone(), value: x.1.clone() }) }
+    out
+}
+pub fn from_router(h: Vec<router.text.Header>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for x in h { out.push((x.name.clone(), x.value.clone())) }
+    out
+}
+pub fn to_accounts(h: Vec<(str, str)>) -> Vec<accounts.Header> {
+    let out: Vec<accounts.Header> = []
+    for x in h { out.push(accounts.Header { name: x.0.clone(), value: x.1.clone() }) }
+    out
+}
+pub fn from_accounts(h: Vec<accounts.Header>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for x in h { out.push((x.name.clone(), x.value.clone())) }
+    out
+}
+
+/// When the router should stop using an account's token: 1, which is long past, when there is none, and
+/// 0 when nobody knows.
+pub fn token_until(a: accounts.Account) -> i64 {
+    if a.access_token() == "" { return 1 }
+    if a.is_api_key() { return 0 }
+    match a.token_expiry() { .Some(t) => if t == NEVER { 0 } else { std.num.max(ns_of_ms(t), 1) }, .None => 0 }
+}
+
+/// Go's name for a caller, which keeps one client's conversations apart from another's.
+pub fn caller_scope(key: str) -> str { let k = router.text.trim(key); if k == "" { "" } else { router.text.sha256("cli-proxy-api:caller-scope:v1\0$k") } }
+
+/// What the dashboard and the trace header call an account.
+pub fn account_index(kind: str, path: str) -> str { accounts.hash_hex(accounts.trimmed("$kind:$path"))[0..16].clone() }
+
+/// A failure `upstream` found inside a stream, as the router wants it. `headers` are the answer's.
+pub fn from_stream(provider: str, f: upstream.Failure, headers: Vec<(str, str)>, begun: bool, now: i64) -> router.failure.Failure {
+    let status = f.status.to_u32()
+    let r = if provider == "codex" { router.failure.codex(status, to_router(headers), f.text, now) } else { router.failure.plain(status, [], f.text, now) }
+    if provider != "codex" { r.headers = to_router(headers) }
+    if f.retry_at is .Some(at) { let t = ns_of_seconds(at); if t > now { r.retry_after = .Some(t - now) } }
+    if f.blame is .Request { r.request = true }
+    if f.blame is .Account && status == 429 { r.whole = true }
+    r.cut_short = f.status == 408 || f.text.contains("closed before message_stop") || f.text.contains("closed before a terminal event")
+    if f.text.starts_with("empty_stream") { r = router.failure.silent(to_router(headers)) }
+    r.inside = !begun
+    r
+}
+
+/// Google's failure as the router wants it. The router reads Google's own reasons out of the text.
+pub fn from_google(f: google.errors.Fault, headers: Vec<(str, str)>, inside: bool) -> router.failure.Failure {
+    router.failure.Failure {
+        status: f.status.to_u32(), text: f.body.clone(), headers: to_router(headers), retry_after: f.retry_ns, request: f.request, stop: f.stop, inside,
+        code: if f.terms { router.fault.TERMS } else if f.signed_out { router.fault.FINAL_401 } else { "" },
+        whole: f.limit is .Spent && f.account,
+    }
+}
+
+/// Why an account's token couldn't be renewed, for the router. `quiet` is one that never took place.
+pub fn from_fault(provider: accounts.Provider, f: accounts.Fault) -> (router.failure.Failure, bool) {
+    let gone = provider is .Antigravity && f.code == "invalid_grant"
+    let r = router.failure.Failure { status: f.status, text: f.message.clone(), code: if gone { router.fault.GRANT_GONE } else { f.code.clone() }, refreshed: true }
+    (r, f.status == 0 && f.retryable)
+}
+
+pub fn strategy(s: settings.Strategy) -> router.rotation.Strategy { match s { .RoundRobin => .RoundRobin, .WeightedRoundRobin => .Weighted, .FillFirst => .FillFirst } }
+pub fn rebind(r: settings.RebindOn) -> str { match r { .Any => "any", .Quota => "quota", .Never => "never" } }
+
+pub fn rules(list: Vec<settings.ErrorRule>) -> Vec<router.rule.Rule> {
+    let out: Vec<router.rule.Rule> = []
+    for e in list { out.push(router.rule.Rule { status: std.num.clamp(e.status, 0, 999).to_u32(), has: e.contains.clone(), like: e.regex.clone(), action: e.action.clone() }) }
+    out
+}
+
+/// A client's profile for the router, or none for a client without one. `stale` when it changed since.
+pub fn profile(b: settings.Binding, stale: bool) -> Option<router.profile.Profile> {
+    if !b.bound { return .None }
+    let p = router.profile.Profile { stale }
+    for name in settings.PROVIDERS { if b.policy(name) is .Some(x) { p.rules.push(router.profile.Rule { provider: name.clone(), only: if x.mode == "only" { x.account_ref.clone() } else { "" } }) } }
+    .Some(p)
+}
+
+priv fn trouble(f: Option<router.fault.Fault>) -> Option<dashboard.Trouble> {
+    match f { .Some(x) => .Some(dashboard.Trouble { code: x.code.clone(), message: x.message.clone(), status: x.status }), .None => .None }
+}
+priv fn quota(q: router.account.Quota, seen: i64) -> dashboard.Quota {
+    let out = dashboard.Quota { exceeded: q.exceeded, reason: q.reason.clone(), recover_at: ms_of_ns(q.recover), backoff: q.level.to_i64() }
+    for s in q.signals { out.signals.push((s.name.clone(), s.value.clone())) }
+    if q.signals.len() > 0 { out.observed_at = ms_of_ns(seen) }
+    out
+}
+
+/// What the dashboard shows of an account's traffic. `Tally` counts what the router doesn't.
+pub fn live(a: router.account.Account, t: gateway.Tally) -> dashboard.Live {
+    let out = dashboard.Live {
+        success: t.success, failed: t.failed, recent: t.recent.clone(), verified_at: t.verified_at,
+        failing: a.status is .Failing, unavailable: a.unavailable, message: a.note.clone(), next_retry: ms_of_ns(a.retry), error: trouble(a.last), quota: quota(a.quota, a.updated),
+    }
+    for m in a.models {
+        out.models.push(dashboard.ModelLive {
+            model: m.name.clone(), failing: m.status is .Failing, disabled: m.status is .Disabled, unavailable: m.unavailable, message: m.note.clone(),
+            next_retry: ms_of_ns(m.retry), error: trouble(m.last), quota: quota(m.quota, m.updated),
+        })
+    }
+    out
+}

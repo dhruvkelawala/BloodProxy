@@ -1,0 +1,79 @@
+package openai
+
+import (
+	"context"
+	"fmt"
+	"math/rand"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+	blood "github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	claudeapi "github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/claude"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+)
+
+func TestBloodCodexMessages(t *testing.T) {
+	gin.SetMode(gin.ReleaseMode)
+	d := blood.NewDiff(t)
+	r := rand.New(rand.NewSource(33))
+	ex := executor.NewCodexExecutor(&config.Config{})
+	h := claudeapi.NewClaudeCodeAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
+	for i := 0; i < blood.N(); i++ {
+		body := []byte(`{"model":"gpt-6-luna","stream":true,"max_tokens":100,"messages":[{"role":"user","content":"` + blood.Pick(r, "hi", "how are you today?") + `"}],"tools":` + toolsFor(r, true) + `}`)
+		s := itemsAnswer(r)
+		if r.Intn(5) == 0 {
+			s = codexAnswer(r)
+		}
+		tokens, err := helps.CountClaudeInputTokens(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire := &fakeWire{status: 200, chunks: cut(r, s)}
+		args := append([][]byte{body, []byte(fmt.Sprint(tokens))}, wire.chunks...)
+		got := blood.Call("codex.messages.stream", args...)
+		in := fmt.Sprintf("%s\n%s", body, s)
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(wire))
+		opts := cliproxyexecutor.Options{Stream: true, SourceFormat: sdktranslator.FormatClaude, OriginalRequest: body, Headers: http.Header{}}
+		res, err := ex.ExecuteStream(ctx, codexAuth(), cliproxyexecutor.Request{Model: "gpt-6-luna", Payload: body}, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunks, failed := collect(res)
+		learnt(d, "messages.status", in, failed, string(got[1]))
+		if len(chunks) == 0 {
+			d.Same("messages.first", in, fmt.Sprintf("%d %s", failed.StatusCode, failed.Error), string(got[1]))
+		} else {
+			d.Same("messages.stream", in, noTooluIDs(claudeapi.BloodForward(h, chunks, failed)), noTooluIDs(string(got[0])))
+		}
+		wire = &fakeWire{status: 200, chunks: cut(r, s)}
+		ctx = context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(wire))
+		opts.Stream = false
+		whole, err := ex.Execute(ctx, codexAuth(), cliproxyexecutor.Request{Model: "gpt-6-luna", Payload: body}, opts)
+		got = blood.Call("codex.messages.whole", []byte(s), body)
+		msg := ""
+		if err != nil {
+			status, text := statusAndText(err)
+			msg = fmt.Sprintf("%d %s", status, text)
+		}
+		d.Same("messages.whole.error", in, msg, string(got[1]))
+		d.Same("messages.whole", in, noTooluIDs(string(whole.Payload)), noTooluIDs(string(got[0])))
+	}
+	d.Done()
+}
+
+// noTooluIDs hides ids made up for calls without one, which Go takes from the clock.
+func noTooluIDs(s string) string {
+	parts := strings.Split(s, `"toolu_`)
+	for i := 1; i < len(parts); i++ {
+		parts[i] = parts[i][strings.IndexByte(parts[i], '"'):]
+	}
+	return strings.Join(parts, `"toolu_`)
+}

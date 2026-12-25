@@ -1,0 +1,182 @@
+/// Google's typed reasons for refusing an Antigravity request. Some are final for the account or the
+/// request, and sending the same thing from another account would only get that one refused too.
+namespace router.google
+
+@derive(Copy, Eq, Hash)
+pub enum Policy { None, Terms, Request }
+
+priv fn upper_is(s: str, list: [str]) -> bool { list.any({ x => x == s }) }
+priv fn upper(s: str) -> str { std.text.upper(router.text.trim(s)) }
+
+const TERMS: [str; 3] = ["TOS_VIOLATION", "TOS_VIOLATION_CONTACT_SUPPORT", "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT"]
+const REQUEST: [str; 4] = ["UNSUPPORTED_CLIENT", "AI_POLICY_REQUIRED", "AI_POLICY_SOFT_BLOCK_BANNER", "AI_POLICY_SOFT_BLOCK_CLI"]
+const FINAL: [str; 45] = [
+    "ACCOUNT_SUSPENDED", "SERVICE_SUSPENDED", "USER_SUSPENDED", "ACCOUNT_DISABLED", "USER_DISABLED", "AI_POLICY_REQUIRED",
+    "AI_POLICY_SOFT_BLOCK_BANNER", "AI_POLICY_SOFT_BLOCK_CLI", "VALIDATION_REQUIRED", "UNSUPPORTED_CLIENT", "MONETIZATION_DENIED",
+    "GEMINI_ENTERPRISE_LICENSE_NOT_VALID", "GEMINI_ENTERPRISE_LICENSE_REQUIRED", "INELIGIBLE_ACCOUNT", "INELIGIBLE_BYOM_DOWNGRADE",
+    "ACCOUNT_NOT_ELIGIBLE_FOR_FREE_TIER", "BILLING_DISABLED", "CONSUMER_INVALID", "SERVICE_DISABLED", "API_KEY_INVALID", "INVALID_API_KEY",
+    "ACCESS_TOKEN_EXPIRED", "AUTH_FAILED", "UNAUTHENTICATED", "PREPAID_BALANCE_EXCEEDED", "PREPAID_BALANCE_EXHAUSTED", "INSUFFICIENT_CREDITS",
+    "CREDITS_EXHAUSTED", "INSUFFICIENT_G1_CREDITS_BALANCE", "FREE_TIER_LIMIT_EXCEEDED", "FREE_TIER_LIMIT_EXHAUSTED",
+    "GEMINI_ENTERPRISE_USER_QUOTA_EXCEEDED", "GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED", "PROJECT_DISABLED", "USER_SPEND_CAP_EXCEEDED",
+    "USER_SPEND_CAP_EXHAUSTED", "PROJECT_SPEND_CAP_EXCEEDED", "PROJECT_SPEND_CAP_EXHAUSTED", "BILLING_ACCOUNT_SPEND_CAP_EXCEEDED",
+    "BILLING_ACCOUNT_SPEND_CAP_EXHAUSTED", "BILLING_ACCOUNT_SPEND_LIMIT_EXCEEDED", "BILLING_ACCOUNT_SPEND_LIMIT_EXHAUSTED",
+    "SECURITY_POLICY_VIOLATED", "ACCOUNT_STATE_INVALID", "USER_PROJECT_DENIED",
+]
+
+struct Info { reason: str, home: bool, typed: bool }
+
+priv fn weight(i: Info) -> i64 {
+    let base: i64 = if upper_is(i.reason, TERMS) { 30 } else if upper_is(i.reason, REQUEST) && i.reason != "UNSUPPORTED_CLIENT" { 20 } else {
+        match i.reason {
+            "VALIDATION_REQUIRED" | "SECURITY_POLICY_VIOLATED" | "ACCOUNT_SUSPENDED" | "SERVICE_SUSPENDED" | "USER_SUSPENDED" | "USER_DISABLED" | "ACCOUNT_DISABLED" => 20,
+            "PROJECT_DISABLED" => 15,
+            "CONSUMER_INVALID" | "AUTH_FAILED" | "UNAUTHENTICATED" => 5,
+            "ACCESS_TOKEN_EXPIRED" => 0,
+            _ => 10,
+        }
+    }
+    if i.home { base + 1 } else { base }
+}
+
+const TYPED: str = "type.googleapis.com/google.rpc.ErrorInfo"
+const NO_PROJECT: str = "antigravity auth missing project_id:"
+
+/// The JSON error in a body, out of its list of one and without the note put before it.
+priv fn body_of(text: str) -> str {
+    let t = router.text.trim(text)
+    let one = router.fault.first_of_list(t)
+    if router.json.valid(std.bytes.of_str(one)) { return one }
+    let rest = router.text.trim(router.text.without_prefix(t, NO_PROJECT) ?? return "")
+    let two = router.fault.first_of_list(rest)
+    if router.json.valid(std.bytes.of_str(two)) { two } else { "" }
+}
+
+priv fn string_at(b: [u8], n: router.json.Node, path: str) -> str { let v = router.json.get(b, n, path); if v.is_text() { router.json.text(b, v) } else { "" } }
+
+priv fn reasons(b: [u8], root: router.json.Node) -> Vec<Info> {
+    let out: Vec<Info> = []
+    if root.is_array() {
+        let at: u64 = 0
+        while router.json.next(b, root, mut at) is .Some(m) { gather(b, m.value, mut out) }
+    } else { gather(b, root, mut out) }
+    out
+}
+priv fn gather(b: [u8], n: router.json.Node, mut out: Vec<Info>) {
+    if !n.is_object() { return }
+    for path in ["error.details", "response.error.details", "details"] {
+        let list = router.json.get(b, n, path)
+        if !list.is_array() { continue }
+        let at: u64 = 0
+        while router.json.next(b, list, mut at) is .Some(m) {
+            let reason = upper(string_at(b, m.value, "reason"))
+            let kind = router.json.get(b, m.value, "@type")
+            if !kind.exists() {
+                if final_reason(reason) { out.push(Info { reason, home: false, typed: false }) }
+                continue
+            }
+            if !kind.is_text() || router.json.text(b, kind) != TYPED { continue }
+            let home = string_at(b, m.value, "domain") == "aicode.googleapis.com"
+            out.push(Info { reason: reason.clone(), home, typed: true })
+            if reason != "SERVICE_SUSPENDED" && router.text.trim(string_at(b, m.value, "metadata.service_suspended_enforcement_id")) != "" { out.push(Info { reason: "SERVICE_SUSPENDED", home, typed: true }) }
+        }
+    }
+}
+priv fn final_reason(r: str) -> bool { upper_is(r, TERMS) || upper_is(r, FINAL) }
+
+priv fn strictest(list: Vec<Info>) -> str {
+    let best: i64 = -1
+    let out = ""
+    for i in list { if final_reason(i.reason) && weight(i) > best { best = weight(i); out = i.reason.clone() } }
+    out
+}
+
+/// A policy refusal, by the reasons Google types as `ErrorInfo`.
+pub fn policy(f: router.failure.Failure) -> Policy {
+    let status = f.status
+    if f.fault().terms() { return .Terms }
+    if router.text.key(f.code) == router.fault.POOL_PAUSED { return .Request }
+    let body = body_of(f.text)
+    let b = std.bytes.of_str(body)
+    let root = router.json.parse(b)
+    let found = Policy.None
+    for path in ["error.details", "response.error.details"] {
+        let list = router.json.get(b, root, path)
+        if !list.is_array() { continue }
+        let at: u64 = 0
+        while router.json.next(b, list, mut at) is .Some(m) {
+            if router.text.trim(router.json.text(b, router.json.get(b, m.value, "@type"))) != TYPED { continue }
+            let r = upper(router.json.text(b, router.json.get(b, m.value, "reason")))
+            if upper_is(r, TERMS) { return if status == 403 { .Terms } else { .None } }
+            if upper_is(r, REQUEST) { found = .Request }
+        }
+    }
+    found
+}
+
+pub fn validation(status: u32, code: str, text: str) -> bool {
+    if status != 0 && status != 403 { return false }
+    if router.text.key(code) == "validation_required" { return true }
+    if status != 403 { return false }
+    let body = router.fault.first_of_list(router.text.trim(text))
+    let b = std.bytes.of_str(body)
+    if !router.json.valid(b) { return std.text.upper(body).contains("VALIDATION_REQUIRED") }
+    let root = router.json.parse(b)
+    let other = false
+    for path in ["error.details", "details", "response.error.details"] {
+        let list = router.json.get(b, root, path)
+        let at: u64 = 0
+        while list.is_tree() {
+            let .Some(m) = router.json.next(b, list, mut at) else { break }
+            let r = upper(router.json.text(b, router.json.get(b, m.value, "reason")))
+            if r == "VALIDATION_REQUIRED" { return true }
+            if r != "" { other = true }
+        }
+    }
+    for p in ["error.code", "error.type", "error.status", "code", "type", "status", "response.error.code", "response.error.type", "response.error.status"] { if upper(router.json.text(b, router.json.get(b, root, p))) == "VALIDATION_REQUIRED" { return true } }
+    if other { return false }
+    for p in ["error.message", "message", "response.error.message"] { if std.text.upper(router.json.text(b, router.json.get(b, root, p))).contains("VALIDATION_REQUIRED") { return true } }
+    false
+}
+
+/// Whether a rule that says "continue" may override Google's refusal: only when the account just needs
+/// verifying, and nothing stricter is said.
+pub fn may_continue(f: router.failure.Failure) -> bool {
+    if !(policy(f) is .None) || !validation(f.status, f.code, f.text) || (f.request && !f.whole) { return false }
+    if f.stop && router.text.key(f.code) != "validation_required" { return false }
+    let b = std.bytes.of_str(body_of(f.text))
+    let list = reasons(b, router.json.parse(b))
+    list.find_index({ i => final_reason(i.reason) && i.reason != "VALIDATION_REQUIRED" }) is .None
+}
+
+/// The refusal ends the request. `go_on` is an owner's rule that says to try elsewhere.
+pub fn is_final(f: router.failure.Failure, go_on: bool) -> bool {
+    if !(policy(f) is .None) || (f.stop && f.request && !f.whole && !go_on) { return true }
+    let kept = router.fault.Fault { message: f.shown(), status: f.status }
+    if kept.challenge() || (go_on && may_continue(f)) { return false }
+    let b = std.bytes.of_str(body_of(f.text))
+    let list = reasons(b, router.json.parse(b))
+    let worst = strictest(list)
+    if worst != "" && (f.status != 401 || worst != "ACCESS_TOKEN_EXPIRED") { return true }
+    match f.status {
+        403 => router.text.key(f.code) != "antigravity_aicode_scope_missing",
+        401 => router.text.trim(f.code) == router.fault.FINAL_401,
+        400 => worst == "" && too_narrow(b, list),
+        _ => false,
+    }
+}
+
+/// The token lacks a scope, which no retry will give it.
+priv fn too_narrow(b: [u8], list: Vec<Info>) -> bool {
+    let narrow = false
+    let home = false
+    for i in list {
+        if !i.typed { continue }
+        if i.home && !home { home = true; narrow = false }
+        if home && !i.home { continue }
+        if i.reason == "ACCESS_TOKEN_SCOPE_INSUFFICIENT" || i.reason == "INVALID_SCOPE" { narrow = true }
+    }
+    let root = router.json.parse(b)
+    let e = router.json.get(b, root, "error")
+    if !e.present() { e = router.json.get(b, root, "response.error") }
+    narrow || (e.is_text() && router.text.key(router.json.text(b, e)) == "invalid_scope")
+}

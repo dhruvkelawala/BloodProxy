@@ -1,0 +1,123 @@
+// Puts Blood behind the management API's edits and its key check. Reads, the write to disk, HTTP and the
+// reload stay Go's.
+package management
+
+import (
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+)
+
+func (h *Handler) ConfigV8(c *gin.Context) {
+	if c.Request.Method == http.MethodGet {
+		h.configV8Go(c)
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	onDisk, err := config.ReadConfigFileSnapshot(h.configFilePath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "read_failed"})
+		return
+	}
+	diskHash := onDisk.SourceHash()
+	ifMatch := c.Request.Header.Values("If-Match")
+	if !ifMatchSatisfied(ifMatch, diskHash) {
+		c.Header("ETag", configV8ETag(diskHash))
+		c.JSON(http.StatusPreconditionFailed, gin.H{"error": "precondition_failed"})
+		return
+	}
+	path := strings.Trim(c.Param("path"), "/")
+	parts := []string{}
+	if path != "" {
+		parts = strings.Split(path, "/")
+	}
+	what := c.Request.Method
+	var body []byte
+	if what != http.MethodDelete {
+		if body, err = io.ReadAll(c.Request.Body); err != nil {
+			c.JSON(clienterror.HTTPStatusFromErrorOr(err, http.StatusBadRequest), gin.H{"error": "invalid_body"})
+			return
+		}
+		if strings.HasSuffix(c.FullPath(), "/config.yaml") {
+			what = "YAML"
+		}
+	}
+	e := bloodEdit(onDisk.Bytes(), parts, what, body, uuid.NewString())
+	if e.status != 0 {
+		out := gin.H{"error": e.code}
+		if e.message != "" {
+			out["message"] = e.message
+		}
+		if e.detail != "" {
+			out["field"] = e.detail
+		}
+		c.JSON(e.status, out)
+		return
+	}
+	next, err := config.ParseConfigBytes(e.text)
+	if err != nil {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_config", "message": err.Error()})
+		return
+	}
+	saved, errSave := config.WriteConfigFileCAS(h.configFilePath, onDisk, e.text)
+	if errors.Is(errSave, config.ErrConfigFileChanged) {
+		if current, errCurrent := config.ReadConfigFileSnapshot(h.configFilePath); errCurrent == nil {
+			c.Header("ETag", configV8ETag(current.SourceHash()))
+		}
+		if len(ifMatch) != 0 {
+			c.JSON(http.StatusPreconditionFailed, gin.H{"error": "precondition_failed"})
+		} else {
+			c.JSON(http.StatusConflict, gin.H{"error": "config_changed"})
+		}
+		return
+	}
+	if errSave != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": errSave.Error()})
+		return
+	}
+	config.WarnUnrecognizedV8Sections(e.archived)
+	prev := ""
+	if h.cfg != nil {
+		next.Home = h.cfg.Home
+		prev = h.cfg.RemoteManagement.SecretKey
+	}
+	next.SourceHash = saved.SourceHash()
+	h.cfg = next
+	if prev != next.RemoteManagement.SecretKey {
+		h.authCache.invalidate()
+	}
+	h.reloadConfigAfterManagementSaveAsync(c.Request.Context(), h.reloadSnapshotConfigLocked())
+	c.Header("ETag", configV8ETag(next.SourceHash))
+	useConfigServerID(c, e.id)
+	c.JSON(http.StatusOK, gin.H{"status": "ok", "config-version": 8, "server-id": e.id})
+}
+
+// Blood's gate keeps its state in a value the caller holds, which cannot cross to Go, so each request
+// replays the handler's earlier ones.
+var gateLogs = struct {
+	sync.Mutex
+	calls map[*Handler][]gateCall
+}{calls: map[*Handler][]gateCall{}}
+
+func (h *Handler) authenticateManagementKey(cfg managementAuthConfig, clientIP string, localClient bool, provided string) (bool, int, string) {
+	if h == nil || h.localPassword != "" {
+		// The local password belongs to the terminal UI, which is not ported.
+		return h.authenticateManagementKeyGo(cfg, clientIP, localClient, provided)
+	}
+	gateLogs.Lock()
+	defer gateLogs.Unlock()
+	calls := append(gateLogs.calls[h], gateCall{remote: cfg.allowRemote || h.allowRemoteOverride, secret: cfg.secretHash, env: h.envSecret, ip: clientIP, authorization: provided, now: time.Now().UnixNano()})
+	gateLogs.calls[h] = calls
+	said := bloodGate(calls)
+	last := said[len(said)-1]
+	return last.status == 0, last.status, last.message
+}

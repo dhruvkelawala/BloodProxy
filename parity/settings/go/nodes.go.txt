@@ -1,0 +1,103 @@
+// Moves yaml.Node trees to and from Blood.
+package PKG
+
+import (
+	YAMLIMPORT
+)
+
+func readNodes(r *wireIn) []*YAML Node {
+	nodes := readNodeList(r)
+	docs := make([]*YAML Node, r.num())
+	for i := range docs {
+		docs[i] = nodes[r.num()]
+	}
+	return docs
+}
+
+func readNodeList(r *wireIn) []*YAML Node {
+	nodes := make([]*YAML Node, r.num())
+	for i := range nodes {
+		nodes[i] = new(YAML Node)
+	}
+	for _, n := range nodes {
+		n.Kind = YAML Kind(r.num())
+		n.Style = YAML Style(r.num())
+		n.Tag, n.Value, n.Anchor = r.text(), r.text(), r.text()
+		if a := r.num(); a >= 0 {
+			n.Alias = nodes[a]
+		}
+		n.HeadComment, n.LineComment, n.FootComment = r.text(), r.text(), r.text()
+		n.Line, n.Column = int(r.num()), int(r.num())
+		if k := r.num(); k > 0 {
+			n.Content = make([]*YAML Node, k)
+			for i := range n.Content {
+				n.Content[i] = nodes[r.num()]
+			}
+		}
+	}
+	return nodes
+}
+
+func writeNodes(w *wireOut, docs ...*YAML Node) {
+	ids := map[*YAML Node]int64{}
+	var order []*YAML Node
+	var walk func(*YAML Node)
+	walk = func(n *YAML Node) {
+		if _, ok := ids[n]; ok || n == nil {
+			return
+		}
+		ids[n] = int64(len(order))
+		order = append(order, n)
+		walk(n.Alias)
+		for _, c := range n.Content {
+			walk(c)
+		}
+	}
+	for _, d := range docs {
+		walk(d)
+	}
+	w.num(int64(len(order)))
+	for _, n := range order {
+		w.num(int64(n.Kind))
+		w.num(int64(n.Style))
+		w.text(n.Tag)
+		w.text(n.Value)
+		w.text(n.Anchor)
+		if n.Alias == nil {
+			w.num(-1)
+		} else {
+			w.num(ids[n.Alias])
+		}
+		w.text(n.HeadComment)
+		w.text(n.LineComment)
+		w.text(n.FootComment)
+		w.num(int64(n.Line))
+		w.num(int64(n.Column))
+		w.num(int64(len(n.Content)))
+		for _, c := range n.Content {
+			w.num(ids[c])
+		}
+	}
+	w.num(int64(len(docs)))
+	for _, d := range docs {
+		w.num(ids[d])
+	}
+}
+
+// bloodRead returns the documents before the first failure, and that failure.
+func bloodRead(data []byte) ([]*YAML Node, string) {
+	r := &wireIn{b: bloodCall(bpYamlRead, data), at: 1}
+	problem := r.text()
+	return readNodes(r), problem
+}
+
+func bloodWrite(doc *YAML Node, indent int) ([]byte, string) {
+	w := &wireOut{}
+	w.num(int64(indent))
+	writeNodes(w, doc)
+	out := bloodCall(bpYamlWrite, w.b)
+	if out[0] == 'E' {
+		return nil, string(out[1:])
+	}
+	return out[1:], ""
+}

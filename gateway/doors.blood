@@ -1,0 +1,109 @@
+/// Which address means what, and how a request says who sent it.
+namespace gateway
+
+@derive(Eq)
+pub enum Door {
+    Root, Health, Preflight
+    Models, Model(str)
+    Messages, Count, Responses, Compact, Chat, Completions
+    /// Codex's web search, passed on as it is.
+    Search
+    /// A WebSocket, which isn't served; Codex goes on over HTTP.
+    Socket
+    GeminiList, GeminiModel(str), Gemini(str)
+    /// The dashboard's.
+    Dash
+    /// Go serves it and this proxy doesn't, by the owner's choice.
+    Unserved(str)
+    /// The same page without, or with, the slash at its end.
+    Moved
+    Nowhere
+}
+
+pub struct Address { pub path: str, pub query: str }
+/// Splits a target. The path is unescaped, and the query left as it came.
+pub fn address(target: str) -> Address {
+    let mark = target.find("?") ?? target.len()
+    let raw = target[0..mark].clone()
+    // A proxy's client names the whole address.
+    for scheme in ["http://", "https://"] { if raw.starts_with(scheme) { let from = raw.find_from("/", scheme.len()) ?? raw.len(); raw = raw[from..raw.len()].clone() } }
+    let path: str = ""
+    std.enc.push_percent_decode_lossy(mut path, raw)
+    Address { path: if path == "" { "/" } else { path }, query: if mark < target.len() { target[mark + 1..target.len()].clone() } else { "" } }
+}
+
+priv fn exact(method: str, path: str) -> Door {
+    let get = method == "GET"
+    let post = method == "POST"
+    if path == "/" { return if get { .Root } else { .Nowhere } }
+    if path == "/healthz" { return if get || method == "HEAD" { .Health } else { .Nowhere } }
+    if path == "/v1/models" { return if get { .Models } else { .Nowhere } }
+    if get && path.starts_with("/v1/models/") { return .Model(path[11..path.len()].clone()) }
+    if path == "/v1beta/models" { return if get { .GeminiList } else { .Nowhere } }
+    if path.starts_with("/v1beta/models/") { let rest = path[15..path.len()].clone(); return if get { .GeminiModel(rest) } else if post { .Gemini(rest) } else { .Nowhere } }
+    if path == "/v1/responses" || path == "/backend-api/codex/responses" { return if post { .Responses } else if get { .Socket } else { .Nowhere } }
+    if post {
+        match path {
+            "/v1/messages" => return .Messages, "/v1/messages/count_tokens" => return .Count, "/v1/chat/completions" => return .Chat, "/v1/completions" => return .Completions,
+            "/v1/responses/compact" | "/backend-api/codex/responses/compact" => return .Compact, "/v1/alpha/search" | "/backend-api/codex/alpha/search" => return .Search,
+            _ => {},
+        }
+    }
+    if unserved(method, path) != "" { return .Unserved(unserved(method, path)) }
+    .Nowhere
+}
+
+/// What Go has at an address and this proxy leaves out, or nothing.
+priv fn unserved(method: str, path: str) -> str {
+    let post = method == "POST"
+    if post && (path == "/v1/images/generations" || path == "/v1/images/edits") { return "image generation" }
+    if path.starts_with("/v1/videos") || path.starts_with("/openai/v1/videos") || (post && path == "/v1/files") || (method == "DELETE" && path.starts_with("/v1/files/")) { return "video" }
+    if post && (path == "/v1/audio/speech" || path == "/v1/tts") { return "speech" }
+    if path == "/v1/live" || path.starts_with("/v1/live/") || path == "/v1/realtime" || path.starts_with("/v1/realtime/") { return "live audio" }
+    if post && path == "/v1/decisions" { return "decisions" }
+    if path == "/v1/tunnel" { return "tunnels" }
+    if post && path == "/v1beta/interactions" { return "interactions" }
+    if path == "/muse-code" || path.starts_with("/muse-code/") { return "Muse Code" }
+    if method == "GET" && (path == "/google-ultra/callback" || path == "/callback" || path == "/devin/callback") { return "this sign-in" }
+    ""
+}
+
+pub fn find_door(method: str, path: str) -> Door {
+    if method == "OPTIONS" { return .Preflight }
+    if dashboard.owns(path) { return .Dash }
+    let d = exact(method, path)
+    if d != Door.Nowhere || path == "/" { return d }
+    let other = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { "$path/" }
+    if other != "" && other != "/" && !(exact(method, other) is .Nowhere) { .Moved } else { .Nowhere }
+}
+
+/// Doors that only a client with a key may use.
+pub fn needs_key(d: Door) -> bool {
+    match d { .Root | .Health | .Preflight | .Dash | .Moved | .Nowhere => false, .Unserved(what) => what != "this sign-in", _ => true }
+}
+
+pub fn credentials(headers: Vec<(str, str)>, query: str) -> settings.Credentials {
+    let c = settings.Credentials { query: query.clone() }
+    for h in headers {
+        let n = std.text.lower(h.0)
+        if n == "authorization" { c.authorization.push(h.1.clone()) } else if n == "x-goog-api-key" { c.goog_api_key.push(h.1.clone()) } else if n == "x-api-key" { c.api_key.push(h.1.clone()) }
+    }
+    c
+}
+
+/// The caller's address: the connection's, or what a proxy the owner trusts says it is.
+pub fn client_address(peer: str, headers: Vec<(str, str)>, trusted: Vec<str>) -> str needs { pipe.Bridge } {
+    if !is_trusted(peer, trusted) { return peer.clone() }
+    for name in ["X-Forwarded-For", "X-Real-Ip"] {
+        let hops = value_of(headers, name).split(",")
+        let i = hops.len()
+        while i > 0 {
+            i -= 1
+            let ip = hops[i].trim().clone()
+            if pipe.Bridge.in_net(ip, "0.0.0.0/0") == -1 { break }
+            if i == 0 || !is_trusted(ip, trusted) { return ip }
+        }
+    }
+    peer.clone()
+}
+priv fn is_trusted(ip: str, trusted: Vec<str>) -> bool needs { pipe.Bridge } { for t in trusted { if pipe.Bridge.in_net(ip, t) == 1 { return true } }; false }

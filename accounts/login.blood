@@ -1,0 +1,394 @@
+/// Signing in: a page in the owner's browser, a code that comes back to this machine, and the account it
+/// turns into.
+namespace accounts
+
+/// Why a sign-in came to nothing. Safe to show: none of it quotes a code or a token.
+@derive(Eq, Show)
+pub enum LoginError {
+    /// The owner or the provider said no.
+    Denied(str),
+    /// The answer belongs to another sign-in, or to nobody's.
+    WrongState,
+    NoCode,
+    /// The provider wouldn't trade the code for tokens.
+    Refused { status: u32 },
+    /// The code may be used up, so start again rather than retry.
+    Wire(WireError),
+    /// The provider's answer had no usable tokens in it.
+    BadAnswer,
+    /// The tokens work, but the provider doesn't say whose they are.
+    NoIdentity,
+    /// Google has no project for the account, or won't let it have one.
+    Project(NoProject),
+    /// Another file may belong to the same Google account, and it can't be proved. Remove or mend the
+    /// old file, then sign in again.
+    Ambiguous(str),
+    Disk(str),
+    /// The callback port is taken, probably by another sign-in.
+    PortTaken(u32),
+    TimedOut,
+}
+
+/// A sign-in that has been started. It has no `Show`: the verifier is what proves it was us.
+pub struct Login {
+    pub provider: Provider
+    /// The page to open.
+    pub url: str
+    pub redirect: str
+    pub port: u32
+    pub state: str
+    priv verifier: str
+}
+
+/// `n` random bytes in the URL alphabet.
+priv fn random_text(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno } { std.enc.base64_str(std.sys.Random.bytes(n)?, .UrlNoPad) }
+
+/// The S256 challenge for a PKCE verifier.
+pub fn challenge_of(verifier: str) -> str { std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad) }
+
+/// Starts a sign-in. `port` replaces Antigravity's usual callback port; the other two providers accept
+/// only their own.
+pub fn Login.begin(p: Provider, port: u32 = 0, console: bool = true) -> Login needs { std.sys.Random } fails { std.os.Errno } {
+    let verifier = random_text(96)?
+    let state = if p is .Claude { random_text(32)? } else { std.enc.hex_str(std.sys.Random.bytes(16)?) }
+    let challenge = challenge_of(verifier)
+    match p {
+        .Claude => Login { provider: p, url: claude.authorize_url(state, challenge, console), redirect: claude.REDIRECT, port: claude.PORT, state, verifier },
+        .Codex => Login { provider: p, url: codex.authorize_url(state, challenge), redirect: codex.REDIRECT, port: codex.PORT, state, verifier },
+        .Antigravity => {
+            let at = if port == 0 { google.PORT } else { port }
+            let redirect = google.redirect(at)
+            Login { provider: p, url: google.authorize_url(state, challenge, redirect), redirect, port: at, state, verifier }
+        },
+    }
+}
+
+/// What the browser brings back.
+@derive(Eq)
+pub struct Callback { pub code: str = "", pub state: str = "", pub error: str = "", pub detail: str = "" }
+
+priv fn unescape(s: str) -> Option<str> {
+    let out: str = ""
+    std.enc.push_percent_decode_form(mut out, s) catch { std.Malformed { .. } => return .None }
+    .Some(out)
+}
+
+/// The first value of `key` in a query, decoded. Pairs that don't decode are skipped.
+priv fn query_value(query: str, key: str) -> str {
+    for pair in query.split("&") {
+        if pair == "" || pair.contains(";") { continue }
+        let cut = pair.find("=") catch { NotFound { .. } => pair.len() }
+        let .Some(k) = unescape(pair[0..cut].clone()) else { continue }
+        let .Some(v) = unescape(if cut < pair.len() { pair[cut + 1..pair.len()].clone() } else { "" }) else { continue }
+        if k == key { return v }
+    }
+    ""
+}
+
+priv fn is_clean_query(q: str) -> bool {
+    for pair in q.split("&") { if pair.contains(";") || unescape(pair) is .None { return false } }
+    true
+}
+
+priv fn read_query(q: str) -> Callback {
+    Callback { code: query_value(q, "code").bare(), state: query_value(q, "state").bare(), error: query_value(q, "error").bare(), detail: query_value(q, "error_description").bare() }
+}
+
+/// Reads what the owner pasted: the whole address, or just its query. `.None` for something else.
+pub fn parse_callback(text: str) -> Option<Callback> {
+    let t = text.bare()
+    if !t.contains("://") && !t.starts_with("?") && !t.contains("/") && !t.contains("?") && !t.contains("#") && !t.contains(":") {
+        if !t.contains("=") { return .None }
+        t = "?$t"
+    }
+    let hash = t.find("#") catch { NotFound { .. } => t.len() }
+    let front = t[0..hash].clone()
+    let mark = front.find("?") catch { NotFound { .. } => front.len() }
+    let place = front[0..mark].clone()
+    let after = place.find("://") catch { NotFound { .. } => 0 }
+    let host_end = place.find_from("/", if after > 0 { after + 3 } else { 0 }) catch { NotFound { .. } => place.len() }
+    let host = place[0..host_end].clone()
+    if host.contains("%") || host.contains(" ") || unescape(place) is .None { return .None }
+    let c = read_query(if mark < front.len() { front[mark + 1..front.len()].clone() } else { "" })
+    if hash + 1 < t.len() {
+        let raw = t[hash + 1..t.len()].clone()
+        let kept = raw.replace("+", "%2B").clone()
+        let .Some(tail) = unescape(kept) else { return .None }
+        // One bad pair and Go ignores the lot after the `#`.
+        if is_clean_query(tail) {
+            let more = read_query(tail)
+            if c.code == "" { c.code = more.code.clone() }
+            if c.state == "" { c.state = more.state.clone() }
+            if c.error == "" { c.error = more.error.clone() }
+            if c.detail == "" { c.detail = more.detail.clone() }
+        }
+    }
+    // Anthropic's page shows `code#state` to copy.
+    if c.code != "" && c.state == "" && c.code.contains("#") {
+        let at = c.code.find("#") ?? 0
+        c.state = c.code[at + 1..c.code.len()].clone()
+        c.code = c.code[0..at].clone()
+    }
+    if c.error == "" && c.detail != "" { c.error = std.mem.take(mut c.detail) }
+    if c.code == "" && c.error == "" { .None } else { .Some(c) }
+}
+
+/// What to answer the browser.
+pub struct Page { pub status: u32, pub body: str }
+
+/// Answers one request to the callback port. Only the right page with the right state counts, so nothing
+/// else on this machine can end or hijack the sign-in.
+pub fn Login.receive(l: Login, method: str, target: str) -> (Page, Option<Callback>) {
+    let mark = target.find("?") catch { NotFound { .. } => target.len() }
+    let path = l.redirect[l.redirect.find_from("/", 7) ?? 0..l.redirect.len()].clone()
+    if target[0..mark] != path { return (Page { status: 404, body: "<h1>Not found</h1>" }, .None) }
+    let c = read_query(if mark < target.len() { target[mark + 1..target.len()].clone() } else { "" })
+    if method != "GET" || !l.is_mine(c) { return (Page { status: 400, body: "<h1>This sign-in link isn't current</h1><p>Start again from the proxy.</p>" }, .None) }
+    if c.error != "" || c.code == "" { return (Page { status: 200, body: "<h1>Sign-in failed</h1><p>The proxy has the details.</p>" }, .Some(c)) }
+    (Page { status: 200, body: "<h1>Signed in</h1><p>You can close this window.</p>" }, .Some(c))
+}
+
+priv fn Login.is_mine(l: Login, c: Callback) -> bool { std.crypto.ct_eq(l.state, c.state) }
+
+/// Waits on this machine's callback port for the browser to come back.
+pub fn Login.wait(l: Login, limit: i64 = 300_000) -> Callback needs { std.sys.Net, std.sys.Clock } fails { LoginError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(l.port.to_u16()), std.sys.ListenOptions {}) catch { std.sys.IoError { .. } => fail .PortTaken(l.port) }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) catch { std.sys.IoError { .. } => fail .PortTaken(l.port) }
+    let deadline = later(now_ms(), limit)
+    while now_ms() < deadline {
+        let conn = std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(50)); continue } }
+        defer std.sys.Net.close_quiet(move conn)
+        let head = read_head(conn, std.num.min(deadline, later(now_ms(), 10 * SECOND)))
+        let words = head.split(" ")
+        if words.len() < 3 { continue }
+        let (page, got) = l.receive(words[0], words[1])
+        // The browser may be gone already. The sign-in goes on without its page.
+        try { std.sys.Net.set_nonblocking(conn, false)?; std.sys.Net.send(conn, page.http())?; std.sys.Net.shutdown_write(conn)? } catch { std.sys.IoError { .. } => {} }
+        if got is .Some(c) { return c.clone() }
+    }
+    fail .TimedOut
+}
+
+priv fn Page.http(p: Page) -> str {
+    let reason: str = if p.status == 200 { "OK" } else if p.status == 404 { "Not Found" } else { "Bad Request" }
+    "HTTP/1.1 ${p.status} $reason\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${p.body.len()}\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\r\n${p.body}"
+}
+
+/// The first line of a request, or blank.
+priv fn read_head(conn: std.os.Fd, deadline: i64) -> str needs { std.sys.Net, std.sys.Clock } {
+    let b = std.bytes.Bytes.new()
+    while b.len() < 65_536 && now_ms() < deadline {
+        let n = std.sys.Net.recv_upto(conn, mut b, 8192) catch { std.sys.IoError { kind, .. } => { if !(kind is .WouldBlock) { return "" }; std.sys.Clock.sleep(std.time.millis(5)); continue } }
+        let text = b.to_str() catch { std.Malformed { .. } => return "" }
+        if text.contains("\r\n\r\n") || n == 0 { return text[0..text.find("\r\n") catch { NotFound { .. } => 0 }].clone() }
+    }
+    ""
+}
+
+priv fn send(req: Request) -> Response needs { Wire } fails { LoginError } { Wire.send(req) catch { e => fail .Wire(e) } }
+
+/// Trades the code for tokens and finds out whose they are. The account isn't saved yet: see
+/// `Folder.save_login`.
+pub fn Login.finish(l: Login, c: Callback) -> Account needs { Wire, std.sys.Clock } fails { LoginError } {
+    if c.error != "" { fail .Denied(safe_word(c.error)) }
+    if !l.is_mine(c) { fail .WrongState }
+    if c.code == "" { fail .NoCode }
+    match l.provider { .Claude => l.finish_claude(c)?, .Codex => l.finish_codex(c)?, .Antigravity => l.finish_google(c)? }
+}
+
+/// An error code as it may be shown: OAuth's are plain words.
+priv fn safe_word(s: str) -> str {
+    if s.len() > 60 { return "other" }
+    for i in 0..s.len() { let c = s.byte(i); if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' && c != '.' { return "other" } }
+    s.clone()
+}
+
+priv fn Login.finish_claude(l: Login, c: Callback) -> Account needs { Wire, std.sys.Clock } fails { LoginError } {
+    let r = send(claude.exchange(c.code, l.state, l.verifier))?
+    if r.status != 200 { fail .Refused { status: r.status } }
+    let now = now_ms()
+    let .Some(value) = claude.read_tokens(r.body, "", now) else { fail .BadAnswer }
+    if field(value, "refresh_token") == "" { fail .BadAnswer }
+    let doc = empty_doc()
+    put_text(mut doc, "id_token", "")
+    claude.apply(mut doc, value, now)
+    // The profile knows the plan. Without it the token answer has to do.
+    let said: Option<Response> = try { .Some(Wire.send(claude.profile(field(value, "access_token")))?) } catch { WireError.NotSent | WireError.Unknown => .None }
+    if said is .Some(p) { let _ = claude.apply_profile(mut doc, p) }
+    if field(doc, "email") == "" { fail .NoIdentity }
+    Account { id: claude.file_name(field(doc, "email"), field(doc, "organization_uuid"), field(doc, "account_uuid")), provider: .Claude, doc }
+}
+
+priv fn Login.finish_codex(l: Login, c: Callback) -> Account needs { Wire, std.sys.Clock } fails { LoginError } {
+    let r = send(codex.exchange(c.code, l.verifier))?
+    if r.status != 200 { fail .Refused { status: r.status } }
+    let now = now_ms()
+    let .Some(value) = codex.read_tokens(r.body, now) else { fail .BadAnswer }
+    if field(value, "email") == "" { fail .NoIdentity }
+    let doc = empty_doc()
+    put_text(mut doc, "account_id", "")
+    codex.apply(mut doc, value, now)
+    let account = field(value, "account_id")
+    Account { id: codex.file_name(field(doc, "email"), field(doc, "plan_type"), if account == "" { "" } else { short_hash(account) }), provider: .Codex, doc }
+}
+
+priv fn google_tokens(req: Request) -> std.json.Value needs { Wire, std.sys.Clock } fails { LoginError } {
+    let asked = now_ms()
+    let r = send(req)?
+    if !r.ok() { fail .Refused { status: r.status } }
+    google.read_tokens(r.body, asked) ?? fail .BadAnswer
+}
+
+priv fn Login.finish_google(l: Login, c: Callback) -> Account needs { Wire, std.sys.Clock } fails { LoginError } {
+    let value = google_tokens(google.exchange(c.code, l.redirect, l.verifier))?
+    let refresh = field(value, "refresh_token")
+    if refresh == "" { fail .BadAnswer }
+    if !google.has_scopes(field_raw(value, "scope")) {
+        let more = google_tokens(google.refresh(refresh, true))?
+        for k in ["refresh_token", "scope"] { if field(more, k) == "" { put_text(mut more, k, field_raw(value, k)) } }
+        value = more
+    }
+    let access = field(value, "access_token")
+    let who = send(google.userinfo(access))?
+    if !who.ok() { fail .Refused { status: who.status } }
+    let .Some((email, subject)) = google.read_userinfo(who) else { fail .NoIdentity }
+    let project = find_project(access, true, true) catch { e => fail .Project(e) }
+    let doc = empty_doc()
+    google.apply(mut doc, value)
+    drop_key(mut doc, "last_refresh")
+    put_text(mut doc, "email", email)
+    put_text(mut doc, "project_id", project.id)
+    put_text(mut doc, "scope", field_raw(value, "scope"))
+    put(mut doc, "aicode_scope_granted", flag_value(google.has_aicode(field_raw(value, "scope"))))
+    put_text(mut doc, "oauth_client", "unified")
+    // A blank one still says "none", which stops the old file's from being carried over.
+    put_text(mut doc, "paid_tier", if std.text.lower(project.paid_tier) == "free-tier" { "" } else { project.paid_tier })
+    put_text(mut doc, "current_tier", project.current_tier)
+    put_text(mut doc, "region", project.place)
+    let binding = google.binding(subject)
+    put_text(mut doc, BINDING, binding)
+    Account { id: "antigravity-$binding.json", provider: .Antigravity, doc }
+}
+
+const BINDING: str = "antigravity_account_binding"
+
+/// An account as saved.
+pub struct Saved {
+    pub account: Account
+    /// The unusable file that kept it from its usual name.
+    pub in_the_way: Option<BadFile> = .None
+    /// The file it replaces under another name, if that couldn't be removed. The owner should.
+    pub leftover: Option<str> = .None
+}
+
+/// Saves a finished sign-in. It replaces the file of the same account and keeps the owner's settings from
+/// it, including being turned off. A file that isn't a usable account is left alone, and the sign-in goes
+/// under another name beside it.
+pub fn Folder.save_login(f: Folder, fresh: Account) -> Saved needs { std.sys.Fs, Wire } fails { LoginError } {
+    std.sys.Fs.make_dir_all(f.dir) catch { std.sys.IoError { .. } => fail .Disk("the auth folder can't be made") }
+    let found = f.scan() catch { std.sys.IoError { .. } => fail .Disk("the auth folder can't be read") }
+    let a = fresh.clone()
+    let blocked: Option<BadFile> = .None
+    let old: Option<Account> = .None
+    if a.provider is .Antigravity { old = f.same_google_account(found, a)?; if old is .Some(o) { a.id = o.id.clone() } }
+    else {
+        let stem = a.id[0..a.id.len() - 5].clone()
+        let n: u32 = 1
+        loop {
+            let id = a.id.clone()
+            let bad = found.bad.find_index({ b => std.text.eq_ignore_ascii_case(b.id, id) })
+            let other = found.accounts.find_index({ x => std.text.eq_ignore_ascii_case(x.id, id) && !(x.provider == fresh.provider) })
+            if bad is .None && other is .None { break }
+            if blocked is .None { blocked = match bad { .Some(i) => .Some(found.bad[i].clone()), .None => .Some(BadFile { id: id.clone(), trouble: .OtherProvider }) } }
+            n += 1
+            a.id = "$stem-$n.json"
+        }
+        let id = a.id.clone()
+        if found.accounts.find_index({ x => std.text.eq_ignore_ascii_case(x.id, id) }) is .Some(i) { old = .Some(found.accounts[i].clone()); a.id = found.accounts[i].id.clone() }
+    }
+    let predecessor: Option<Account> = if a.provider is .Claude { claude_predecessor(found.accounts, a) } else { .None }
+    let path = f.real(a.id)
+    let outcome: Result<std.json.Value, str> = try { with_file_lock(path) { write_login(path, a, old, predecessor) }? } catch { std.sys.IoError { .. } => .Err("the account file can't be locked") }
+    match outcome { .Ok(doc) => a.doc = doc, .Err(why) => fail .Disk(why) }
+    let leftover: Option<str> = .None
+    if predecessor is .Some(p) { if p.id != a.id { std.sys.Fs.remove(f.path(p.id)) catch { std.sys.IoError { .. } => leftover = .Some(p.id.clone()) } } }
+    let off = match a.doc.get_view("disabled") { .Some(v) => v.as_bool() == .Some(true), .None => false }
+    a.standing = Standing { disabled: off, status: if off { .Disabled } else { .Active } }
+    Saved { account: a, in_the_way: blocked, leftover }
+}
+
+/// Writes the sign-in over the file as it is now, provided that's still the account it was a moment ago.
+priv fn write_login(path: str, a: Account, old: Option<Account>, predecessor: Option<Account>) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let doc = a.doc.clone()
+    match read_whole(path) {
+        .Text(.None) => {},
+        .Text(.Some(text)) => {
+            let .Some(now) = parse_doc(text) else { return .Err("the account file was damaged meanwhile") }
+            if Provider.from_text(field(now, "type")) != .Some(a.provider) { return .Err("the file was given to another provider meanwhile") }
+            if old is .Some(o) { if field(now, BINDING) != field(o.doc, BINDING) { return .Err("the account file changed meanwhile") } } else if a.provider is .Antigravity { return .Err("the account file appeared meanwhile") }
+            canonical_keys(mut now)
+            keep_settings(mut doc, now, a.provider)
+        },
+        _ => return .Err("the account file can't be read"),
+    }
+    if predecessor is .Some(p) { keep_settings(mut doc, p.doc, a.provider) }
+    if a.provider is .Antigravity && field(doc, "paid_tier") == "" { drop_key(mut doc, "paid_tier") }
+    if !has_key(doc, "disabled") { put(mut doc, "disabled", flag_value(false)) }
+    try { write_private(path, render(doc))?; Result.Ok(doc) } catch { std.sys.IoError { .. } => .Err("the account file can't be written") }
+}
+
+/// An earlier file of the same Claude account, named before its organization or account was known.
+pub fn claude_predecessor(all: Vec<Account>, a: Account) -> Option<Account> {
+    let (email, org, who) = (field(a.doc, "email"), field(a.doc, "organization_uuid"), field(a.doc, "account_uuid"))
+    if email == "" || (org == "" && who == "") || !std.text.eq_ignore_ascii_case(a.id, claude.file_name(email, org, who)) { return .None }
+    let plain = claude.file_name(email, "", "")
+    let by_account = if org != "" && who != "" { claude.file_name(email, "", who) } else { "" }
+    for x in all {
+        if !(x.provider is .Claude) { continue }
+        let name = x.id.split("/")
+        let base = name[name.len() - 1].clone()
+        let (is_plain, is_by_account) = (std.text.eq_ignore_ascii_case(base, plain), by_account != "" && std.text.eq_ignore_ascii_case(base, by_account))
+        if !is_plain && !is_by_account { continue }
+        let (xorg, xwho) = (field(x.doc, "organization_uuid"), field(x.doc, "account_uuid"))
+        let same_who = xwho != "" && std.text.eq_ignore_ascii_case(xwho, who)
+        if org != "" {
+            if xorg != "" && std.text.eq_ignore_ascii_case(xorg, org) { return .Some(x.clone()) }
+            if xorg == "" && is_by_account && same_who { return .Some(x.clone()) }
+        } else if is_plain && xorg == "" && same_who { return .Some(x.clone()) }
+    }
+    .None
+}
+
+/// The file that already holds this Google account. Newer files carry Google's own mark for the account.
+/// An older one has only an email, which proves nothing, so its own token is asked whose it is.
+priv fn Folder.same_google_account(f: Folder, found: Scan, a: Account) -> Option<Account> needs { Wire } fails { LoginError } {
+    let mark = field(a.doc, BINDING)
+    let email = google.clean_email(field(a.doc, "email"))
+    let old_name = google.old_file_name(email)
+    for b in found.bad { if names(b.id, a.id, old_name) { fail .Ambiguous(b.id.clone()) } }
+    let out: Option<Account> = .None
+    for x in found.accounts {
+        let named = names(x.id, a.id, old_name)
+        let google_file = x.provider is .Antigravity
+        if !google_file && !named { continue }
+        let its = field(x.doc, BINDING)
+        let same_email = email != "" && std.text.eq_ignore_ascii_case(email, google.clean_email(field(x.doc, "email")))
+        if !named && its != mark && !(its == "" && same_email) { continue }
+        if !google_file || out is .Some(_) || (its != "" && its != mark) { fail .Ambiguous(x.id.clone()) }
+        if its == "" {
+            let token = x.outer_token()
+            if token == "" || std.text.eq_ignore_ascii_case(x.id, a.id) { fail .Ambiguous(x.id.clone()) }
+            let r = send(google.userinfo(token))?
+            let .Some((_, subject)) = google.read_userinfo(r) else { fail .Ambiguous(x.id.clone()) }
+            if google.binding(subject) != mark { fail .Ambiguous(x.id.clone()) }
+        }
+        out = .Some(x.clone())
+    }
+    out
+}
+
+priv fn names(id: str, new: str, old: str) -> bool {
+    let parts = id.split("/")
+    std.text.eq_ignore_ascii_case(id, new) || (old != "" && std.text.eq_ignore_ascii_case(parts[parts.len() - 1], old))
+}

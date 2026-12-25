@@ -1,0 +1,317 @@
+package executor
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"math/rand"
+	"net/http"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/ojson"
+	blood "github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	sigcompat "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+)
+
+func protoBytes(n int, b []byte) []byte {
+	return append([]byte{byte(n<<3 | 2), byte(len(b))}, b...)
+}
+
+func randomSignature(r *rand.Rand) string {
+	channel := []byte{0x08, byte(11 + r.Intn(2))}
+	if r.Intn(2) == 0 {
+		channel = append(channel, 0x10, byte(r.Intn(4)))
+	}
+	if r.Intn(8) == 0 {
+		channel = channel[2:]
+	}
+	if r.Intn(2) == 0 {
+		channel = append(channel, protoBytes(5, []byte(blood.Pick(r, "sig", "", "0123456789")))...)
+	}
+	if r.Intn(2) == 0 {
+		channel = append(channel, protoBytes(6, []byte(blood.Pick(r, "claude-opus-5", "gemini", "\xff")))...)
+	}
+	if r.Intn(2) == 0 {
+		channel = append(channel, protoBytes(8, []byte(blood.Pick(r, "thinking", "narration", "other")))...)
+	}
+	if r.Intn(4) == 0 {
+		channel = append(channel, protoBytes(11, []byte(blood.Pick(r, "01234567-89ab-cdef-0123-456789abcdef", "nope")))...)
+	}
+	box := protoBytes(1, channel)
+	if r.Intn(3) == 0 {
+		box = append(box, protoBytes(5, []byte("outer"))...)
+	}
+	body := protoBytes(2, box)
+	if r.Intn(2) == 0 {
+		body = append([]byte{0x08, byte(r.Intn(6))}, body...)
+	}
+	if r.Intn(6) == 0 && len(body) > 4 {
+		body = body[:len(body)-r.Intn(4)]
+	}
+	s := base64.StdEncoding.EncodeToString(body)
+	switch r.Intn(12) {
+	case 0:
+		s = base64.StdEncoding.EncodeToString([]byte(s))
+	case 1:
+		s = blood.Pick(r, "claude#", "gemini#", "x#", "cais# ") + s
+	case 2:
+		s = " " + s + "\n"
+	case 3:
+		return blood.Pick(r, "", "abc", "cpa:commentary:v1", "skip_thought_signature_validator", "sealed.v1.x", "E", "EgIKAA==", "Q-PaDgABCD")
+	case 4:
+		n := 73 + 16*r.Intn(3) + r.Intn(2)
+		b := make([]byte, n)
+		b[0] = 0x80
+		s = base64.URLEncoding.EncodeToString(b)
+		if r.Intn(2) == 0 {
+			s = strings.TrimRight(s, "=")
+		}
+		if r.Intn(4) == 0 {
+			s += blood.Pick(r, ".abc", ".", ".a_b")
+		}
+	}
+	return s
+}
+
+func TestBloodSignature(t *testing.T) {
+	d := blood.NewDiff(t)
+	r := rand.New(rand.NewSource(11))
+	for i := 0; i < blood.N(); i++ {
+		s := randomSignature(r)
+		got := blood.Call("signature", []byte(s))
+		dec := sigcompat.DecideSignatureCompatibilityForModel(sigcompat.SignatureProviderClaude, "claude-opus-5", s, sigcompat.SignatureBlockKindClaudeThinking)
+		want := ""
+		if dec.Action == sigcompat.SignatureActionPreserve {
+			want = dec.NormalizedSignature
+		}
+		d.Same("claude_signature", fmt.Sprintf("%q", s), want, string(got[0]))
+		d.Same("is_gpt_signature", s, map[bool]string{true: "gpt"}[sigcompat.IsValidGPTReasoningSignature(s)], string(got[1]))
+	}
+	d.Done()
+}
+
+func maybe(r *rand.Rand, p int, s string) string {
+	if r.Intn(10) < p {
+		return s
+	}
+	return ""
+}
+
+func object(r *rand.Rand, f ...string) string {
+	var k []string
+	for _, s := range f {
+		if s != "" {
+			k = append(k, s)
+		}
+	}
+	if r.Intn(4) == 0 {
+		r.Shuffle(len(k), func(i, j int) { k[i], k[j] = k[j], k[i] })
+	}
+	return "{" + strings.Join(k, blood.Pick(r, ",", ",", ",", ", ")) + "}"
+}
+
+func text(r *rand.Rand) string {
+	return blood.Pick(r, `""`, `" \n"`, `"hello"`, `"a <b> & \"c\" é 🙂"`, `"line\nline"`, `"<system-reminder>x</system-reminder>"`, `"`+blood.Soup(r, 4)+`"`, `"quota"`, `"Return a short title for it"`)
+}
+
+func cacheControl(r *rand.Rand, p int) string {
+	return maybe(r, p, `"cache_control":`+blood.Pick(r, `{"type":"ephemeral"}`, `{"type":"ephemeral"}`, `{"type":"ephemeral","ttl":"1h"}`, `{"type":"ephemeral","ttl":"5m"}`, `{"type":"ephemeral","scope":"global"}`, `{"type":"ephemeral","ttl":"1h","scope":"global"}`, `{"type":"other"}`, `null`, `{"ttl":"1h","type":"ephemeral"}`))
+}
+
+func claudeBlock(r *rand.Rand) string {
+	cc := cacheControl(r, 2)
+	id := blood.Pick(r, `"toolu_1"`, `"toolu_2"`, `"call.1/x"`, `"é"`, `""`, `7`)
+	switch r.Intn(12) {
+	case 0, 1, 2, 3:
+		return object(r, `"type":"text"`, `"text":`+text(r), cc)
+	case 4, 5:
+		return object(r, `"type":"tool_use"`, `"id":`+id, `"name":"Bash"`, `"input":{"command":"ls"}`, maybe(r, 1, `"signature":"x"`), maybe(r, 1, `"model":"m"`), maybe(r, 1, `"thought_signature":"x"`), maybe(r, 2, `"extra_content":`+blood.Pick(r, `{"google":{"thought_signature":"s"}}`, `{"google":{}}`, `{}`, `{"a":1}`, `{"google":{"thought_signature":"s","b":2}}`)), cc)
+	case 6, 7:
+		return object(r, `"type":"tool_result"`, `"tool_use_id":`+id, `"content":`+blood.Pick(r, `"ok"`, `[{"type":"text","text":"","cache_control":{"type":"ephemeral"}}]`), cc)
+	case 8, 9:
+		return object(r, `"type":"thinking"`, `"thinking":`+text(r), fmt.Sprintf(`"signature":%q`, randomSignature(r)))
+	case 10:
+		return object(r, `"type":"redacted_thinking"`, `"data":`+blood.Pick(r, `"x"`, `""`))
+	}
+	return blood.Pick(r, `{"type":"image","source":{"type":"base64","data":"AA=="}}`, `"bare"`, `{}`, `{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"n","input_schema":{"properties":{"a[b]":{}}}}}}`)
+}
+
+func claudeTool(r *rand.Rand) string {
+	schema := blood.Pick(r, `{"type":"object","properties":{"path":{"type":"string"}}}`, `{"type":"object","properties":{"a[0]":{"type":"string"}},"required":["a[0]"]}`, `{"type":"object","properties":{"x":{"anyOf":[{"properties":{"é":{}}}]}}}`, `{"$defs":{"q":{"properties":{"":{}}}}}`, `{"items":[{"properties":{"ok":{}}}]}`, `true`)
+	return object(r, maybe(r, 3, `"type":`+blood.Pick(r, `"custom"`, `"web_search_20250305"`, `"advisor_20260301"`, `"computer_20250124"`)), `"name":"T"`, maybe(r, 7, `"description":`+text(r)), maybe(r, 8, `"input_schema":`+schema), maybe(r, 2, `"allowed_domains":`+blood.Pick(r, `[]`, `["a"]`)), maybe(r, 1, `"blocked_domains":[]`), maybe(r, 2, `"model":`+blood.Pick(r, `"claude-opus-5(high)"`, `"claude-opus-5"`, `"(x)"`)), maybe(r, 1, `"defer_loading":true`), maybe(r, 1, `"strict":true`), cacheControl(r, 2))
+}
+
+func many(r *rand.Rand, n int, f func(*rand.Rand) string) string {
+	var out []string
+	for i := r.Intn(n + 1); i > 0; i-- {
+		out = append(out, f(r))
+	}
+	return "[" + strings.Join(out, blood.Pick(r, ",", ",", " , ")) + "]"
+}
+
+const nativeUser = `"metadata":{"user_id":"{\"device_id\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"account_uuid\":\"\",\"session_id\":\"01234567-89ab-cdef-0123-456789abcdef\"}"}`
+
+func claudeRequest(r *rand.Rand, model string) string {
+	msg := func(r *rand.Rand) string {
+		content := text(r)
+		if r.Intn(4) > 0 {
+			content = many(r, 4, claudeBlock)
+		}
+		return object(r, `"role":`+blood.Pick(r, `"user"`, `"user"`, `"assistant"`, `"assistant"`, `"system"`), `"content":`+content)
+	}
+	system := maybe(r, 6, `"system":`+blood.Pick(r, text(r), many(r, 3, func(r *rand.Rand) string {
+		return object(r, `"type":"text"`, `"text":`+blood.Pick(r, text(r), `"x cc_is_subagent=true;"`), cacheControl(r, 4))
+	})))
+	think := maybe(r, 5, `"thinking":`+blood.Pick(r, `{"type":"adaptive"}`, `{"type":"adaptive","display":"updates"}`, `{"type":"enabled","budget_tokens":4096}`, `{"type":"disabled"}`, `{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"error"}}`, `{"type":"enabled"}`))
+	return object(r, `"model":"`+model+`"`, maybe(r, 8, `"max_tokens":`+blood.Pick(r, "1", "32000", "128000")), system, maybe(r, 9, `"messages":`+many(r, 5, msg)), maybe(r, 7, `"tools":`+many(r, 3, claudeTool)), nativeUser, think,
+		maybe(r, 3, `"output_config":{"effort":"high"}`), maybe(r, 2, `"temperature":`+blood.Pick(r, "1", "0.5", "1.0")), maybe(r, 2, `"top_p":`+blood.Pick(r, "0.9", "0.99")), maybe(r, 1, `"top_k":5`),
+		maybe(r, 3, `"tool_choice":`+blood.Pick(r, `{"type":"auto"}`, `{"type":"any"}`, `{"type":"tool","name":"T"}`)), maybe(r, 6, `"stream":`+blood.Pick(r, "true", "false")), cacheControl(r, 1),
+		maybe(r, 1, `"betas":`+blood.Pick(r, `["x-1"," y-2 "]`, `"z"`, `[]`)), maybe(r, 1, `"thread":{"previous_message_id":"m"}`), maybe(r, 1, `"speed":"fast"`), maybe(r, 1, `"fallbacks":[]`), maybe(r, 1, `"prompt_cache_options":{"mode":"explicit"}`), maybe(r, 1, `"context_management":{"edits":[]}`))
+}
+
+func nativeHeaders(r *rand.Rand) http.Header {
+	betas := []string{"claude-code-20250219", "interleaved-thinking-2025-05-14", "context-management-2025-06-27"}
+	for _, b := range []string{"oauth-2025-04-20", "advisor-tool-2026-03-01", "advanced-tool-use-2025-11-20", "effort-2025-11-24", "server-side-fallback-2026-06-01", "thinking-display-updates-2026-08-18", "fast-mode-2026-02-01", "extended-cache-ttl-2025-04-11", "cache-diagnosis-2026-04-07", "brand-new-2027-01-01"} {
+		if r.Intn(3) == 0 {
+			betas = append(betas, b)
+		}
+	}
+	h := http.Header{}
+	for k, v := range map[string]string{"User-Agent": "claude-cli/2.1.354 (external, " + blood.Pick(r, "cli", "sdk-cli", "claude-vscode") + ")", "X-App": blood.Pick(r, "cli", "cli-bg"), "Anthropic-Beta": strings.Join(betas, ","), "Anthropic-Version": "2023-06-01", "Anthropic-Dangerous-Direct-Browser-Access": "true", "X-Stainless-Retry-Count": blood.Pick(r, "0", "2"), "X-Stainless-Runtime": "node", "X-Stainless-Lang": "js", "X-Stainless-Timeout": "600", "X-Stainless-Runtime-Version": "v26.12.1", "X-Stainless-Package-Version": "0.128.0", "X-Stainless-Os": "MacOS", "X-Stainless-Arch": "arm64", "X-Claude-Code-Session-Id": "01234567-89ab-cdef-0123-456789abcdef", "X-Client-Request-Id": "11234567-89ab-cdef-0123-456789abcdef", "Accept": "application/json", "Accept-Encoding": "gzip, deflate, br, zstd", "Authorization": "Bearer client-key", "X-Forwarded-For": "10.0.0.1", "Cookie": "a=b"} {
+		h.Set(k, v)
+	}
+	for _, k := range []string{"X-Claude-Code-Agent-Id", "X-Claude-Code-Parent-Agent-Id", "X-Claude-Remote-Session-Id", "X-Client-App", "X-Claude-Code-Prompt-Id", "X-Claude-Code-Request-Class", "X-Claude-Code-Compaction", "X-Claude-1P-Request-Class"} {
+		if r.Intn(5) == 0 {
+			h.Set(k, "v-"+k)
+		}
+	}
+	return h
+}
+
+func headerText(h http.Header) string {
+	var out []string
+	for k, v := range h {
+		for _, x := range v {
+			out = append(out, strings.ToLower(k)+": "+x)
+		}
+	}
+	sort.Strings(out)
+	return strings.Join(out, "\n         ")
+}
+
+func bloodHeaders(got [][]byte) string {
+	h := http.Header{}
+	for i := 0; i+1 < len(got); i += 2 {
+		h.Add(string(got[i]), string(got[i+1]))
+	}
+	return headerText(h)
+}
+
+// TestBloodClaudeNative runs Go's own steps for a confirmed Claude Code request, in Go's order, without
+// the ones that rewrite the client's identity, and compares the body and headers with Blood's.
+func TestBloodClaudeNative(t *testing.T) {
+	models := registry.GetStaticModelDefinitionsByChannel("claude")
+	registry.GetGlobalRegistry().RegisterClient("blood", "claude", models)
+	defer registry.GetGlobalRegistry().UnregisterClient("blood")
+	d := blood.NewDiff(t)
+	r := rand.New(rand.NewSource(5))
+	cfg := &config.Config{DisableClaudeCloakMode: true}
+	for i := 0; i < blood.N(); i++ {
+		model := blood.Pick(r, "claude-opus-5-6", "claude-opus-5", "claude-haiku-4-5-20251001", "claude-haiku-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-opus-5-6[1m]", "claude-sonnet-4-5-20250929") + maybe(r, 1, "(high)")
+		src := []byte(claudeRequest(r, model))
+		token := blood.Pick(r, "sk-ant-oat01-test", "sk-ant-api-test")
+		counting := r.Intn(5) == 0
+		stream := ojson.GetBytes(src, "stream").Bool() && !counting
+		headers := nativeHeaders(r)
+		auth := &cliproxyauth.Auth{ID: "a", Provider: "claude", Attributes: map[string]string{"api_key": token}}
+		det := helps.DetectClaudeCodeRequest(headers, src, counting, cfg)
+		if !det.Confirmed {
+			t.Fatalf("not native: %s", src)
+		}
+		base := thinking.ParseSuffix(model).ModelName
+		doc := ojson.NewDoc(bytes.Clone(src))
+		helps.SetStringIfDifferentDoc(doc, "model", base)
+		helps.NormalizeClaudeToolChoiceDoc("claude", base, doc)
+		req := cliproxyexecutor.Request{Model: model, Payload: src}
+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, OriginalRequest: src}
+		err := helps.ApplyRequestThinkingDocContext(context.Background(), doc, req, opts, "claude", "claude", "claude")
+		var lifted []string
+		if err == nil {
+			explicit := isExplicitPromptCacheModeDoc(doc, src)
+			fp := resolveClaudeFingerprintPolicy(cfg, auth, token)
+			if counting {
+				enforceCacheControlLimitDoc(doc, 4)
+				if !explicit {
+					normalizeCacheControlTTLDoc(doc)
+				}
+				normalizeCacheControlScopeDoc(doc)
+				helps.NormalizeClaudeToolPropertyNamesDoc(doc)
+				sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(context.Background(), doc, base)
+				applyClaudePreservedThinkingBindingDoc(doc)
+				_ = doc.Delete("metadata")
+				_ = doc.Delete("context_management")
+				_ = doc.Delete("diagnostics")
+			} else {
+				side := isClaudeProbeOrHelperRequestDoc(doc)
+				ensureModelMaxTokensDoc(doc, base)
+				disableThinkingIfToolChoiceForcedDoc(doc)
+				normalizeClaudeSamplingForUpstreamDoc(doc, true)
+				five, hour := detectClaudeExplicitCacheTTLsDoc(doc)
+				enforceCacheControlLimitDoc(doc, 4)
+				sub := isClaudeSubagentRequestDoc(headers, doc)
+				applyClaudeCacheControlTTLPolicyDoc(doc, false, false, fp, claudeCloakSettings{}, sub, sub && claudeSubagentRequests1hDoc(headers, doc), side, explicit, five, hour)
+				if !explicit {
+					normalizeCacheControlTTLDoc(doc)
+				}
+				normalizeCacheControlScopeDoc(doc)
+				if !stream {
+					helps.SetBoolIfDifferentDoc(doc, "stream", false)
+				}
+				helps.NormalizeClaudeToolPropertyNamesDoc(doc)
+				sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(context.Background(), doc, base)
+				applyClaudePreservedThinkingBindingDoc(doc)
+			}
+			stripEmptyAnthropicTextBlocksDoc(doc, claudeBase)
+			stripPromptCacheOptionsDoc(doc)
+			lifted, _ = extractAndRemoveBetasDoc(doc)
+			if counting {
+				lifted = append(lifted, claudeTokenCountingBeta)
+			}
+		}
+		args := [][]byte{src, []byte(model), []byte(token), nil, []byte("claude"), []byte(map[bool]string{true: "1"}[stream]), []byte(map[bool]string{true: "1"}[counting])}
+		for k, v := range headers {
+			args = append(args, []byte(k), []byte(v[0]))
+		}
+		got := blood.Call("claude", args...)
+		in := fmt.Sprintf("counting=%v %s\n     %s\n     %s", counting, model, src, headerText(headers))
+		msg := ""
+		if err != nil {
+			msg = err.Error()
+		}
+		d.Same("claude.error", in, msg, string(got[0]))
+		if err != nil || len(got) < 5 {
+			continue
+		}
+		d.Same("claude.body", in, doc.String(), string(got[3]))
+		url := claudeBase + "/v1/messages" + map[bool]string{true: "/count_tokens"}[counting] + "?beta=true"
+		d.Same("claude.url", in, url, string(got[2]))
+		hr, _ := http.NewRequest(http.MethodPost, url, nil)
+		if errHeaders := applyClaudeHeadersWithDeviceProfile(hr, auth, token, stream, lifted, doc.Bytes(), cfg, headers, true, false, nil, headers.Get("X-Claude-Code-Session-Id")); errHeaders != nil {
+			t.Fatal(errHeaders)
+		}
+		d.Same("claude.headers", in, headerText(hr.Header), bloodHeaders(got[5:]))
+	}
+	d.Done()
+}
+
+const claudeBase = "https://api.anthropic.com"

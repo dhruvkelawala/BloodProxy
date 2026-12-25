@@ -1,0 +1,145 @@
+package util
+
+import (
+	"bytes"
+	"encoding/json"
+	"math/rand"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func bloodRounds() int {
+	if n, err := strconv.Atoi(os.Getenv("BLOOD_ROUNDS")); err == nil {
+		return n
+	}
+	return 100000
+}
+
+func pick(r *rand.Rand, s []string) string { return s[r.Intn(len(s))] }
+
+var schemaWords = []string{"type", "properties", "required", "items", "enum", "description", "anyOf", "oneOf", "allOf", "const", "$ref", "additionalProperties", "minLength", "maxItems", "minimum", "pattern", "default", "format", "nullable", "title", "not", "if", "then", "else", "x-note", "prefixItems", "$defs", "definitions", "patternProperties", "deprecated", "examples"}
+var propNames = []string{"a", "b", "reason", "_", "type", "properties", "enum", "required", "x-y", "const", "items", "a.b", "é", "default"}
+var typeNames = []string{`"string"`, `"number"`, `"integer"`, `"boolean"`, `"array"`, `"object"`, `"null"`, `["string","null"]`, `["array","null"]`, `["string","integer"]`, `["object","null","string"]`, `5`, `6`, `1`, `"OBJECT"`, `"Array"`}
+var scalars = []string{`"x"`, `""`, `" "`, `1`, `1.50`, `0`, `true`, `false`, `null`, `"a<b"`, `"é"`, `-3`, `1e3`, `"5"`}
+
+func scalar(r *rand.Rand) string { return pick(r, scalars) }
+
+func listOf(r *rand.Rand, n int, f func() string) string {
+	var out []string
+	for i := r.Intn(n + 1); i > 0; i-- {
+		out = append(out, f())
+	}
+	return "[" + strings.Join(out, ",") + "]"
+}
+
+func randomProps(r *rand.Rand, depth int) string {
+	seen := map[string]bool{}
+	var out []string
+	for i := r.Intn(4); i > 0; i-- {
+		name := pick(r, propNames)
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, strconv.Quote(name)+":"+randomSchema(r, depth-1))
+	}
+	return "{" + strings.Join(out, ",") + "}"
+}
+
+func randomSchema(r *rand.Rand, depth int) string {
+	if r.Intn(25) == 0 {
+		return pick(r, []string{"true", "false", "{}"})
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(k, v string) {
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, strconv.Quote(k)+":"+v)
+		}
+	}
+	for i := 1 + r.Intn(4); i > 0; i-- {
+		k := pick(r, schemaWords)
+		if r.Intn(3) == 0 {
+			k = pick(r, []string{"type", "properties", "required", "items", "enum", "anyOf"})
+		}
+		sub := func() string { return randomSchema(r, depth-1) }
+		if depth <= 0 {
+			sub = func() string { return `{"type":` + pick(r, typeNames[:7]) + `}` }
+		}
+		switch k {
+		case "type":
+			add(k, pick(r, typeNames))
+		case "properties", "patternProperties", "$defs", "definitions":
+			if depth > 0 {
+				add(k, randomProps(r, depth))
+			}
+		case "required":
+			if r.Intn(8) == 0 {
+				add(k, pick(r, []string{"true", "false"}))
+			} else {
+				add(k, listOf(r, 3, func() string { return strconv.Quote(pick(r, propNames)) }))
+			}
+		case "items":
+			if r.Intn(5) == 0 {
+				add(k, pick(r, []string{"true", "false", listOf(r, 3, sub)}))
+			} else {
+				add(k, sub())
+			}
+		case "enum", "examples":
+			add(k, listOf(r, 4, func() string { return scalar(r) }))
+		case "anyOf", "oneOf", "allOf", "prefixItems":
+			add(k, listOf(r, 3, sub))
+		case "not", "if", "then", "else":
+			add(k, sub())
+		case "additionalProperties":
+			add(k, pick(r, []string{"true", "false", sub()}))
+		case "$ref":
+			add(k, pick(r, []string{`"#/$defs/a"`, `"#/$defs/b"`, `"#/definitions/a"`, `"#/properties/a"`, `"other.json"`, `"#/$defs/zz"`}))
+		case "minLength", "maxItems", "minimum":
+			add(k, pick(r, []string{"1", `"2"`, "0", "3.5"}))
+		case "nullable", "deprecated":
+			add(k, pick(r, []string{"true", "false"}))
+		case "description", "title", "pattern", "format":
+			add(k, pick(r, []string{`"d"`, `"See: a"`, `"é <b>"`, `""`}))
+		default:
+			add(k, scalar(r))
+		}
+	}
+	return "{" + strings.Join(out, ",") + "}"
+}
+
+func compactJSON(s string) string {
+	var b bytes.Buffer
+	if json.Compact(&b, []byte(s)) != nil {
+		return s
+	}
+	return b.String()
+}
+
+func TestBloodCompareSchema(t *testing.T) {
+	r := rand.New(rand.NewSource(7))
+	bad := map[string]int{}
+	rounds := bloodRounds()
+	for i := 0; i < rounds; i++ {
+		s := randomSchema(r, 3)
+		in := s
+		if r.Intn(2) == 0 {
+			in = `{"schema":` + s + `}`
+		}
+		for what, pair := range map[string][2]string{
+			"tool":        {gorefCleanJSONSchemaForAntigravityTool(in, false), CleanJSONSchemaForAntigravityTool(in, false)},
+			"placeholder": {gorefCleanJSONSchemaForAntigravityTool(in, true), CleanJSONSchemaForAntigravityTool(in, true)},
+			"answer":      {gorefCleanJSONSchemaForAntigravityResponse(s), CleanJSONSchemaForAntigravityResponse(s)},
+		} {
+			if compactJSON(pair[0]) != compactJSON(pair[1]) {
+				if bad[what]++; bad[what] <= 3 {
+					t.Errorf("%s(%s)\n  go    %s\n  blood %s", what, in, pair[0], pair[1])
+				}
+			}
+		}
+	}
+	t.Logf("schema: %d inputs, differences: %v", rounds, bad)
+}

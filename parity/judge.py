@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""Runs CLIProxyAPI and another proxy through the same scenes in a pretend internet and compares everything:
+what each client got, what each provider was sent, and what is left in the account files.
+
+    parity/judge.py [--other CMD] [--only GLOB] [-v]
+
+CMD starts the other proxy; {config} stands for the config file. The default is build/blood-cliproxy.
+`--other go` judges Go against itself, which has to come out all the same, or the judge is wrong.
+Exits 0 when every scene matches, apart from the differences `meant` gives a reason for.
+"""
+import argparse, concurrent.futures as cf, fnmatch, hashlib, http.client, json, os, pathlib, re, signal, socket, subprocess, sys, tempfile, threading, time
+sys.path.insert(0, str(pathlib.Path(__file__).parent))
+from world import *
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SANDBOX, GO = ROOT / "build/go/nonet.sb", ROOT / "build/go/go-proxy"
+
+# Differences meant to stay. Most are Go passing one client off as another, which this proxy doesn't do.
+OWN_CLAUDE = "Go rewrites Claude Code's own headers to a version it picked, or invents them; ours pass through as the client sent them"
+OWN_CODEX = "Go calls every client codex-tui; ours keeps the client's own name, or says blood-proxy when it gave none"
+OWN_GOOGLE = "Go passes for Google's desktop app: its user agent, labels, ids and field names; ours says blood-proxy"
+CLAUDE_HEADERS = ("x-claude-1p-request-class", "x-claude-code-prompt-id", "x-claude-code-request-class", "x-claude-code-sandy-plover", "x-stainless-package-version", "x-stainless-runtime-version")
+
+
+def meant(at, go, other):
+    """Why a difference is meant to be there, or "" when it isn't. It looks at the values, not only the field."""
+    if at.startswith("provider.") and at.rpartition(".headers.")[2] in CLAUDE_HEADERS: return OWN_CLAUDE
+    if at.endswith(".headers.user-agent") and at.startswith("provider."):
+        if str(go).startswith("codex-tui/"): return OWN_CODEX
+        if str(go).startswith("antigravity/"): return OWN_GOOGLE
+        if str(go).startswith("CLIProxyAPI/") and str(other).startswith("blood-proxy/"): return "each proxy says its own name"
+    if at.startswith("left.files.") and isinstance(go, str) and re.sub(r'"cpa_signature_cache_grant(_binding)?": "[^"]*", ', "", go) == other: return "Go marks the account file for a signature cache of its own, which nothing else reads"
+    if at.endswith(".headers.x-cpa-support-plugin"): return "this proxy has no plugins and says so"
+    if at.endswith(".headers.originator") and go == "codex-tui": return OWN_CODEX
+    if at.startswith("provider.") and (at.endswith(".body.request.labels") or at.endswith(".body.userAgent")) and other == "(absent)": return OWN_GOOGLE
+    if at.startswith("provider.") and at.endswith(".body.requestId") and str(go).startswith("agent/") and other == "agent/<uuid>": return OWN_GOOGLE
+    if at.startswith("provider.") and at.endswith(".body.metadata") and go == {"user_id": "<hex>"} and other == "(absent)": return "Go invents a user id for clients that aren't Claude Code"
+    return ""
+
+
+SESSION = "11111111-2222-4333-8444-555555555555"
+DEVICE = hashlib.sha256(b"device").hexdigest()
+
+
+def claude_code(session=SESSION, **extra):
+    return {"authorization": "Bearer client-key", "content-type": "application/json", "accept": "application/json", "user-agent": "claude-cli/2.1.354 (external, cli)", "x-app": "cli",
+            "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true", "x-claude-code-session-id": session, "x-client-request-id": "aaaaaaaa-0000-4000-8000-000000000001",
+            "anthropic-beta": "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05",
+            "x-stainless-lang": "js", "x-stainless-package-version": "0.94.0", "x-stainless-os": "MacOS", "x-stainless-arch": "arm64", "x-stainless-runtime": "node", "x-stainless-runtime-version": "v24.3.0",
+            "x-stainless-retry-count": "0", "x-stainless-timeout": "600", **extra}
+
+
+def message(text="hello", session=SESSION, **extra):
+    return {"model": "claude-opus-5-6", "messages": [{"role": "user", "content": [{"type": "text", "text": text}]}],
+            "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.354.abc; cc_entrypoint=cli; cch=00000;"}, {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude.", "cache_control": {"type": "ephemeral"}}],
+            "tools": [{"name": "Bash", "description": "Run a command", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}],
+            "metadata": {"user_id": json.dumps({"device_id": DEVICE, "account_uuid": "", "session_id": session})}, "max_tokens": 32000, "thinking": {"type": "adaptive"}, "stream": True, **extra}
+
+
+def codex_cli(session=SESSION, **extra):
+    return {"authorization": "Bearer client-key", "content-type": "application/json", "accept": "text/event-stream", "user-agent": "codex_cli_rs/0.152.0 (Mac OS 27.0.0; arm64) ghostty", "originator": "codex_cli_rs",
+            "version": "0.152.0", "session_id": session, "session-id": session, "thread-id": session, "x-codex-window-id": session + ":0", "x-codex-turn-metadata": json.dumps({"session_id": session, "turn_id": "t1"}), **extra}
+
+
+def response(text="hello", session=SESSION, **extra):
+    return {"model": "gpt-6.1-sol", "instructions": "You are Codex.", "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}],
+            "tools": [{"type": "function", "name": "shell", "description": "Run", "strict": False, "parameters": {"type": "object", "properties": {"command": {"type": "array", "items": {"type": "string"}}}, "required": ["command"]}}],
+            "tool_choice": "auto", "parallel_tool_calls": False, "reasoning": {"effort": "high", "summary": "auto"}, "store": False, "stream": True, "include": ["reasoning.encrypted_content"], "prompt_cache_key": session, **extra}
+
+
+KEY = {"authorization": "Bearer client-key", "content-type": "application/json"}
+CHAT = {"messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hello"}]}
+GEMINI = {"contents": [{"role": "user", "parts": [{"text": "hello"}]}]}
+GEN = "/v1beta/models/gemini-4-neon:"
+
+
+class Under:
+    """One proxy under test, with a world of its own."""
+
+    def __init__(self, cmd, config="", logins=(("claude-a", "claude"), ("claude-b", "claude"), ("codex-a", "codex"), ("google-a", "antigravity")), lasts=36_000):
+        self.dir = pathlib.Path(tempfile.mkdtemp(prefix="judge-"))
+        (self.dir / "auth").mkdir()
+        self.world, self.cmd = World(self.dir), cmd
+        self.docs = {a: self.world.login(self.dir / "auth", a, p, lasts) for a, p in logins}
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0)); self.port = s.getsockname()[1]
+        self.config = self.dir / "config.yaml"
+        self.config.write_text(f"""config-version: 8
+server:
+  host: 127.0.0.1
+  port: {self.port}
+  server-id: 6f1c1a52-3f7e-4a57-9d0e-0a3b8f1f2c11
+access:
+  api-keys: [client-key, pinned-key]
+{config.replace('REF-B', self.docs.get('claude-b', {}).get('account_ref', ''))}management:
+  secret-key: admin-key
+  disable-auto-update-panel: true
+oauth:
+  auth-dir: {self.dir}/auth
+requests:
+  proxy-url: "{self.world.url}"
+routing:
+  session-affinity: true
+  retry:
+    request-retry: 1
+    max-retry-interval: 2
+""")
+        self.start()
+
+    def start(self):
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.dir), "TMPDIR": str(self.dir), "SSL_CERT_FILE": str(self.dir / "ca.pem"), "GODEBUG": "x509sslcertoverrideplatform=1"}
+        self.log = open(self.dir / "log", "ab")
+        self.proc = subprocess.Popen(["sandbox-exec", "-f", str(SANDBOX), *[a.replace("{config}", str(self.config)) for a in self.cmd]], env=env, stdout=self.log, stderr=self.log, cwd=self.dir)
+        for _ in range(400):
+            if self.proc.poll() is not None: raise RuntimeError(f"it stopped at once; see {self.dir}/log")
+            if self.call("GET", "/v1/models", headers=KEY, note=False)["status"] == 200: break
+            time.sleep(0.05)
+        else: raise RuntimeError(f"it never answered; see {self.dir}/log")
+        time.sleep(1.0)  # both read their model lists in the background
+
+    def call(self, method, path, body=None, headers=None, note=True, leave_after=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=40)
+        data = body if isinstance(body, bytes) or body is None else json.dumps(body).encode()
+        try:
+            c.request(method, path, data, KEY if headers is None else headers)
+            r = c.getresponse()
+            if leave_after:
+                got = r.read1(leave_after); c.sock.close()
+                return {"status": r.status, "left": len(got) > 0}
+            try: out, whole = r.read(), True
+            except http.client.IncompleteRead as e: out, whole = e.partial, False
+            return {"status": r.status, "headers": {k.lower(): v for k, v in r.getheaders()}, "body": out, "whole": whole}
+        except (OSError, http.client.HTTPException) as e: return {"status": type(e).__name__, "headers": {}, "body": b"", "whole": False}
+        finally: c.close()
+
+    def stop(self):
+        if self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGTERM)
+            try: self.proc.wait(15)
+            except subprocess.TimeoutExpired: self.proc.kill(); return "had to be killed"
+        return "stopped"
+
+
+# ---- scenes: each drives one proxy and answers what a client saw
+SCENES = {}
+
+
+def scene(**setup):
+    def add(f): SCENES[f.__name__.replace("_", " ")] = (f, setup); return f
+    return add
+
+
+@scene()
+def small_pages(p): return [p.call(m, path, headers=h) for m, path, h in [("GET", "/", {}), ("HEAD", "/", {}), ("GET", "/healthz", {}), ("HEAD", "/healthz", {}), ("HEAD", "/api/hello", {}), ("GET", "/nowhere", {}), ("PUT", "/v1/messages", KEY),
+                                                                       ("OPTIONS", "/v1/messages", {"origin": "http://x.example"})]]
+@scene()
+def who_may_call(p): return [p.call("POST", path, message(stream=False), {**claude_code(), "authorization": "", **h}) for path, h in [("/v1/messages", {}), ("/v1/messages", {"authorization": "Bearer nope"}), ("/v1/messages", {"x-api-key": "client-key"}),
+                             ("/v1/messages", {"x-goog-api-key": "client-key"}), ("/v1/messages?key=client-key", {}), ("/v1/messages?auth_token=client-key", {}), ("/v1/messages", {"authorization": "client-key"}), ("/v1/messages", {"authorization": "Bearer nope", "x-api-key": "client-key"})]]
+@scene()
+def claude_code_stream(p): return [p.call("POST", "/v1/messages?beta=true", message(), claude_code())]
+@scene()
+def claude_code_whole(p): return [p.call("POST", "/v1/messages?beta=true", message(stream=False), claude_code())]
+@scene()
+def claude_code_count(p): return [p.call("POST", "/v1/messages/count_tokens?beta=true", {k: v for k, v in message().items() if k in ("model", "messages", "system", "tools")}, claude_code())]
+@scene()
+def claude_code_models(p): return [p.call("POST", "/v1/messages", message(model=m), claude_code()) for m in ("claude-fable-5-2", "claude-sonnet-5-6", "claude-haiku-5-5", "claude-opus-5-5", "claude-opus-4-8")]
+@scene()
+def codex_stream(p): return [p.call("POST", "/v1/responses", response(), codex_cli())]
+@scene()
+def codex_whole(p): return [p.call("POST", "/v1/responses", response(stream=False), codex_cli())]
+@scene()
+def codex_other_doors(p): return [p.call("POST", "/backend-api/codex/responses", response(), codex_cli()), p.call("POST", "/v1/responses/compact", {k: v for k, v in response().items() if k not in ("stream", "store", "include")}, codex_cli())]
+@scene()
+def codex_models(p): return [p.call("POST", "/v1/responses", response(model=m), codex_cli()) for m in ("gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna", "gpt-5.6-sol")]
+@scene()
+def plain_api_clients(p): return [p.call("POST", "/v1/messages", {"model": "claude-opus-5-6", "max_tokens": 50, "messages": [{"role": "user", "content": "hello"}]}, {**KEY, "anthropic-version": "2023-06-01"}), p.call("POST", "/v1/responses", {"model": "gpt-6.1-sol", "input": "hello"}, KEY)]
+@scene()
+def gemini(p): return [p.call("POST", GEN + "generateContent", GEMINI), p.call("POST", GEN + "streamGenerateContent?alt=sse", GEMINI), p.call("POST", GEN + "countTokens", GEMINI), p.call("POST", "/v1beta/models/gemini-helium-high:generateContent", GEMINI)]
+@scene()
+def chat(p): return [p.call("POST", "/v1/chat/completions", {**CHAT, "model": m, "stream": s}) for m in ("gpt-6.1-sol", "claude-opus-5-6", "gemini-4-neon") for s in (False, True)]
+@scene()
+def across_families(p): return [p.call("POST", "/v1/messages", message(model="gpt-6.1-sol"), claude_code()), p.call("POST", "/v1/messages", message(model="gpt-6.1-sol", stream=False), claude_code()),
+                                p.call("POST", "/v1/responses", response(model="claude-opus-5-6"), codex_cli()), p.call("POST", "/v1/responses", response(model="claude-opus-5-6", stream=False), codex_cli())]
+@scene()
+def model_lists(p): return [p.call("GET", "/v1/models", headers=KEY), p.call("GET", "/v1/models", headers=claude_code()), p.call("GET", "/v1/models?client_version=0.152.0", headers=codex_cli()), p.call("GET", "/v1/models/gpt-6.1-sol", headers=KEY),
+                            p.call("GET", "/v1beta/models", headers=KEY), p.call("GET", "/v1beta/models/gemini-4-neon", headers=KEY)]
+@scene()
+def bad_requests(p): return [p.call("POST", "/v1/messages", b"{", claude_code()), p.call("POST", "/v1/messages", {"messages": []}, claude_code()), p.call("POST", "/v1/messages", message(model="no-such-model"), claude_code()), p.call("POST", "/v1/responses", b"nope", codex_cli()),
+                             p.call("POST", "/v1/responses", response(model="no-such-model"), codex_cli()), p.call("POST", "/v1beta/models/nope:generateContent", GEMINI), p.call("POST", "/v1/chat/completions", {**CHAT, "model": "nope"})]
+
+
+def refusals(host, send):
+    def f(p):
+        out = []
+        for status, body, extra in [(400, "invalid_request_error", {}), (413, "request_too_large", {}), (422, "invalid_request_error", {})]:
+            p.world.push(host, ("status", status, {"type": "error", "error": {"type": body, "message": "no thanks"}}, extra)); out.append(send(p))
+        return out
+    return f
+
+
+claude = lambda p, s=SESSION, **k: p.call("POST", "/v1/messages?beta=true", message(session=s, **k), claude_code(s))
+codex = lambda p, s=SESSION, **k: p.call("POST", "/v1/responses", response(session=s, **k), codex_cli(s))
+limit = lambda secs, **h: ("status", 429, {"type": "error", "error": {"type": "rate_limit_error", "message": "slow down"}}, {"retry-after": str(secs), **h})
+SCENES["claude refuses the request"] = (refusals(CLAUDE, claude), {})
+SCENES["codex refuses the request"] = (refusals(CODEX, codex), {})
+
+
+@scene()
+def claude_limit_moves_on(p): p.world.push(CLAUDE, limit(120)); return [claude(p), claude(p), claude(p, "22222222-2222-4333-8444-555555555555")]
+@scene()
+def claude_limit_on_both(p): p.world.push(CLAUDE, limit(120), limit(240)); return [claude(p), claude(p)]
+@scene()
+def claude_unified_limit(p):
+    reset = str(int(time.time()) + 7200)
+    p.world.push(CLAUDE, limit(7200, **{"anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-reset": reset, "anthropic-ratelimit-unified-representative-claim": "five_hour"})); return [claude(p), claude(p, model="claude-haiku-5-5")]
+@scene()
+def codex_usage_limit(p): p.world.push(CODEX, ("status", 429, {"error": {"type": "usage_limit_reached", "message": "The usage limit has been reached", "resets_in_seconds": 3600}})); return [codex(p), codex(p)]
+@scene()
+def claude_trouble(p):
+    out = []
+    for act in [("status", 500, {"type": "error", "error": {"type": "api_error", "message": "oops"}}), ("status", 529, {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}), ("hangup",)]: p.world.push(CLAUDE, act); out.append(claude(p))
+    return out
+@scene()
+def codex_trouble(p):
+    out = []
+    for act in [("status", 500, {"error": {"message": "oops"}}), ("status", 503, {"error": {"message": "busy"}}), ("hangup",)]: p.world.push(CODEX, act); out.append(codex(p))
+    return out
+@scene()
+def claude_cut_short(p): p.world.push(CLAUDE, ("cut", claude_events("claude-opus-5-6")[:4])); return [claude(p), claude(p)]
+@scene()
+def codex_cut_short(p): p.world.push(CODEX, ("cut", codex_events("gpt-6.1-sol")[:4])); return [codex(p), codex(p)]
+@scene()
+def claude_error_in_stream(p):
+    e = [("error", {"error": {"type": "overloaded_error", "message": "Overloaded"}})]
+    p.world.push(CLAUDE, ("events", e), ("events", claude_events("claude-opus-5-6")[:4] + e)); return [claude(p), claude(p)]
+@scene()
+def codex_failure_in_stream(p):
+    p.world.push(CODEX, ("events", codex_events("gpt-6.1-sol")[:3] + [("response.failed", {"response": {"id": "resp_01", "status": "failed", "error": {"code": "server_error", "message": "it broke"}}})])); return [codex(p), codex(p)]
+@scene()
+def a_conversation_stays(p): return [claude(p, s, text=f"turn {i}") for i in range(4) for s in (SESSION, "22222222-2222-4333-8444-555555555555", "33333333-2222-4333-8444-555555555555")]
+@scene()
+def signed_out_token(p):
+    for t in list(p.world.tokens): p.world.tokens.pop(t) if "claude-a" in t else None
+    return [claude(p), claude(p, "22222222-2222-4333-8444-555555555555"), claude(p)]
+@scene(lasts=-600)
+def expired_tokens(p): return [claude(p), codex(p), p.call("POST", GEN + "generateContent", GEMINI)]
+@scene(lasts=-600, crowd=True)
+def expired_tokens_and_a_crowd(p):
+    with cf.ThreadPoolExecutor(20) as pool: return list(pool.map(lambda _i: {k: v for k, v in claude(p).items() if k == "status"}, range(20)))
+@scene(lasts=-600)
+def refresh_refused(p): p.world.refresh.clear(); return [codex(p)]
+@scene(config="""  client-profiles:
+    - {profile_ref: aaaaaaaa-1111-4111-8111-111111111111, label: pinned, revision: 1, policies: {claude: {mode: only, account_ref: REF-B}, codex: {mode: automatic}}}
+  client-profile-keys:
+    - {key_ref: bbbbbbbb-1111-4111-8111-111111111111, label: pinned, profile_ref: aaaaaaaa-1111-4111-8111-111111111111, fingerprint: %s, revision: 1}
+""" % hashlib.sha256(b"pinned-key").hexdigest())
+def pinned_client(p):
+    pin = lambda s: p.call("POST", "/v1/messages", message(session=s), {**claude_code(s), "authorization": "Bearer pinned-key"})
+    out = [pin(f"{i}1111111-2222-4333-8444-555555555555") for i in range(4)]
+    p.world.push(CLAUDE, limit(600)); return out + [pin(SESSION), pin(SESSION), claude(p, "99999999-2222-4333-8444-555555555555")]
+@scene(crowd=True)
+def a_crowd(p):
+    p.world.gap = 0.05
+    def one(i):
+        s = f"{i:08x}-2222-4333-8444-555555555555"
+        r = claude(p, s) if i % 2 else codex(p, s)
+        return {"status": r["status"], "body": r["body"], "whole": r["whole"]}
+    with cf.ThreadPoolExecutor(100) as pool: return list(pool.map(one, range(100)))
+@scene()
+def client_leaves(p):
+    p.world.gap = 0.3
+    r = p.call("POST", "/v1/messages", message(), claude_code(), leave_after=20); time.sleep(3)
+    q = p.call("GET", "/v8/management/observability/requests/in-flight", headers={"authorization": "Bearer admin-key"}); p.world.gap = 0
+    return [r, q, claude(p)]
+@scene()
+def new_key_without_restart(p):
+    p.config.write_text(p.config.read_text().replace("[client-key,", "[client-key, fresh-key,")); time.sleep(3)
+    return [p.call("POST", "/v1/messages", message(), {**claude_code(), "authorization": "Bearer fresh-key"})]
+@scene()
+def dashboard(p): return [p.call("GET", "/v8/management/" + x, headers=h) for x, h in [("credentials", {"authorization": "Bearer admin-key"}), ("config", {"authorization": "Bearer admin-key"}), ("client-profiles", {"authorization": "Bearer admin-key"}), ("observability/usage/api-keys", {"authorization": "Bearer admin-key"}), ("credentials", {}), ("credentials", {"authorization": "Bearer client-key"})]]
+@scene()
+def stops_cleanly(p):
+    p.world.gap = 0.3
+    with cf.ThreadPoolExecutor(1) as pool:
+        r = pool.submit(claude, p); time.sleep(0.8); said = p.stop()
+        return [r.result(), {"status": said}]
+
+
+# ---- comparing
+IDS = [(re.compile(rb"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"), b"<uuid>"), (re.compile(rb"\b20\d{12}-(?=[0-9a-f]{16})"), b"<when>-"), (re.compile(rb"\$2a\$10\$[./A-Za-z0-9]{53}"), b"<bcrypt>"),
+       (re.compile(rb"-?(?<![0-9a-f])[0-9a-f]{16,64}(?![0-9a-f])"), b"<hex>"), (re.compile(rb"\b1[78]\d{8}(\d{3}|\d{6}|\d{9})?\b"), b"<time>"),
+       (re.compile(rb"\b20\d\d-\d\d-\d\dT[\d:.]+(Z|[+-]\d\d:\d\d)"), b"<when>"), (re.compile(rb"judge-\w+"), b"<dir>"), (re.compile(rb"127\.0\.0\.1:\d+|(?<=\"port\":)\s*\d+"), b"<port>")]
+KNOWN = (SESSION, "22222222-2222-4333-8444-555555555555", "33333333-2222-4333-8444-555555555555")
+
+
+def plain(b):
+    for i, s in enumerate(KNOWN): b = b.replace(s.encode(), b"<session %d>" % i)
+    for pat, to in IDS: b = pat.sub(to, b)
+    return b
+
+
+def shape(b):
+    """A body as something to compare: JSON as values, a stream as its events, anything else as text."""
+    b = plain(b)
+    try:
+        d = json.loads(b)
+        if isinstance(d, dict) and isinstance(d.get("accounts"), list): d["accounts"].sort(key=lambda a: a.get("label", ""))  # Go lists them in no order
+        return d
+    except ValueError: pass
+    if b"data:" in b or b"event:" in b:
+        out = []
+        for e in re.split(rb"\r?\n\r?\n", b.strip()):
+            lines = {}
+            for l in e.splitlines():
+                k, _, v = l.partition(b":")
+                try: lines[k.decode()] = json.loads(v)
+                except ValueError: lines[k.decode()] = v.strip().decode(errors="replace")
+            out.append(lines)
+        return out
+    return b.decode(errors="replace")
+
+
+SKIP_IN = {"date", "content-length", "transfer-encoding", "connection", "vary", "keep-alive"}
+SKIP_OUT = {"host", "content-length", "connection", "accept-encoding", "transfer-encoding", "proxy-connection"}
+
+
+def heads(pairs, skip): return {k.lower(): plain(v.encode()).decode() for k, v in sorted(pairs) if k.lower() not in skip}
+
+
+def seen(p, crowd):
+    out = [{"to": s["host"] + s["path"], "query": s["query"], "account": s["account"], "headers": heads(s["headers"], SKIP_OUT), "body": shape(s["raw"])} for s in p.world.work()]
+    return {"requests": len(out)} if crowd else {f"{i}": s for i, s in enumerate(out)}
+
+
+def left(p):
+    files = {}
+    for f in sorted((p.dir / "auth").glob("*.json")):
+        try: d = json.loads(f.read_text())
+        except ValueError: d = "not JSON"
+        files[f.name] = shape(json.dumps(d).encode())
+    return {"files": files, "refreshes": sorted(p.world.used), "sent twice": sorted({t for t in p.world.used if t and p.world.used.count(t) > 1 and "google" not in t})}
+
+
+def view(p, got, crowd):
+    client = {f"{i}": {k: (heads(v.items(), SKIP_IN) if k == "headers" else shape(v) if k == "body" else v) for k, v in r.items()} for i, r in enumerate(got)}
+    return {"client": client, "provider": seen(p, crowd), "left": left(p)}
+
+
+def near(at, a, b):
+    """Go adds up to 30 random seconds to a Claude limit, so waits only have to agree to within that."""
+    if at.endswith("headers.retry-after"):
+        try: return abs(int(a) - int(b)) <= 31
+        except (TypeError, ValueError): return False
+    if isinstance(a, str) and isinstance(b, str):
+        wait = re.compile(r"(?<=retry after )[\dhms]+|(?<=reset_time\": \")[\dhms]+")
+        return bool(wait.search(a)) and wait.sub("<wait>", a) == wait.sub("<wait>", b)
+    return (at.endswith("reset_seconds") and isinstance(a, int) and isinstance(b, int) and abs(a - b) <= 31) or False
+
+
+def differences(a, b, at=""):
+    if isinstance(a, dict) and isinstance(b, dict):
+        for k in sorted(set(a) | set(b)): yield from differences(a.get(k, "(absent)"), b.get(k, "(absent)"), f"{at}.{k}" if at else str(k))
+    elif isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
+        for i, (x, y) in enumerate(zip(a, b)): yield from differences(x, y, f"{at}[{i}]")
+    elif a != b and not near(at, a, b): yield at, a, b
+
+
+def run(cmd, name):
+    f, setup = SCENES[name]
+    crowd = setup.get("crowd", False)
+    p = Under(cmd, **{k: v for k, v in setup.items() if k != "crowd"})
+    try: return view(p, f(p), crowd), p.dir
+    finally:
+        p.stop(); p.world.server.shutdown()
+
+
+def judge(name, other):
+    try:
+        with cf.ThreadPoolExecutor(2) as pool:
+            a, b = pool.submit(run, [str(GO), "--config", "{config}"], name), pool.submit(run, other, name)
+            (go, gd), (it, od) = a.result(), b.result()
+    except Exception as e: return name, [("(running it)", "", f"{type(e).__name__}: {e}", "")], ""
+    out = []
+    for at, x, y in differences(go, it):
+        out.append((at, x, y, meant(at, x, y)))
+    return name, out, f"{gd} {od}"
+
+
+def main():
+    a = argparse.ArgumentParser(); a.add_argument("--other", default=f"{ROOT}/build/blood-cliproxy --config {{config}}"); a.add_argument("--only", default="*"); a.add_argument("-v", action="store_true"); a.add_argument("-j", type=int, default=5)
+    a = a.parse_args()
+    other = [str(GO), "--config", "{config}"] if a.other == "go" else a.other.split()
+    names = [n for n in SCENES if fnmatch.fnmatch(n, a.only)]
+    same = 0
+    with cf.ThreadPoolExecutor(a.j) as pool:
+        for name, diffs, dirs in pool.map(lambda n: judge(n, other), names):
+            bad = [d for d in diffs if not d[3]]
+            same += not bad
+            print(f"{'same     ' if not bad else 'DIFFERENT'} {name}" + (f"  ({len(diffs) - len(bad)} allowed)" if len(diffs) > len(bad) else ""), flush=True)
+            for at, x, y, _ in bad[:200 if a.v else 6]: print(f"            {at}\n                go    {json.dumps(x)[:300]}\n                other {json.dumps(y)[:300]}")
+            if len(bad) > 6 and not a.v: print(f"            ... and {len(bad) - 6} more")
+            if bad and a.v: print("            " + dirs)
+    print(f"{same} of {len(names)} scenes the same")
+    sys.exit(same != len(names))
+
+
+if __name__ == "__main__": main()

@@ -1,0 +1,254 @@
+/// `dashboard/` for Go's tests to call: one function that takes a name and a JSON object and writes a JSON
+/// answer. `run.sh` adds this file to a copy of the package, so it can reach what isn't public.
+namespace dashboard
+
+priv fn at(v: std.json.Value, name: str) -> std.json.Value { v.get(name) ?? std.json.Value.Null }
+priv fn str_at(v: std.json.Value, name: str) -> str { at(v, name).as_str() ?? "" }
+priv fn int_at(v: std.json.Value, name: str) -> i64 { at(v, name).as_i64() ?? 0 }
+priv fn yes_at(v: std.json.Value, name: str) -> bool { at(v, name).as_bool() ?? false }
+/// A time in milliseconds, or null.
+priv fn when_at(v: std.json.Value, name: str) -> i64 { at(v, name).as_i64() ?? NEVER }
+priv fn bytes_at(v: std.json.Value, name: str) -> Vec<u8> { std.enc.base64_decode_vec(str_at(v, name), .Standard) catch { std.Malformed { .. } => [] } }
+priv fn each(v: std.json.Value) -> Vec<std.json.Value> { let out: Vec<std.json.Value> = []; for i in 0..v.len() { out.push(v.at(i) ?? std.json.Value.Null) }; out }
+priv fn strs_at(v: std.json.Value, name: str) -> Vec<str> { let out: Vec<str> = []; for x in each(at(v, name)) { out.push(x.as_str() ?? "") }; out }
+
+priv fn go_header(h: std.json.Value) -> accounts.Header { let all = each(h); accounts.Header { name: all[0].as_str() ?? "", value: all[1].as_str() ?? "" } }
+priv fn go_request(v: std.json.Value) -> Request {
+    let r = Request { method: str_at(v, "method"), path: str_at(v, "path"), query: str_at(v, "query"), body: bytes_at(v, "body"), client: "127.0.0.1" }
+    for h in each(at(v, "headers")) { r.headers.push(go_header(h)) }
+    r
+}
+priv fn go_response(r: Response) -> std.json.Value {
+    let heads: Vec<std.json.Value> = []
+    for h in r.headers { heads.push(list([text(h.name), text(h.value)])) }
+    obj([("status", num(r.status.to_i64())), ("headers", list(heads)), ("body", text(std.enc.base64_str(r.body, .Standard)))])
+}
+
+priv fn go_trouble(v: std.json.Value) -> Option<Trouble> { if v.is_null() { .None } else { .Some(Trouble { code: str_at(v, "code"), message: str_at(v, "message"), status: int_at(v, "status").to_u32() }) } }
+priv fn go_fault(v: std.json.Value) -> Option<accounts.Fault> { match go_trouble(v) { .Some(t) => .Some(accounts.Fault { code: t.code.clone(), message: t.message.clone(), status: t.status }), .None => .None } }
+priv fn go_quota(v: std.json.Value) -> Quota {
+    let q = Quota { exceeded: yes_at(v, "exceeded"), reason: str_at(v, "reason"), recover_at: when_at(v, "recover_at"), backoff: int_at(v, "backoff"), observed_at: when_at(v, "observed_at") }
+    let s = at(v, "signals")
+    if s.is_object() { for k in accounts.keys_of(s) { q.signals.push((k.clone(), str_at(s, k))) } }
+    q
+}
+priv fn go_live(v: std.json.Value) -> Live {
+    let l = Live {
+        success: int_at(v, "success"), failed: int_at(v, "failed"), failing: yes_at(v, "failing"), unavailable: yes_at(v, "unavailable"), message: str_at(v, "message"),
+        next_retry: when_at(v, "next_retry"), error: go_trouble(at(v, "error")), quota: go_quota(at(v, "quota")), verified_at: when_at(v, "verified_at"),
+    }
+    for b in each(at(v, "recent")) { l.recent.push(Bucket { slot: int_at(b, "slot"), success: int_at(b, "success"), failed: int_at(b, "failed") }) }
+    for m in each(at(v, "models")) {
+        l.models.push(ModelLive { model: str_at(m, "model"), failing: yes_at(m, "failing"), disabled: yes_at(m, "disabled"), unavailable: yes_at(m, "unavailable"), message: str_at(m, "message"),
+            next_retry: when_at(m, "next_retry"), error: go_trouble(at(m, "error")), quota: go_quota(at(m, "quota")) })
+    }
+    l
+}
+priv fn go_account(v: std.json.Value) -> accounts.Account {
+    let s = at(v, "standing")
+    accounts.Account {
+        id: str_at(v, "id"), provider: accounts.Provider.from_text(str_at(v, "provider")) ?? .Codex, doc: at(v, "doc"),
+        standing: accounts.Standing {
+            disabled: yes_at(s, "disabled"), refresh_error: go_fault(at(s, "refresh_error")), last_refreshed: when_at(s, "last_refreshed"), next_refresh: when_at(s, "next_refresh"),
+            needs_sign_in: yes_at(s, "needs_sign_in"), sign_in_since: when_at(s, "sign_in_since"),
+        },
+    }
+}
+priv fn go_shown(s: Shown) -> std.json.Value { obj([("unavailable", flag(s.unavailable)), ("status", text(s.status)), ("message", text(s.message)), ("next_retry", if s.next_retry == NEVER { std.json.Value.Null } else { num(s.next_retry) })]) }
+priv fn maybe_text(o: Option<str>) -> std.json.Value { match o { .Some(t) => text(t), .None => .Null } }
+priv fn maybe_num(o: Option<i64>) -> std.json.Value { match o { .Some(t) => num(t), .None => .Null } }
+priv fn go_file(v: std.json.Value) -> LogFile { LogFile { name: str_at(v, "name"), size: int_at(v, "size").to_u64(), modified_ns: int_at(v, "modified") } }
+
+/// Rules that need nothing but their input.
+priv fn go_rule(op: str, v: std.json.Value) -> std.json.Value {
+    match op {
+        "shown" => go_shown(shown(health(go_account(at(v, "account")), go_live(at(v, "live")), int_at(v, "now")), int_at(v, "now"))),
+        "cooldowns" => cooldowns(health(go_account(at(v, "account")), go_live(at(v, "live")), int_at(v, "now")), int_at(v, "now")),
+        "reason" => text(error_reason(go_trouble(at(v, "error")))),
+        "model.key" => text(model_key(str_at(v, "s"))),
+        "bounds" => { let (a, b) = page_bounds(int_at(v, "page"), int_at(v, "size"), int_at(v, "total")); list([num(a), num(b)]) },
+        "positive" => maybe_num(positive(Request { method: "GET", path: "", query: str_at(v, "query"), client: "" }, str_at(v, "name"), int_at(v, "otherwise"))),
+        "unsafe" => flag(unsafe_name(str_at(v, "s"))),
+        "unique" => texts(unique(strs_at(v, "names"))),
+        "state" => flag(state_ok(accounts.trimmed(str_at(v, "s")))),
+        "provider" => maybe_text(provider_name(str_at(v, "s"))),
+        "token" => text(token_in(at(v, "doc"))),
+        "cloud" => flag(is_cloud_code(str_at(v, "s"))),
+        "proxy" => maybe_text(proxy_address(str_at(v, "s"))),
+        "etag" => flag(may_write(strs_at(v, "values"), str_at(v, "tag"))),
+        "fault" => maybe_text(json_fault(bytes_at(v, "body"))),
+        "atoi" => maybe_num(go_atoi(str_at(v, "s"))),
+        "time" => text(time_text(int_at(v, "ns"))),
+        "newer" => flag(is_newer(go_file(at(v, "a")), go_file(at(v, "b")))),
+        "log.name" => { let n = read_log_name(str_at(v, "s")); obj([("prefix", text(n.prefix)), ("time", text(n.time)), ("seq", num(n.seq))]) },
+        "cursor" => match read_cursor(str_at(v, "s")) { .Some(c) => text(cursor_text(c)), .None => .Null },
+        "plugin.id" => flag(plugin_id_ok(str_at(v, "s"))),
+        "release" => text(release_address(str_at(v, "s"))),
+        "short" => text(short_id(str_at(v, "s"))),
+        "canonical" => text(header_case(str_at(v, "s"))),
+        "disposition" => { let (kind, name) = (str_at(v, "s"), str_at(v, "name")); maybe_text(header_param(kind, name)) },
+        "url" => match read_address(str_at(v, "s")) { .Some(a) => obj([("scheme", text(a.scheme)), ("host", text(a.host)), ("name", text(a.name)), ("port", text(a.port)), ("path", text(a.path)), ("user", flag(a.user)), ("query", text(a.query))]), .None => .Null },
+        "keys" => {
+            let s = settings.Settings.parse(bytes_at(v, "yaml")) catch { settings.Refused { .. } => return .Null }
+            let out: Vec<std.json.Value> = []
+            for k in up_keys(s) { out.push(list([text(k.provider), num(k.at.to_i64()), text(k.index), text(k.id)])) }
+            list(out)
+        },
+        "form" => match try form_files(str_at(v, "kind"), bytes_at(v, "body")) {
+            .Ok(all) => { let out: Vec<std.json.Value> = []; for f in all { out.push(list([text(f.field), text(f.name), text(std.enc.base64_str(f.data, .Standard))])) }; list(out) },
+            .Err(_) => .Null,
+        },
+        "patch" => match try read_patch(at(v, "body")) {
+            .Ok(p) => { let d = at(v, "doc"); apply_patch(p, mut d); obj([("doc", d)]) },
+            .Err(e) => obj([("error", text(e.why))]),
+        },
+        "quota" => quota_json(accounts.Provider.from_text(str_at(v, "provider")) ?? .Antigravity, go_quota(at(v, "quota"))),
+        "retry" => match whole({ let d = at(v, "doc"); accounts.canonical_keys(mut d); d }.get_view("request_retry")) { .Some(n) => if n >= 0 { num(n) } else { .Null }, .None => .Null },
+        "index" => text(account_index(go_account(at(v, "account")), str_at(v, "path"))),
+        "ask" => match try read_ask(bytes_at(v, "body")) { .Ok(q) => text(q.index), .Err(_) => .Null },
+        "proxy.for" => {
+            let c: Caller = if at(v, "account").is_null() { .Nobody } else { .Account(go_account(at(v, "account"))) }
+            if str_at(v, "key_proxy") != "" { c = .Key(go_key("", str_at(v, "key_proxy"))) }
+            text(proxy_for(str_at(v, "asked"), c, Seat { settings: go_settings(str_at(v, "global")), now: 0 }))
+        },
+        _ => text("no such function: $op"),
+    }
+}
+priv fn go_key(key: str, proxy: str) -> UpKey { UpKey { id: "", provider: "", at: 0, api_key: key.clone(), base_url: "", proxy_url: proxy.clone(), index: "", twin: "" } }
+/// The settings of an empty config, but for the proxy.
+priv fn go_settings(proxy: str) -> settings.Settings {
+    let .Some(s) = read_settings(std.bytes.of_str("config-version: 8\nserver:\n  port: 1\n")) else { assert false; return go_settings(proxy) }
+    s.requests.proxy_url.value = proxy.clone()
+    s
+}
+
+/// One account's row, or the logs, from the real disk.
+priv fn go_disk(op: str, v: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } {
+    if op == "entry" {
+        let now = int_at(v, "now")
+        let row = Row { a: go_account(at(v, "account")), live: go_live(at(v, "live")), path: str_at(v, "path"), size: int_at(v, "size"), modified_ns: int_at(v, "modified") }
+        let e = entry(row, yes_at(v, "v8"), now)
+        accounts.put(mut e, "auth_index", text(str_at(v, "index")))
+        return e
+    }
+    if op == "log.times" {
+        let z = Zone {}
+        let line = line_time(str_at(v, "line"), mut z)
+        return list([num(line), maybe_num(log_age(str_at(v, "name"), mut z))])
+    }
+    if op == "config.read" {
+        let file = bytes_at(v, "yaml")
+        let now = read_settings(file) ?? go_settings("")
+        if now.server.id == "" { now.server.id = str_at(v, "server_id") }
+        return go_response(read_config(Request { method: "GET", path: "", query: str_at(v, "query"), client: "" }, file, config_parts(str_at(v, "rest")), yes_at(v, "raw_yaml"), Seat { settings: now, now: 0 }))
+    }
+    let s = Seat { settings: go_settings(""), now: 0 }
+    s.settings.observability.log_to_file = yes_at(v, "to_file")
+    s.settings.observability.request_log = yes_at(v, "request_log")
+    let r = go_request(at(v, "request"))
+    provide { LogFolder.OnDisk(str_at(v, "dir")) } {
+        if op == "logs.lines" {
+            let z = Zone {}
+            let got = read_lines(LogFile { name: str_at(v, "name"), size: int_at(v, "to").to_u64(), modified_ns: 0 }, int_at(v, "from").to_u64(), int_at(v, "to").to_u64(), int_at(v, "limit").to_u64(), false, mut z) catch { Unread { why } => return obj([("error", text(why))]) }
+            let .Some(l) = got else { return .Null }
+            return obj([("lines", texts(l.lines)), ("end", num(l.end.to_i64())), ("latest", num(l.latest)), ("full", flag(l.full))])
+        }
+        go_response(match op { "logs" => logs(r, s), "logs.clear" => logs_clear(s), "logs.errors" => error_logs(s), "logs.error" => error_log(str_at(v, "rest")), _ => request_log(str_at(v, "rest")) })
+    }
+}
+
+/// The world as a Go test set it up.
+layer GoTraffic(world: std.json.Value): Traffic {
+    fn in_flight() -> InFlight {
+        let f = at(world, "in_flight")
+        let out = InFlight { count: int_at(f, "count"), oldest: when_at(f, "oldest") }
+        let by = at(f, "by"); if by.is_object() { for k in accounts.keys_of(by) { out.by_provider.push((k.clone(), int_at(by, k))) } }
+        out
+    }
+    fn live(id: str) -> Live { go_live(at(at(world, "live"), id)) }
+    fn reset(_id: str) -> Vec<str> { [] }
+    fn release_session(_s: str) -> Released { Released {} }
+    fn release_account(_id: str) -> Released { Released {} }
+    fn verify(_id: str, _model: str) fails { Unverified } {}
+    fn take_usage(_most: i64) -> Vec<str> { [] }
+    fn config_saved(_file: Vec<u8>) {}
+    fn accounts_changed() {}
+}
+/// The call leaves through Go: the first time round it's written down, the second time it's answered.
+shareable service Post { fn wrote(c: Call); fn call() -> Option<Call>; fn note(line: str); fn notes() -> Vec<str> }
+priv fn empty_post() -> std.sync.Shared<std.sync.Mutex<Option<Call>>> { std.sync.Shared.new_mutex<Option<Call>>(.None) }
+priv fn no_notes() -> std.sync.Shared<std.sync.Mutex<Vec<str>>> { std.sync.Shared.new_mutex<Vec<str>>([]) }
+layer Post.Box: Post {
+    let c: std.sync.Shared<std.sync.Mutex<Option<Call>>> = empty_post()
+    let said: std.sync.Shared<std.sync.Mutex<Vec<str>>> = no_notes()
+    fn note(line: str) { said.with_mutex({ mut all => all.push(line.clone()) }) }
+    fn notes() -> Vec<str> { said.with_mutex({ mut all => all.clone() }) }
+    fn wrote(x: Call) { c.with_mutex({ mut mine => mine = .Some(x.clone()) }) }
+    fn call() -> Option<Call> { c.with_mutex({ mut mine => mine.clone() }) }
+}
+layer GoOut(answer: std.json.Value): Outbound needs { Post } {
+    fn call(c: Call) -> Answer fails { Unreached } {
+        Post.wrote(c)
+        if answer.is_null() || yes_at(answer, "failed") { fail Unreached { partial: yes_at(answer, "partial") } }
+        let out = Answer { status: int_at(answer, "status").to_u32(), body: bytes_at(answer, "body") }
+        for h in each(at(answer, "headers")) { out.headers.push(go_header(h)) }
+        out
+    }
+}
+layer NoWire: accounts.Wire { fn send(_r: accounts.Request) -> accounts.Response fails { accounts.WireError } { fail .NotSent } }
+layer Noted: Notes needs { Post } { fn warn(line: str) { Post.note(line) } }
+
+priv fn go_world(op: str, v: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let r = go_request(at(v, "request"))
+    let d = Dashboard.open(Options {}) catch { std.os.Errno { .. } => return .Null }
+    defer Dashboard.close(move d)
+    let k = accounts.Keeper.open(str_at(v, "auth_dir"), accounts.Policy {}) catch { std.sys.IoError { .. } => return .Null }
+    defer accounts.Keeper.close(move k)
+    provide { GoTraffic(v), Noted, ConfigFile.OnDisk(str_at(v, "config")), accounts.Power.Always, NoWire, Post.Box, GoOut(at(v, "answer")) } {
+        if op == "download" { return go_response(download(k, r)) }
+        if op == "in_flight" { return go_response(in_flight()) }
+        if op == "api" {
+            let q = read_ask(r.body) catch { Unfit {} => return go_response(refusal(400, "invalid body")) }
+            let c: Caller = if !at(v, "account").is_null() { .Account(go_account(at(v, "account"))) } else if str_at(v, "key") != "" { .Key(go_key(str_at(v, "key"), str_at(v, "key_proxy"))) } else { .Nobody }
+            let out = call_as(k, q, c, yes_at(v, "v8"), Seat { settings: go_settings(str_at(v, "global")), now: int_at(v, "now") })
+            if at(v, "answer").is_null() { if Post.call() is .Some(x) {
+                let heads: Vec<std.json.Value> = []
+                for h in x.headers { heads.push(list([text(h.name), text(h.value)])) }
+                return obj([("call", obj([("method", text(x.method)), ("url", text(x.url)), ("host", text(x.host)), ("proxy", text(x.proxy)), ("headers", list(heads)), ("body", text(std.enc.base64_str(x.body, .Standard)))]))])
+            } }
+            return go_response(out)
+        }
+        let now = current_config(d)
+        let s = Seat { settings: now ?? go_settings(""), now: int_at(v, "now") }
+        // What the proxy knew before the file lost its id, or before the test changed it.
+        if s.settings.server.id == "" { s.settings.server.id = str_at(v, "server_id") }
+        let id = s.settings.server.id.clone()
+        let out = match op {
+            "config" => config_request(d, r, str_at(v, "rest"), yes_at(v, "yaml"), s),
+            "profiles" => profiles_request(d, k, r, str_at(v, "rest"), s),
+            "profile.keys" => keys_request(d, r, str_at(v, "rest")),
+            "profile.preview" => preview_request(d, k, r, s),
+            "profile.capabilities" => capabilities(),
+            _ => refusal(500, "no such function: $op"),
+        }
+        if op == "config" && id != "" && out.headers.find_index({ h => h.name == "X-CPA-SERVER-ID" }) is .None { out = out.with("X-CPA-SERVER-ID", id) }
+        let said = go_response(out)
+        accounts.put(mut said, "notes", texts(Post.notes()))
+        said
+    }
+}
+
+/// Writes the answer into `out` and returns its length. If that's more than `out` holds, nothing was
+/// written. The caller asks again with more room, or for an edit brings enough to begin with.
+@export("bp_go_dashboard")
+pub fn bp_go_dashboard(op: [u8], args: [u8], mut out: [u8]) -> i64 {
+    let v = std.json.Value.parse_bytes(args) catch { std.json.Bad { .. } => return -1 }
+    let name = std.text.from_utf8_lossy(op)
+    let r = accounts.render(match name {
+        "entry" | "log.times" | "config.read" | "logs" | "logs.clear" | "logs.errors" | "logs.error" | "logs.request" | "logs.lines" => provide { std.sys.SystemFs, std.sys.Clock.Live } { go_disk(name, v) },
+        "download" | "in_flight" | "api" | "config" | "profiles" | "profile.keys" | "profile.preview" | "profile.capabilities" => provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } { go_world(name, v) },
+        _ => go_rule(name, v),
+    })
+    if r.len() <= out.len { for i in 0..r.len() { out[i] = r.byte(i) } }
+    r.len().to_i64()
+}

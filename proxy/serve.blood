@@ -62,9 +62,9 @@ const LIMITS: http.ConnLimits = http.ConnLimits { max_head: 32_768, max_body: 33
 
 /// Accepts connections until told to stop, then returns once its current one has finished.
 pub fn worker(site: Site, books: std.sync.Mutex<quota.Ledger>, listener: std.os.Fd)
-    needs { Bridge, Board, Minds, quota.Mind, quota.Journal, std.sys.Net, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    needs { pipe.Bridge, Loader, Board, Minds, quota.Mind, quota.Journal, std.sys.Net, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     while !Board.stopping() {
-        if Bridge.wait_readable(listener.borrow().raw_fd(), 200) == 0 { continue }
+        if pipe.Bridge.wait_readable(listener.borrow().raw_fd(), 200) == 0 { continue }
         let got: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(listener)
         if move got is .Some(fd) {
             // macOS hands accepted sockets the listener's non-blocking flag.
@@ -75,7 +75,7 @@ pub fn worker(site: Site, books: std.sync.Mutex<quota.Ledger>, listener: std.os.
 }
 
 priv fn connection(site: Site, books: std.sync.Mutex<quota.Ledger>, fd: std.os.Fd)
-    needs { Bridge, Board, Minds, quota.Mind, quota.Journal, std.sys.Net, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    needs { pipe.Bridge, Loader, Board, Minds, quota.Mind, quota.Journal, std.sys.Net, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let rx = std.bytes.Bytes.new()
     loop {
         let scan: u64 = 0
@@ -85,7 +85,7 @@ priv fn connection(site: Site, books: std.sync.Mutex<quota.Ledger>, fd: std.os.F
                 .Whole { req } => break req,
                 .Refused { status, .. } => { reply(fd, status, "invalid_request", "this request isn't one the proxy can read", false); return },
                 .More => {
-                    if Bridge.wait_readable(fd.borrow().raw_fd(), 500) == 0 {
+                    if pipe.Bridge.wait_readable(fd.borrow().raw_fd(), 500) == 0 {
                         quiet += 1
                         if quiet > (if rx.is_empty() { 10 } else { 60 }) || (Board.stopping() && rx.is_empty()) { return }
                         continue
@@ -107,7 +107,7 @@ priv fn connection(site: Site, books: std.sync.Mutex<quota.Ledger>, fd: std.os.F
 
 /// Handles one request. Answers whether the connection can carry another.
 priv fn answer(site: Site, books: std.sync.Mutex<quota.Ledger>, fd: std.os.Fd, req: http.Request) -> bool
-    needs { Bridge, Board, Minds, quota.Mind, quota.Journal, std.sys.Net, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    needs { pipe.Bridge, Loader, Board, Minds, quota.Mind, quota.Journal, std.sys.Net, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     // This proxy spends real quota for whoever reaches it, so no web page may: a page can't send a
     // request without an Origin, nor name this host after rebinding its own.
     let host = req.header("host") ?? ""
@@ -160,7 +160,7 @@ const SILENCE_US: u64 = 300_000_000
 /// has seen nothing. Once a byte has gone out, a failure is passed on as it is: a cut connection,
 /// never a clean ending the provider didn't send.
 priv fn forward(site: Site, books: std.sync.Mutex<quota.Ledger>, fd: std.os.Fd, dialect: quota.Dialect, req: http.Request) -> bool
-    needs { Bridge, Board, quota.Mind, quota.Journal, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    needs { pipe.Bridge, Board, quota.Mind, quota.Journal, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let ask = read_ask(dialect, req.body_bytes(), req) catch { BadAsk { why } => return reply(fd, 400, "invalid_request", why, true) }
     let id = Board.next_id()
     let t0 = wall_us()
@@ -224,7 +224,7 @@ priv fn upstream_headers(to: Target, dialect: quota.Dialect, req: http.Request) 
 /// One try on one pool, from lease to settlement. The lease is closed on every path: it's linear, so
 /// a path that forgot wouldn't compile.
 priv fn carry(site: Site, books: std.sync.Mutex<quota.Ledger>, fd: std.os.Fd, id: u64, ask: Ask, req: http.Request, mut log: flight.FlightRow, move lease: quota.broker.Lease) -> Try
-    needs { Bridge, Board, quota.Mind, quota.Journal, std.sys.Net, std.sys.Clock } {
+    needs { pipe.Bridge, Board, quota.Mind, quota.Journal, std.sys.Net, std.sys.Clock } {
     let g = lease.grant()
     let p = g.pool.index().to_i64()
     log.pool = p
@@ -248,7 +248,7 @@ priv fn carry(site: Site, books: std.sync.Mutex<quota.Ledger>, fd: std.os.Fd, id
     }
     let path: str = match ask.q.dialect { .Messages => "/v1/messages", .Responses => "/v1/responses", .Chat => target.chat_path.clone() }
     let body: Vec<u8> = if g.model == ask.q.model { [b for b in req.body_bytes()] } else { with_model(req.body_bytes(), log.ran) }
-    let .Some(up) = Upstream.open("${target.base}$path", upstream_headers(target, ask.q.dialect, req), body, target.ca) else {
+    let .Some(up) = pipe.Upstream.open("${target.base}$path", upstream_headers(target, ask.q.dialect, req), body, target.ca) else {
         quota.broker.close(books, move lease, .Outage)
         event(id, "couldn't start", p, 0, "")
         return .Again
@@ -310,8 +310,8 @@ priv fn push_size(mut tx: std.bytes.Bytes, n: u64) {
 }
 
 /// Copies the body to the client as it comes, unchanged. Answers "done", "cut" or "client left".
-priv fn stream(fd: std.os.Fd, up: Upstream, client: i32, id: u64, pool: quota.Pool, mind: u64, mut log: flight.FlightRow, mut tail: str) -> str
-    needs { Bridge, Board, std.sys.Net, std.sys.Clock } {
+priv fn stream(fd: std.os.Fd, up: pipe.Upstream, client: i32, id: u64, pool: quota.Pool, mind: u64, mut log: flight.FlightRow, mut tail: str) -> str
+    needs { pipe.Bridge, Board, std.sys.Net, std.sys.Clock } {
     let buf: [u8; 65_536] = [0; 65_536]
     let tx = std.bytes.Bytes.with_capacity(65_600)
     let recent = std.bytes.Bytes.new()

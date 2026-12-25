@@ -1,0 +1,588 @@
+/// How hard the model is asked to think: read from a request in any of the four dialects, checked
+/// against what the model can do, and written back in the dialect the provider speaks.
+namespace upstream
+
+/// What the catalogue says about one model.
+pub struct Model {
+    pub id: str
+    /// The family the catalogue files it under: `claude` or `openai`.
+    pub family: str = ""
+    pub max_tokens: i64 = 0
+    pub thinks: bool = false
+    pub levels: Vec<str> = []
+    pub modes: Vec<str> = []
+    pub min: i64 = 0
+    pub max: i64 = 0
+    pub zero_allowed: bool = false
+    pub dynamic_allowed: bool = false
+    pub disable_type: str = ""
+    /// It accepts `configuration_update` items in the middle of a conversation.
+    pub updates: bool = false
+    /// The entry is from the account's own list. The client's own words for effort then count, not
+    /// what a translation made of them, and `xhigh` and `max` stand in for each other.
+    pub own: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum Mode { Budget, Level, Off, Auto }
+
+priv struct Effort { mode: Mode, budget: i64, level: str }
+
+/// Why a request was refused before it was sent.
+pub struct Refused { pub status: u16 = 400, pub message: str }
+
+priv fn no_effort() -> Effort { Effort { mode: .Budget, budget: 0, level: "" } }
+priv fn off() -> Effort { Effort { mode: .Off, budget: 0, level: "" } }
+priv fn auto() -> Effort { Effort { mode: .Auto, budget: -1, level: "" } }
+priv fn at_level(l: str) -> Effort { Effort { mode: .Level, budget: 0, level: l.clone() } }
+priv fn at_budget(n: i64) -> Effort { if n == 0 { off() } else if n == -1 { auto() } else { Effort { mode: .Budget, budget: n, level: "" } } }
+priv fn is_set(e: Effort) -> bool { !(e.mode is .Budget) || e.budget != 0 || e.level != "" }
+
+/// Go's `strings.TrimSpace`: Unicode white space goes too.
+pub fn trim(s: str) -> str {
+    let from: u64 = 0
+    let to = s.len()
+    while from < to {
+        let n = space_at(s, from)
+        if n == 0 { break }
+        from += n
+    }
+    while to > from {
+        let k = to - 1
+        while k > from && (s.byte(k) & 0xC0) == 0x80 { k -= 1 }
+        if space_at(s, k) == 0 { break }
+        to = k
+    }
+    s[from..to].clone()
+}
+
+/// How many bytes of white space start at `i`, or 0.
+priv fn space_at(s: str, i: u64) -> u64 {
+    let c = s.byte(i)
+    if c == ' ' || (c >= 9 && c <= 13) { return 1 }
+    if c == 0xC2 && (s.byte(i + 1) == 0x85 || s.byte(i + 1) == 0xA0) { return 2 }
+    if c == 0xE1 && s.byte(i + 1) == 0x9A && s.byte(i + 2) == 0x80 { return 3 }
+    if c == 0xE2 && s.byte(i + 1) == 0x80 {
+        let d = s.byte(i + 2)
+        if (d >= 0x80 && d <= 0x8A) || d == 0xA8 || d == 0xA9 || d == 0xAF { return 3 }
+    }
+    if c == 0xE2 && s.byte(i + 1) == 0x81 && s.byte(i + 2) == 0x9F { return 3 }
+    if c == 0xE3 && s.byte(i + 1) == 0x80 && s.byte(i + 2) == 0x80 { return 3 }
+    0
+}
+
+priv fn low(s: str) -> str { std.text.lower(trim(s)) }
+
+/// A model name without its thinking suffix, `name(high)`, and the suffix if there is one.
+pub fn split_model(model: str) -> (str, Option<str>) {
+    let open = model.rfind("(") catch { NotFound => return (model.clone(), .None) }
+    if !model.ends_with(")") { return (model.clone(), .None) }
+    (model[..open].clone(), .Some(model[open + 1..model.len() - 1].clone()))
+}
+
+priv fn effort_of_suffix(raw: str) -> Effort {
+    let l = std.text.lower(raw)
+    match l {
+        "none" => off(),
+        "auto" | "-1" => auto(),
+        "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => at_level(l),
+        _ => {
+            if raw == "" { return no_effort() }
+            let plus = if raw.starts_with("+") { raw[1..].clone() } else { raw.clone() }
+            if !digits(plus, false) { return no_effort() }
+            let n = std.num.parse_i64(plus) catch { std.Malformed { .. } => return no_effort(), std.Overflow { .. } => return no_effort() }
+            if n == 0 { off() } else { Effort { mode: .Budget, budget: n, level: "" } }
+        }
+    }
+}
+
+priv fn budget_of(level: str) -> Option<i64> {
+    match std.text.lower(level) {
+        "none" => .Some(0), "auto" => .Some(-1), "minimal" => .Some(512), "low" => .Some(1024), "medium" => .Some(8192),
+        "high" => .Some(24576), "xhigh" => .Some(32768), "max" => .Some(128000), _ => .None,
+    }
+}
+
+priv fn level_of(budget: i64) -> Option<str> {
+    if budget < -1 { return .None }
+    .Some(if budget == -1 { "auto" } else if budget == 0 { "none" } else if budget <= 512 { "minimal" } else if budget <= 1024 { "low" }
+        else if budget <= 8192 { "medium" } else if budget <= 24576 { "high" } else if budget <= 32768 { "xhigh" } else { "max" })
+}
+
+priv fn effort_word(raw: str) -> Effort {
+    let t = trim(raw)
+    let l = std.text.lower(t)
+    if l == "" { no_effort() } else if l == "none" { off() } else if l == "auto" { auto() } else if budget_of(l) is .Some(_) { at_level(l) } else { at_level(t) }
+}
+
+priv fn lowered(e: Effort) -> Effort { if e.mode is .Level { at_level(std.text.lower(e.level)) } else { Effort { mode: e.mode, budget: e.budget, level: e.level.clone() } } }
+
+priv fn effort_in_claude(b: Json) -> Effort {
+    let t = b.get("thinking.type").text()
+    if t == "disabled" { return off() }
+    let word = b.get("output_config.effort")
+    if b.get("thinking").is_null() || t == "adaptive" || t == "auto" {
+        return if word.is_text() { lowered(effort_word(word.text())) } else { no_effort() }
+    }
+    let budget = b.get("thinking.budget_tokens")
+    if budget.is_number() { return at_budget(budget.int()) }
+    if t != "enabled" { return no_effort() }
+    if word.is_text() && trim(word.text()) != "" { return lowered(effort_word(word.text())) }
+    auto()
+}
+
+priv fn effort_in(b: Json, dialect: str) -> Effort {
+    match dialect {
+        "claude" => effort_in_claude(b),
+        "openai" => { let v = b.get("reasoning_effort"); if v.is_text() { effort_word(v.text()) } else { no_effort() } }
+        "codex" => { let v = b.get("reasoning.effort"); if v.is_text() { effort_word(v.text()) } else { no_effort() } }
+        _ => no_effort(),
+    }
+}
+
+/// The effort the last `configuration_update` item asks for.
+priv fn updated_effort(b: Json) -> Effort {
+    let last: str = ""
+    if b.get("input").is_array() {
+        for item in b.get("input").items() {
+            if !item.get("type").is("configuration_update") { continue }
+            let v = item.get("reasoning.effort")
+            if v.is_text() && low(v.text()) != "" { last = low(v.text()) }
+        }
+    }
+    if last == "" { no_effort() } else if last == "none" { off() } else if last == "auto" { auto() } else { at_level(last) }
+}
+
+const ORDER: [str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"]
+
+priv fn rank(level: str) -> i64 {
+    for i in 0..6u64 { if std.text.eq_ignore_ascii_case(level, ORDER[i]) { return i.to_i64() } }
+    -1
+}
+
+priv fn has_level(m: Model, level: str) -> bool {
+    for l in m.levels { if std.text.eq_ignore_ascii_case(l, level) { return true } }
+    false
+}
+
+/// The level the model has that is nearest to the one asked for; the lower one on a tie.
+priv fn nearest(m: Model, level: str) -> str {
+    if m.levels.len() == 0 || has_level(m, level) || rank(level) < 0 { return level.clone() }
+    let best: i64 = -1
+    let far: i64 = 7
+    for l in m.levels {
+        let r = rank(l)
+        if r < 0 { continue }
+        let d = (rank(level) - r).abs()
+        if d < far || (d == far && r < best) { best = r; far = d }
+    }
+    if best < 0 { level.clone() } else { ORDER[best.to_u64()].clone() }
+}
+
+priv fn lowest(m: Model) -> Option<str> {
+    let best: i64 = -1
+    for l in m.levels { let r = rank(l); if r >= 0 && (best < 0 || r < best) { best = r } }
+    if best < 0 { .None } else { .Some(ORDER[best.to_u64()].clone()) }
+}
+
+priv fn family_of(dialect: str) -> str { if dialect == "openai" || dialect == "codex" || dialect == "openai-response" { "openai" } else { dialect.clone() } }
+
+/// Checks what was asked against what the model can do. Asking in one provider's dialect for another's
+/// model rounds to the nearest level it has; asking a model in its own dialect for a level it lacks is
+/// refused, as the provider would.
+priv fn fit(asked: Effort, m: Model, from: str, to: str, suffix: bool) -> Effort fails { Refused } {
+    let e = Effort { mode: asked.mode, budget: asked.budget, level: asked.level.clone() }
+    let has_budget = m.min > 0 || m.max > 0
+    let has_levels = m.levels.len() > 0
+    let known = m.family == "claude" || m.family == "openai"
+    let mixed = known && (family_of(from) != m.family || family_of(to) != m.family)
+    let same = family_of(from) == family_of(to)
+    if e.mode is .Level {
+        let l = low(e.level)
+        if l == "disabled" && !suffix && (from == "openai-response" || from == "codex") && to == "codex" && m.modes.contains("persistent") { return at_level(l) }
+        e.level = l
+    }
+    let was_level = e.mode is .Level
+    if has_budget && !has_levels {
+        if e.mode is .Level && e.level != "auto" {
+            let .Some(n) = budget_of(e.level) else { fail Refused { message: "unknown level: ${e.level}" } }
+            e = Effort { mode: .Budget, budget: n, level: "" }
+        }
+    } else if has_levels && e.mode is .Budget && (!has_budget || (to == "claude" && from != "claude")) {
+        let .Some(l) = level_of(e.budget) else { fail Refused { message: "budget ${e.budget} cannot be converted to a valid level" } }
+        e = at_level(l)
+    }
+    if e.mode is .Level && has_levels && (!was_level || !same || mixed) { e.level = nearest(m, e.level) }
+    let from_level = e.mode is .Budget && was_level
+    if e.mode is .Level && e.level == "none" { e = off() }
+    if e.mode is .Level && e.level == "auto" { e = auto() }
+    if e.mode is .Budget && e.budget == 0 { e = off() }
+    if has_levels && e.mode is .Level && !has_level(m, e.level) {
+        let names: Vec<str> = []
+        for l in m.levels { names.push(low(l)) }
+        let shown = quoted(e.level, false)
+        fail Refused { message: "level $shown not supported, valid levels: ${std.text.join(names, ", ")}" }
+    }
+    if !suffix && same && !mixed && e.mode is .Budget && !from_level && has_budget && (e.budget < m.min || e.budget > m.max) {
+        fail Refused { message: "budget ${e.budget} out of range [${m.min},${m.max}]" }
+    }
+    if e.mode is .Auto && !m.dynamic_allowed {
+        if has_levels && !has_budget { e = at_level(nearest(m, "medium")) }
+        else {
+            let mid = (m.min + m.max) / 2
+            e = if mid <= 0 && m.zero_allowed { off() } else { Effort { mode: .Budget, budget: if mid <= 0 { m.min } else { mid }, level: "" } }
+        }
+    }
+    if e.mode is .Off && to == "claude" {
+        if !m.zero_allowed && lowest(m) is .Some(l) { return at_level(l) }
+        return off()
+    }
+    if !(e.mode is .Level) {
+        if e.budget != -1 {
+            if e.budget == 0 && !m.zero_allowed { e.budget = m.min }
+            else if has_budget && !(e.budget == 0 && m.zero_allowed) { e.budget = if e.budget < m.min { m.min } else if e.budget > m.max { m.max } else { e.budget } }
+        }
+        if e.mode is .Off && has_levels && (e.budget > 0 || (!m.zero_allowed && !has_level(m, "none"))) && lowest(m) is .Some(l) { e.level = l.clone() }
+    }
+    e
+}
+
+priv fn drop_empty(mut d: Doc, path: str) {
+    let v = d.get(path)
+    if v.is_object() && v.count() == 0 { let _ = Doc.delete(mut d, path) }
+}
+
+priv fn drop_effort(mut d: Doc) {
+    let _ = Doc.delete(mut d, "output_config.effort")
+    drop_empty(mut d, "output_config")
+}
+
+priv fn stop_claude(mut d: Doc, m: Model) {
+    let _ = Doc.put_raw(mut d, "thinking", "{}")
+    let _ = Doc.put(mut d, "thinking.type", if m.disable_type == "" { "disabled" } else { m.disable_type })
+    drop_effort(mut d)
+}
+
+priv fn write_claude(mut d: Doc, e: Effort, m: Model) {
+    let levels = m.levels.len() > 0 || !m.thinks
+    let budget = e.budget
+    match e.mode {
+        .Off => return stop_claude(mut d, m),
+        .Auto => {
+            let _ = Doc.put(mut d, "thinking.type", if m.levels.len() > 0 { "adaptive" } else { "enabled" })
+            let _ = Doc.delete(mut d, "thinking.budget_tokens")
+            return drop_effort(mut d)
+        }
+        .Level => {
+            if e.level == "" { return }
+            if levels {
+                let _ = Doc.put(mut d, "thinking.type", "adaptive")
+                let _ = Doc.delete(mut d, "thinking.budget_tokens")
+                let _ = Doc.put(mut d, "output_config.effort", e.level)
+                return
+            }
+            let .Some(n) = budget_of(e.level) else { return }
+            budget = n
+        }
+        .Budget => {}
+    }
+    if budget == 0 { return stop_claude(mut d, m) }
+    let _ = Doc.put(mut d, "thinking.type", "enabled")
+    let _ = Doc.put_int(mut d, "thinking.budget_tokens", budget)
+    drop_effort(mut d)
+    if !m.thinks || budget < 0 { return }
+    let limit = d.get("max_tokens").int()
+    if limit <= 0 && m.max_tokens > 0 {
+        limit = m.max_tokens
+        let _ = Doc.put_int(mut d, "max_tokens", limit)
+    }
+    let fitted = if limit > 0 && budget >= limit { limit - 1 } else { budget }
+    if m.min > 0 && fitted >= 0 && fitted < m.min { return stop_claude(mut d, m) }
+    if fitted != budget { let _ = Doc.put_int(mut d, "thinking.budget_tokens", fitted) }
+}
+
+priv fn codex_word(e: Effort, m: Model) -> Option<str> {
+    if !m.thinks {
+        return match e.mode {
+            .Level => if e.level == "" { .None } else { .Some(e.level.clone()) },
+            .Off => .Some(if e.level == "" { "none" } else { e.level.clone() }),
+            .Auto => .Some("auto"),
+            .Budget => level_of(e.budget),
+        }
+    }
+    if e.mode is .Level { return .Some(e.level.clone()) }
+    if !(e.mode is .Off) { return .None }
+    if e.budget == 0 && (m.zero_allowed || has_level(m, "none")) { return .Some("none") }
+    if e.level != "" { return .Some(e.level.clone()) }
+    if m.levels.len() > 0 { .Some(m.levels[0].clone()) } else { .None }
+}
+
+priv fn write_effort(mut d: Doc, e: Effort, m: Model, to: str) {
+    if to == "claude" { return write_claude(mut d, e, m) }
+    if codex_word(e, m) is .Some(w) { let _ = Doc.put(mut d, "reasoning.effort", w) }
+}
+
+/// Takes `configuration_update` items out of a request to a model that doesn't know them.
+priv fn drop_updates(mut d: Doc) {
+    if !d.get("input").is_array() { return }
+    let gone: Vec<u64> = []
+    let items = d.get("input").items()
+    for i in 0..items.len() { if items[i].get("type").is("configuration_update") { gone.push(i) } }
+    for k in 0..gone.len() { let _ = Doc.delete(mut d, "input.${gone[gone.len() - 1 - k]}") }
+}
+
+/// Rounds the efforts a native Responses request names to levels the model has.
+priv fn round_updates(mut d: Doc, m: Model, from: str, skip_top: bool) fails { Refused } {
+    if !m.thinks || m.levels.len() == 0 { return }
+    let paths: Vec<str> = []
+    if !skip_top { paths.push("reasoning.effort") }
+    if d.get("input").is_array() {
+        let items = d.get("input").items()
+        for i in 0..items.len() { if items[i].get("type").is("configuration_update") { paths.push("input.$i.reasoning.effort") } }
+    }
+    for p in paths {
+        let v = d.get(p)
+        if !v.is_text() || trim(v.text()) == "" || has_level(m, v.text()) { continue }
+        let word = codex_word(fit(at_level(low(v.text())), m, from, "codex", false)?, m) ?? ""
+        if word != "" && !v.is(word) { let _ = Doc.put(mut d, p, word) }
+    }
+}
+
+/// Whether to show a summary of the thinking: `.None` when the request doesn't say, then off, or a
+/// detail level.
+priv struct Summary { said: bool = false, on: bool = false, detail: str = "" }
+
+priv fn shown(detail: str) -> Summary { Summary { said: true, on: true, detail: detail.clone() } }
+priv fn hidden() -> Summary { Summary { said: true } }
+
+const GOOGLE_SUMMARY: [str; 16] = [
+    "extra_body.google.thinking_config.include_thoughts", "extra_body.google.thinking_config.includeThoughts",
+    "extra_body.google.thinkingConfig.include_thoughts", "extra_body.google.thinkingConfig.includeThoughts",
+    "extra_body.extra_body.google.thinking_config.include_thoughts", "extra_body.extra_body.google.thinking_config.includeThoughts",
+    "google.thinking_config.include_thoughts", "google.thinking_config.includeThoughts",
+    "thinking.includeThoughts", "thinking.include_thoughts", "reasoning.includeThoughts", "reasoning.include_thoughts",
+    "generationConfig.thinkingConfig.includeThoughts", "generationConfig.thinkingConfig.include_thoughts",
+    "generation_config.thinking_config.include_thoughts", "generation_config.thinking_config.includeThoughts",
+]
+
+priv fn codex_summary(b: Json) -> Summary {
+    for p in ["reasoning.summary", "reasoning.generate_summary"] {
+        let v = b.get(p)
+        if !v.exists() { continue }
+        if v.is_null() { return hidden() }
+        if !v.is_text() { continue }
+        let l = low(v.text())
+        if l == "auto" || l == "concise" || l == "detailed" { return shown(l) }
+        if l == "none" { return hidden() }
+    }
+    Summary {}
+}
+
+priv fn chat_summary(b: Json) -> Summary {
+    for p in GOOGLE_SUMMARY { let v = b.get(p); if v.is_bool() { return if v.is_true() { shown("auto") } else { hidden() } } }
+    let c = codex_summary(b)
+    if c.said { return c }
+    let v = b.get("reasoning.exclude")
+    if v.is_bool() { return if v.is_true() { hidden() } else { shown("auto") } }
+    for p in ["include_reasoning", "reasoning.enabled"] { let w = b.get(p); if w.is_bool() { return if w.is_true() { shown("auto") } else { hidden() } } }
+    Summary {}
+}
+
+/// Claude takes a display mode only while it is thinking.
+priv fn takes_display(b: Json) -> bool {
+    let t = low(b.get("thinking.type").text())
+    if t == "adaptive" { return true }
+    if t != "enabled" { return false }
+    let n = b.get("thinking.budget_tokens")
+    !n.is_number() || n.int() == -1 || n.int() > 0
+}
+
+/// What a request in `from` says about summaries, as a request to `to` should read it.
+priv fn summary_in(b: Json, from: str, to: str) -> Summary {
+    match from {
+        "claude" => {
+            if !takes_display(b) || !b.get("thinking.display").is_text() { return Summary {} }
+            let l = low(b.get("thinking.display").text())
+            if l == "summarized" || l == "updates" { shown("auto") } else if l == "omitted" { hidden() } else { Summary {} }
+        }
+        "codex" | "openai-response" => codex_summary(b),
+        "openai" => {
+            let s = chat_summary(b)
+            if s.said || to == "claude" || !b.get("reasoning_effort").is_text() { return s }
+            let l = low(b.get("reasoning_effort").text())
+            if l == "" { Summary {} } else if l == "none" { hidden() } else { shown("auto") }
+        }
+        _ => Summary {},
+    }
+}
+
+priv fn write_summary(mut d: Doc, to: str, m: Model, s: Summary) {
+    if !s.said { return }
+    if to == "claude" {
+        if s.on && !d.get("thinking.type").exists() && m.thinks {
+            if m.levels.len() > 0 {
+                let _ = Doc.put(mut d, "thinking.type", "adaptive")
+                let _ = Doc.delete(mut d, "thinking.budget_tokens")
+            } else if m.min > 0 && !(d.get("max_tokens").exists() && d.get("max_tokens").int() <= m.min) {
+                let _ = Doc.put(mut d, "thinking.type", "enabled")
+                let _ = Doc.put_int(mut d, "thinking.budget_tokens", m.min)
+            }
+        }
+        if !takes_display(d.view()) { return }
+        let updates = low(d.get("thinking.display").text()) == "updates"
+        let _ = Doc.put(mut d, "thinking.display", if !s.on { "omitted" } else if updates { "updates" } else { "summarized" })
+        return
+    }
+    if s.on {
+        let _ = Doc.put(mut d, "reasoning.summary", s.detail)
+        let _ = Doc.delete(mut d, "reasoning.generate_summary")
+        return
+    }
+    let _ = Doc.delete(mut d, "reasoning.summary")
+    let _ = Doc.delete(mut d, "reasoning.generate_summary")
+    drop_empty(mut d, "reasoning")
+}
+
+/// The summary setting the translated body doesn't already carry.
+priv fn missing_summary(d: Json, now: Json, first: Json, m: Model, from: str, to: str) -> Summary {
+    let there = summary_in(d, to, to)
+    if there.said { return there }
+    let s = summary_in(now, from, to)
+    if !s.said { return summary_in(first, from, to) }
+    let same = from == to
+    if same { return Summary {} }
+    let fits = if to == "codex" { s.on }
+        else if takes_display(d) { true }
+        else if !s.on || d.get("thinking.type").exists() || !m.thinks { false }
+        else if m.levels.len() > 0 { true }
+        else { m.min > 0 && !(d.get("max_tokens").exists() && d.get("max_tokens").int() <= m.min) }
+    if fits { Summary {} } else { s }
+}
+
+/// `xhigh` or `max` as the model knows them. Each stands in for the other, and `high` for both.
+priv fn high_intent(level: str, m: Model) -> str {
+    let l = low(level)
+    if m.levels.len() == 0 || (l != "xhigh" && l != "max") { return level.clone() }
+    for c in [l.clone(), if l == "max" { "xhigh" } else { "max" }, "high"] { if has_level(m, c) { return c.clone() } }
+    l
+}
+
+/// Takes back the thinking a translation switched on only to show a summary, for a model that counts
+/// in tokens and would need a budget.
+priv fn drop_guess(mut d: Doc, m: Model) {
+    if m.levels.len() > 0 || m.min <= 0 || low(d.get("thinking.type").text()) != "adaptive" { return }
+    for f in ["thinking.type", "thinking.budget_tokens", "thinking.display", "output_config.effort"] { let _ = Doc.delete(mut d, f) }
+    drop_empty(mut d, "thinking")
+    drop_empty(mut d, "output_config")
+}
+
+/// Applies the caller's thinking settings to a request already translated to `to` (`claude` or
+/// `codex`). `source` is the request as it came, in `from`; a suffix on `model`, as in `name(high)`,
+/// wins over the body. `known` is the catalogue's entry, or `.None` for a model it doesn't list.
+pub fn apply_thinking(mut d: Doc, source: [u8], model: str, from: str, to: str, known: Option<Model>) fails { Refused } {
+    let (base, suffix) = split_model(model)
+    let listed = known.is_some()
+    let m = known ?? Model { id: base.clone() }
+    let responses = from == "openai-response" || from == "codex"
+    let src = json(source)
+    // Whether the translation could already say it is judged by the catalogue at large.
+    let common = if m.own && to == "claude" { find(to, base) ?? Model { id: base.clone() } } else { m.clone() }
+    let summary = missing_summary(d.view(), src, src, common, from, to)
+    let asked = no_effort()
+    if responses {
+        asked = updated_effort(src)
+        if !is_set(asked) { asked = effort_in(src, "codex") }
+    }
+    if to == "codex" && !m.updates { drop_updates(mut d) }
+    let native = to == "codex" && responses && m.updates
+    if native {
+        let has = if suffix is .Some(s) { is_set(effort_of_suffix(s)) } else { false }
+        round_updates(mut d, m, from, has)?
+        if suffix is .None { return }
+    }
+    if from == "claude" && to == "claude" && suffix is .None && d.get("thinking").is_null() { return write_summary(mut d, to, m, summary) }
+    if listed && !m.thinks {
+        if to == "codex" {
+            if Doc.delete(mut d, "reasoning.effort") { drop_empty(mut d, "reasoning") }
+        } else if is_set(effort_in(d.view(), to)) || summary.said || d.get("thinking").exists() {
+            let _ = Doc.delete(mut d, "thinking")
+            drop_effort(mut d)
+        }
+        return
+    }
+    let e = no_effort()
+    if suffix is .Some(s) {
+        e = effort_of_suffix(s)
+        if listed && !is_set(e) && !native && trim(s) != "" { e = at_level(trim(s)) }
+    } else {
+        e = asked
+        if !is_set(e) && m.own { e = effort_in(src, if responses { "codex" } else { from }) }
+        if !is_set(e) { e = effort_in(d.view(), if listed { to } else { from }) }
+        if !is_set(e) { e = effort_in(d.view(), if listed { from } else { to }) }
+    }
+    if !is_set(e) {
+        if native { return }
+        if m.own && to == "claude" && from != "claude" && summary_in(src, from, from).on { drop_guess(mut d, m) }
+        return write_summary(mut d, to, m, summary)
+    }
+    if m.own && e.mode is .Level && (from != to || (m.family != "" && family_of(to) != family_of(m.family))) { e.level = high_intent(e.level, m) }
+    let stop = e.mode is .Off || (e.mode is .Budget && e.budget == 0)
+    if listed { e = fit(e, m, from, to, suffix.is_some())? }
+    write_effort(mut d, e, m, to)
+    if (e.mode is .Off && e.budget == 0 && e.level == "") || native { return }
+    if listed && to == "claude" && stop {
+        let _ = Doc.delete(mut d, "thinking.block_binding")
+        return write_summary(mut d, to, m, hidden())
+    }
+    write_summary(mut d, to, m, summary)
+}
+
+/// Reads a catalogue entry, in the form of Go's `models.json`. `served_by` is `claude` or `codex`.
+pub fn model_of(v: Json, served_by: str) -> Model {
+    let t = v.get("thinking")
+    let levels: Vec<str> = []
+    for l in t.get("levels").items() { levels.push(l.text()) }
+    let modes: Vec<str> = []
+    for l in t.get("modes").items() { modes.push(l.text()) }
+    Model {
+        id: v.get("id").text(), family: v.get("type").text(), max_tokens: v.get("max_completion_tokens").int(),
+        thinks: t.is_object(), levels, modes, min: t.get("min").int(), max: t.get("max").int(),
+        zero_allowed: t.get("zero_allowed").bool(), dynamic_allowed: t.get("dynamic_allowed").bool(),
+        disable_type: t.get("disable_type").text(), updates: served_by == "codex" && v.get("support_configuration_update").bool(),
+    }
+}
+
+priv fn find_model(family: str, id: str) -> Option<Model> {
+    let text = catalog_text(if family == "codex" { "codex-pro" } else { family })
+    for v in json(text).items() { if v.get("id").is(id) { return .Some(model_of(v, family)) } }
+    .None
+}
+
+/// The entry for a model as one Codex account lists it, by its plan, or else the catalogue's.
+pub fn find_for_plan(plan: str, model: str) -> Option<Model> {
+    let p = low(plan)
+    let list: str = if p == "free" || p == "plus" || p == "team" { p } else if p == "business" || p == "go" { "team" } else { "pro" }
+    for v in json(catalog_text("codex-$list")).items() { if low(v.get("id").text()) == low(model) { return .Some(Model { own: true, ..model_of(v, "codex") }) } }
+    find("codex", model)
+}
+
+/// The catalogue's entry for a model served by `claude` or `codex`. A dated or `[1m]` Claude name
+/// finds its family's entry.
+pub fn find(provider: str, model: str) -> Option<Model> {
+    let id = trim(model)
+    if find_model(provider, id) is .Some(m) { return .Some(m) }
+    let other = if provider == "codex" { "claude" } else { "codex" }
+    if find_model(other, id) is .Some(m) { return .Some(Model { updates: false, ..m }) }
+    if !id.starts_with("claude-") { return .None }
+    let base = id.clone()
+    if id.ends_with("]") {
+        let cut = id.find("[") catch { NotFound => 0 }
+        if cut > 0 {
+            base = id[..cut].clone()
+            if find_model("claude", base) is .Some(m) { return .Some(m) }
+        }
+    }
+    let n = base.len()
+    if n > 9 && base.byte(n - 9) == '-' && digits(base[n - 8..], false) { return find_model("claude", base[..n - 9]) }
+    .None
+}

@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2329  # `step` calls the functions by name
+# Every check a commit on main has to pass. CI and the pre-push hook both run this.
+#
+#   scripts/check.sh
+#
+# With a Go checkout from parity/setup.sh (macOS only) it also judges the proxy against CLIProxyAPI.
+set -uo pipefail
+cd "$(dirname "$0")/.." || exit 1
+bad=0
+step() { local name=$1; shift; echo "== $name"; "$@" || { echo "FAILED: $name"; bad=1; }; }
+# A failed link leaves the old binary in place, so that goes first.
+build() { rm -f "build/$2"; blood build "$1" -o "build/$2"; }
+all_scripts() { git ls-files '*.sh' | while read -r f; do head -1 "$f" | grep -q zsh || echo "$f"; done | xargs shellcheck; }
+python() { git ls-files -z '*.py' | xargs -0 python3 -c 'import sys; [compile(open(f).read(), f, "exec") for f in sys.argv[1:]]'; }
+
+mkdir -p build
+step "types and ownership" blood check
+# Optimised, as the proxy ships: unoptimised, the router's proofs come too close to Blood's 30 s a test.
+# One of core's tests runs only without it.
+step "tests: core" blood test core
+for p in live flight accounts settings router upstream google dashboard pipe gateway cockpit; do step "tests: $p" blood test "$p" --release; done
+step "build the proxy" build gateway.main blood-cliproxy
+step "build the quota demo" build proxy.main blood-proxy
+step "the connection under sign-in and refresh" python3 tools/wire.py
+step "python" python
+step "shell scripts" all_scripts
+step "workflows" actionlint
+step "secrets" gitleaks git --no-banner --redact --log-opts HEAD
+if [[ $(uname) == Darwin && -x build/go/go-proxy ]]; then step "the judge" python3 parity/judge.py; else echo "== the judge: skipped, there is no Go proxy here (parity/setup.sh, macOS only)"; fi
+((bad == 0)) && echo "all checks passed"
+exit $bad

@@ -1,0 +1,90 @@
+// Answers for this package's own tests, given by Blood. own.py adds this file by overlay and renames
+// the functions it replaces to go<Name>.
+package common
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"strings"
+
+	"github.com/MoeForge/moego/ojson"
+	blood "github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
+)
+
+// LeftOut is why a request for Claude has to stay with Go, or nothing. Go keeps system turns in place
+// only on requests it dresses up as Claude Code's; without that they go to the top, as in Blood.
+func LeftOut(ctx context.Context, model string, body []byte) string {
+	if ClaudeTopLevelSystemItemsFor(ctx, model) {
+		return ""
+	}
+	turns := ojson.GetBytes(body, "messages")
+	if !turns.Exists() {
+		turns = ojson.GetBytes(body, "input")
+	}
+	talked := false
+	for _, turn := range turns.Array() {
+		role := turn.Get("role").String()
+		if role != "system" && role != "developer" {
+			talked = true
+		} else if talked {
+			return "system turns kept in place, which needs the disguise"
+		}
+	}
+	return ""
+}
+
+// BloodRequest translates a request, with the error types Go's callers look for. Go's functions answer
+// a refusal with a body beside the error, which nothing sends; Blood has none, so it is the client's.
+func BloodRequest(kind, model string, body []byte, stream bool) ([]byte, error) {
+	flag := ""
+	if stream {
+		flag = "1"
+	}
+	got := blood.Call("translate", []byte(kind), body, []byte(model), []byte(flag))
+	if why := string(got[0]); why != "" {
+		if part, ok := strings.CutPrefix(why, "unsupported content part: "); ok {
+			return body, &UnsupportedPartError{Type: part}
+		}
+		return body, errors.New(why)
+	}
+	return got[1], nil
+}
+
+// BloodClaude is a finished Claude answer as Blood reads one. Go's executor turns away answers that
+// lack a start, an end or a model before its translators see them. Blood does both in one step, so a
+// translator's fixture gets whatever of that it leaves out, and one JSON message becomes the events
+// Go itself makes of it.
+func BloodClaude(raw []byte) []byte {
+	data, _ := ClaudeMessagesJSONToSSE(raw)
+	if !bytes.Contains(data, []byte("data:")) {
+		return data
+	}
+	var out bytes.Buffer
+	if !bytes.Contains(data, []byte(`"message_start"`)) {
+		out.WriteString("data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_none\",\"model\":\"claude-none\"}}\n\n")
+	}
+	for _, line := range bytes.Split(data, []byte("\n")) {
+		payload, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
+		if !ok {
+			continue
+		}
+		doc := ojson.NewDoc(bytes.Clone(bytes.TrimSpace(payload)))
+		if doc.Get("type").String() == "message_start" {
+			for path, value := range map[string]string{"message.id": "msg_none", "message.model": "claude-none"} {
+				if doc.Get(path).String() == "" {
+					_ = doc.Set(path, value)
+				}
+			}
+		}
+		out.WriteString("data: ")
+		out.Write(doc.Bytes())
+		out.WriteString("\n\n")
+	}
+	for _, kind := range []string{"message_delta", "message_stop"} {
+		if !bytes.Contains(data, []byte(`"`+kind+`"`)) {
+			out.WriteString("data: {\"type\":\"" + kind + "\"}\n\n")
+		}
+	}
+	return out.Bytes()
+}

@@ -1,0 +1,586 @@
+/// `/v1/messages` answered by a GPT model: the request as Codex takes it.
+namespace upstream
+
+priv fn is_web_search(kind: str) -> bool { kind == "web_search_20250305" || kind == "web_search_20260209" }
+priv fn reference_name(p: Json) -> str { let n = p.get("tool_name").text(); if n == "" { p.get("name").text() } else { n } }
+
+/// Every tool name a request declares, those it declares later or by reference included.
+priv fn message_names(b: Json) -> Names {
+    let names: Vec<str> = []
+    let later: Vec<str> = []
+    if b.get("tools").is_array() {
+        for t in b.get("tools").items() {
+            let n = t.get("name").text()
+            if n == "" { continue }
+            if t.get("defer_loading").bool() { later.push(n) } else { names.push(n) }
+        }
+    }
+    if b.get("messages").is_array() {
+        for m in b.get("messages").items() {
+            if !m.get("content").is_array() { continue }
+            let system = m.get("role").is("system")
+            for p in m.get("content").items() {
+                let kind = p.get("type").text()
+                if system {
+                    if kind != "tool_addition" { continue }
+                    if p.get("tool.type").is("tool_reference") { let n = p.get("tool.name").text(); add_known(mut names, later, if n == "" { p.get("tool.tool_name").text() } else { n }); continue }
+                    let made = p.get("tool.definition")
+                    if made.is_object() && !is_web_search(made.get("type").text()) && !made.get("name").is("") && made.get("name").exists() { names.push(made.get("name").text()) }
+                } else if kind == "tool_reference" { add_known(mut names, later, reference_name(p)) }
+                else if kind == "tool_search_tool_result" || kind == "tool_result" {
+                    let list = p.get(if kind == "tool_result" { "content" } else { "content.tool_references" })
+                    if list.is_array() { for r in list.items() { if r.get("type").is("tool_reference") { add_known(mut names, later, reference_name(r)) } } }
+                }
+            }
+        }
+    }
+    for n in later { names.push(n.clone()) }
+    unlike(names, false)
+}
+
+priv fn add_known(mut names: Vec<str>, later: Vec<str>, name: str) { let n = trim(name); if n != "" && later.contains(n) { names.push(n) } }
+
+/// A tool's parameters as Codex takes them, keys sorted and without the keywords that only name a
+/// schema's dialect.
+priv fn codex_parameters(v: Json) -> str {
+    let bare: str = "{\"type\":\"object\",\"properties\":{}}"
+    if !v.is_object() || !is_json(v.raw) { return bare }
+    let out = std.bytes.Bytes.new()
+    push_plain_schema(mut out, v, 1)
+    let made = text_of(out)
+    let kind = json(made).get("type")
+    let untyped = kind.is_null() || kind.is("")
+    let object = untyped || kind.is("object")
+    if kind.is_array() { for k in kind.items() { if k.is("object") { object = true } } }
+    if !untyped && !(object && json(made).get("properties").is_null()) { return made }
+    let f = fields_of(made) ?? no_fields()
+    if untyped { set_field(mut f, "type", "\"object\"") }
+    if object && json(made).get("properties").is_null() { set_field(mut f, "properties", "{}") }
+    let names = f.names.clone()
+    names.sort_by { a, b => a.cmp(b) }
+    let parts: Vec<str> = []
+    for n in names { parts.push("${quoted(n, false)}:${value_of(f, n)}") }
+    let all = joined(parts)
+    "{${all[1..all.len() - 1]}}"
+}
+
+/// `role` says what the value is: 0 plain data, 1 a schema, 2 a map to schemas, 3 one keyed by patterns.
+priv fn push_plain_schema(mut out: std.bytes.Bytes, v: Json, role: u8) {
+    if v.is_text() { push_string(mut out, decoded(contents(v), true), false); return }
+    if v.is_array() {
+        let items = v.items()
+        out.push_byte('[')
+        for i in 0..items.len() { if i > 0 { out.push_byte(',') }; push_plain_schema(mut out, items[i], if role == 1 { 1 } else { 0 }) }
+        out.push_byte(']')
+        return
+    }
+    if !v.is_object() { out.push_bytes(v.raw); return }
+    let names: Vec<str> = []
+    for m in v.members() { let n = decoded(m.key, true); if !names.contains(n) { names.push(n) } }
+    names.sort_by { a, b => a.cmp(b) }
+    out.push_byte('{')
+    let some = false
+    for n in names {
+        let x = v.last(n)
+        if role == 1 && (n == "$$schema" || n == "$$id" || (n == "pattern" && x.is_text() && has_odd_escape(decoded(contents(x), true)))) { continue }
+        if role == 3 && has_odd_escape(n) { continue }
+        if some { out.push_byte(',') }
+        some = true
+        push_string(mut out, n, false)
+        out.push_byte(':')
+        let next: u8 = 0
+        if role >= 2 { next = 1 }
+        else if role == 1 {
+            if n == "patternProperties" && x.is_object() { next = 3 } else if SCHEMA_MAPS.contains(" $n ") && x.is_object() { next = 2 }
+            else if SCHEMA_VALUES.contains(" $n ") { next = 1 }
+        }
+        push_plain_schema(mut out, x, next)
+    }
+    out.push_byte('}')
+}
+
+priv fn function_for_codex(t: Json, names: Names) -> str {
+    let d = doc(t.raw)
+    if !t.get("type").is_text() || !t.get("type").is("function") { let _ = d.put("type", "function") }
+    let n = t.get("name")
+    if n.exists() { let made = cut_for(names, n.text()); if !n.is_text() || made != n.text() { let _ = d.put("name", made) } }
+    let _ = d.put_raw("parameters", codex_parameters(t.get("input_schema")))
+    for p in ["input_schema", "cache_control", "defer_loading"] { if t.get(p).exists() { let _ = d.delete(p) } }
+    if !t.get("strict").is_false() { let _ = d.put_bool("strict", false) }
+    d.str()
+}
+
+priv fn image_for_codex(source: Json) -> Option<str> {
+    if !source.exists() { return .None }
+    let data = source.get("data").text()
+    if data == "" { data = source.get("base64").text() }
+    let start: str = "{\"type\":\"input_image\"}"
+    if data != "" {
+        let kind = source.get("media_type").text()
+        if kind == "" { kind = source.get("mime_type").text() }
+        if kind == "" { kind = "application/octet-stream" }
+        return .Some(built(start, [("image_url", "data:$kind;base64,$data")]))
+    }
+    if source.get("type").is("url") && is_web_address(source.get("url").text()) { return .Some(built(start, [("image_url", trim(source.get("url").text()))])) }
+    if source.get("type").is("file") && source.get("file_id").text() != "" { return .Some(built(start, [("file_id", source.get("file_id").text())])) }
+    .None
+}
+
+/// An `http` or `https` address with a host.
+priv fn is_web_address(raw: str) -> bool {
+    let s = trim(raw)
+    let l = std.text.lower(s)
+    let from: u64 = if l.starts_with("http://") { 7 } else if l.starts_with("https://") { 8 } else { return false }
+    let rest: str = s[from..].clone()
+    let end: u64 = 0
+    while end < rest.len() && !(rest.byte(end) == '/' || rest.byte(end) == '?' || rest.byte(end) == '#') { end += 1 }
+    if end == 0 { return false }
+    for i in 0..s.len() { if s.byte(i) < 32 || s.byte(i) == 127 { return false } }
+    let host: str = rest[..end].clone()
+    !(host.contains(" ") || host.contains("<") || host.contains(">") || host.contains("\"") || host.contains("\\") || host.contains("^") || host.contains("`") || host.contains("{") || host.contains("}") || host.contains("|"))
+}
+
+priv fn document_title(p: Json) -> str {
+    let title = trim(p.get("title").text())
+    let about = trim(p.get("context").text())
+    if title != "" && about != "" { "Document: $title\nContext: $about" } else if title != "" { "Document: $title" } else if about != "" { "Context: $about" } else { "" }
+}
+
+/// What a document is made of, for a model that takes no documents: text and images. `lost` counts
+/// images that can't be sent.
+priv struct Pages { parts: Vec<str>, lost: u64 = 0 }
+
+priv fn plain_document(p: Json) -> Option<str> {
+    let s = p.get("source")
+    let data = s.get("data").text()
+    if !s.get("type").is("text") || trim(data) == "" { return .None }
+    let title = document_title(p)
+    .Some(if title == "" { data } else { "$title\n$data" })
+}
+
+priv fn pages_of(p: Json, kind: str) -> Pages {
+    let out = Pages { parts: [] }
+    let c = p.get("source.content")
+    if !p.get("source.type").is("content") || !(c.is_text() || c.is_array()) { return out }
+    let title = document_title(p)
+    let titled = false
+    for x in c.items() {
+        let made: str = ""
+        if x.is_text() { if !blank(x) { made = text_part(kind, x.text()) } }
+        else if x.get("type").is("text") { if !blank(x.get("text")) { made = text_part(kind, x.get("text").text()) } }
+        else if x.get("type").is("image") { if image_for_codex(x.get("source")) is .Some(i) { made = i } else { out.lost += 1 } }
+        if made == "" { continue }
+        if title != "" && !titled { out.parts.push(text_part(kind, title)); titled = true }
+        out.parts.push(made)
+    }
+    out
+}
+
+priv fn text_part(kind: str, text: str) -> str { built("{\"type\":\"\",\"text\":\"\"}", [("type", kind.clone()), ("text", text.clone())]) }
+
+priv fn document_file(p: Json) -> Option<str> {
+    let s = p.get("source")
+    let name = trim(p.get("filename").text())
+    if name == "" { name = trim(p.get("title").text()) }
+    if s.get("type").is("base64") {
+        let kind = trim(s.get("media_type").text())
+        let data = s.get("data").text()
+        if data == "" { data = s.get("base64").text() }
+        if std.text.lower(kind) != "application/pdf" || data == "" { return .None }
+        return .Some(built("{\"type\":\"input_file\",\"file_data\":\"\",\"filename\":\"\"}", [("file_data", "data:$kind;base64,$data"), ("filename", if name == "" { "document.pdf" } else { name })]))
+    }
+    let url = trim(s.get("url").text())
+    if !s.get("type").is("url") || !is_web_address(url) { return .None }
+    let fields: Vec<(str, str)> = [("file_url", url)]
+    if name != "" { fields.push(("filename", name)) }
+    .Some(built("{\"type\":\"input_file\",\"file_url\":\"\"}", fields))
+}
+
+priv fn document_parts(p: Json) -> Vec<str> {
+    if plain_document(p) is .Some(t) { return [text_part("input_text", t)] }
+    let pages = pages_of(p, "input_text")
+    if pages.parts.len() > 0 { return pages.parts }
+    if document_file(p) is .Some(f) { return [f] }
+    [text_part("input_text", "[Unsupported document content]")]
+}
+
+/// The attribution line Claude Code adds to its own system prompt, which means nothing to GPT.
+priv fn is_attribution(text: str) -> bool { trim(text).starts_with("x-anthropic-billing-header:") }
+
+/// Reasoning OpenAI sealed, in the form it takes back.
+priv fn gpt_replay(raw: str) -> Option<str> {
+    let sig = trim(raw)
+    let cut = sig.find("#") catch { NotFound => NOWHERE }
+    if cut != NOWHERE {
+        if cache_prefix_family(sig[..cut]) != "gpt" { return .None }
+        sig = trim(sig[cut + 1..])
+    }
+    if sig.contains("#") || !is_gpt_signature(sig) { return .None }
+    .Some(before(sig, "."))
+}
+
+/// The order to read a turn's blocks in: tool results as the calls they answer were made, when the two
+/// match one to one.
+priv fn call_order(content: Vec<Json>, calls: Vec<str>) -> Vec<u64> {
+    let same: Vec<u64> = []
+    let at: Vec<u64> = []
+    for i in 0..content.len() { same.push(i); if content[i].get("type").is("tool_result") { at.push(i) } }
+    if calls.len() == 0 || at.len() != calls.len() { return same }
+    let taken: Vec<u64> = []
+    for id in calls {
+        let found = NOWHERE
+        for i in at { if !taken.contains(i) && id != "" && content[i].get("tool_use_id").text() == id { found = i; break } }
+        if found == NOWHERE { return same }
+        taken.push(found)
+    }
+    for k in 0..at.len() { same[at[k]] = taken[k] }
+    same
+}
+
+/// The conversation as it is translated.
+priv struct Moving {
+    names: Names,
+    input: Vec<str>,
+    /// Calls the next user turn should answer.
+    calls: Vec<str>,
+    /// System turns waiting until the results are in.
+    asides: Vec<str>,
+    /// The assistant text that is the final answer unless more follows.
+    last: Option<u64> = .None,
+    parts: Vec<str>,
+    held: u64 = 0,
+    sendable: u64 = 0,
+    found: Vec<str>,
+    known: Set<str>,
+    tools: Vec<(str, std.bytes.Bytes)>,
+    added: bool = false,
+}
+
+priv fn set_phase(mut m: Moving, phase: str) {
+    let .Some(at) = m.last else { return }
+    m.input[at] = built(m.input[at], [("phase", phase.clone())])
+    m.last = .None
+}
+
+priv fn send_parts(mut m: Moving, role: str) {
+    if m.parts.len() == 0 { return }
+    m.sendable += m.held
+    m.held = 0
+    let d = doc(built("{\"type\":\"message\",\"role\":\"\"}", [("role", role.clone())]))
+    let _ = d.put_raw("content", joined(m.parts))
+    if role == "assistant" { set_phase(mut m, "commentary"); m.last = .Some(m.input.len()) }
+    m.input.push(d.str())
+    m.parts = []
+}
+
+priv fn send_found(mut m: Moving) {
+    if m.found.len() == 0 { return }
+    m.added = true
+    m.sendable += 1
+    m.input.push("{\"type\":\"additional_tools\",\"role\":\"developer\",\"tools\":${joined(m.found)}}")
+    m.found = []
+}
+
+priv fn send_asides(mut m: Moving) { for a in std.mem.replace(mut m.asides, []) { m.input.push(a.clone()) } }
+
+priv fn declared(m: Moving, name: str) -> Option<std.bytes.Bytes> {
+    for t in m.tools { if t.0 == name { let own = std.bytes.Bytes.new(); own.push_bytes(t.1); return .Some(own) } }
+    .None
+}
+
+priv fn declare(mut m: Moving, name: str, tool: Json) {
+    let own = std.bytes.Bytes.new()
+    own.push_bytes(tool.raw)
+    for i in 0..m.tools.len() { if m.tools[i].0 == name { m.tools[i].1 = move own; return } }
+    m.tools.push((name.clone(), own))
+}
+
+/// A tool the conversation refers to joins the ones Codex knows.
+priv fn refer_to(mut m: Moving, raw: str) {
+    let name = trim(raw)
+    if name == "" { return }
+    let .Some(own) = declared(m, name) else { return }
+    let t = json(own)
+    if !t.is_object() || is_web_search(t.get("type").text()) || m.known.contains(name) { return }
+    let _ = m.known.insert(name)
+    m.found.push(function_for_codex(t, m.names))
+}
+
+/// The tools a system turn adds.
+priv fn added_tools(mut m: Moving, content: Json) -> Option<str> {
+    if !content.is_array() { return .None }
+    let made: Vec<(str, str)> = []
+    for p in content.items() {
+        if !p.get("type").is("tool_addition") { continue }
+        let t = p.get("tool")
+        let reference = t.get("type").is("tool_reference")
+        let own = std.bytes.Bytes.new()
+        if reference {
+            let n = t.get("name").text()
+            if declared(m, if n == "" { t.get("tool_name").text() } else { n }) is .Some(x) { own.push_bytes(x) }
+        } else if t.get("definition").is_object() {
+            own.push_bytes(t.get("definition").raw)
+            let n = t.get("definition.name").text()
+            if n != "" { declare(mut m, n, t.get("definition")) }
+        }
+        let v = json(own)
+        let name = trim(v.get("name").text())
+        if !v.is_object() || is_web_search(v.get("type").text()) || name == "" || (reference && m.known.contains(name)) { continue }
+        let _ = m.known.insert(name.clone())
+        let x = function_for_codex(v, m.names)
+        let old = false
+        for i in 0..made.len() { if made[i].0 == name { made[i].1 = x.clone(); old = true } }
+        if !old { made.push((name, x)) }
+    }
+    if made.len() == 0 { return .None }
+    let list: Vec<str> = []
+    for t in made { list.push(t.1.clone()) }
+    .Some("{\"type\":\"additional_tools\",\"role\":\"developer\",\"tools\":${joined(list)}}")
+}
+
+priv fn system_words(c: Json) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.is_text() { if !c.is("") && !is_attribution(c.text()) { out.push(c.text()) } }
+    else if c.is_array() { for p in c.items() { let t = p.get("text").text(); if p.get("type").is("text") && t != "" && !is_attribution(t) { out.push(t) } } }
+    out
+}
+
+priv fn system_turn(mut m: Moving, c: Json) {
+    let made: Vec<str> = []
+    let text: str = ""
+    let words = system_words(c)
+    for i in 0..words.len() { if i > 0 { text.push("\n") }; text.push(words[i]) }
+    if trim(text) != "" { made.push(built("{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"\"}]}", [("content.0.text", "<system-reminder>\n$text\n</system-reminder>")])) }
+    if added_tools(mut m, c) is .Some(t) { m.added = true; made.push(t) }
+    for x in made { if m.calls.len() > 0 { m.asides.push(x.clone()) } else { m.input.push(x.clone()) } }
+}
+
+/// What a tool answered, as a `function_call_output`.
+priv fn result_for_codex(mut m: Moving, p: Json) {
+    let d = doc(built("{\"type\":\"function_call_output\"}", [("call_id", short_call_id(p.get("tool_use_id").text()))]))
+    let c = p.get("content")
+    let parts: Vec<str> = []
+    let rich = false
+    let renamed = false
+    let raw: Vec<str> = []
+    if c.is_array() {
+        for x in c.items() {
+            let kind = x.get("type").text()
+            let same = text_of(x.raw)
+            if kind == "image" { if image_for_codex(x.get("source")) is .Some(i) { parts.push(i); rich = true } }
+            else if kind == "document" { for q in document_parts(x) { parts.push(q.clone()) }; rich = true }
+            else if kind == "text" { parts.push(text_part("input_text", x.get("text").text())); rich = true }
+            else if kind == "tool_reference" {
+                let field: str = if trim(x.get("tool_name").text()) == "" { "name" } else { "tool_name" }
+                let name = trim(x.get(field).text())
+                refer_to(mut m, name)
+                let at = NOWHERE
+                for i in 0..m.names.long.len() { if m.names.long[i] == name { at = i; break } }
+                if at != NOWHERE && m.names.short[at] != name { same = built(same, [(field, m.names.short[at].clone())]); renamed = true }
+                parts.push(text_part("input_text", same))
+            }
+            raw.push(same)
+        }
+        if rich { let _ = d.put_raw("output", joined(parts)) } else { let _ = d.put("output", if renamed { joined(raw) } else { c.text() }) }
+    } else if c.is_object() && c.get("type").is("document") { let _ = d.put_raw("output", joined(document_parts(c))) }
+    else if c.is_object() && c.get("type").is("image") && image_for_codex(c.get("source")) is .Some(i) { let _ = d.put_raw("output", "[$i]") }
+    else { let _ = d.put("output", c.text()) }
+    m.input.push(d.str())
+    m.sendable += 1
+}
+
+priv fn add_text(mut m: Moving, role: str, text: str) {
+    m.parts.push(text_part(if role == "assistant" { "output_text" } else { "input_text" }, text))
+    if text != "" { m.held += 1 }
+}
+
+priv fn block_for_codex(mut m: Moving, role: str, p: Json, mut drops: Drops) {
+    let kind = p.get("type").text()
+    let user = role == "user"
+    match kind {
+        "text" => { send_found(mut m); send_asides(mut m); add_text(mut m, role, p.get("text").text()) }
+        "thinking" => {
+            send_found(mut m)
+            if role != "assistant" { return }
+            if trim(p.get("signature").text()) == COMMENTARY {
+                let said = p.get("thinking").text()
+                if said == "" { return }
+                send_parts(mut m, role)
+                set_phase(mut m, "commentary")
+                m.input.push("{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":[${text_part("output_text", said)}]}")
+                return
+            }
+            let .Some(sealed) = gpt_replay(p.get("signature").text()) else { return }
+            send_parts(mut m, role)
+            set_phase(mut m, "commentary")
+            m.input.push(built("{\"type\":\"reasoning\",\"summary\":[],\"content\":null}", [("encrypted_content", sealed)]))
+        }
+        "image" => {
+            send_found(mut m)
+            send_asides(mut m)
+            if image_for_codex(p.get("source")) is .Some(i) { m.parts.push(i); m.held += 1 } else if user { drop_part(mut drops, kind) }
+        }
+        "document" | "container_upload" => {
+            send_found(mut m)
+            send_asides(mut m)
+            if kind == "document" {
+                if plain_document(p) is .Some(t) { add_text(mut m, role, t); return }
+                let pages = pages_of(p, if role == "assistant" { "output_text" } else { "input_text" })
+                if user && pages.lost > 0 { drop_part(mut drops, "image") }
+                if pages.parts.len() > 0 { m.held += pages.parts.len(); for x in pages.parts { m.parts.push(x.clone()) }; return }
+            }
+            if document_file(p) is .Some(f) { m.parts.push(f); m.held += 1 } else if user { drop_part(mut drops, kind) }
+        }
+        "tool_use" => {
+            send_found(mut m)
+            send_parts(mut m, role)
+            if role == "assistant" { set_phase(mut m, "commentary") }
+            let id = p.get("id").text()
+            if id != "" { m.calls.push(id.clone()) }
+            let given = trim(text_of(p.get("input").raw))
+            m.input.push(built("{\"type\":\"function_call\"}", [("call_id", short_call_id(id)), ("name", cut_for(m.names, p.get("name").text())), ("arguments", if given == "" { "{}" } else { given })]))
+        }
+        "tool_reference" => { send_asides(mut m); send_parts(mut m, role); refer_to(mut m, reference_name(p)) }
+        "tool_search_tool_result" => {
+            send_asides(mut m)
+            send_parts(mut m, role)
+            let list = p.get("content.tool_references")
+            if list.is_array() { for r in list.items() { if r.get("type").is("tool_reference") { refer_to(mut m, reference_name(r)) } } }
+        }
+        "tool_result" => { send_parts(mut m, role); result_for_codex(mut m, p) }
+        _ => {}
+    }
+}
+
+/// Whether some object in the schema has properties it doesn't require, which strict mode refuses.
+priv fn has_optional(v: Json) -> bool {
+    if v.is_array() { for x in v.items() { if has_optional(x) { return true } }; return false }
+    if !v.is_object() { return false }
+    let props = v.get("properties")
+    if props.is_object() {
+        let need: Vec<str> = []
+        if v.get("required").is_array() { for r in v.get("required").items() { if r.is_text() { need.push(r.text()) } } }
+        for p in props.members() { if !need.contains(p.name()) { return true } }
+    }
+    for m in v.members() {
+        let n = m.name()
+        if (n == "patternProperties" || SCHEMA_MAPS.contains(" $n ")) && m.value.is_object() { for x in m.value.members() { if has_optional(x.value) { return true } } }
+        else if SCHEMA_VALUES.contains(" $n ") && has_optional(m.value) { return true }
+    }
+    false
+}
+
+priv fn choice_for_codex(b: Json, names: Names) -> str {
+    let c = b.get("tool_choice")
+    let kind: str = if c.is_text() { c.text() } else { c.get("type").text() }
+    if kind == "any" { return "\"required\"" }
+    if kind == "none" { return "\"none\"" }
+    if kind != "tool" { return "\"auto\"" }
+    let name = c.get("name").text()
+    if b.get("tools").is_array() { for t in b.get("tools").items() { if is_web_search(t.get("type").text()) && name != "" && t.get("name").text() == name { return "{\"type\":\"web_search\"}" } } }
+    let short = cut_for(names, name)
+    if short == "" { "\"auto\"" } else { built("{\"type\":\"function\",\"name\":\"\"}", [("name", short)]) }
+}
+
+priv fn effort_for_codex(b: Json) -> str {
+    let asked: str = if b.get("output_config.effort").is_text() { low(b.get("output_config.effort").text()) } else { "" }
+    let t = b.get("thinking")
+    if !t.exists() { return if asked == "" { "medium" } else { asked } }
+    if !t.is_object() { return "medium" }
+    let kind = t.get("type").text()
+    if kind == "enabled" && t.get("budget_tokens").exists() { return level_of(t.get("budget_tokens").int()) ?? "medium" }
+    if kind == "adaptive" || kind == "auto" { return if asked == "" { "xhigh" } else { asked } }
+    if kind == "disabled" { "none" } else { "medium" }
+}
+
+/// A Claude request as a Responses request for Codex.
+pub fn messages_to_codex(body: [u8], model: str) -> Doc fails { Refused } {
+    let b = json(body)
+    let d = doc("{\"model\":\"\",\"instructions\":\"\",\"input\":[]}")
+    let _ = d.put("model", model)
+    let room = b.get("max_tokens")
+    if !room.exists() { room = b.get("max_output_tokens") }
+    if room.is_number() { let _ = d.put_int("max_output_tokens", room.int()) }
+    let tools = if b.get("tools").is_array() { b.get("tools").items() } else { [] }
+    let m = Moving { names: message_names(b), input: [], calls: [], asides: [], parts: [], found: [], known: Set.new(), tools: [] }
+    for t in tools {
+        let n = trim(t.get("name").text())
+        if n == "" { continue }
+        if !is_web_search(t.get("type").text()) && !t.get("defer_loading").bool() { let _ = m.known.insert(n.clone()) }
+        if declared(m, n) is .None { declare(mut m, n, t) }
+    }
+    let system: Vec<str> = []
+    for w in system_words(b.get("system")) { system.push(text_part("input_text", w)) }
+    if system.len() > 0 { m.input.push("{\"type\":\"message\",\"role\":\"developer\",\"content\":${joined(system)}}") }
+    let drops = Drops {}
+    if b.get("messages").is_array() {
+        for turn in b.get("messages").items() {
+            let role = turn.get("role").text()
+            if role != "assistant" { set_phase(mut m, "final_answer") }
+            let c = turn.get("content")
+            if role == "system" { system_turn(mut m, c); continue }
+            let calls: Vec<str> = std.mem.replace(mut m.calls, [])
+            m.sendable = 0
+            m.held = 0
+            if c.is_array() {
+                let blocks = c.items()
+                for i in call_order(blocks, if role == "user" { calls } else { [] }) { block_for_codex(mut m, role, blocks[i], mut drops) }
+                send_parts(mut m, role)
+                send_found(mut m)
+                send_asides(mut m)
+            } else if c.is_text() {
+                add_text(mut m, role, c.text())
+                send_parts(mut m, role)
+                send_asides(mut m)
+            }
+            if role == "user" { end_turn(mut drops, m.sendable) }
+        }
+        set_phase(mut m, "final_answer")
+        send_asides(mut m)
+    }
+    if b.get("tools").is_array() || m.added { let _ = d.put_raw("tool_choice", choice_for_codex(b, m.names)) }
+    let _ = d.put_bool("parallel_tool_calls", !b.get("tool_choice.disable_parallel_tool_use").bool())
+    let _ = d.put("reasoning.effort", effort_for_codex(b))
+    if b.get("speed").is_text() && b.get("speed").is("fast") { let _ = d.put("service_tier", "priority") }
+    else if service_tier(b.get("service_tier"), true) is .Some(t) { let _ = d.put("service_tier", t) }
+    let _ = d.put_bool("stream", true)
+    let _ = d.put_bool("store", false)
+    let made: Vec<str> = []
+    let forced: str = if b.get("tool_choice.type").is("tool") { trim(b.get("tool_choice.name").text()) } else { "" }
+    let searches = false
+    for t in tools {
+        if is_web_search(t.get("type").text()) {
+            searches = true
+            let w = doc("{\"type\":\"web_search\"}")
+            if t.get("allowed_domains").is_array() { let _ = w.put_raw("filters.allowed_domains", t.get("allowed_domains").raw) }
+            if t.get("user_location").is_object() { let _ = w.put_raw("user_location", t.get("user_location").raw) }
+            made.push(w.str())
+            continue
+        }
+        let n = trim(t.get("name").text())
+        if t.get("defer_loading").bool() && (m.known.contains(n) || forced == "" || n != forced) { continue }
+        made.push(function_for_codex(t, m.names))
+    }
+    let _ = d.put_raw("include", if searches { "[\"reasoning.encrypted_content\",\"web_search_call.action.sources\"]" } else { "[\"reasoning.encrypted_content\"]" })
+    let f = b.get("output_config.format")
+    if f.is_object() && f.get("type").is("json_schema") && f.get("schema").is_object() {
+        let name = f.get("name").text()
+        let x = doc(built("{\"type\":\"json_schema\",\"name\":\"\",\"strict\":true,\"schema\":{}}", [("name", if name == "" { "cli_proxy_structured_output" } else { name })]))
+        let _ = x.put_bool("strict", !f.get("strict").is_false() && !has_optional(f.get("schema")))
+        let _ = x.put_raw("schema", f.get("schema").raw)
+        let _ = d.put_raw("text.format", x.bytes())
+    }
+    if b.get("tools").is_array() { let _ = d.put_raw("tools", joined(made)) }
+    if m.input.len() > 0 { let _ = d.put_raw("input", joined(m.input)) }
+    if drops.first != "" { fail unsupported(drops.first) }
+    d
+}
+
+/// What a `/v1/messages` request for a GPT model becomes.
+pub fn codex_messages(client: Vec<(str, str)>, body: [u8], model: str, who: CodexAccount, shape: CodexShape) -> Sending fails { Refused } {
+    let base = split_model(model).0
+    let d = messages_to_codex(body, base)?
+    carry_summary(mut d, body, "claude", "codex", base)
+    codex_body(mut d, body, "claude", model, client, who, shape)?
+    codex_send(move d, client, who, shape)
+}

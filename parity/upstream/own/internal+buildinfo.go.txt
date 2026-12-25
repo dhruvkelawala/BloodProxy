@@ -1,0 +1,102 @@
+// What every package's answers share: Blood's streams are fed again from the start for each event, so
+// that nothing has to be kept on the other side of the call.
+package buildinfo
+
+import (
+	"os"
+	"bytes"
+	"errors"
+	"strings"
+)
+
+type past struct {
+	request []byte
+	chunks  [][]byte
+	sent    int
+	failure string
+}
+
+// ToolInputError is how Go's executors ask a stream whether a tool call was unreadable.
+func (p *past) ToolInputError() error {
+	if !strings.Contains(p.failure, "Invalid apply_patch tool arguments received from upstream.") {
+		return nil
+	}
+	return errors.New(p.failure)
+}
+
+// Step adds one line of an upstream answer and returns what is new in the client's.
+func Step(kind string, param *any, model string, request, raw []byte) []byte {
+	p, ok := (*param).(*past)
+	if !ok {
+		p = &past{request: bytes.Clone(request)}
+		*param = p
+	}
+	p.chunks = append(p.chunks, append(bytes.Clone(raw), "\n\n"...))
+	got := Call("step", append([][]byte{[]byte(kind), p.request, []byte(model)}, p.chunks...)...)
+	text := got[0]
+	p.failure = string(got[1])
+	fresh := text[p.sent:]
+	p.sent = len(text)
+	if p.failure != "" {
+		// Go hands an error on beside the chunks; in Blood's bytes it is the last event.
+		if at := bytes.LastIndex(fresh, []byte("data: {\"error\"")); at >= 0 {
+			fresh = fresh[:at]
+		}
+	}
+	return fresh
+}
+
+// Whole is the one body for a client that didn't ask for a stream, or nothing when there is none.
+func Whole(kind, model string, request, data []byte, param *any) []byte {
+	got := Call("whole", []byte(kind), data, request, []byte(model))
+	if param != nil {
+		*param = &past{failure: string(got[1])}
+	}
+	return got[0]
+}
+
+// Event is a JSON event as it stands in a stream.
+func Event(raw []byte) []byte {
+	var line bytes.Buffer
+	line.WriteString("data: ")
+	line.Write(bytes.ReplaceAll(bytes.TrimSpace(raw), []byte("\n"), []byte(" ")))
+	line.WriteString("\n\n")
+	return line.Bytes()
+}
+
+func Either(a, b []byte) []byte {
+	if len(a) > 0 {
+		return a
+	}
+	return b
+}
+
+// Events cuts a stream after each event.
+func Events(text []byte) [][]byte {
+	out := [][]byte{}
+	for len(bytes.TrimSpace(text)) > 0 {
+		n := bytes.Index(text, []byte("\n\n"))
+		if n < 0 {
+			return append(out, text)
+		}
+		if n > 0 {
+			out = append(out, text[:n+2])
+		}
+		text = text[n+2:]
+	}
+	return out
+}
+
+// Chunks are the bare JSON values of a stream of `data:` lines.
+func Chunks(text []byte) [][]byte {
+	out := [][]byte{}
+	for _, e := range Events(text) {
+		if data := bytes.TrimSpace(bytes.TrimPrefix(e, []byte("data:"))); !bytes.Equal(data, []byte("[DONE]")) {
+			out = append(out, data)
+		}
+	}
+	return out
+}
+
+// Left notes why a call went to Go's own function after all.
+func Left(why string) { _, _ = os.Stdout.WriteString("\n[[left " + why + "]]\n") }

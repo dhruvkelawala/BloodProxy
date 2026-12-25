@@ -1,0 +1,184 @@
+package PKG
+
+import (
+	"encoding/json"
+	"fmt"
+	"math/rand"
+	"net/http"
+	"os"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+)
+
+func bPick[T any](r *rand.Rand, xs ...T) T { return xs[r.Intn(len(xs))] }
+
+type bLine struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+type bFailed struct {
+	Status  int    `json:"status"`
+	Text    string `json:"text"`
+	Retry   *int64 `json:"retry"`
+	Whole   bool   `json:"whole"`
+	Request bool   `json:"request"`
+	Busy    bool   `json:"busy"`
+	Code    string `json:"code"`
+}
+
+func bMoment(r *rand.Rand, now time.Time) string {
+	at := now.Add(time.Duration(bPick(r, -3600, 0, 1, 30, 900, 18000, 604800, 608400, 608401, 700000)) * time.Second)
+	switch r.Intn(9) {
+	case 0:
+		return at.UTC().Format(http.TimeFormat)
+	case 1:
+		return at.UTC().Format(time.RFC3339)
+	case 2:
+		return at.UTC().Format(time.RFC850)
+	case 3:
+		return at.UTC().Format(time.ANSIC)
+	case 4:
+		return at.In(time.FixedZone("", 5400)).Format(time.RFC3339Nano)
+	case 5:
+		return bPick(r, "", "soon", "0", "-5", " 12 ", "1.5")
+	case 6:
+		return fmt.Sprintf("%d.25", at.Unix())
+	}
+	return strconv.FormatInt(at.Unix(), 10)
+}
+
+func bWait(r *rand.Rand, now time.Time) string {
+	if r.Intn(3) == 0 {
+		return bMoment(r, now)
+	}
+	return bPick(r, "0", "1", "30", " 45 ", "2.5", "3600", "604800", "700000", "-1", "x", "99999999999")
+}
+
+// Retry-After parsing, Claude's window headers and Codex's bodies: each answer is read by Go's executor
+// helpers and by Blood.
+func TestBloodFailure(t *testing.T) {
+	trials, _ := strconv.Atoi(os.Getenv("BP_TRIALS"))
+	seed, _ := strconv.ParseInt(os.Getenv("BP_SEED"), 10, 64)
+	r := rand.New(rand.NewSource(seed + 3))
+	bad, waits, whole := 0, 0, 0
+	for i := range max(trials, 100) {
+		now := time.Unix(1_790_000_000+int64(r.Intn(1000)), int64(r.Intn(3))*250_000_000)
+		status := bPick(r, 429, 429, 429, 400, 401, 403, 404, 413, 500, 503, 529, 522)
+		h := http.Header{}
+		lines := []bLine{}
+		set := func(k, v string) { h.Set(k, v); lines = append(lines, bLine{k, v}) }
+		var want bFailed
+		var body string
+		provider := bPick(r, "claude", "codex", "other")
+		word := func() string { return bPick(r, "rejected", "allowed", "allowed_warning", "", "Rejected ") }
+		if r.Intn(2) == 0 {
+			set("Retry-After", bWait(r, now))
+		}
+		var err error
+		var wait *time.Duration
+		switch provider {
+		case "claude":
+			for _, w := range []string{"", "5h-", "7d-", "7d_oi-"} {
+				if r.Intn(2) == 0 {
+					set("Anthropic-Ratelimit-Unified-"+w+"Status", word())
+				}
+				if r.Intn(2) == 0 {
+					set("Anthropic-Ratelimit-Unified-"+w+"Reset", bMoment(r, now))
+				}
+				if w != "" && r.Intn(3) == 0 {
+					set("Anthropic-Ratelimit-Unified-"+w+"Utilization", bPick(r, "0.4", "1.0", "x", "", "0"))
+				}
+			}
+			if r.Intn(3) == 0 {
+				set("Anthropic-Ratelimit-Unified-Overage-Status", word())
+			}
+			if r.Intn(4) == 0 {
+				set("Anthropic-Ratelimit-Unified-Overage-Disabled-Reason", bPick(r, "org_level_disabled", ""))
+			}
+			if r.Intn(3) == 0 {
+				set("Anthropic-Ratelimit-Unified-Representative-Claim", bPick(r, "overage", "five_hour", "seven_day_overage"))
+			}
+			if r.Intn(3) == 0 {
+				set("Anthropic-Ratelimit-Unified-Overage-Reset", bPick(r, h.Get("Anthropic-Ratelimit-Unified-Reset"), bMoment(r, now)))
+			}
+			body = bPick(r, `{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed the requests per minute rate limit. Please try again later."}}`, `{"error":{"type":"rate_limit_error","message":"Fast request rejected"}}`,
+				`{"error":{"message":"fast mode needs usage credits"}}`, `{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit."}}`, "fast: credits are required", "")
+			err = classifyClaudeUpstreamError(status, h, []byte(body))
+			if status >= 400 && status < 600 {
+				wait = helps.ParseClaudeRateLimitResetForError(h, []byte(body), now)
+			}
+		case "codex":
+			quota := func() string {
+				parts := `"type":"` + bPick(r, "usage_limit_reached", "rate_limit_error", "invalid_request_error", "insufficient_quota", "", "model_cooldown", "authentication_error") + `"`
+				if r.Intn(2) == 0 {
+					parts += `,"code":"` + bPick(r, "", "usage_limit_reached", "subscription_sharing_usage_limit_exceeded", "turn_rate_limit_exceeded", "model_at_capacity", "credit_balance_exhausted", "context_length_exceeded", "previous_response_not_found", "invalid_api_key", "other") + `"`
+				}
+				if r.Intn(2) == 0 {
+					parts += `,"message":"` + bPick(r, "", " ", "Selected model is at capacity", "maximum context length", "invalid signature in thinking block", "previous_response_id x not found", "the usage limit has been reached", "a \\\"quoted\\\" <b> & é") + `"`
+				}
+				if r.Intn(2) == 0 {
+					parts += fmt.Sprintf(`,"resets_at":%d`, now.Unix()+int64(bPick(r, -5, 0, 1, 90, 86400, 9000000)))
+				}
+				if r.Intn(2) == 0 {
+					parts += `,"resets_in_seconds":` + bPick(r, "0", "7", "3600", `"55"`, "null", "-4", "12.7")
+				}
+				return "{" + parts + "}"
+			}
+			body = bPick(r, `{"error":`+quota()+`}`, quota(), `{"body":{"error":`+quota()+`}}`, `{"response":{"error":`+quota()+`}}`, "Selected model is at capacity", "upstream", "")
+			e := newCodexStatusErrWithHeaders(status, h, []byte(body))
+			err = e
+			wait = parseCodexRetryAfter(e.code, []byte(e.msg), now)
+			if wait == nil && shouldParseCodexRetryAfterHeader(e.code) {
+				wait = parseRetryAfterHeader(h, now)
+			}
+		default:
+			body = "busy"
+			err = statusErr{code: status, msg: body}
+			wait = parseRetryAfterHeader(h, now)
+		}
+		want.Status = err.(interface{ StatusCode() int }).StatusCode()
+		want.Text = err.Error()
+		if e, ok := err.(interface{ IsCredentialScoped() bool }); ok {
+			want.Whole = e.IsCredentialScoped()
+		}
+		if e, ok := err.(interface{ IsRequestScoped() bool }); ok {
+			want.Request = e.IsRequestScoped()
+		}
+		if e, ok := err.(interface{ IsTransientRateLimit() bool }); ok {
+			want.Busy = e.IsTransientRateLimit()
+		}
+		want.Code = cliproxyauth.ResultErrorFromError(err).Code
+		if wait != nil {
+			n := int64(*wait)
+			want.Retry = &n
+			waits++
+		}
+		if want.Whole {
+			whole++
+		}
+		var got bFailed
+		bloodJSON("failure", map[string]any{"provider": provider, "status": status, "headers": lines, "now": now.UnixNano()}, []byte(body), &got)
+		if want.Text == fmt.Sprintf("status %d", want.Status) { // Blood words an empty answer when it is shown.
+			want.Text = ""
+		}
+		if provider == "claude" && want.Retry != nil && got.Retry != nil {
+			// Go adds 1 to 30 random seconds.
+			if extra := *want.Retry - *got.Retry; extra >= int64(time.Second) && extra <= int64(30*time.Second) && extra%int64(time.Second) == 0 {
+				want.Retry = got.Retry
+			}
+		}
+		w, _ := json.Marshal(want)
+		g, _ := json.Marshal(got)
+		if string(w) != string(g) {
+			t.Errorf("%d: %s %d %q %v at %d\n go    %s\n blood %s", i, provider, status, body, lines, now.UnixNano(), w, g)
+			if bad++; bad > 4 {
+				break
+			}
+		}
+	}
+	t.Logf("%d with a wait, %d about the account", waits, whole)
+}

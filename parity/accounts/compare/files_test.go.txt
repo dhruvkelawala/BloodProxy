@@ -1,0 +1,165 @@
+// Go's account files and the small rules around them against Blood's on random input. run.sh adds it by overlay.
+package auth
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand"
+	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	bloodcall "github.com/router-for-me/CLIProxyAPI/v8/docs"
+	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+)
+
+//COMMON
+
+func anyJSON(r *rand.Rand, depth int) any {
+	switch n := r.Intn(10); {
+	case n < 3:
+		return soup(r, 4, []string{"a", "é", "<", ">", "&", "\"", "\\", "\n", "\r", "\t", "\b", "\f", "\x01", "\x7f", "\u2028", "\u2029", "🙂", "/", "'"})
+	case n == 3:
+		return json.Number(pick(r, "0", "-1", "12345678901234567890", "1.50", "0.1", "-0"))
+	case n == 4:
+		return r.Intn(2) == 0
+	case n == 5 || depth == 0:
+		return nil
+	case n < 8:
+		l := []any{}
+		for i := r.Intn(3); i > 0; i-- {
+			l = append(l, anyJSON(r, depth-1))
+		}
+		return l
+	default:
+		m := map[string]any{}
+		for i := r.Intn(4); i > 0; i-- {
+			m[soup(r, 2, []string{"a", "B", "é", "_", "<", "z", "🙂", "\uffff"})] = anyJSON(r, depth-1)
+		}
+		return m
+	}
+}
+
+func TestBloodCompare(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	c := newTally(t)
+	defer c.report()
+	store := NewFileTokenStore()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "x.json")
+	for i := 0; i < rounds; i++ {
+		m := map[string]any{}
+		for n := r.Intn(5); n > 0; n-- {
+			m[soup(r, 3, []string{"a", "B", "é", "_", "<", "z", "🙂", "\uffff", " "})] = anyJSON(r, 3)
+		}
+		want, _ := json.Marshal(m)
+		c.same("json.Marshal", string(want), string(want), bloodcall.Text("render", json.RawMessage(want)))
+
+		m["type"] = pick(r, "claude", " Codex ", "antigravity", "xai", "", "gemini", "kimi")
+		if r.Intn(4) == 0 {
+			m["weight"] = []any{1, 0, -3, 1000000, 1000001, 1.5, "7", " 8 ", "", "x", true, nil, 1e300, -1e300}[r.Intn(14)]
+		}
+		raw, _ := json.Marshal(m)
+		text := string(raw)
+		switch r.Intn(12) {
+		case 0:
+			text = text[:r.Intn(len(text))]
+		case 1:
+			text = pick(r, "", "null", "[]", "{}", " "+text+"\n", text+"x", "\ufeff"+text)
+		}
+		{
+			if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			auths, err := store.readAuthFiles(path, dir)
+			c.same("readAuthFiles", text, verdictOf(auths, err, text), bloodcall.Text("account", text))
+		}
+
+		q := pick(r, "http://localhost:1455/auth/callback?", "?", "", "localhost/x?", "https://a/b#", "x#") + soup(r, 6, []string{"code=a%2Fb", "&", "state=s", "&", "error=access_denied", "error_description=no+way", "code=c#s", "#", "code=", "&state=t", "%20", "+", "x=1", "code=%zz", ";", " "})
+		var got []string
+		bloodcall.Into(&got, "callback", q)
+		var said []string
+		if cb, err := misc.ParseOAuthCallback(q); err == nil && cb != nil {
+			said = []string{cb.Code, cb.State, cb.Error, cb.ErrorDescription}
+		}
+		c.same("ParseOAuthCallback", q, said, got)
+
+		v := url.Values{}
+		fields := [][2]string{}
+		for _, k := range []string{"b", "a", "client_id", "é&"}[:r.Intn(5)] {
+			x := soup(r, 5, []string{"a", " ", "+", "%", "é", "~", "*", "'", "/", "🙂", "\n"})
+			v.Set(k, x)
+			fields = append(fields, [2]string{k, x})
+		}
+		c.same("url.Values.Encode", fields, v.Encode(), bloodcall.Text("form", fields))
+
+		pm := soup(r, 3, []string{"noise\n", "  Current System Capabilities are: ", "CPU ", "Graphics ", "Network ", "Graphics Network ", "\n", "Audio\n"})
+		err := baseauth.CheckMacOSRefreshReadiness(context.Background(), "x", func(context.Context) ([]byte, error) { return []byte(pm), nil })
+		c.same("CheckMacOSRefreshReadiness", pm, errors.Is(err, baseauth.ErrRefreshDeferred), bloodcall.Raw("awake", pm) != "null")
+
+		doc := map[string]any{}
+		for _, k := range []string{"organization_type", "rate_limit_tier"} {
+			if r.Intn(2) == 0 {
+				doc[k] = pick(r, "old", "", " x ")
+			}
+		}
+		org, tier, final := pick(r, "", "old", "new", " new "), pick(r, "", "t", " "), r.Intn(2) == 0
+		var planned map[string]any
+		in := fmt.Sprint(doc, org, tier, final)
+		bloodcall.Into(&planned, "plan", doc, org, tier, final)
+		a := &cliproxyauth.Auth{Provider: "claude", Metadata: doc}
+		SyncClaudePlanMetadata(a, org, tier, final)
+		c.same("SyncClaudePlanMetadata", in, a.Metadata, planned)
+
+		grant := &AntigravityGrant{AccessToken: pick(r, "at", "x"), RefreshToken: pick(r, "", "rt"), ExpiresIn: int64(1 + r.Intn(86400)), RequestedAt: time.UnixMilli(1798113600000 + int64(r.Intn(1e9))).UTC()}
+		old := map[string]any{"refresh_token": "old", "note": "n"}
+		var applied map[string]any
+		bloodcall.Into(&applied, "google.apply", old, map[string]any{"access_token": grant.AccessToken, "refresh_token": grant.RefreshToken, "expires_in": grant.ExpiresIn, "timestamp": grant.RequestedAt.UnixMilli()})
+		ApplyAntigravityGrant(old, grant)
+		raw, _ = json.Marshal(old)
+		back := map[string]any{}
+		_ = json.Unmarshal(raw, &back)
+		c.same("ApplyAntigravityGrant", string(raw), back, applied)
+
+		key := pick(r, "api-key", "proxy-url", "request-scoped-errors", "tool-prefix-disabled", "x-y", "model-aliases", "proxy_url", "disable-cooling")
+		c.same("CanonicalCredentialMetadataKey", key, cliproxyauth.CanonicalCredentialMetadataKey(key), bloodcall.Text("key", key))
+	}
+}
+
+// Go loads any provider's file. Blood loads three and names what's wrong with the rest.
+func verdictOf(auths []*cliproxyauth.Auth, err error, text string) string {
+	if err != nil {
+		if strings.Contains(err.Error(), "weight") {
+			var m map[string]any
+			_ = json.Unmarshal([]byte(text), &m)
+			if !served(fmt.Sprint(m["type"])) {
+				return "Trouble.OtherProvider"
+			}
+			return "Trouble.BadWeight"
+		}
+		return "Trouble.Malformed"
+	}
+	if strings.TrimSpace(text) == "null" || text == "" {
+		return "Trouble.Malformed"
+	}
+	if len(auths) == 0 || !served(auths[0].Provider) {
+		return "Trouble.OtherProvider"
+	}
+	return strings.ToLower(strings.TrimSpace(auths[0].Provider))
+}
+
+func served(p string) bool {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "claude", "codex", "antigravity":
+		return true
+	}
+	return false
+}

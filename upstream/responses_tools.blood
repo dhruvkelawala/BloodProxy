@@ -1,0 +1,274 @@
+/// The tools of a Responses request, and the names Claude knows them by.
+namespace upstream
+
+/// One declared tool.
+priv struct Offer {
+    name: str,
+    /// Its name inside its namespace.
+    child: str = "",
+    space: str = "",
+    kind: str,
+    raw: str,
+    /// Where in the input it was added, or -1 for one of the request's own tools.
+    at: i64 = -1,
+    direct: bool = true,
+}
+
+/// The tools a request declares. Of several with one name the first here wins.
+priv struct Offers {
+    all: Vec<Offer>,
+    won: Map<str, u64>,
+    to_claude: Map<str, str>,
+    from_claude: Map<str, str>,
+}
+
+priv fn offer_name(t: Json) -> str { let n = trim(t.get("name").text()); if n == "" { trim(t.get("function.name").text()) } else { n } }
+
+/// As `full_name`, but a namespace counts with the spaces around it.
+priv fn spaced_name(space: str, name: str) -> str {
+    let child = trim(name)
+    if child == "" || space == "" || child.starts_with("mcp__") || child == space || child.starts_with("${space}__") { return child }
+    if space.ends_with("__") { "$space$child" } else { "${space}__$child" }
+}
+
+priv fn add_offers(mut all: Vec<Offer>, tools: Json, at: i64) {
+    if !tools.is_array() { return }
+    for t in tools.items() {
+        let kind = trim(t.get("type").text())
+        if kind == "" || kind == "function" || kind == "custom" { push_offer(mut all, Offer { name: offer_name(t), kind: if kind == "custom" { "custom" } else { "function" }, raw: text_of(t.raw), at }) }
+        else if kind == "namespace" {
+            let space = trim(t.get("name").text())
+            if !t.get("tools").is_array() { continue }
+            for c in t.get("tools").items() {
+                let child = offer_name(c)
+                let own = trim(c.get("type").text())
+                if child == "" || !(own == "" || own == "function" || own == "custom") { continue }
+                push_offer(mut all, Offer { name: spaced_name(space, child), child, space: space.clone(), kind: if own == "custom" { "custom" } else { "function" }, raw: text_of(c.raw), at, direct: false })
+            }
+        } else if kind == "web_search" {
+            let web = t.get("external_web_access")
+            if web.exists() && !web.bool() { continue }
+            let n = trim(t.get("name").text())
+            push_offer(mut all, Offer { name: if n == "" { "web_search" } else { n }, kind, raw: text_of(t.raw), at })
+        } else if !(kind == "image_generation" || kind == "file_search" || kind == "code_interpreter" || kind == "computer_use_preview") {
+            push_offer(mut all, Offer { name: trim(t.get("name").text()), kind, raw: text_of(t.raw), at })
+        }
+    }
+}
+
+priv fn push_offer(mut all: Vec<Offer>, move o: Offer) { if o.name != "" { all.push(o) } }
+
+priv fn comes_first(a: Offer, b: Offer) -> bool { if (a.at >= 0) != (b.at >= 0) { a.at < 0 } else { a.direct && !b.direct } }
+
+/// Reads the tools of a request.
+priv fn offers_of(b: Json) -> Offers {
+    let all: Vec<Offer> = []
+    add_offers(mut all, b.get("tools"), -1)
+    let input = b.get("input")
+    if input.is_array() {
+        let items = input.items()
+        for i in 0..items.len() { if items[i].get("type").is("additional_tools") { add_offers(mut all, items[i].get("tools"), i.to_i64()) } }
+    }
+    let won: Map<str, u64> = Map.new()
+    for i in 0..all.len() { if won.lookup(all[i].name) is .Some(w) && !comes_first(all[i], all[w]) { continue }; won.insert(all[i].name.clone(), i) }
+    let o = Offers { all, won, to_claude: Map.new(), from_claude: Map.new() }
+    name_offers(mut o, input)
+    o
+}
+
+priv fn call_tool(kind: str) -> bool { kind == "function" || kind == "custom" }
+
+/// Gives every tool, and every tool only the history mentions, a name Claude accepts.
+priv fn name_offers(mut o: Offers, input: Json) {
+    let groups: Vec<(i64, Vec<str>)> = [(-1, [])]
+    let seen: Vec<str> = []
+    for late in [false, true] {
+        for i in 0..o.all.len() {
+            let w = o.won.lookup(o.all[i].name) ?? i
+            let name = o.all[i].name.clone()
+            if !call_tool(o.all[w].kind) { if !late && w == i { set_name(mut o, name, name) }; continue }
+            if (o.all[i].at >= 0) != late || seen.contains(name) { continue }
+            seen.push(name.clone())
+            let last = groups.len() - 1
+            if groups[last].0 == o.all[i].at { groups[last].1.push(name) } else { groups.push((o.all[i].at, [name])) }
+        }
+    }
+    let past: Vec<str> = []
+    if input.is_array() {
+        for it in input.items() {
+            if !it.get("type").is("function_call") && !it.get("type").is("custom_tool_call") { continue }
+            let space = trim(it.get("namespace").text())
+            past.push(if space == "" { it.get("name").text() } else { spaced_name(space, it.get("name").text()) })
+        }
+    }
+    for g in groups { name_group(mut o, g.1) }
+    name_group(mut o, past)
+}
+
+priv fn set_name(mut o: Offers, name: str, shown: str) { o.to_claude.insert(name.clone(), shown.clone()); o.from_claude.insert(shown.clone(), name.clone()) }
+
+priv fn name_group(mut o: Offers, names: Vec<str>) {
+    let changed: Vec<str> = []
+    for n in names {
+        if n == "" || o.to_claude.contains(n) || changed.contains(n) { continue }
+        if claude_name(n) == n && !o.from_claude.contains(n) { set_name(mut o, n, n) } else { changed.push(n.clone()) }
+    }
+    let shared: Vec<str> = []
+    for n in changed {
+        let base = claude_name(n)
+        let same: u64 = 0
+        for m in changed { if claude_name(m) == base { same += 1 } }
+        // Every clash is known before any name is given out, so order doesn't matter.
+        if same == 1 && !o.from_claude.contains(base) { set_name(mut o, n, base) } else { shared.push(n.clone()) }
+    }
+    shared.sort_by { a, b => a.cmp(b) }
+    for n in shared {
+        let base = cut_to(claude_name(n), 53)
+        let i: u64 = 0
+        while true {
+            let seed: str = if i == 0 { n.clone() } else { "$n\0$i" }
+            let made: str = "${base}_${std.enc.hex_str(std.crypto.sha256(seed)[0..5])}"
+            if !o.from_claude.contains(made) { set_name(mut o, n, made); break }
+            i += 1
+        }
+    }
+}
+
+priv fn shown_name(o: Offers, name: str) -> str { o.to_claude.lookup(name) ?? claude_name(name) }
+
+/// The only namespaced tool called `name`, when nothing else has that name.
+priv fn only_child(o: Offers, name: str) -> Option<u64> {
+    let n = trim(name)
+    if n == "" || o.won.contains(n) { return .None }
+    let found = NOWHERE
+    for i in 0..o.all.len() {
+        if o.all[i].direct || o.all[i].child != n || (o.won.lookup(o.all[i].name) ?? NOWHERE) != i { continue }
+        if found != NOWHERE { return .None }
+        found = i
+    }
+    if found == NOWHERE { .None } else { .Some(found) }
+}
+
+/// The tool Claude means by `name`.
+priv fn offer_by_claude(o: Offers, name: str) -> Option<u64> {
+    let n = trim(name)
+    if n == "" { return .None }
+    let own = o.from_claude.lookup(n) ?? n
+    if o.won.lookup(own) is .Some(w) { return .Some(w) }
+    only_child(o, own)
+}
+
+priv fn takes_patch(o: Offers, name: str) -> bool { if offer_by_claude(o, name) is .Some(i) { o.all[i].kind == "custom" && is_patch_tool(json(o.all[i].raw)) } else { false } }
+
+/// Puts a call's name into an item, split from its namespace again.
+priv fn put_identity(mut d: Doc, o: Offers, name: str, at: str) {
+    let n = trim(name)
+    let own: str = if n == "" { "" } else { o.from_claude.lookup(n) ?? n }
+    let space: str = ""
+    if offer_by_claude(o, n) is .Some(i) && !o.all[i].direct { own = o.all[i].child.clone(); space = o.all[i].space.clone() }
+    let _ = Doc.put(mut d, "${at}name", own)
+    if space == "" { let _ = Doc.delete(mut d, "${at}namespace") } else { let _ = Doc.put(mut d, "${at}namespace", space) }
+}
+
+const PATCH_HELP: str = "Call this function with a JSON object whose input field contains the complete patch text.\nUse the Codex apply_patch format, not a conventional git unified diff.\nStart with *** Begin Patch and end with *** End Patch.\nUse *** Add File: path, *** Delete File: path, or *** Update File: path.\nEvery added-file content line starts with +.\nFor updates, use @@; context lines start with one space, removed lines with -, and added lines with +.\nUse *** Move to: path for a rename and *** End of File when required by the patch grammar.\nExample input:\n*** Begin Patch\n*** Update File: src/main.go\n@@\n-old\n+new\n*** End Patch"
+
+priv fn patch_help(t: Json) -> str {
+    let own = t.get("description").text().replace("This is a FREEFORM tool, so do not wrap the patch in JSON.", "")
+    let out: str = if trim(own) == "" { "" } else { "$own\n\n" }
+    out.push(PATCH_HELP)
+    let grammar = t.get("format.definition").text()
+    if grammar == "" { return out }
+    if grammar.contains("*** Environment ID:") { out.push("\n\nUse *** Environment ID: as specified by the patch grammar.") }
+    out.push("\n\nOriginal patch grammar:\n")
+    out.push(grammar)
+    out
+}
+
+priv fn about(t: Json) -> str { let d = t.get("description").text(); if d == "" { t.get("function.description").text() } else { d } }
+
+/// A freeform tool's description, with its grammar spelled out, as Claude can't be held to one.
+priv fn about_custom(t: Json) -> str {
+    let own = about(t)
+    let f = t.get("format")
+    if !f.is_object() || low(f.get("type").text()) != "grammar" { return own }
+    let syntax = trim(f.get("syntax").text())
+    let rules = f.get("definition").text()
+    if rules == "" && f.get("grammar").is_object() {
+        if syntax == "" { syntax = trim(f.get("grammar.syntax").text()) }
+        rules = f.get("grammar.definition").text()
+    }
+    if rules == "" { return own }
+    let help: str = "Call this tool with a JSON object whose input field matches the following grammar.\n\n${if syntax == "" { "Input grammar:" } else { "Input grammar ($syntax):" }}\n$rules"
+    if trim(own) == "" { return help }
+    let end = own.len()
+    while end > 0 && is_ws(own.byte(end - 1)) { end -= 1 }
+    "${own[..end]}\n\n$help"
+}
+
+/// The tool as Claude takes it, or `.None` when Claude has nothing like it.
+priv fn offer_for_claude(o: Offer, name: str) -> Option<str> {
+    let t = json(o.raw)
+    if o.kind == "function" {
+        let d = doc(built("{\"name\":\"\",\"description\":\"\",\"input_schema\":{\"type\":\"object\",\"properties\":{}}}", [("name", name.clone()), ("description", about(t))]))
+        let schema = json("")
+        for p in ["parameters", "parametersJsonSchema", "input_schema", "function.parameters", "function.parametersJsonSchema"] { if t.get(p).exists() { schema = t.get(p); break } }
+        let _ = d.put_raw("input_schema", claude_schema(text_of(schema.raw)))
+        let made = with_mark(d.str(), t)
+        return .Some(if json(made).get("cache_control").exists() { made } else { with_mark(made, t.get("function")) })
+    }
+    if o.kind == "custom" {
+        let d = doc(built("{\"name\":\"\",\"description\":\"\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\"}},\"required\":[\"input\"]}}", [("name", name.clone())]))
+        if is_patch_tool(t) {
+            let _ = d.put("description", patch_help(t))
+            let _ = d.put_raw("input_schema", "{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\",\"description\":\"The complete apply_patch patch text.\"}},\"required\":[\"input\"],\"additionalProperties\":false}")
+        } else if about_custom(t) != "" { let _ = d.put("description", about_custom(t)) }
+        return .Some(with_mark(d.str(), t))
+    }
+    if o.kind == "web_search" {
+        let d = doc(built("{\"type\":\"web_search_20250305\",\"name\":\"\"}", [("name", o.name.clone())]))
+        if t.get("max_uses").exists() { let _ = d.put_int("max_uses", t.get("max_uses").int()) }
+        if t.get("filters.allowed_domains").is_array() { let _ = d.put_raw("allowed_domains", t.get("filters.allowed_domains").raw) }
+        if t.get("user_location").is_object() { let _ = d.put_raw("user_location", t.get("user_location").raw) }
+        return .Some(d.str())
+    }
+    if t.get("name").text() == "" { .None } else { .Some(o.raw.clone()) }
+}
+
+/// The short names a `tool_choice` may use for the tools in `allowed`.
+priv fn choice_names(o: Offers, allowed: Vec<u64>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for direct in [true, false] {
+        for i in allowed {
+            let x = o.all[i]
+            if x.direct != direct { continue }
+            let key: str = if direct { x.name.clone() } else { x.child.clone() }
+            if key == "" || (!direct && out.contains(key)) { continue }
+            out.insert(key, x.name.clone())
+        }
+    }
+    out
+}
+
+/// Whether an entry of `allowed_tools` names this tool.
+priv fn is_allowed(o: Offer, entry: Json, short: Map<str, str>) -> bool {
+    let kind = low(entry.get("type").text())
+    if kind == "web_search" || kind == "web_search_2025_08_26" || kind == "web_search_preview" || kind == "web_search_preview_2025_03_11" { return o.kind == "web_search" }
+    if kind == "tool_search" { return o.kind == "tool_search" }
+    if kind == "namespace" {
+        let s = trim(entry.get("name").text())
+        if s == "" { s = trim(entry.get("namespace").text()) }
+        return s != "" && o.space == s
+    }
+    if !(call_tool(kind) || kind == "tool" || kind == "") {
+        let n = trim(entry.get("name").text())
+        return o.kind == kind && (n == "" || o.name == n)
+    }
+    if if call_tool(kind) { o.kind != kind } else { !call_tool(o.kind) } { return false }
+    let name: str = ""
+    for p in ["function.name", "custom.name", "name"] { name = trim(entry.get(p).text()); if name != "" { break } }
+    if name == "" { return false }
+    let space: str = ""
+    for p in ["namespace", "function.namespace", "custom.namespace"] { space = trim(entry.get(p).text()); if space != "" { break } }
+    if space != "" { return o.space == space && (o.child == name || o.name == spaced_name(space, name)) }
+    o.name == (short.lookup(name) ?? name)
+}

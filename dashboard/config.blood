@@ -1,0 +1,333 @@
+/// Reading and changing the config file. The changes themselves are `settings.edit`'s; this keeps two of
+/// them from getting in each other's way.
+namespace dashboard
+
+priv fn etag(file: Vec<u8>) -> str { "\"${std.enc.hex_32(std.crypto.sha256(file))}\"" }
+
+/// Whether `If-Match` allows a write over a file with this tag. Weak and malformed tags never match.
+priv fn may_write(values: Vec<str>, tag: str) -> bool {
+    if values.len() == 0 { return true }
+    let all = accounts.trimmed(std.text.join(values, ","))
+    if all == "*" { return true }
+    for t in tag_list(all) { if accounts.trimmed(t) == tag { return true } }
+    false
+}
+/// Cuts at commas that aren't inside a quoted tag.
+priv fn tag_list(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let (from, quoted) = (0u64, false)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' { quoted = !quoted } else if c == ',' && !quoted { out.push(s[from..i].clone()); from = i + 1 }
+    }
+    out.push(s[from..s.len()].clone())
+    out
+}
+
+priv fn yaml_type(file: Vec<u8>) -> str {
+    let wide = file.len() >= 2 && ((file[0] == 0xff && file[1] == 0xfe) || (file[0] == 0xfe && file[1] == 0xff))
+    if wide { "application/yaml; charset=utf-16" } else { "application/yaml; charset=utf-8" }
+}
+
+priv fn config_parts(rest: str) -> Vec<str> {
+    let p = rest.clone()
+    while p.starts_with("/") { p = p[1..].clone() }
+    while p.ends_with("/") { p = p[..p.len() - 1].clone() }
+    if p == "" { [] } else { p.split("/") }
+}
+
+priv fn config_request(d: Dashboard, r: Request, rest: str, yaml: bool, s: Seat) -> Response needs { ConfigFile, Traffic, Notes, std.sys.Random } {
+    if r.method != "GET" { return d.editing.with_mutex({ mut n => n += 1; change_config(d, r, config_parts(rest), yaml, s) }) }
+    let file = ConfigFile.read() catch { std.sys.IoError { .. } => return refusal(500, "read_failed") }
+    read_config(r, file, config_parts(rest), yaml, s)
+}
+
+priv fn read_config(r: Request, file: Vec<u8>, parts: Vec<str>, yaml: bool, s: Seat) -> Response {
+    let raw = r.asked_bare("raw")
+    if yaml && (std.text.eq_ignore_ascii_case(raw, "true") || raw == "1") {
+        return private(Response { status: 200, body: file.clone() }).with("Content-Type", yaml_type(file)).with("X-Content-Type-Options", "nosniff").with("ETag", etag(file))
+    }
+    let layout = settings.normalize_layout(file, true) catch { settings.Refused { message } => return explained(500, "invalid_config", message) }
+    let doc = settings.read_stream(layout.text) catch { settings.Refused { .. } => return refusal(500, "invalid_config") }
+    if doc.docs.len() == 0 { return refusal(500, "invalid_config") }
+    let root = doc.tree.child(doc.docs[0], 0)
+    let own = lookup(doc.tree, root, ["server", "server-id"])
+    let id = s.settings.server.id.clone()
+    if has_value(doc.tree, own) {
+        if doc.tree.kind(own) != .Scalar || !doc.tree.is_text(own) { return explained(500, "invalid_config", "server.server-id must be a UUID string") }
+        let given = std.text.lower(bare_text(doc.tree, own))
+        if given != "" { if given.len() != 36 || !settings.is_ref(given) { return explained(500, "invalid_config", "server.server-id must be a nonzero hyphenated UUID") }; id = given }
+    }
+    let had_id = id == "" || (own != settings.yml.NONE && doc.tree.value(own) == id)
+    if !had_id { put_scalar(mut doc.tree, root, ["server", "server-id"], id) }
+    if yaml {
+        let out: Vec<u8> = layout.text.clone()
+        if !had_id {
+            if yaml_type(file).ends_with("16") {
+                // An edit that changes nothing but the missing id keeps the encoding.
+                if (try settings.edit(file, [], .Merge { json: "{}" }, id)) is .Ok(e) { out = e.text.clone() }
+            } else {
+                out = std.bytes.of_str(doc.tree.write(doc.docs[0], 2) catch { settings.yml.Bad { message } => return explained(500, "invalid_config", message) })
+                if doc.docs.len() > 1 { out.append_copy(later_documents(layout.text, doc.tree.nodes[doc.docs[1].to_u64()].line)) }
+            }
+        }
+        return private(Response { status: 200, body: out.clone() }).with("Content-Type", yaml_type(out)).with("ETag", etag(file))
+    }
+    old_names(mut doc.tree, root, std.text.join(parts, "."))
+    hide_secrets(mut doc.tree, root)
+    if (try settings.Settings.parse(layout.text)) is .Ok(now) { add_indexes(mut doc.tree, root, up_keys(now)) } else { add_indexes(mut doc.tree, root, up_keys(s.settings)) }
+    let at = lookup(doc.tree, root, parts)
+    if at == settings.yml.NONE { return refusal(404, "not_found") }
+    let .Some(value) = yaml_json(doc.tree, at) else { return refusal(500, "decode_failed") }
+    private(reply(200, value)).with("ETag", etag(file))
+}
+
+/// The text from the line that opens the second document, which starts at `line` or just before.
+priv fn later_documents(file: Vec<u8>, line: i64) -> Vec<u8> {
+    let (n, start, from) = (1i64, 0u64, file.len())
+    for i in 0..file.len() {
+        if i == start && n <= line && i + 3 <= file.len() && file[i] == '-' && file[i + 1] == '-' && file[i + 2] == '-' { from = i }
+        if file[i] == '\n' { n += 1; start = i + 1 }
+    }
+    file.slice(from, file.len())
+}
+
+/// What the page must not see: relay logins, the fingerprints of client keys, and the keys withdrawn.
+priv fn hide_secrets(mut t: settings.yml.Tree, root: u32) {
+    let servers = lookup(t, root, ["oauth", "providers", "codex", "live-media-relay", "ice-servers"])
+    if servers != settings.yml.NONE && t.kind(servers) == .Sequence { for i in 0..t.len(servers) { for name in ["username", "credential"] { cut(mut t, t.child(servers, i), name) } } }
+    let access = value_at(t, root, "access")
+    if access == settings.yml.NONE { return }
+    if t.find(access, "revoked-client-profile-keys") is .Some(_) { cut(mut t, access, "revoked-client-profile-keys"); if t.len(access) == 0 { cut(mut t, root, "access") } }
+    let keys = value_at(t, access, "client-profile-keys")
+    if keys != settings.yml.NONE && t.kind(keys) == .Sequence { for i in 0..t.len(keys) { cut(mut t, t.child(keys, i), "fingerprint") } }
+}
+
+priv fn cut(mut t: settings.yml.Tree, map: u32, key: str) {
+    let .Some(i) = t.find(map, key) else { return }
+    let kept: Vec<u32> = []
+    for j in 0..t.len(map) { if j != i && j != i + 1 { kept.push(t.child(map, j)) } }
+    t.nodes[map.to_u64()].content = kept
+}
+
+priv fn lookup(t: settings.yml.Tree, root: u32, parts: [str]) -> u32 {
+    let at = root
+    for i in 0..parts.len { at = value_at(t, at, parts[i]); if at == settings.yml.NONE { return at } }
+    at
+}
+
+priv fn put_scalar(mut t: settings.yml.Tree, root: u32, parts: [str], value: str) {
+    let v = t.scalar("!!str", value)
+    put_node(mut t, root, parts, v)
+}
+/// Puts a node at a path, making the sections above it.
+priv fn put_node(mut t: settings.yml.Tree, root: u32, parts: [str], node: u32) {
+    let at = root
+    for i in 0..parts.len {
+        let last = i + 1 == parts.len
+        match t.find(at, parts[i]) {
+            .Some(k) => if last { t.nodes[at.to_u64()].content[k + 1] = node } else {
+                let next = t.child(at, k + 1)
+                if t.kind(next) != .Mapping { next = t.mapping(); t.nodes[at.to_u64()].content[k + 1] = next }
+                at = next
+            },
+            .None => {
+                let key = t.scalar("!!str", parts[i])
+                let next = if last { node } else { t.mapping() }
+                t.nodes[at.to_u64()].content.push(key)
+                t.nodes[at.to_u64()].content.push(next)
+                at = next
+            },
+        }
+    }
+}
+
+/// Settings that v8 first had elsewhere. A request for the old place still finds them.
+const RENAMED: [(str, str); 28] = [
+    ("oauth.providers.codex.optimize-multi-agent-v2", "client.codex.optimize-multi-agent-v2"), ("providers.codex.optimize-multi-agent-v2", "client.codex.optimize-multi-agent-v2"),
+    ("codex.optimize-multi-agent-v2", "client.codex.optimize-multi-agent-v2"), ("oauth.providers.codex.disable-codex-cloaking", "upstream.codex.disable-codex-cloaking"),
+    ("oauth.providers.codex.stream-bootstrap-buffering", "upstream.codex.stream-bootstrap-buffering"), ("oauth.providers.codex.stream-bootstrap-timeout", "upstream.codex.stream-bootstrap-timeout"),
+    ("oauth.providers.codex.orphan-delegation-compatibility", "upstream.codex.orphan-delegation-compatibility"), ("oauth.providers.codex.model-level-cooling", "upstream.codex.model-level-cooling"),
+    ("oauth.providers.codex.response-steering", "upstream.codex.response-steering"), ("oauth.providers.codex.upstream-request-compression", "upstream.codex.upstream-request-compression"),
+    ("oauth.providers.codex.upstream-request-compression-min-bytes", "upstream.codex.upstream-request-compression-min-bytes"), ("oauth.providers.codex.websocket-compression", "upstream.codex.websocket-compression"),
+    ("oauth.providers.claude.model-level-cooling", "upstream.claude.model-level-cooling"), ("oauth.providers.claude.claude-code.disable-cloaking-model-list", "upstream.claude.disable-cloaking-model-list"),
+    ("oauth.providers.claude.disable-claude-cloak-mode", "upstream.claude.disable-claude-cloak-mode"),
+    ("oauth.providers.claude.header-defaults.user-agent", "upstream.claude.header-defaults.user-agent"), ("oauth.providers.claude.header-defaults.package-version", "upstream.claude.header-defaults.package-version"),
+    ("oauth.providers.claude.header-defaults.runtime-version", "upstream.claude.header-defaults.runtime-version"), ("oauth.providers.claude.header-defaults.os", "upstream.claude.header-defaults.os"),
+    ("oauth.providers.claude.header-defaults.arch", "upstream.claude.header-defaults.arch"), ("oauth.providers.claude.header-defaults.timeout", "upstream.claude.header-defaults.timeout"),
+    ("oauth.providers.claude.header-defaults.timezone", "upstream.claude.header-defaults.timezone"), ("oauth.providers.claude.header-defaults.stabilize-device-profile", "upstream.claude.header-defaults.stabilize-device-profile"),
+    ("oauth.providers.claude.header-defaults", "upstream.claude.header-defaults"), ("oauth.providers.claude.claude-code", "upstream.claude"),
+    ("oauth.providers.claude", "upstream.claude"), ("oauth.providers.xai.inject-x-search", "upstream.xai.inject-x-search"), ("oauth.providers.xai", "upstream.xai"),
+]
+
+/// Puts renamed settings where the request looks for them.
+priv fn old_names(mut t: settings.yml.Tree, root: u32, path: str) {
+    if path == "" { return }
+    for i in 0..RENAMED.len() {
+        let (old, new) = RENAMED[i]
+        if path != old && !old.starts_with("$path.") && !path.starts_with("$old.") { continue }
+        let v = lookup(t, root, new.split("."))
+        if v == settings.yml.NONE { continue }
+        if t.kind(v) == .Mapping && (t.len(v) != 0 || lookup(t, root, old.split(".")) != settings.yml.NONE) { continue }
+        let copy = t.copy_deep(v)
+        put_node(mut t, root, old.split("."), copy)
+        drop_node(mut t, root, new.split("."), 0)
+    }
+}
+/// Removes a setting and the sections that only held it.
+priv fn drop_node(mut t: settings.yml.Tree, map: u32, parts: Vec<str>, depth: u64) {
+    if depth + 1 < parts.len() {
+        let next = value_at(t, map, parts[depth])
+        if next == settings.yml.NONE { return }
+        drop_node(mut t, next, parts, depth + 1)
+        if t.len(next) > 0 { return }
+    }
+    cut(mut t, map, parts[depth])
+}
+
+/// A YAML value as JSON, the way Go decodes the one and encodes the other. `.None` for infinities.
+priv fn yaml_json(t: settings.yml.Tree, given: u32) -> Option<std.json.Value> {
+    let id = t.deref(given)
+    match t.kind(id) {
+        .Mapping => {
+            let out: Vec<(str, std.json.Value)> = []
+            let i: u64 = 0
+            while i + 1 < t.len(id) {
+                let v = yaml_json(t, t.child(id, i + 1)) ?? return .None
+                out.push((t.text(t.deref(t.child(id, i))), v))
+                i += 2
+            }
+            .Some(obj(out))
+        },
+        .Sequence => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..t.len(id) { let v = yaml_json(t, t.child(id, i)) ?? return .None; out.push(v) }
+            .Some(list(out))
+        },
+        .Scalar => {
+            let raw = t.text(id)
+            if t.is_text(id) || t.short_tag(id) == "!!binary" {
+                if t.short_tag(id) != "!!binary" { return .Some(text(raw)) }
+                let bytes = std.enc.base64_decode_vec(raw.replace("\n", ""), .Standard) catch { std.Malformed { .. } => return .None }
+                return .Some(text(std.text.from_utf8_lossy(bytes)))
+            }
+            let v = settings.yml.resolve(t.short_tag(id), raw) catch { settings.yml.Bad { .. } => return .None }
+            match v {
+                .Null => .Some(std.json.Value.Null),
+                .Bool { value } => .Some(flag(value)),
+                .Int { value } => .Some(num(value)),
+                .Uint { value } => .Some(std.json.Value.from_u64(value)),
+                .Float { value } => if std.f64.is_finite(value) { .Some(go_float(value)) } else { .None },
+                .Time { text: said } => .Some(text(said)),
+                .Merge | .Text => .Some(text(raw)),
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// A float as Go writes it: in full from a millionth up to 1e21, and with an exponent beyond.
+priv fn go_float(f: f64) -> std.json.Value {
+    let raw = accounts.render(std.json.Value.from_f64(f))
+    let minus = raw.starts_with("-")
+    let t = if minus { raw[1..raw.len()].clone() } else { raw }
+    let e = t.find("e") ?? t.len()
+    let exponent = if e < t.len() { go_atoi(t[e + 1..t.len()].clone()) ?? 0 } else { 0 }
+    let dot = t[0..e].find(".") ?? e
+    let digits = "${t[0..dot]}${if dot < e { t[dot + 1..e].clone() } else { "" }}"
+    let point = dot.to_i64() + exponent
+    while digits.len() > 1 && digits.ends_with("0") && digits.len().to_i64() > point { digits = digits[0..digits.len() - 1].clone() }
+    while digits.len() > 1 && digits.starts_with("0") { digits = digits[1..digits.len()].clone(); point -= 1 }
+    if digits == "0" { return if minus { read_value("-0") ?? num(0) } else { num(0) } }
+    let n = digits.len().to_i64()
+    let out: str = if minus { "-" } else { "" }
+    if point > 21 || point < -5 {
+        out.push(digits[0..1])
+        if n > 1 { out.push("."); out.push(digits[1..digits.len()]) }
+        out.push(if point > 0 { "e+${point - 1}" } else { "e${point - 1}" })
+    } else if point <= 0 {
+        out.push("0.")
+        for _ in point..0 { out.push("0") }
+        out.push(digits)
+    } else if n <= point {
+        out.push(digits)
+        for _ in n..point { out.push("0") }
+    } else {
+        out.push(digits[0..point.to_u64()])
+        out.push(".")
+        out.push(digits[point.to_u64()..digits.len()])
+    }
+    read_value(out) ?? std.json.Value.from_f64(f)
+}
+
+/// Reads the config, edits it and puts it back, unless someone else changed it meanwhile. Whoever calls
+/// this holds `editing`.
+priv fn change_config(d: Dashboard, r: Request, parts: Vec<str>, yaml: bool, s: Seat) -> Response needs { ConfigFile, Traffic, Notes, std.sys.Random } {
+    let file = ConfigFile.read() catch { std.sys.IoError { .. } => return refusal(500, "read_failed") }
+    let tags: Vec<str> = []
+    for h in r.headers { if std.text.eq_ignore_ascii_case(h.name, "If-Match") { tags.push(h.value.clone()) } }
+    if !may_write(tags, etag(file)) { return refusal(412, "precondition_failed").with("ETag", etag(file)) }
+    let .Some(id) = new_uuid() else { return no_randomness() }
+    let change: settings.Edit = if r.method == "DELETE" { .Delete } else if yaml { .Whole { yaml: r.body.clone() } } else {
+        if json_fault(r.body) is .Some(_) { return change_fault(file, parts) }
+        let json = std.text.from_utf8_lossy(r.body)
+        if r.method == "PATCH" { .Merge { json } } else { .Replace { json } }
+    }
+    let done = settings.edit(file, parts, change, id) catch { e => return edit_refusal(e) }
+    match save_config(d, file, done.text) {
+        .Saved => {},
+        .Overtaken => {
+            let now: Vec<u8> = ConfigFile.read() catch { std.sys.IoError { .. } => [] }
+            return (if tags.len() > 0 { refusal(412, "precondition_failed") } else { refusal(409, "config_changed") }).with("ETag", etag(now))
+        },
+        .Failed => return explained(500, "write_failed", "the config file can't be written"),
+    }
+    for a in done.archived { Notes.warn(a.warning()) }
+    reply(200, obj([("status", text("ok")), ("config-version", num(8)), ("server-id", text(done.server_id))])).with("ETag", etag(done.text)).with("X-CPA-SERVER-ID", done.server_id)
+}
+
+/// Go looks at the stored file before it looks at the body.
+priv fn change_fault(file: Vec<u8>, _parts: Vec<str>) -> Response {
+    if (try settings.normalize_layout(file, true)) is .Err(e) { return explained(500, "invalid_config", e.message) }
+    refusal(400, "invalid_json")
+}
+
+priv fn edit_refusal(e: settings.EditRefused) -> Response {
+    let out: Vec<(str, std.json.Value)> = [("error", text(e.error))]
+    if e.message != "" { out.push(("message", text(e.message))) }
+    if e.field != "" { out.push(("field", text(e.field))) }
+    reply(e.status, obj(out))
+}
+
+@derive(Copy, Eq)
+priv enum Kept { Saved, Overtaken, Failed }
+
+/// Replaces `before` with a file that has been checked, and tells whoever needs to know.
+priv fn save_config(d: Dashboard, before: Vec<u8>, after: Vec<u8>) -> Kept needs { ConfigFile, Traffic } {
+    let old = read_settings(before)
+    let swapped = ConfigFile.swap(before, after) catch { std.sys.IoError { .. } => return .Failed }
+    if !swapped { return .Overtaken }
+    if secret_of(old) != secret_of(read_settings(after)) { d.gate.with_mutex({ mut g => g.forget() }) }
+    Traffic.config_saved(after)
+    .Saved
+}
+priv fn secret_of(s: Option<settings.Settings>) -> str { match s { .Some(x) => x.management.secret.value.clone(), .None => "" } }
+
+/// The flat config of the old API. The page asks for it only to recognise a proxy without v8, so it
+/// holds what this proxy uses of the config and none of the sections it doesn't.
+priv fn old_config(s: settings.Settings) -> Response {
+    let keys: Vec<str> = []
+    for k in s.api_keys { keys.push(k.value.clone()) }
+    reply(200, obj([
+        ("proxy-url", text(s.requests.proxy_url.value)), ("tls-handshake-timeout-seconds", num(s.requests.tls_handshake_timeout_seconds)), ("force-model-prefix", flag(s.routing.force_model_prefix)),
+        ("request-log", flag(s.observability.request_log)), ("api-keys", if keys.len() == 0 { std.json.Value.Null } else { texts(keys) }), ("passthrough-headers", flag(s.requests.passthrough_headers)),
+        ("max-request-body-bytes", num(s.server.max_request_body_bytes)), ("trusted-proxies", if s.server.trusted_proxies.len() == 0 { std.json.Value.Null } else { texts(s.server.trusted_proxies) }),
+        ("tls", obj([("enable", flag(s.server.tls.enable)), ("cert", text(s.server.tls.cert)), ("key", text(s.server.tls.key))])), ("shutdown-timeout", num(s.server.shutdown_timeout_seconds)),
+        ("debug", flag(s.observability.debug)), ("pprof", obj([("enable", flag(s.observability.pprof)), ("addr", text(s.observability.pprof_addr))])), ("commercial-mode", flag(s.server.commercial_mode)),
+        ("logging-to-file", flag(s.observability.log_to_file)), ("logs-max-total-size-mb", num(s.observability.logs_max_total_mb)), ("error-logs-max-files", num(s.observability.error_logs_max_files)),
+        ("usage-statistics-enabled", flag(s.observability.usage_statistics)), ("redis-usage-queue-retention-seconds", num(s.observability.usage_queue_seconds)),
+        ("disable-cooling", flag(s.routing.disable_cooling)), ("save-cooldown-status", flag(s.routing.save_cooldown_status)), ("transient-error-cooldown-seconds", num(s.routing.transient_cooldown_seconds)),
+        ("auth-auto-refresh-workers", num(s.oauth.refresh_workers)), ("request-retry", num(s.routing.request_retry)), ("max-retry-credentials", num(s.routing.max_retry_credentials)),
+        ("max-retry-interval", num(s.routing.max_retry_interval_seconds)),
+    ]))
+}

@@ -1,0 +1,211 @@
+package PKG
+
+import (
+	"fmt"
+	"math/rand"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+
+	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+)
+
+var bPieces = []string{"open /etc/passwd: permission denied", "/Users/me/My Files/a b.json", "C:\\Users\\me\\x.txt", "\\\\host\\share\\f", "https://user:pw@host/p?api_key=abc123&x=1", "http://h/a/b", "Authorization: Bearer abc.def", "Cookie: a=b; c=d", "sk-abcdef123456", "ghp_abcdefgh1234",
+	"bearer abcdef", "invalid api key abc", "token is xyz and more", "access token: 'a b c'", "password=hunter2, next", "\"secret\": \"v\\\"w\"", "client_secret abc for you", "copy /a/b to /c/d", "from /x", "\"/quoted/path here\"", "'/single'", "`/back tick`", "(/in/paren)", "read /a b/c d: failed", "error: no", "timeout", "at 10:30", "a:b",
+	"The usage limit has been reached", "rate_limit_error", "overloaded", "ünï ✓ path /é/ü", "//cdn/x", "x=/y/z:10", "[/a/b]", "unknown token=abc", "credentials provided abc|def", "\n", "\r\n", "\t", " ", ";", ",", "=", "key: v", "sessionid 12", "expired bearer \"q r\"", "{", "}", "1"}
+
+func TestBloodSummary(t *testing.T) {
+	seed, _ := strconv.ParseInt(os.Getenv("BP_SEED"), 10, 64)
+	r := rand.New(rand.NewSource(seed + 5))
+	total, bad, changed := 0, 0, 0
+	for total < bloodTrials() && bad < 6 {
+		var in, want []string
+		for range 50 {
+			s := bMessage(r)
+			if r.Intn(4) > 0 {
+				s = ""
+				for range 1 + r.Intn(5) {
+					s += bPick(r, bPieces...) + bPick(r, " ", " ", "", ": ", ", ")
+				}
+				if r.Intn(4) == 0 {
+					s = `{"error":{"code":"` + bPick(r, "x", "", "rate_limit_error") + `","message":` + strconv.Quote(strings.ToValidUTF8(s, "")) + `}}`
+				}
+				if r.Intn(20) == 0 {
+					s = strings.Repeat(s, 9)
+				}
+			}
+			in, want = append(in, s), append(want, ExtractUpstreamErrorSummary(s))
+		}
+		var got []string
+		bloodJSON("summary", map[string]any{"s": in}, nil, &got)
+		for i := range in {
+			if want[i] != strings.TrimSpace(in[i]) {
+				changed++
+			}
+			if want[i] != got[i] {
+				t.Errorf("%q\n go    %q\n blood %q", in[i], want[i], got[i])
+				bad++
+			}
+		}
+		total += len(in)
+	}
+	t.Logf("%d texts, %d of them changed", total, changed)
+}
+
+func bGoogleBody(r *rand.Rand) string {
+	detail := func() string {
+		parts := []string{}
+		if r.Intn(4) > 0 {
+			parts = append(parts, `"@type":`+bPick(r, `"type.googleapis.com/google.rpc.ErrorInfo"`, `"type.googleapis.com/google.rpc.ErrorInfo"`, `"type.googleapis.com/google.rpc.RetryInfo"`, `7`))
+		}
+		parts = append(parts, `"reason":"`+bPick(r, "TOS_VIOLATION", "VALIDATION_REQUIRED", "AI_POLICY_REQUIRED", "UNSUPPORTED_CLIENT", "ACCESS_TOKEN_EXPIRED", "ACCESS_TOKEN_SCOPE_INSUFFICIENT", "MODEL_CAPACITY_EXHAUSTED", "BILLING_DISABLED", " service_disabled ", "RATE_LIMIT_EXCEEDED", "INVALID_SCOPE", "")+`"`)
+		if r.Intn(3) == 0 {
+			parts = append(parts, `"domain":"`+bPick(r, "aicode.googleapis.com", "googleapis.com")+`"`)
+		}
+		if r.Intn(6) == 0 {
+			parts = append(parts, `"metadata":{"service_suspended_enforcement_id":"`+bPick(r, "", "9")+`"}`)
+		}
+		return "{" + strings.Join(parts, ",") + "}"
+	}
+	details := "["
+	for i := range r.Intn(4) {
+		if i > 0 {
+			details += ","
+		}
+		details += detail()
+	}
+	details += "]"
+	e := fmt.Sprintf(`{"code":%d,"status":"%s","message":"%s","details":%s}`, 400+r.Intn(4), bPick(r, "PERMISSION_DENIED", "UNAUTHENTICATED", "VALIDATION_REQUIRED", ""), bPick(r, "no", "needs VALIDATION_REQUIRED", "ACCESS_TOKEN_SCOPE_INSUFFICIENT", "cloudflare challenge"), details)
+	switch r.Intn(9) {
+	case 0:
+		return bPick(r, `{"error":"invalid_scope"}`, `{"error":"x"}`, "", "VALIDATION_REQUIRED please", "{}", "[]")
+	case 1:
+		return `[{"error":` + e + `}]`
+	case 2:
+		return `{"response":{"error":` + e + `}}`
+	case 3:
+		return `{"details":` + details + `}`
+	case 4:
+		return `antigravity auth missing project_id: {"error":` + e + `}`
+	}
+	return `{"error":` + e + `}`
+}
+
+func TestBloodGoogle(t *testing.T) {
+	seed, _ := strconv.ParseInt(os.Getenv("BP_SEED"), 10, 64)
+	r := rand.New(rand.NewSource(seed + 6))
+	bad := 0
+	seen := map[string]int{}
+	for range bloodTrials() {
+		th := bThrown{Status: bPick(r, 0, 400, 401, 403, 403, 403, 429, 500), Text: bGoogleBody(r), Code: bPick(r, "", "", "", "validation_required", "tos_violation", "antigravity_tos_pool_paused", "antigravity_aicode_scope_missing", "terminal_unauthorized"), Request: r.Intn(6) == 0, Whole: r.Intn(6) == 0, Stop: r.Intn(8) == 0}
+		var err error = bThrownError{th}
+		type answer struct {
+			Kind       string `json:"kind"`
+			Validation bool   `json:"validation"`
+			May        bool   `json:"may"`
+			Stays      bool   `json:"stays"`
+			StaysOn    bool   `json:"stays_on"`
+		}
+		kind := map[antigravityPolicyStopKind]string{antigravityPolicyStopNone: "none", antigravityPolicyStopTOS: "terms", antigravityPolicyStopRequestOnly: "request"}[classifyAntigravityPolicyStopForProvider("antigravity", err)]
+		// A stop that blames the request is the caller's own, which Blood keeps apart from Google's policy.
+		if th.Stop && th.Request && !th.Whole {
+			kind = ""
+		}
+		want := answer{kind, isAntigravityValidationRequiredError(err), canRequestScopedContinueOverrideAntigravityStop("antigravity", err), isAntigravityTerminalPolicyStopError("antigravity", err), isAntigravityTerminalPolicyStopError("antigravity", requestScopedContinueError{err})}
+		var got answer
+		bloodJSON("google", th, nil, &got)
+		seen[kind]++
+		if kind == "" {
+			got.Kind = ""
+		}
+		if want.May {
+			seen["may continue"]++
+		}
+		if want.Stays {
+			seen["final"]++
+		}
+		if want != got {
+			t.Errorf("%+v\n go    %+v\n blood %+v", th, want, got)
+			if bad++; bad > 5 {
+				break
+			}
+		}
+	}
+	t.Log(seen)
+}
+
+func bSignedNode(r *rand.Rand, depth int, top bool) string {
+	if depth > 5 || (!top && r.Intn(5) == 0) {
+		return bPick(r, `"x"`, `"CtDab12"`, `" "`, `""`, `"skip_thought_signature_validator"`, `"gemini#context_engineering_is_the_way_to_go"`, `"claude#abc"`, `"what#abc"`, "7", "null", `"q-keepalive-1"`)
+	}
+	if !top && r.Intn(4) == 0 {
+		var items []string
+		for range r.Intn(3) {
+			items = append(items, bSignedNode(r, depth+1, false))
+		}
+		return "[" + strings.Join(items, ",") + "]"
+	}
+	var parts []string
+	for range 1 + r.Intn(3) {
+		k := bPick(r, "request", "contents", "contents", "parts", "parts", "parts", "messages", "messages", "input", "content", "content", "functionCall", "functionResponse", "function_response", "toolCall", "extraContent", "extra_content", "google", "google", "reasoning", "reasoning_details", "tool_calls", "systemInstruction", "text", "text", "aicode", "labels")
+		v := bSignedNode(r, depth+1, false)
+		if r.Intn(5) == 0 {
+			k = bPick(r, "thoughtSignature", "thought_signature", "signature", "encrypted_content", "continuationToken", "continuation_token", "request_id", "prompt_cache_keep_alive")
+			v = bSignedNode(r, 9, false)
+		} else if (k == "contents" || k == "parts" || k == "messages") && r.Intn(5) > 0 {
+			v = "[" + bSignedNode(r, depth+1, true) + "]"
+		}
+		parts = append(parts, `"`+k+`":`+v)
+	}
+	return "{" + strings.Join(parts, ",") + "}"
+}
+
+// What ties a request to one Google account.
+func TestBloodMarks(t *testing.T) {
+	seed, _ := strconv.ParseInt(os.Getenv("BP_SEED"), 10, 64)
+	r := rand.New(rand.NewSource(seed + 8))
+	bad := 0
+	seen := map[string]int{}
+	for range bloodTrials() {
+		body, format := bSignedNode(r, 0, true), bPick(r, "claude", "openai", "openai-response", "interactions", "antigravity", "gemini")
+		if r.Intn(20) == 0 {
+			body = "[" + body + "]"
+		}
+		type tie struct {
+			Bound  bool   `json:"bound"`
+			Signed bool   `json:"signed"`
+			Token  string `json:"token"`
+			Warm   bool   `json:"warm"`
+		}
+		var want, got tie
+		want.Bound, want.Signed = classifyAntigravityRequestMaterialForFormat(sdktranslator.FromString(format), []byte(body))
+		want.Token = cliproxysession.ExtractAntigravityContinuationTokenFromRequest([]byte(body))
+		want.Warm = cliproxysession.IsAntigravityPromptCacheKeepalivePayload([]byte(body))
+		bloodJSON("marks", bWho{Headers: []bHeader{}, Format: format}, []byte(body), &got)
+		if want.Bound {
+			seen["bound"]++
+		}
+		if want.Signed {
+			seen["signed"]++
+			if !want.Bound {
+				seen["only signed"]++
+			}
+		}
+		if want.Token != "" {
+			seen["token"]++
+		}
+		// Once a request is bound Go may stop looking for the other mark, and so may Blood.
+		if want.Bound && got.Bound {
+			want.Signed = got.Signed
+		}
+		if want != got {
+			t.Errorf("%s %s\n go    %+v\n blood %+v", format, body, want, got)
+			if bad++; bad > 5 {
+				break
+			}
+		}
+	}
+	t.Log(seen)
+}

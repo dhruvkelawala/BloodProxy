@@ -1,0 +1,584 @@
+/// Reads a config into Go's flat shape: defaults, decoding, checks, then clean-up.
+namespace settings
+
+/// A decoded config, before its fields get names.
+pub struct Loaded {
+    /// A `config.Config`, field by field.
+    config: Val
+    server_id: str
+    /// Flat names of settings given under `oauth.providers`, which must not apply to API keys.
+    oauth_only: Vec<str>
+    stream: Stream
+}
+
+priv fn look(v: Val, path: str) -> Val {
+    let cut = path.find(".") ?? path.len()
+    match v {
+        .Struct { ty, fields } => match slot(ty, path[..cut]) {
+            .None => .Null,
+            .Some(i) => if cut == path.len() { fields[i].clone() } else { look(fields[i], path[cut + 1..]) },
+        },
+        _ => .Null,
+    }
+}
+
+priv fn put_at(mut v: Val, path: str, move to: Val) {
+    let cut = path.find(".") ?? path.len()
+    if cut == path.len() { set_field(mut v, path, move to); return }
+    let inner = field(v, path[..cut])
+    put_at(mut inner, path[cut + 1..], move to)
+    set_field(mut v, path[..cut], move inner)
+}
+
+priv fn text_at(v: Val, path: str) -> str { val_text(look(v, path)) }
+priv fn int_at(v: Val, path: str) -> i64 { match look(v, path) { .Int { value } => value, .Uint { value } => value.to_i64(), _ => 0 } }
+priv fn uint_at(v: Val, path: str) -> u64 { match look(v, path) { .Uint { value } => value, _ => 0 } }
+priv fn bool_at(v: Val, path: str) -> bool { val_bool(look(v, path)) }
+priv fn items_of(v: Val) -> Vec<Val> { match v { .List { items } => items.clone(), _ => [] } }
+priv fn list_at(v: Val, path: str) -> Vec<Val> { items_of(look(v, path)) }
+priv fn texts_of(v: Val) -> Vec<str> { let out: Vec<str> = []; for i in items_of(v) { out.push(val_text(i)) }; out }
+priv fn texts_at(v: Val, path: str) -> Vec<str> { texts_of(look(v, path)) }
+priv fn texts_val(v: Vec<str>) -> Val { let items: Vec<Val> = []; for s in v { items.push(text_val(s)) }; .List { items: move items } }
+
+priv fn pairs_of(v: Val) -> Vec<(str, Val)> {
+    let out: Vec<(str, Val)> = []
+    match v {
+        .Dict { keys, values } => { for i in 0..keys.len() { out.push((val_text(keys[i]), values[i].clone())) } },
+        _ => (),
+    }
+    out
+}
+
+priv fn dict_val(pairs: Vec<(str, Val)>) -> Val {
+    let keys: Vec<Val> = []
+    let values: Vec<Val> = []
+    for p in pairs { keys.push(text_val(p.0)); values.push(p.1.clone()) }
+    .Dict { keys: move keys, values: move values }
+}
+
+/// Sets a key of a list of pairs, replacing an earlier one.
+priv fn set_pair(mut pairs: Vec<(str, Val)>, key: str, move v: Val) {
+    for i in 0..pairs.len() { if pairs[i].0 == key { pairs[i].1 = move v; return } }
+    pairs.push((key.clone(), move v))
+}
+
+priv const SUBTYPES: [str; 5] = ["_chat-completions", "_responses", "_messages", "_generate-content", "_interactions"]
+priv const PANEL: str = "https://github.com/router-for-me/Cli-Proxy-API-Management-Center"
+
+priv fn default_subtypes() -> Val { let v: Vec<str> = []; for s in SUBTYPES { v.push(s.clone()) }; texts_val(v) }
+
+priv fn default_config() -> Val {
+    let c = zero(0)
+    put_at(mut c, "error-logs-max-files", .Int { value: 10 })
+    put_at(mut c, "redis-usage-queue-retention-seconds", .Int { value: 60 })
+    put_at(mut c, "ws-auth", .Bool { value: true })
+    put_at(mut c, "pprof.addr", text_val("127.0.0.1:8316"))
+    put_at(mut c, "discovery.service-type", text_val("_ai-gateway._tcp"))
+    put_at(mut c, "discovery.subtypes", default_subtypes())
+    put_at(mut c, "remote-management.panel-github-repository", text_val(PANEL))
+    let f = zero(T_IN_FLIGHT)
+    for p in [("snapshot-interval", "2s"), ("stale-after", "10s"), ("staging-retention", "1m")] { set_field(mut f, p.0, text_val(p.1)) }
+    let sizes: Vec<(str, i64)> = [("max-part-bytes", 262144), ("max-part-count", 64), ("max-revision-bytes", 16777216), ("max-aggregate-groups", 100000), ("max-details", 10000), ("max-string-bytes", 256)]
+    for p in sizes { set_field(mut f, p.0, .Int { value: p.1 }) }
+    put_at(mut c, "credential-in-flight", move f)
+    let g = zero(T_CONCURRENCY)
+    // With no section at all every field takes its default.
+    fill_concurrency(settings.yml.Tree.new(), settings.yml.NONE, mut g)
+    put_at(mut c, "credential-concurrency", move g)
+    c
+}
+
+/// Decodes the first document of a stream. `check_weights` ran before, as in Go.
+priv fn decode_config(mut s: Stream, mut c: Val) -> Loaded fails { Refused } {
+    let root = root_of(s)
+    let flat = flatten(mut s.tree, root)?
+    for f in KEY_FAMILIES {
+        let list = at_path(s.tree, flat, f.old)
+        if list == settings.yml.NONE { continue }
+        if f.old != "openai-compatibility" { check_weights(s.tree, list, f.old)?; continue }
+        if s.tree.kind(list) != .Sequence { continue }
+        for i in 0..s.tree.len(list) {
+            let entries_at = value_of(s.tree, s.tree.child(list, i), "api-key-entries")
+            if entries_at != settings.yml.NONE { check_weights(s.tree, entries_at, "openai-compatibility[$i].api-key-entries")? }
+        }
+    }
+    let id = configured_id(s.tree, root)?
+    decode_node(s.tree, flat, 0, mut c)?
+    check_catalogs(c)?
+    let profiles = profiles_of(c)
+    for p in mut profiles { p.policies = with_default_policies(p.policies) }
+    put_at(mut c, "client-profiles", profiles_val(profiles, look(c, "client-profiles")))
+    check_clients(c, profiles) catch { e => { fail Refused { message: e.message() } } }
+    let source = expand(mut s.tree, root)
+    let only: Vec<str> = []
+    for m in V8_PATHS { if m.current.starts_with("oauth.providers.") && has_path(s.tree, source, m.current) { only.push(m.old.clone()) } }
+    Loaded { config: c.clone(), server_id: id, oauth_only: move only, stream: Stream { tree: std.mem.replace(mut s.tree, settings.yml.Tree.new()), docs: s.docs.clone() } }
+}
+
+priv fn configured_id(t: settings.yml.Tree, root: u32) -> str fails { Refused } {
+    let v = effective(t, root, "server.server-id")
+    if v == settings.yml.NONE || t.short_tag(v) == "!!null" { return "" }
+    if t.kind(v) != .Scalar || t.short_tag(v) != "!!str" { fail Refused { message: "server.server-id must be a UUID string" } }
+    let id = trimmed(t.value(v))
+    if id == "" { return "" }
+    uuid_text(id) ?? fail Refused { message: "server.server-id must be a nonzero hyphenated UUID" }
+}
+
+priv fn check_catalogs(c: Val) fails { Refused } {
+    for name in ["catalog", "codex-catalog", "devin-catalog"] {
+        let at = text_at(c, "models.$name")
+        if at != "" && !at.starts_with("/") && !is_http_url(at) { fail Refused { message: "models.$name must be an http(s) URL or an absolute local path" } }
+    }
+}
+
+priv fn profiles_of(c: Val) -> Vec<Profile> {
+    let out: Vec<Profile> = []
+    for v in list_at(c, "client-profiles") {
+        let p = Profile { profile_ref: text_at(v, "profile_ref"), label: text_at(v, "label"), revision: uint_at(v, "revision") }
+        for q in pairs_of(look(v, "policies")) { p.policies.insert(q.0.clone(), Policy { mode: text_at(q.1, "mode"), account_ref: text_at(q.1, "account_ref") }) }
+        out.push(move p)
+    }
+    out
+}
+
+/// Puts filled-in policies back into the decoded profiles.
+priv fn profiles_val(profiles: Vec<Profile>, before: Val) -> Val {
+    let items = items_of(before)
+    if items.len() == 0 { return before.clone() }
+    let policy_ty = type_id("clientprofiles.Policy")
+    for i in 0..items.len() {
+        if look(items[i], "policies") is .Null { continue }
+        let pairs: Vec<(str, Val)> = []
+        for name in profiles[i].policies.keys_view() {
+            let p = profiles[i].policies.lookup(name) ?? Policy {}
+            let v = zero(policy_ty)
+            set_field(mut v, "mode", text_val(p.mode))
+            set_field(mut v, "account_ref", text_val(p.account_ref))
+            pairs.push((name.clone(), move v))
+        }
+        set_field(mut items[i], "policies", dict_val(pairs))
+    }
+    .List { items: move items }
+}
+
+priv fn keys_of(c: Val) -> Vec<ProfileKey> {
+    let out: Vec<ProfileKey> = []
+    for v in list_at(c, "client-profile-keys") {
+        out.push(ProfileKey { key_ref: text_at(v, "key_ref"), label: text_at(v, "label"), profile_ref: text_at(v, "profile_ref"), fingerprint: text_at(v, "fingerprint"), revision: uint_at(v, "revision") })
+    }
+    out
+}
+
+priv fn check_clients(c: Val, profiles: Vec<Profile>) fails { ProfileError } {
+    let keys = keys_of(c)
+    let revoked = texts_at(c, "revoked-client-profile-keys")
+    if (keys.len() > 0 || revoked.len() > 0) && !bool_at(c, "ws-auth") { fail ProfileError { code: "websocket_auth_required", field: "oauth.providers.aistudio.ws-auth" } }
+    check_revocations(keys, revoked)?
+    check_profiles(profiles, keys, texts_at(c, "api-keys"))?
+}
+
+priv fn trim_at(mut c: Val, path: str) { let s = trimmed(text_at(c, path)); put_at(mut c, path, text_val(s)) }
+
+/// Reads and checks a config of either layout, without the clean-up.
+priv fn load(data: [u8]) -> Loaded fails { Refused } {
+    let c = default_config()
+    let l = try {
+        let s = read_stream(data)?
+        if s.docs.len() == 0 { fail Refused { message: "config payload is empty" } }
+        decode_config(mut s, mut c)?
+    } catch { Refused { message } => { fail Refused { message: "parse config payload: $message" } } }
+    check_config(mut l.config)?
+    l
+}
+
+priv fn check_config(mut c: Val) fails { Refused } {
+    check_proxies(texts_at(c, "trusted-proxies"))?
+    check_in_flight(look(c, "credential-in-flight"))?
+    check_relay(look(c, "codex.live-media-relay"))?
+    check_antigravity(look(c, "antigravity"))?
+    check_idle(text_at(c, "meta.connection-pool.idle-conn-timeout"), "upstream.meta.")?
+    trim_at(mut c, "kv-store.thought-signature-ttl")
+    trim_at(mut c, "kv-store.sync-interval")
+    let mode = trimmed_lower(text_at(c, "kv-store.sync-mode"))
+    put_at(mut c, "kv-store.sync-mode", text_val(mode))
+    check_kv(look(c, "kv-store"))?
+    if text_at(c, "discovery.service-type") == "" { put_at(mut c, "discovery.service-type", text_val("_ai-gateway._tcp")) }
+    if list_at(c, "discovery.subtypes").len() == 0 { put_at(mut c, "discovery.subtypes", default_subtypes()) }
+    let secret = text_at(c, "remote-management.secret-key")
+    if secret.len() > 72 && !is_bcrypt(secret) { fail Refused { message: "hash remote management key: bcrypt: password length exceeds 72 bytes" } }
+    trim_at(mut c, "remote-management.panel-github-repository")
+    if text_at(c, "remote-management.panel-github-repository") == "" { put_at(mut c, "remote-management.panel-github-repository", text_val(PANEL)) }
+    trim_at(mut c, "pprof.addr")
+    if text_at(c, "pprof.addr") == "" { put_at(mut c, "pprof.addr", text_val("127.0.0.1:8316")) }
+    trim_at(mut c, "kv-store.path")
+    if int_at(c, "logs-max-total-size-mb") < 0 { put_at(mut c, "logs-max-total-size-mb", .Int { value: 0 }) }
+    if int_at(c, "error-logs-max-files") < 0 { put_at(mut c, "error-logs-max-files", .Int { value: 10 }) }
+    let keep = int_at(c, "redis-usage-queue-retention-seconds")
+    if keep <= 0 { put_at(mut c, "redis-usage-queue-retention-seconds", .Int { value: 60 }) }
+    if keep > 3600 { put_at(mut c, "redis-usage-queue-retention-seconds", .Int { value: 3600 }) }
+    if int_at(c, "max-retry-credentials") < 0 { put_at(mut c, "max-retry-credentials", .Int { value: 0 }) }
+}
+
+priv fn check_in_flight(f: Val) fails { Refused } {
+    let at: str = "credential-in-flight"
+    let snapshot = duration(text_at(f, "snapshot-interval")) ?? 0
+    if snapshot <= 0 { fail Refused { message: "$at.snapshot-interval must be positive" } }
+    let stale = duration(text_at(f, "stale-after")) ?? 0
+    if stale <= 0 || snapshot > stale / 3 { fail Refused { message: "$at.stale-after must be at least three snapshot intervals" } }
+    if (duration(text_at(f, "staging-retention")) ?? 0) <= 0 { fail Refused { message: "$at.staging-retention must be positive" } }
+    let part = int_at(f, "max-part-bytes")
+    let parts = int_at(f, "max-part-count")
+    let whole = int_at(f, "max-revision-bytes")
+    if part < 1024 || parts <= 0 || parts > 64 { fail Refused { message: "$at part bounds are invalid" } }
+    if whole < part || whole > 16777216 { fail Refused { message: "$at.max-revision-bytes is outside hard bounds" } }
+    if (whole + part - 1) / part > parts { fail Refused { message: "$at.max-revision-bytes exceeds part capacity" } }
+    let groups = int_at(f, "max-aggregate-groups")
+    if groups <= 0 || groups > 100000 { fail Refused { message: "$at.max-aggregate-groups is invalid" } }
+    let details = int_at(f, "max-details")
+    if details < 0 || details > 10000 { fail Refused { message: "$at.max-details is invalid" } }
+    let size = int_at(f, "max-string-bytes")
+    if size <= 0 || size > 256 { fail Refused { message: "$at.max-string-bytes is invalid" } }
+}
+
+/// The live relay is not served here, but a file Go would refuse to load must not be saved.
+priv fn check_relay(r: Val) fails { Refused } {
+    let at: str = "codex.live-media-relay"
+    if !bool_at(r, "enabled") { return }
+    let sessions = int_at(r, "max-sessions")
+    if sessions < 0 { fail Refused { message: "$at.max-sessions must not be negative" } }
+    let ip = trimmed(text_at(r, "public-ip"))
+    if ip != "" && ip_bits(ip) == 0 { fail Refused { message: "$at.public-ip is invalid" } }
+    let low = int_at(r, "udp-port-min")
+    let high = int_at(r, "udp-port-max")
+    if (low == 0) != (high == 0) { fail Refused { message: "$at UDP port minimum and maximum must both be set" } }
+    if low > high { fail Refused { message: "$at.udp-port-min must not exceed udp-port-max" } }
+    let most = at_least_one(sessions, 32)
+    if low != 0 && (most > 65535 || high - low + 1 < most * 2) { fail Refused { message: "$at UDP range requires at least ${most.wrapping_mul(2)} ports for $most sessions" } }
+    let servers = list_at(r, "ice-servers")
+    for i in 0..servers.len() {
+        let urls = texts_at(servers[i], "urls")
+        if urls.len() == 0 { fail Refused { message: "$at.ice-servers[$i].urls is required" } }
+        for u in urls {
+            let .Some(parts) = url_parts(trimmed(u)) else { fail Refused { message: "$at.ice-servers[$i] contains an invalid URL" } }
+            if !one_word(parts.0, "stun stuns turn turns") { fail Refused { message: "$at.ice-servers[$i] uses unsupported scheme ${go_quoted(parts.0)}" } }
+        }
+    }
+}
+
+priv const PLATFORMS: str = "host aix/ppc64 android/386 android/amd64 android/arm android/arm64 darwin/amd64 darwin/arm64 dragonfly/amd64 freebsd/386 freebsd/amd64 freebsd/arm freebsd/arm64 illumos/amd64 ios/amd64 ios/arm64 js/wasm linux/386 linux/amd64 linux/arm linux/arm64 linux/loong64 linux/mips linux/mips64 linux/mips64le linux/mipsle linux/ppc64 linux/ppc64le linux/riscv64 linux/s390x netbsd/386 netbsd/amd64 netbsd/arm netbsd/arm64 openbsd/386 openbsd/amd64 openbsd/arm openbsd/arm64 openbsd/ppc64 openbsd/riscv64 plan9/386 plan9/amd64 plan9/arm solaris/amd64 wasip1/wasm windows/386 windows/amd64 windows/arm64"
+
+priv fn check_antigravity(a: Val) fails { Refused } {
+    let at: str = "oauth.providers.antigravity."
+    let mode = text_at(a, "refresh-mode")
+    if mode != "" && mode != "proactive" && mode != "lazy" { fail Refused { message: "invalid ${at}refresh-mode" } }
+    let lead = text_at(a, "refresh-lead")
+    if lead != "" && (duration(lead) ?? 0) <= 0 { fail Refused { message: "invalid ${at}refresh-lead" } }
+    if look(a, "gzip-request-min-bytes") is .Int { value } && value < -1 { fail Refused { message: "invalid ${at}gzip-request-min-bytes: minimum is -1" } }
+    let platform = text_at(a, "user-agent-platform")
+    if platform != "" && !one_word(platform, PLATFORMS) { fail Refused { message: "invalid ${at}user-agent-platform: expected host or a Go OS/architecture pair" } }
+    let pause = trimmed(text_at(a, "tos-pause-window"))
+    if pause != "" && !one_word(lowered(pause), "0 off false none disabled") && (duration(pause) ?? 0) <= 0 {
+        fail Refused { message: "invalid ${at}tos-pause-window: expected a positive Go duration or an explicit disable value" }
+    }
+    check_idle(text_at(a, "connection-pool.idle-conn-timeout"), at)?
+    let end = trimmed_lower(text_at(a, "aicode-endpoint-mode"))
+    if end != "" && !one_word(end, "v1internal auto v1alpha") { fail Refused { message: "invalid ${at}aicode-endpoint-mode (allowed: v1internal, auto, v1alpha)" } }
+}
+
+priv fn check_idle(raw: str, at: str) fails { Refused } {
+    let s = trimmed(raw)
+    if s != "" && (duration(s) ?? 0) <= 0 { fail Refused { message: "invalid ${at}connection-pool.idle-conn-timeout: expected a positive Go duration" } }
+}
+
+priv fn check_kv(k: Val) fails { Refused } {
+    let at: str = "server.kv-store"
+    let ttl = text_at(k, "thought-signature-ttl")
+    if ttl != "" {
+        let .Some(d) = duration(ttl) else { fail Refused { message: "$at.thought-signature-ttl is invalid" } }
+        if d < SECOND { fail Refused { message: "$at.thought-signature-ttl must be at least 1s" } }
+        if d % SECOND != 0 { fail Refused { message: "$at.thought-signature-ttl must use whole-second precision" } }
+    }
+    let mode = text_at(k, "sync-mode")
+    if mode != "" && !one_word(mode, "sync batch periodic") { fail Refused { message: "$at.sync-mode is invalid: must be \"sync\", \"batch\", or \"periodic\"" } }
+    let every = text_at(k, "sync-interval")
+    if every != "" {
+        let .Some(d) = duration(every) else { fail Refused { message: "$at.sync-interval is invalid" } }
+        if d < SECOND / 10 { fail Refused { message: "$at.sync-interval must be at least 100ms" } }
+    }
+    match look(k, "ttl-refresh-threshold") {
+        .Float { value } => if !(value >= 0.0 && value < 1.0) { fail Refused { message: "$at.ttl-refresh-threshold must be in [0, 1)" } },
+        _ => (),
+    }
+}
+
+/// Go's clean-up of the settings this proxy uses. Those of providers it does not serve, and those that
+/// only disguise the client, stay as they were written.
+priv fn clean(mut c: Val) {
+    put_at(mut c, "gemini-api-key", clean_gemini(look(c, "gemini-api-key")))
+    put_at(mut c, "codex-api-key", clean_codex(look(c, "codex-api-key")))
+    let claude = look(c, "claude-api-key")
+    if claude is .List { .. } {
+        let items = items_of(claude)
+        for k in mut items { clean_key(mut k) }
+        put_at(mut c, "claude-api-key", .List { items: move items })
+    }
+    put_at(mut c, "client.codex.extra-user-agents", clean_agents(texts_at(c, "client.codex.extra-user-agents")))
+    put_at(mut c, "oauth-excluded-models", clean_excluded(look(c, "oauth-excluded-models")))
+    put_at(mut c, "oauth-model-alias", clean_aliases(look(c, "oauth-model-alias")))
+    put_at(mut c, "oauth-settings", clean_settings(look(c, "oauth-settings")))
+    put_at(mut c, "oauth-request-scoped-errors", clean_errors(look(c, "oauth-request-scoped-errors")))
+    put_at(mut c, "payload.default-raw", clean_raw(look(c, "payload.default-raw")))
+    put_at(mut c, "payload.override-raw", clean_raw(look(c, "payload.override-raw")))
+    put_at(mut c, "payload.replace", clean_replace(look(c, "payload.replace")))
+}
+
+priv fn clean_key(mut k: Val) {
+    trim_at(mut k, "account-id")
+    let prefix = clean_prefix(text_at(k, "prefix"))
+    set_field(mut k, "prefix", text_val(prefix))
+    let headers = clean_headers(field(k, "headers"))
+    set_field(mut k, "headers", move headers)
+    let excluded = clean_models(texts_at(k, "excluded-models"))
+    set_field(mut k, "excluded-models", if excluded.len() == 0 { Val.Null } else { texts_val(excluded) })
+}
+
+/// A prefix is one path segment, or nothing.
+priv fn clean_prefix(s: str) -> str {
+    let p = trimmed(s)
+    while p.starts_with("/") { p = p[1..].clone() }
+    while p.ends_with("/") { p = p[..p.len() - 1].clone() }
+    if p.contains("/") { "" } else { p }
+}
+
+priv fn clean_headers(v: Val) -> Val {
+    let out: Vec<(str, Val)> = []
+    for p in pairs_of(v) {
+        let k = trimmed(p.0)
+        let x = trimmed(val_text(p.1))
+        if k != "" && x != "" { set_pair(mut out, k, text_val(x)) }
+    }
+    if out.len() == 0 { .Null } else { dict_val(out) }
+}
+
+priv fn clean_models(models: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in models {
+        let s = trimmed_lower(m)
+        if s != "" && !out.contains(s) { out.push(move s) }
+    }
+    out
+}
+
+priv fn clean_codex(v: Val) -> Val {
+    let items = items_of(v)
+    if items.len() == 0 { return v.clone() }
+    let out: Vec<Val> = []
+    for k in items {
+        let e = k.clone()
+        clean_key(mut e)
+        trim_at(mut e, "base-url")
+        // An entry with no endpoint is dropped.
+        if text_at(e, "base-url") != "" { out.push(move e) }
+    }
+    .List { items: move out }
+}
+
+priv fn clean_gemini(v: Val) -> Val {
+    if v is .Null { return .Null }
+    let out: Vec<Val> = []
+    let seen: Set<str> = Set.new()
+    for k in items_of(v) {
+        let e = k.clone()
+        trim_at(mut e, "api-key")
+        trim_at(mut e, "base-url")
+        if text_at(e, "api-key") == "" && text_at(e, "base-url") == "" { continue }
+        clean_key(mut e)
+        trim_at(mut e, "proxy-url")
+        if seen.insert(gemini_identity(e)) { out.push(move e) }
+    }
+    .List { items: move out }
+}
+
+/// Entries that agree on all of this are the same credential.
+priv fn gemini_identity(e: Val) -> str {
+    let headers = pairs_of(field(e, "headers"))
+    let names: Vec<str> = []
+    for h in headers { names.push(h.0.clone()) }
+    names.sort()
+    let id = "${text_at(e, "api-key")}\0${text_at(e, "base-url")}\0${text_at(e, "proxy-url")}\0${text_at(e, "prefix")}\0"
+    for n in names { for h in headers { if h.0 == n { id.push("$n\0${val_text(h.1)}\0") } } }
+    let pool = field(e, "connection-pool")
+    if pool is .Struct { .. } {
+        id.push("\0pool:")
+        if field(pool, "enabled") is .Bool { value } { id.push("$value") }
+        id.push("\0${trimmed(text_at(pool, "idle-conn-timeout"))}\0")
+        if field(pool, "max-idle-conns-per-host") is .Int { value } { id.push("$value") }
+    }
+    id
+}
+
+priv fn clean_agents(list: Vec<str>) -> Val {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for raw in list {
+        let s = trimmed(raw)
+        let bare = true
+        for i in 0..s.len() { if s.byte(i) != '/' { bare = false; break } }
+        if !bare && seen.insert(lowered(s)) { out.push(move s) }
+    }
+    if out.len() == 0 { .Null } else { texts_val(out) }
+}
+
+/// The pairs of a map in the order of their names, which decides who wins when names differ only in case.
+priv fn sorted_pairs(v: Val) -> Vec<(str, Val)> {
+    let pairs = pairs_of(v)
+    pairs.sort_by { a, b => a.0.cmp(b.0) }
+    pairs
+}
+
+priv fn grouped(v: Val) -> Vec<(str, Vec<Val>)> {
+    let out: Vec<(str, Vec<Val>)> = []
+    for p in sorted_pairs(v) {
+        let name = trimmed_lower(p.0)
+        let items = items_of(p.1)
+        if name == "" || items.len() == 0 { continue }
+        let known = false
+        for i in 0..out.len() { if out[i].0 == name { out[i].1.append_cloned(items); known = true; break } }
+        if !known { out.push((move name, move items)) }
+    }
+    out
+}
+
+priv fn clean_excluded(v: Val) -> Val {
+    let out: Vec<(str, Val)> = []
+    for g in grouped(v) {
+        let models: Vec<str> = []
+        for m in g.1 { models.push(val_text(m)) }
+        let kept = clean_models(models)
+        if kept.len() > 0 { out.push((g.0.clone(), texts_val(kept))) }
+    }
+    if out.len() == 0 { .Null } else { dict_val(out) }
+}
+
+priv fn is_empty_dict(v: Val) -> bool { pairs_of(v).len() == 0 }
+
+priv fn clean_aliases(v: Val) -> Val {
+    if is_empty_dict(v) { return v.clone() }
+    let out: Vec<(str, Val)> = []
+    for g in grouped(v) {
+        let kept: Vec<Val> = []
+        let seen: Set<str> = Set.new()
+        for raw in g.1 {
+            let e = raw.clone()
+            for name in ["name", "alias", "display-name"] { trim_at(mut e, name) }
+            let name = text_at(e, "name")
+            let alias = text_at(e, "alias")
+            if name == "" || alias == "" || name == alias { continue }
+            // The first alias of a name wins, whatever its case.
+            if seen.insert(lowered(alias)) { kept.push(move e) }
+        }
+        if kept.len() > 0 { out.push((g.0.clone(), .List { items: move kept })) }
+    }
+    dict_val(out)
+}
+
+priv fn clean_settings(v: Val) -> Val {
+    if is_empty_dict(v) { return v.clone() }
+    let out: Vec<(str, Val)> = []
+    for g in grouped(v) {
+        let kept: Vec<Val> = []
+        let seen: Set<str> = Set.new()
+        let i = g.1.len()
+        while i > 0 {
+            // The last setting for a model wins, and keeps its place.
+            i -= 1
+            let e = g.1[i].clone()
+            trim_at(mut e, "name")
+            trim_at(mut e, "alias")
+            let name = text_at(e, "name")
+            if name != "" && seen.insert("${lowered(name)}->${lowered(text_at(e, "alias"))}") { kept.push(move e) }
+        }
+        kept.reverse()
+        if kept.len() > 0 { out.push((g.0.clone(), .List { items: move kept })) }
+    }
+    dict_val(out)
+}
+
+priv fn trimmed_texts(v: Val) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in texts_of(v) { let t = trimmed(s); if t != "" { out.push(move t) } }
+    out
+}
+
+priv fn clean_errors(v: Val) -> Val {
+    if is_empty_dict(v) { return v.clone() }
+    let out: Vec<(str, Val)> = []
+    for g in grouped(v) {
+        let kept: Vec<Val> = []
+        for raw in g.1 {
+            let e = raw.clone()
+            let action = trimmed_lower(text_at(e, "action"))
+            let match_ = trimmed_texts(field(e, "match"))
+            let regex = trimmed_texts(field(e, "match-regexr"))
+            if int_at(e, "status") <= 0 || match_.len() == 0 && regex.len() == 0 || action == "" { continue }
+            set_field(mut e, "action", text_val(action))
+            set_field(mut e, "match", texts_val(match_))
+            set_field(mut e, "match-regexr", texts_val(regex))
+            kept.push(move e)
+        }
+        if kept.len() > 0 { out.push((g.0.clone(), .List { items: move kept })) }
+    }
+    if out.len() == 0 { .Null } else { dict_val(out) }
+}
+
+priv fn is_json(s: str) -> bool {
+    let t = trimmed(s)
+    if t == "" { return false }
+    let _ = std.json.decode_value_bytes(std.bytes.of_str(t), std.json.MAX_VALUE_DEPTH) catch { std.json.Bad { .. } => return false }
+    true
+}
+
+/// Drops raw rules that set nothing or hold text that is not JSON.
+priv fn clean_raw(v: Val) -> Val {
+    let items = items_of(v)
+    if items.len() == 0 { return v.clone() }
+    let out: Vec<Val> = []
+    for r in items {
+        let params = pairs_of(field(r, "params"))
+        let good = params.len() > 0
+        for p in params { match p.1 { .Text { value } => if !is_json(value) { good = false }, _ => () } }
+        if good { out.push(r.clone()) }
+    }
+    .List { items: move out }
+}
+
+/// Drops replacements that name no target. Whether a pattern compiles is for whoever runs it to find out.
+priv fn clean_replace(v: Val) -> Val {
+    let items = items_of(v)
+    if items.len() == 0 { return v.clone() }
+    let out: Vec<Val> = []
+    for r in items { if good_replace(r) { out.push(r.clone()) } }
+    .List { items: move out }
+}
+
+priv fn good_replace(r: Val) -> bool {
+    let t = field(r, "target")
+    let role = text_at(t, "role")
+    let all = bool_at(t, "all")
+    let positions = list_at(t, "positions")
+    if field(t, "paths") is .List { items } {
+        if items.len() == 0 || role != "" || all || positions.len() != 0 { return false }
+        for p in items { if trimmed(val_text(p)) == "" { return false } }
+    } else {
+        if !one_word(role, "system developer user") { return false }
+        if all != (positions.len() == 0) { return false }
+        for p in positions { if val_int(p) < 1 { return false } }
+    }
+    let list = list_at(r, "replacements")
+    if list.len() == 0 { return false }
+    for x in list {
+        let pairs = pairs_of(x)
+        if pairs.len() == 0 || pairs.len() == 1 && pairs[0].0 == "" { return false }
+    }
+    true
+}

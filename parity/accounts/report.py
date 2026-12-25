@@ -1,0 +1,41 @@
+"""Sums up a `go test -json` run: report.py TESTS.OUT WORK_FOLDER"""
+import glob, json, os, sys
+
+out, work = sys.argv[1:3]
+result, text, pkg = {}, {}, {}
+for line in open(out):
+    try:
+        e = json.loads(line)
+    except ValueError:
+        print(line.rstrip()[:300])
+        continue
+    if "Output" in e and "Test" not in e and ("FAIL" in e["Output"] or ".go:" in e["Output"]):
+        print(e["Output"].rstrip()[:300])
+    if "Test" not in e:
+        continue
+    name = e["Package"].split("CLIProxyAPI/v8/")[-1] + "." + e["Test"]
+    pkg[name] = e["Package"].split("CLIProxyAPI/v8/")[-1]
+    if e["Action"] == "output":
+        text.setdefault(name, []).append(e["Output"])
+    if e["Action"] in ("pass", "fail", "skip"):
+        result[name] = e["Action"]
+asked, functions = {}, set()
+for f in glob.glob(work + "/calls.*"):
+    for line in open(f):
+        op, _, test = line.rstrip("\n").partition(" ")
+        functions.add(op)
+        if test:
+            asked.setdefault(test, set()).add(op)
+top = {n: r for n, r in result.items() if "/" not in n[len(pkg[n]):]}
+reached = [n for n in top if n.split("/")[-1] in asked]
+count = lambda names: {r: sum(1 for n in names if top[n] == r) for r in ("pass", "fail", "skip")}
+print("all top-level tests:", count(top))
+print("tests on whose own goroutine Blood answered:", count(reached))
+print("functions Blood answered for:", len(functions))
+for n in sorted(top):
+    if top[n] == "fail":
+        print("FAILED", n, "(asked Blood)" if n in reached else "(did not ask Blood)")
+        if os.environ.get("SHOW"):
+            subs = [k for k in text if k == n or k.startswith(n + "/")]
+            print("".join("".join(text[k]) for k in subs)[:1500])
+json.dump({"result": result, "asked": {k: sorted(v) for k, v in asked.items()}}, open(work + "/tests.json.sum", "w"), indent=1)

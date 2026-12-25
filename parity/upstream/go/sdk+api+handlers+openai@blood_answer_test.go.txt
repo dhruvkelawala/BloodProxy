@@ -1,0 +1,377 @@
+package openai
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	blood "github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+)
+
+type fakeWire struct {
+	status  int
+	headers http.Header
+	chunks  [][]byte
+}
+
+func (f *fakeWire) RoundTrip(*http.Request) (*http.Response, error) {
+	h := f.headers
+	if h == nil {
+		h = http.Header{"Content-Type": {"text/event-stream"}}
+	}
+	return &http.Response{StatusCode: f.status, Header: h, Body: &fakeBody{f.chunks}}, nil
+}
+
+type fakeBody struct{ chunks [][]byte }
+
+func (b *fakeBody) Close() error { return nil }
+func (b *fakeBody) Read(p []byte) (int, error) {
+	if len(b.chunks) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, b.chunks[0])
+	if b.chunks[0] = b.chunks[0][n:]; len(b.chunks[0]) == 0 {
+		b.chunks = b.chunks[1:]
+	}
+	return n, nil
+}
+
+func cut(r *rand.Rand, s string) [][]byte {
+	var out [][]byte
+	for b := []byte(s); len(b) > 0; {
+		n := 1 + r.Intn(min(len(b), 1+r.Intn(200)))
+		out = append(out, append([]byte(nil), b[:n]...))
+		b = b[n:]
+	}
+	return out
+}
+
+func event(r *rand.Rand, data string) string {
+	name := ""
+	if i := strings.Index(data, `"type":"`); i >= 0 {
+		name = data[i+8:]
+		name = name[:strings.IndexByte(name, '"')]
+	}
+	nl := blood.Pick(r, "\n", "\n", "\n", "\n", "\n", "\n", "\r\n")
+	s := ""
+	if r.Intn(12) > 0 {
+		s = "event: " + name + nl
+	}
+	if r.Intn(25) == 0 {
+		s += "id: 7" + nl
+	}
+	if r.Intn(20) == 0 {
+		// One JSON document over two data lines.
+		if at := strings.IndexByte(data, ','); at > 0 {
+			return s + "data: " + data[:at+1] + nl + "data: " + data[at+1:] + nl + nl
+		}
+	}
+	return s + "data: " + data + nl + nl
+}
+
+func randomError(r *rand.Rand) string {
+	code := blood.Pick(r, "usage_limit_reached", "context_length_exceeded", "rate_limit_exceeded", "cyber_policy", "server_error", "invalid_encrypted_content", "insufficient_quota", "model_at_capacity", "x_code", "turn_rate_limit_exceeded", "model_cooldown", "invalid_prompt", "server_is_overloaded")
+	kind := blood.Pick(r, "invalid_request_error", "rate_limit_error", "server_error", "authentication_error", "usage_limit_reached", "image_generation_user_error", "")
+	msg := blood.Pick(r, "bad <x>", "", "The model is at capacity", "too many tokens in context window", "complexity is wrong", "token=abc123 Bearer sk-abc", "prompt is too long: 1", "Item api_key: \\\"zz\\\"")
+	e := `{"type":"` + kind + `","code":` + blood.Pick(r, `"`+code+`"`, `"`+code+`"`, `null`) + `,"message":"` + msg + `"` + blood.Pick(r, "", `,"param":"complexity"`, `,"resets_at":1790001000`, `,"resets_in_seconds":60`, `,"status":429`, `,"access_token":"s"`, `,"n":1.50`) + `}`
+	return blood.Pick(r, e, e, e, e, `"text only"`, `null`, `{}`)
+}
+
+func codexAnswer(r *rand.Rand) string {
+	var b strings.Builder
+	seq := 0
+	add := func(data string) {
+		if r.Intn(5) > 0 && strings.HasPrefix(data, "{") {
+			data = fmt.Sprintf(`{"sequence_number":%d,`, seq) + data[1:]
+		}
+		seq++
+		b.WriteString(event(r, data))
+	}
+	if r.Intn(25) == 0 {
+		return blood.Pick(r, "", "\n\n", ": ping\n\n", "data: [DONE]\n\n", "garbage\n\n", "event: x\n\n")
+	}
+	if r.Intn(12) > 0 {
+		add(`{"type":"response.created","response":{"id":"resp_1","status":"in_progress"` + blood.Pick(r, "", `,"model":"gpt-6"`) + `,"output":[]}}`)
+	}
+	items := 0
+	for i := r.Intn(7); i > 0; i-- {
+		switch r.Intn(9) {
+		case 0:
+			add(`{"type":"codex.rate_limits","rate_limits":{}}`)
+		case 1:
+			noise := blood.Pick(r, ": note\n\n", "retry: 5\n\n", "data: [DONE]\n\n", "event: x\ndata:\n\n", "id: 3\n")
+			// Known difference: Go's framer can lose the rest of an answer when an event with empty
+			// data is followed by another one, or by data without a type. Blood keeps the answer.
+			if strings.HasPrefix(noise, "event") {
+				if strings.Contains(b.String(), noise) {
+					break
+				}
+				noise += "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"\"}\n\n"
+			}
+			b.WriteString(noise)
+		case 2, 3:
+			add(fmt.Sprintf(`{"type":"response.output_item.done"%s,"item":{"type":"message"%s,"content":[{"type":"output_text","text":"hi <b> é"}]}}`, blood.Pick(r, fmt.Sprintf(`,"output_index":%d`, items), fmt.Sprintf(`,"output_index":%d`, 3-items), ""), blood.Pick(r, `,"id":"msg_1"`, `,"id":""`, "")))
+			items++
+		case 4:
+			add(`{"type":"` + blood.Pick(r, "response.metadata", "responsesapi.x", "response.subscription_usage", "keepalive") + `","a":1}`)
+		case 5:
+			if r.Intn(3) == 0 {
+				add(blood.Pick(r, `{"type":"response.output_text.delta","delta":"x","error":null}`, `{"type":"response.error","error":`+randomError(r)+`}`, `{"type":"response.x","error":`+randomError(r)+`}`, `{"code":"a","message":"b"}`, `{"a":1}`))
+				break
+			}
+			fallthrough
+		default:
+			add(`{"type":"response.output_text.delta","output_index":0,"delta":"` + blood.Soup(r, 4) + `"}`)
+		}
+	}
+	usage := blood.Pick(r, `{"input_tokens":10,"output_tokens":5,"total_tokens":15}`, `{"input_tokens":10,"input_tokens_details":{"cached_tokens":4},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":2}}`, `{"input_tokens":1,"output_tokens":0,"input_tokens_details":null}`, `null`)
+	output := blood.Pick(r, `[]`, `[]`, `[{"type":"message","content":[]}]`, `[{"type":"message","id":"","content":[]},{"type":"reasoning","id":"rs"}]`, `null`)
+	switch k := r.Intn(12); {
+	case k < 6:
+		add(`{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":` + output + `,"usage":` + usage + `}}`)
+	case k == 6:
+		add(`{"type":"response.incomplete","response":{"id":"resp_1","status":"incomplete","output":` + output + `,"usage":` + usage + `}}`)
+	case k == 7:
+		add(`{"type":"response.done","response":{"id":"resp_1","output":` + output + `}}`)
+	case k == 8:
+		add(`{"type":"response.failed","response":{"id":"resp_1","status":"failed","output":[],"error":` + randomError(r) + `}}`)
+	case k == 9:
+		add(blood.Pick(r, `{"type":"error","error":`+randomError(r)+`}`, `{"type":"error","status_code":429,"message":"slow","code":"rate_limit_exceeded","param":null}`, `{"type":"error","status":500}`, `{"error":`+randomError(r)+`}`))
+	}
+	s := b.String()
+	// Known difference: an event split over two data lines and then cut off. Go passes the broken
+	// halves on; Blood drops them.
+	if r.Intn(10) == 0 && !strings.Contains(s, "event: x\ndata:\n") && !strings.Contains(s, ",\ndata: ") && !strings.Contains(s, ",\r\ndata: ") {
+		s = s[:r.Intn(len(s)+1)]
+	}
+	if r.Intn(10) == 0 {
+		s = strings.TrimRight(s, "\r\n")
+	}
+	return s
+}
+
+func codexAuth() *cliproxyauth.Auth {
+	return &cliproxyauth.Auth{ID: "a", Provider: "codex", Attributes: map[string]string{"plan_type": "pro"}, Metadata: map[string]any{"access_token": "t", "account_id": "acct"}}
+}
+
+func statusAndText(err error) (int, string) {
+	status := 500
+	var sc interface{ StatusCode() int }
+	if errors.As(err, &sc) {
+		status = sc.StatusCode()
+	}
+	return status, err.Error()
+}
+
+func TestBloodCodexStream(t *testing.T) {
+	gin.SetMode(gin.ReleaseMode)
+	d := blood.NewDiff(t)
+	r := rand.New(rand.NewSource(12))
+	cfg := &config.Config{}
+	ex := executor.NewCodexExecutor(cfg)
+	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
+	body := []byte(`{"model":"gpt-6-luna","stream":true,"input":[]}`)
+	for i := 0; i < blood.N(); i++ {
+		s := codexAnswer(r)
+		wire := &fakeWire{status: 200, chunks: cut(r, s)}
+		headers := http.Header{}
+		headers.Set("User-Agent", blood.Pick(r, "codex_cli_rs/0.177.0", "codex_cli_rs/0.177.0", "curl/8"))
+		if r.Intn(2) == 0 {
+			headers.Set("X-Openai-Internal-Codex-Responses-Lite", "true")
+		}
+		args := [][]byte{body, []byte("gpt-6-luna"), []byte(fmt.Sprint(len(headers)))}
+		for k, v := range headers {
+			args = append(args, []byte(k), []byte(v[0]))
+		}
+		args = append(args, wire.chunks...)
+		in := fmt.Sprintf("%v %q", headers, s)
+		got := blood.Call("codex.stream", args...)
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(wire))
+		res, err := ex.ExecuteStream(ctx, codexAuth(), cliproxyexecutor.Request{Model: "gpt-6-luna", Payload: body}, cliproxyexecutor.Options{Stream: true, SourceFormat: sdktranslator.FormatOpenAIResponse, OriginalRequest: body, Headers: headers})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var chunks [][]byte
+		var failed *interfaces.ErrorMessage
+		for c := range res.Chunks {
+			if c.Err != nil {
+				status, _ := statusAndText(c.Err)
+				failed = &interfaces.ErrorMessage{StatusCode: status, Error: c.Err}
+				break
+			}
+			if len(c.Payload) > 0 {
+				chunks = append(chunks, c.Payload)
+			}
+		}
+		failed = orEmpty(chunks, failed)
+		w, first, started := responsesHandlerOutput(h, headers, chunks, failed)
+		d.Same("started", in, map[bool]string{true: "1"}[started], string(got[2]))
+		if started {
+			d.Same("stream", in, fmt.Sprintf("%q", w), fmt.Sprintf("%q", got[0]))
+			// What the router learns, when the one bad event is the last. After an earlier one the client's
+			// stream is over, and Go's executor reads on where Blood stops.
+			body := strings.TrimRight(s, "\r\n")
+			body = body[:strings.LastIndex(body, "\n")+1]
+			if failed != nil && failed.StatusCode != 408 && !strings.Contains(strings.TrimSuffix(strings.TrimRight(body, "\r\n"), "event: error"), "rror") {
+				d.Same("status", in, fmt.Sprint(failed.StatusCode), strings.Split(string(got[1]), " ")[0])
+			}
+		} else if first != nil {
+			d.Same("first failure", in, fmt.Sprintf("%d %s", first.StatusCode, first.Error), string(got[1]))
+		}
+	}
+	d.Done()
+}
+
+func TestBloodCodexWhole(t *testing.T) {
+	d := blood.NewDiff(t)
+	r := rand.New(rand.NewSource(13))
+	ex := executor.NewCodexExecutor(&config.Config{})
+	body := []byte(`{"model":"gpt-6-luna","input":[]}`)
+	for i := 0; i < blood.N(); i++ {
+		s := codexAnswer(r)
+		wire := &fakeWire{status: 200, chunks: cut(r, s)}
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(wire))
+		res, err := ex.Execute(ctx, codexAuth(), cliproxyexecutor.Request{Model: "gpt-6-luna", Payload: body}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, OriginalRequest: body, Headers: http.Header{}})
+		got := blood.Call("codex.whole", []byte(s))
+		msg := ""
+		if err != nil {
+			status, text := statusAndText(err)
+			msg = fmt.Sprintf("%d %s", status, text)
+		}
+		in := fmt.Sprintf("%q", s)
+		one := fmt.Sprintf(`{"id":"resp_1","object":"%s","output":[{"type":"compaction","encrypted_content":"x <y>"}],"usage":%s}`, blood.Pick(r, "response.compaction", "response", ""), blood.Pick(r, `{"input_tokens":1}`, `{"input_tokens":1,"output_tokens_details":null,"input_tokens_details":{"cached_tokens":2}}`, `{"output_tokens_details":3}`, `null`))
+		small := &fakeWire{status: 200, headers: http.Header{"Content-Type": {"application/json"}}, chunks: cut(r, one)}
+		compacted, errCompact := ex.Execute(context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(small)), codexAuth(), cliproxyexecutor.Request{Model: "gpt-6-luna", Payload: body}, cliproxyexecutor.Options{Alt: "responses/compact", SourceFormat: sdktranslator.FormatOpenAIResponse, OriginalRequest: body, Headers: http.Header{}})
+		if errCompact != nil {
+			t.Fatal(errCompact)
+		}
+		d.Same("compact", one, string(compacted.Payload), string(blood.Call("codex.compact", []byte(one))[0]))
+		d.Same("whole.error", in, msg, string(got[1]))
+		d.Same("whole.body", in, string(res.Payload), string(got[0]))
+	}
+	d.Done()
+}
+
+func TestBloodCodexFailure(t *testing.T) {
+	d := blood.NewDiff(t)
+	r := rand.New(rand.NewSource(14))
+	ex := executor.NewCodexExecutor(&config.Config{})
+	body := []byte(`{"model":"gpt-6-luna","input":[]}`)
+	for i := 0; i < blood.N(); i++ {
+		status := blood.Pick(r, 400, 401, 403, 404, 413, 429, 429, 500, 502, 503)
+		s := blood.Pick(r, `{"error":`+randomError(r)+`}`, `{"error":`+randomError(r)+`}`, `{"detail":"x"}`, "plain model at capacity", "", `{"message":"maximum context reached"}`, "Invalid signature in thinking block", `{"error":{"message":"previous_response_id abc not found"}}`)
+		h := http.Header{"Content-Type": {"application/json"}}
+		now := time.Now()
+		args := [][]byte{[]byte(fmt.Sprint(status)), []byte(s), []byte(fmt.Sprint(now.Unix()))}
+		if r.Intn(3) == 0 {
+			after := blood.Pick(r, "30", "0", "3600", "0030", "1789999999", "99999999999999999999", "9223372037", "30.5", "-1", "soon", " 45 ", now.Add(time.Hour).UTC().Format(http.TimeFormat), now.Add(-time.Hour).UTC().Format(http.TimeFormat), now.Add(time.Hour).UTC().Format(time.RFC3339))
+			h.Set("Retry-After", after)
+			args = append(args, []byte("Retry-After"), []byte(after))
+		}
+		wire := &fakeWire{status: status, headers: h, chunks: cut(r, s)}
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(wire))
+		_, err := ex.Execute(ctx, codexAuth(), cliproxyexecutor.Request{Model: "gpt-6-luna", Payload: body}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, OriginalRequest: body, Headers: http.Header{}})
+		got := blood.Call("codex.failure", args...)
+		code, text := statusAndText(err)
+		in := fmt.Sprintf("%d %q", status, s)
+		d.Same("failure.status", in, fmt.Sprint(code), string(got[0]))
+		want := text
+		if want == fmt.Sprintf("status %d", code) {
+			want = ""
+		}
+		d.Same("failure.text", in, want, string(got[1]))
+		var wait interface{ RetryAfter() *time.Duration }
+		if errors.As(err, &wait) {
+			want, same := "none", string(got[2])
+			if after := wait.RetryAfter(); after != nil {
+				want = fmt.Sprint(now.Add(*after).Unix())
+				var a, b int64
+				fmt.Sscan(want, &a)
+				fmt.Sscan(same, &b)
+				// Go's clock runs on while it works.
+				if a-b <= 1 && b-a <= 1 {
+					want = same
+				}
+			}
+			if same == "" {
+				same = "none"
+			}
+			d.Same("failure.retry", in+fmt.Sprint(h), want, same)
+		}
+		var scope interface{ IsCredentialScoped() bool }
+		if errors.As(err, &scope) {
+			d.Same("failure.account", in, fmt.Sprint(scope.IsCredentialScoped()), fmt.Sprint((string(got[0]) == "429") && string(got[3]) == "account"))
+		}
+	}
+	d.Done()
+}
+
+// responsesHandlerOutput is what the handler writes for these chunks and this failure, or the HTTP
+// error it sends when no event came first.
+func responsesHandlerOutput(h *OpenAIResponsesAPIHandler, headers http.Header, chunks [][]byte, failed *interfaces.ErrorMessage) (string, *interfaces.ErrorMessage, bool) {
+	// As handleStreamingResponse does until the first event, then forwardResponsesStream.
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "/", nil)
+	c.Request.Header = headers.Clone()
+	client := isCodexResponsesClientRequest(c)
+	framer := &responsesSSEFramer{failureEvent: map[bool]string{true: "response.failed", false: "error"}[client], isCodexClient: client, canComplete: func() bool { return true }}
+	var first bytes.Buffer
+	k := 0
+	for ; k < len(chunks) && framer.dataFrames == 0; k++ {
+		framer.WriteChunk(&first, chunks[k])
+	}
+	flushed := framer.dataFrames == 0
+	if flushed {
+		framer.Flush(&first)
+	}
+	if framer.dataFrames == 0 {
+		if failed == nil && framer.terminalEvent == "" {
+			failed = &interfaces.ErrorMessage{StatusCode: 502, Error: errors.New("upstream stream closed before first payload")}
+		}
+		return "", sanitizeResponsesInitialErrorMessage(failed), false
+	}
+	_ = writeResponsesSSEChunk(w, first.Bytes())
+	if flushed && failed == nil {
+		if framer.terminalError != nil || framer.terminalEvent != "" {
+			return w.Body.String(), nil, true
+		}
+		failed = sanitizeResponsesStreamErrorMessage(&interfaces.ErrorMessage{StatusCode: 502, Error: errors.New("upstream stream closed before a terminal event")})
+	}
+	if framer.terminalError == nil {
+		data, errs := make(chan []byte), make(chan *interfaces.ErrorMessage, 1)
+		go func() {
+			defer close(data)
+			for _, x := range chunks[k:] {
+				select {
+				case data <- x:
+				case <-time.After(time.Minute):
+					return
+				}
+			}
+			if failed != nil {
+				errs <- failed
+			}
+		}()
+		h.forwardResponsesStream(c, c.Writer, func(error) {}, data, errs, framer)
+	}
+	return w.Body.String(), nil, true
+}

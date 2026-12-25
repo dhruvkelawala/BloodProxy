@@ -4,6 +4,7 @@ priv const USAGE: str = """
 blood-proxy serve CONFIG.json                    run the proxy
 blood-proxy replay FLIGHT.db [--policy DYLIB]    replay a recording, exactly or under another policy
 blood-proxy fetch URL [--ca FILE]                one GET through the libcurl bridge, to check TLS
+blood-proxy fetch URL --once METHOD [--ms N]     one request the way sign-in sends it, and what a failure means
 """
 
 priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
@@ -14,18 +15,18 @@ priv fn flag(args: Vec<str>, name: str) -> str {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, Bridge } {
+    provide { std.sys.Host, pipe.Bridge, Loader } {
         let args = std.os.args()
         if args.len() < 2 { say(USAGE); return 2 }
         let arg = args[1].clone()
         match args[0].clone() {
             "serve" => {
                 let conf = read_conf(arg) catch { BadConf { why } => { std.sys.Stdio.eprintln("blood-proxy: $why"); return 2 } }
-                Bridge.threads((conf.workers + 2).to_u32())
+                pipe.Bridge.threads((conf.workers + 2).to_u32())
                 provide { std.tasks.PoolTasks } { serve(conf) }
             },
             "replay" => replay(arg, flag(args, "--policy")),
-            "fetch" => fetch(arg, flag(args, "--ca")),
+            "fetch" => if flag(args, "--once") == "" { fetch(arg, flag(args, "--ca")) } else { fetch_once(arg, flag(args, "--once"), flag(args, "--ca"), flag(args, "--ms")) },
             _ => { say(USAGE); 2 },
         }
     }
@@ -48,11 +49,11 @@ priv fn first_id(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { b
 const CREW: u64 = 60
 
 priv fn crew(n: u64, site: Site, books: std.sync.Mutex<quota.Ledger>, listener: std.os.Fd)
-    needs { Bridge, Board, Minds, quota.Mind, quota.Journal, std.sys.Net, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    needs { pipe.Bridge, Loader, Board, Minds, quota.Mind, quota.Journal, std.sys.Net, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     std.tasks.for_n_unordered(n, n) { _i => worker(site, books, listener) }
 }
 
-priv fn serve(conf: Conf) -> u8 needs { std.sys.Host, Bridge, std.sys.Signals, std.tasks.Tasks } {
+priv fn serve(conf: Conf) -> u8 needs { std.sys.Host, pipe.Bridge, Loader, std.sys.Signals, std.tasks.Tasks } {
     let site = Site.of(conf)
     let db = flight.create(conf.db) catch { e => { std.sys.Stdio.eprintln("blood-proxy: can't open ${conf.db}: $e"); return 2 } }
     let start = first_id(mut db) ?? 0
@@ -74,7 +75,7 @@ priv fn serve(conf: Conf) -> u8 needs { std.sys.Host, Bridge, std.sys.Signals, s
         // The host may allow fewer threads than asked for. One is the recorder's, one waits for the crew.
         let workers = std.num.max(std.num.min(conf.workers, std.num.min(std.tasks.Tasks.width(), std.tasks.Tasks.carrier_limit()).saturating_sub(2)), 1)
         let v: [u8; 200] = [0; 200]
-        let tls = std.text.from_utf8_lossy(v[0..Bridge.curl_version(mut v).to_u64()])
+        let tls = std.text.from_utf8_lossy(v[0..pipe.Bridge.curl_version(mut v).to_u64()])
         std.sys.Stdio.eprintln("blood-proxy: http://127.0.0.1:${conf.port}, recording to ${conf.db}, $workers workers, $tls")
         // The recorder stays on this thread: a database handle belongs to one.
         let done = std.sync.Atomic.new<u64>(0)
@@ -113,8 +114,8 @@ priv fn record(mut db: bsqlite.Database, done: std.sync.Atomic<u64>) needs { Boa
     if move watcher is .Some(w) { let _ = try std.sys.Signals.close(move w) }
 }
 
-priv fn fetch(url: str, ca: str) -> u8 needs { Bridge, std.sys.Stdio } {
-    let .Some(up) = Upstream.open(url, "User-Agent: blood-proxy\n", [], ca) else { say("couldn't start"); return 1 }
+priv fn fetch(url: str, ca: str) -> u8 needs { pipe.Bridge, std.sys.Stdio } {
+    let .Some(up) = pipe.Upstream.open(url, "User-Agent: blood-proxy\n", [], ca) else { say("couldn't start"); return 1 }
     defer up.close()
     let status: u32 = 0
     for _i in 0..60u64 {
@@ -133,7 +134,21 @@ priv fn fetch(url: str, ca: str) -> u8 needs { Bridge, std.sys.Stdio } {
     0
 }
 
-priv fn replay(path: str, policy: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, Bridge } {
+priv fn fetch_once(url: str, method: str, ca: str, ms: str) -> u8 needs { pipe.Bridge, std.sys.Stdio, std.sys.Clock } {
+    let req = accounts.Request {
+        method: method.clone(), url: url.clone()
+        headers: [accounts.Header { name: "User-Agent", value: "blood-proxy" }, accounts.Header { name: "Content-Type", value: "application/json" }]
+        body: if method == "GET" { "" } else { "{\"probe\":true}" }
+        timeout: (std.num.parse_u64(ms) ?? 5_000).to_i64()
+    }
+    match try pipe.send_once(req, ca) {
+        .Ok(r) => { say("status ${r.status}, ${r.headers.len()} headers, body ${r.body}"); 0 },
+        .Err(.NotSent) => { say("not sent"); 1 },
+        .Err(.Unknown) => { say("sent, outcome unknown"); 1 },
+    }
+}
+
+priv fn replay(path: str, policy: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, Loader } {
     let db = bsqlite.Database.open(path) catch { e => { say("can't open $path: $e"); return 2 } }
     defer bsqlite.Database.close(move db)
     let rows = flight.read_ops(mut db, 0) ?? []

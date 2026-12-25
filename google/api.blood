@@ -1,0 +1,159 @@
+/// The Gemini API as this proxy serves it: which call a path means, the list of models, and errors in
+/// Google's own shape.
+namespace google.api
+
+pub struct Asked { pub model: str, pub verb: google.request.Verb }
+
+/// What a `POST` under `/v1beta/models/` asks for.
+pub enum Route {
+    Call { asked: Asked }
+    /// No verb in the path at all.
+    NoVerb
+    /// A verb this proxy doesn't serve.
+    Unknown { verb: str }
+}
+
+/// Reads the part of the path after `/v1beta/models/`, such as `gemini-4-neon:generateContent`.
+pub fn route(action: str) -> Route {
+    let a = if action.starts_with("/") { action[1..].clone() } else { action.clone() }
+    let at = a.len()
+    while at > 0 && a.byte(at - 1) != ':' { at -= 1 }
+    if at <= 1 || at == a.len() { return .NoVerb }
+    let model = a[0..at - 1].clone()
+    let word = a[at..].clone()
+    if word == "generateContent" { .Call(Asked { model: move model, verb: .Generate }) }
+    else if word == "streamGenerateContent" { .Call(Asked { model: move model, verb: .Stream }) }
+    else if word == "countTokens" { .Call(Asked { model: move model, verb: .Count }) }
+    else { .Unknown(move word) }
+}
+
+/// The client's `alt`, from its query parameters. `sse` is the default and comes back empty.
+pub fn alt_of(query: Vec<(str, str)>) -> str {
+    for name in ["alt", "$$alt"] { for q in query { if q.0 == name { return if q.1 == "sse" { "" } else { q.1.clone() } } } }
+    ""
+}
+
+/// Headers of a streamed answer. The JSON form has none of its own.
+pub fn stream_headers(alt: str) -> Vec<(str, str)> {
+    if alt != "" { return [] }
+    [("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache"), ("Connection", "keep-alive"), ("Access-Control-Allow-Origin", "*")]
+}
+
+/// Keeps an idle stream open. Google's client libraries reject comment lines, so it is an empty frame.
+pub const HEARTBEAT: str = "\n\n"
+
+/// A model on offer, for `GET /v1beta/models`.
+pub struct Offer {
+    pub model: google.Model
+    /// Empty to use the name.
+    pub title: str = ""
+    pub about: str = ""
+    /// 0 when unknown.
+    pub reads: u64 = 0
+    pub writes: u64 = 0
+}
+
+priv fn offer(o: Offer) -> google.json.J {
+    let name = o.model.name()
+    let j = google.json.object()
+    j.put("name", google.json.text("models/$name"))
+    j.put("displayName", google.json.text(if o.title == "" { name } else { o.title }))
+    j.put("description", google.json.text(if o.about == "" { name } else { o.about }))
+    if o.reads > 0 { j.put("inputTokenLimit", google.json.int(o.reads.to_i64())) }
+    if o.writes > 0 { j.put("outputTokenLimit", google.json.int(o.writes.to_i64())) }
+    j.put("supportedGenerationMethods", google.json.texts(["generateContent", "countTokens"]))
+    j
+}
+
+/// The answer to `GET /v1beta/models`.
+pub fn list(offers: Vec<Offer>) -> str {
+    let out = google.json.object()
+    out.put("models", google.json.list(offers.map { o => offer(o) }))
+    out.encode()
+}
+
+/// The answer to `GET /v1beta/models/NAME`, or nothing for a 404.
+pub fn one(offers: Vec<Offer>, action: str) -> Option<str> {
+    let a = if action.starts_with("/") { action[1..].clone() } else { action.clone() }
+    for o in offers { if o.model.name() == a || "models/${o.model.name()}" == a { return .Some(offer(o).encode()) } }
+    .None
+}
+
+/// The Google models an account's catalogue offers, bare families first: a client may ask for
+/// `gemini-4-neon` and leave the level to the request.
+pub fn offers(c: google.Catalog) -> Vec<Offer> {
+    let names: Vec<str> = []
+    for id in c.models {
+        let v = google.variant_of(id)
+        if v != "" { let family = id[0..id.len() - v.len() - 1].clone(); if !names.contains(family) { names.push(move family) } }
+    }
+    for id in c.models { if !names.contains(id) { names.push(id.clone()) } }
+    let out: Vec<Offer> = []
+    for n in names { if (try google.admit(n)) is .Ok(m) { out.push(Offer { model: m.clone() }) } }
+    out
+}
+
+const STATUS_TEXT: [(u16, str); 25] = [
+    (200, "OK"),
+    (400, "Bad Request"), (401, "Unauthorized"), (402, "Payment Required"), (403, "Forbidden"), (404, "Not Found"), (405, "Method Not Allowed"),
+    (408, "Request Timeout"), (409, "Conflict"), (410, "Gone"), (412, "Precondition Failed"), (413, "Request Entity Too Large"),
+    (415, "Unsupported Media Type"), (416, "Requested Range Not Satisfiable"), (418, "I'm a teapot"), (422, "Unprocessable Entity"),
+    (425, "Too Early"), (428, "Precondition Required"), (429, "Too Many Requests"), (451, "Unavailable For Legal Reasons"),
+    (500, "Internal Server Error"), (501, "Not Implemented"), (502, "Bad Gateway"), (503, "Service Unavailable"), (504, "Gateway Timeout"),
+]
+
+priv fn status_text(n: i64) -> str {
+    for s in STATUS_TEXT { if s.0.to_i64() == n { return s.1.clone() } }
+    ""
+}
+
+/// Google's word for an HTTP status.
+pub fn status_word(n: i64) -> str {
+    if n == 400 { "INVALID_ARGUMENT" } else if n == 401 { "UNAUTHENTICATED" } else if n == 403 { "PERMISSION_DENIED" } else if n == 404 { "NOT_FOUND" }
+    else if n == 408 || n == 504 { "DEADLINE_EXCEEDED" } else if n == 409 { "ABORTED" } else if n == 429 { "RESOURCE_EXHAUSTED" }
+    else if n == 499 { "CANCELLED" } else if n == 501 { "UNIMPLEMENTED" } else if n == 502 || n == 503 { "UNAVAILABLE" }
+    else if n >= 500 { "INTERNAL" } else if n >= 400 { "INVALID_ARGUMENT" } else { "UNKNOWN" }
+}
+
+priv fn error_json(code: i64, message: str, word: str, details: Option<google.json.J>) -> str {
+    let e = google.json.object()
+    e.put("code", google.json.int(code))
+    e.put("message", google.json.raw(google.json.quote_html(message)))
+    e.put("status", google.json.raw(google.json.quote_html(word)))
+    if details is .Some(d) { e.put("details", d.clone()) }
+    let out = google.json.object()
+    out.put("error", move e)
+    out.encode()
+}
+
+/// An error Google's client libraries can read. When `text` is already one of Google's it is kept, on
+/// one line; otherwise it becomes the message.
+pub fn error_body(status: u16, text: str) -> str {
+    let code: i64 = if status == 0 { 500 } else { status.to_i64() }
+    let t = text.trim().clone()
+    if t == "" { t = status_text(code) }
+    let whole = google.json.parse_strict(t) catch { google.json.NotJson { .. } => return error_json(code, t, status_word(code), .None) }
+    let first = if whole.is_list() && whole.items.len() > 0 { whole.items[0].clone() } else { whole.clone() }
+    if first.member("error") is .Some(e) && e.is_object() && google_shaped(e) {
+        let n = e.int_at("code")
+        let word = e.str_at("status")
+        let message = e.str_at("message")
+        let details: Option<google.json.J> = match e.member("details") { .Some(d) => if d.is_list() && d.items.len() > 0 { .Some(d.sorted(true)) } else { .None }, .None => .None }
+        return error_json(n, if message.trim() == "" { status_text(n) } else { message }, if word.trim() == "" { status_word(n) } else { word }, details)
+    }
+    let message = t.clone()
+    for path in ["message", "0.error.message", "error.message"] { if whole.get(path) is .Some(m) && m.is_text() && m.show().trim() != "" { message = m.show().trim().clone() } }
+    error_json(code, message, status_word(code), .None)
+}
+
+/// Whether an error has Google's fields, each of the type Google gives it.
+priv fn google_shaped(e: google.json.J) -> bool {
+    let .Some(c) = e.member("code") else { return false }
+    if !c.is_number() || c.encode().contains(".") || c.encode().contains("e") || c.encode().contains("E") || c.as_int() <= 0 { return false }
+    for k in ["message", "status"] { if e.member(k) is .Some(v) && !v.is_text() && !v.is_null() { return false } }
+    match e.member("details") { .Some(d) => d.is_null() || (d.is_list() && d.items.all({ x => x.is_object() || x.is_null() })), .None => true }
+}
+
+/// An error in the middle of a stream. It goes out without `data:`, which is how Google's client
+/// libraries tell it from an answer.
+pub fn error_frame(status: u16, text: str, alt: str) -> str { if alt == "" { "${error_body(status, text)}\n\n" } else { error_body(status, text) } }

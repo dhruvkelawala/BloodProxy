@@ -1,0 +1,574 @@
+// Compares the config package with Blood's port on random files.
+package config
+
+import (
+	"encoding/hex"
+	"fmt"
+	"math/rand"
+	"net"
+	"net/url"
+	"os"
+	"reflect"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/MoeForge/moego/json"
+	"golang.org/x/crypto/bcrypt"
+	"gopkg.in/yaml.v3"
+)
+
+type scores struct {
+	sync.Mutex
+	t        *testing.T
+	bad, did map[string]int
+}
+
+func (s *scores) seen(what string, in any, a, b string) {
+	s.Lock()
+	defer s.Unlock()
+	s.did[what]++
+	if a != b {
+		if s.bad[what]++; s.bad[what] <= 3 {
+			s.t.Errorf("%s(%q)\n   go    %s\n   blood %s", what, in, a, b)
+		}
+	}
+}
+
+func (s *scores) count(what string) { s.Lock(); s.did[what]++; s.Unlock() }
+
+func (s *scores) note(what string) { s.Lock(); s.bad["known: "+what]++; s.Unlock() }
+
+// parallel runs f n times over a few goroutines, each with its own random source.
+func parallel(t *testing.T, f func(r *rand.Rand, s *scores)) {
+	n, _ := strconv.Atoi(os.Getenv("BP_TRIALS"))
+	s := &scores{t: t, bad: map[string]int{}, did: map[string]int{}}
+	workers := min(4, runtime.NumCPU())
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := rand.New(rand.NewSource(seedBase() + int64(w+1)))
+			for i := 0; i < (n+workers-1)/workers; i++ {
+				f(r, s)
+			}
+		}()
+	}
+	wg.Wait()
+	t.Logf("compared %v, differences: %v", s.did, s.bad)
+}
+
+// try catches the panics Go has on some malformed files.
+func try(f func() string) (out string) {
+	defer func() {
+		if e := recover(); e != nil {
+			out = fmt.Sprint("PANIC ", e)
+		}
+	}()
+	return f()
+}
+
+func show(v any) string {
+	var b strings.Builder
+	var walk func(reflect.Value)
+	walk = func(v reflect.Value) {
+		switch v.Kind() {
+		case reflect.Pointer, reflect.Interface:
+			if v.IsNil() {
+				b.WriteString("nil")
+				return
+			}
+			walk(v.Elem())
+		case reflect.Struct:
+			if n, ok := v.Interface().(yaml.Node); ok {
+				b.WriteString(showNode(&n))
+				return
+			}
+			if t, ok := v.Interface().(time.Time); ok {
+				b.WriteString(t.Format(time.RFC3339Nano))
+				return
+			}
+			b.WriteString("{")
+			for i := 0; i < v.NumField(); i++ {
+				if v.Type().Field(i).PkgPath == "" && !v.Field(i).IsZero() {
+					b.WriteString(v.Type().Field(i).Name + ":")
+					walk(v.Field(i))
+					b.WriteString(" ")
+				}
+			}
+			b.WriteString("}")
+		case reflect.Slice:
+			if v.IsNil() {
+				b.WriteString("nil")
+				return
+			}
+			b.WriteString("[")
+			for i := 0; i < v.Len(); i++ {
+				walk(v.Index(i))
+				b.WriteString(", ")
+			}
+			b.WriteString("]")
+		case reflect.Map:
+			if v.IsNil() {
+				b.WriteString("nil")
+				return
+			}
+			lines := []string{}
+			for _, k := range v.MapKeys() {
+				inner := show(v.MapIndex(k).Interface())
+				lines = append(lines, fmt.Sprintf("%#v=%s", k.Interface(), inner))
+			}
+			sortStrings(lines)
+			b.WriteString("map[" + strings.Join(lines, " ") + "]")
+		case reflect.Float64:
+			b.WriteString(strconv.FormatFloat(v.Float(), 'g', -1, 64) + "f")
+		default:
+			if v.IsValid() {
+				fmt.Fprintf(&b, "%#v", v.Interface())
+			} else {
+				b.WriteString("nil")
+			}
+		}
+	}
+	walk(reflect.ValueOf(v))
+	return b.String()
+}
+
+func sortStrings(s []string) {
+	for i := range s {
+		for j := i; j > 0 && s[j] < s[j-1]; j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
+}
+
+func showNode(n *yaml.Node) string {
+	var b strings.Builder
+	seen := map[*yaml.Node]int{}
+	var walk func(*yaml.Node)
+	walk = func(n *yaml.Node) {
+		if n == nil {
+			return
+		}
+		if id, ok := seen[n]; ok {
+			fmt.Fprintf(&b, "#%d", id)
+			return
+		}
+		seen[n] = len(seen)
+		fmt.Fprintf(&b, "(%d %d %q %q %q %q %q %q", n.Kind, n.Style, n.Tag, n.Value, n.Anchor, n.HeadComment, n.LineComment, n.FootComment)
+		if n.Alias != nil {
+			b.WriteString("*")
+			walk(n.Alias)
+		}
+		for _, c := range n.Content {
+			walk(c)
+		}
+		b.WriteString(")")
+	}
+	walk(n)
+	return b.String()
+}
+
+// goLoad is Go's load with the steps Blood does not port taken out, for comparison with bloodLoad.
+func goLoad(data []byte, clean bool) (*Config, error) {
+	parsed, err := validateStartupConfig(data, false)
+	if err != nil {
+		return nil, err
+	}
+	if clean {
+		c := parsed.cfg
+		c.SanitizeGeminiKeys()
+		c.SanitizeCodexKeys()
+		for i := range c.ClaudeKey {
+			k := &c.ClaudeKey[i]
+			k.AccountID, k.Prefix, k.Headers, k.ExcludedModels = strings.TrimSpace(k.AccountID), normalizeModelPrefix(k.Prefix), NormalizeHeaders(k.Headers), NormalizeExcludedModels(k.ExcludedModels)
+		}
+		c.SanitizeClientCodex()
+		c.OAuthExcludedModels = NormalizeOAuthExcludedModels(c.OAuthExcludedModels)
+		c.SanitizeOAuthModelAlias()
+		c.SanitizeOAuthSettings()
+		c.SanitizeOAuthRequestScopedErrors()
+		c.SanitizePayloadRules()
+	}
+	return parsed.cfg, nil
+}
+
+// unported does Go's own work on the settings Blood keeps as written.
+func unported(c *Config) error {
+	c.NormalizePluginsConfig()
+	c.NormalizeClaudeConfig()
+	if err := c.ResolvePluginsDir(); err != nil && c.Plugins.Enabled {
+		return err
+	}
+	only := &Config{Payload: PayloadConfig{Replace: c.Payload.Replace}}
+	only.SanitizePayloadRules()
+	return nil
+}
+
+func TestDifferentialConfig(t *testing.T) {
+	example := BloodExample()
+	parallel(t, func(r *rand.Rand, s *scores) {
+		text := BloodSample(r, example)
+		data := []byte(text)
+		load := func(clean bool) func() string {
+			return func() string {
+				c, err := goLoad(data, clean)
+				if err != nil {
+					return errText(err)
+				}
+				c.CredentialConcurrency.clearPresence()
+				return show(c)
+			}
+		}
+		for _, clean := range []bool{false, true} {
+			what := map[bool]string{false: "load", true: "load+clean"}[clean]
+			a := try(load(clean))
+			b := try(func() string {
+				c, err := bloodLoad(data, clean)
+				if err == nil {
+					err = unported(c)
+				}
+				if err != nil {
+					return errText(err)
+				}
+				return show(c)
+			})
+			// Two header names that differ only in spaces make Go pick one at random.
+			for i := 0; i < 200 && a != b && strings.HasPrefix(a, "{") && strings.HasPrefix(b, "{"); i++ {
+				a = try(load(clean))
+			}
+			if strings.HasPrefix(a, "PANIC") {
+				s.note("go panics")
+			} else {
+				s.seen(what, text, a, b)
+				if strings.HasPrefix(a, "{") {
+					s.count(what + " accepted")
+				}
+			}
+		}
+		for _, migrate := range []bool{false, true} {
+			layout := func(f func([]byte, bool) ([]byte, bool, []ArchivedV8Section, error)) string {
+				return try(func() string {
+					out, changed, archived, err := f(data, migrate)
+					if err != nil {
+						return errText(err)
+					}
+					return fmt.Sprintf("%v %q\n%s", changed, archived, out)
+				})
+			}
+			a := layout(NormalizeConfigLayoutSilent)
+			if strings.HasPrefix(a, "PANIC") {
+				s.note("go panics")
+				continue
+			}
+			s.seen(map[bool]string{false: "tidy", true: "migrate"}[migrate], text, a, layout(bloodLayout))
+		}
+		a := try(func() string { return errText(ValidateV8Config(data)) })
+		if strings.HasPrefix(a, "PANIC") {
+			s.note("go panics")
+		} else {
+			if a == "ok" {
+				s.count("ValidateV8Config accepted")
+			}
+			s.seen("ValidateV8Config", text, a, try(func() string { return errText(bloodCheckV8(data)) }))
+		}
+		if cfg, err := ParseConfigBytes(data); err == nil {
+			s.named(text, cfg)
+			s.prepared(text)
+		}
+		docs, err := decodeConfigStream(data)
+		got, errGot := bloodStream(data)
+		s.seen("stream.error", text, errText(err), errText(errGot))
+		if err != nil || len(docs) == 0 {
+			return
+		}
+		var x, y strings.Builder
+		for _, d := range docs {
+			x.WriteString(showNode(d))
+		}
+		for _, d := range got {
+			y.WriteString(showNode(d))
+		}
+		s.seen("stream", text, x.String(), y.String())
+		pa, ma := inspectConfigSecrets(docs)
+		pb, mb := bloodSecrets(docs)
+		s.seen("secrets", text, fmt.Sprint(pa, ma), fmt.Sprint(pb, mb))
+		id, hashed, tidy := []string{"dddddddd-dddd-4ddd-8ddd-dddddddddddd", "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"}[r.Intn(2)], []string{"", bpHash}[r.Intn(2)], r.Intn(2) == 0
+		rewrite := func(f func() ([]byte, error)) string {
+			return try(func() string {
+				out, err := f()
+				if err != nil {
+					return errText(err)
+				}
+				return string(out)
+			})
+		}
+		a = rewrite(func() ([]byte, error) { return renderStartupConfig(data, docs, id, hashed, tidy) })
+		if strings.HasPrefix(a, "PANIC") {
+			s.note("go panics")
+		} else {
+			s.seen("rewrite", text, a, rewrite(func() ([]byte, error) { return bloodRewrite(data, id, hashed, tidy) }))
+		}
+		trees(r, s, docs[0].Content[0])
+	})
+}
+
+var anyHash = regexp.MustCompile(`\$2a\$10\$[./A-Za-z0-9]{53}`)
+
+func (s *scores) prepared(text string) {
+	const id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+	a := try(func() string {
+		parsed, err := validateStartupConfig([]byte(text), false)
+		if err != nil {
+			return errText(err)
+		}
+		if parsed.cfg.ServerID == "" {
+			parsed.cfg.ServerID = id
+		}
+		out, err := prepareStartupConfig([]byte(text), parsed, false)
+		if err != nil {
+			return errText(err)
+		}
+		return string(out)
+	})
+	if strings.HasPrefix(a, "PANIC") {
+		s.note("go panics")
+		return
+	}
+	w := &wireOut{}
+	w.text(id)
+	w.text("0123456789abcdef")
+	w.text(text)
+	b := ""
+	if r, err := bloodAnswer(bpPrepare, w.b); err != nil {
+		b = errText(err)
+	} else {
+		b = string(r.rest())
+	}
+	s.seen("prepare", text, anyHash.ReplaceAllString(a, "HASH"), anyHash.ReplaceAllString(b, "HASH"))
+}
+
+// named checks what Settings.parse makes of the values, against the Go code that reads them.
+func (s *scores) named(text string, cfg *Config) {
+	r, err := bloodAnswer(bpConfigNamed, []byte(text))
+	if err != nil {
+		if !strings.Contains(err.Error(), "flat layout") {
+			s.seen("Settings.parse", text, "ok", err.Error())
+			return
+		}
+		doc, _ := DecodeFirstConfigDocument([]byte(text))
+		s.seen("Settings.parse refuses", text, "false", fmt.Sprint(IsV8ConfigLayout(doc.Content[0])))
+		return
+	}
+	name, _ := NormalizeRoutingStrategy(cfg.Routing.Strategy)
+	ttl := time.Hour
+	if d, err := time.ParseDuration(strings.TrimSpace(cfg.Routing.SessionAffinityTTL)); err == nil && d > 0 {
+		ttl = max(d, time.Second)
+	}
+	unknown := []string{}
+	_, _, archived, errMove := NormalizeConfigLayoutSilent([]byte(text), true)
+	for _, a := range archived {
+		unknown = append(unknown, a.Section)
+	}
+	want := fmt.Sprintf("%q", []any{cfg.Host, cfg.Port, append([]string{}, cfg.APIKeys...), map[string]int{"": 0, "round-robin": 0, "weighted-round-robin": 1, "fill-first": 2}[name], cfg.Routing.SessionAffinity, int64(ttl),
+		map[string]int{"quota": 1, "never": 2}[strings.ToLower(strings.TrimSpace(cfg.Routing.SessionAffinityRebindOn))], cfg.EffectiveCooldownStatusCode(), int64(cfg.Codex.StreamBootstrapTimeoutDuration()), len(cfg.ClaudeKey), len(cfg.CodexKey), len(cfg.GeminiKey), unknown})
+	have := fmt.Sprintf("%q", []any{r.text(), int(r.num()), r.texts(), int(r.num()), r.flag(), r.num(), int(r.num()), int(r.num()), r.num(), int(r.num()), int(r.num()), int(r.num()), r.texts()})
+	if errMove != nil {
+		// Go reports nothing when it cannot write the moved file back; Blood still names the sections.
+		s.note("sections listed although Go could not migrate the file")
+		want, _, _ = strings.Cut(want, "[]]")
+		have = have[:min(len(have), len(want))]
+	}
+	s.seen("Settings.parse", text, want, have)
+}
+
+// clearPresence drops marks only Home mode reads.
+func (c *CredentialConcurrencyConfig) clearPresence() {
+	v := *c
+	*c = CredentialConcurrencyConfig{LifecycleConfigRevision: v.LifecycleConfigRevision, ObservationBarrierRevision: v.ObservationBarrierRevision, CPAHeartbeatTimeout: v.CPAHeartbeatTimeout, CPACancelBound: v.CPACancelBound, ReclaimGrace: v.ReclaimGrace, CleanupInterval: v.CleanupInterval, ReleaseFlushInterval: v.ReleaseFlushInterval, ReleaseMaxBackoff: v.ReleaseMaxBackoff, BusyRetryMin: v.BusyRetryMin, BusyRetryMax: v.BusyRetryMax, MaxLimit: v.MaxLimit}
+}
+
+func trees(r *rand.Rand, s *scores, root *yaml.Node) {
+	if root.Kind != yaml.MappingNode {
+		return
+	}
+	path := genPaths[r.Intn(len(genPaths))].path
+	if r.Intn(2) == 0 {
+		// A path the file has.
+		at, parts := root, []string{}
+		for at.Kind == yaml.MappingNode && len(at.Content) > 1 && r.Intn(6) > 0 {
+			i := r.Intn(len(at.Content)/2) * 2
+			if at.Content[i].Kind != yaml.ScalarNode || at.Content[i].Value == "" || strings.Contains(at.Content[i].Value, ".") || at.Content[i].Value == "<<" {
+				break
+			}
+			parts = append(parts, at.Content[i].Value)
+			at = derefConfigNode(at.Content[i+1])
+		}
+		if len(parts) > 0 {
+			path = strings.Join(parts, ".")
+		}
+	}
+	value := genTexts[r.Intn(len(genTexts))]
+	empty := r.Intn(2) == 0
+	flag := map[bool]string{false: "", true: "empty"}[empty]
+	run := func(what, a, b string, answers bool, f func(*yaml.Node) (bool, error)) {
+		mine, theirs := deepCopyNode(root), deepCopyNode(root)
+		x := try(func() string {
+			yes, err := f(mine)
+			if err != nil {
+				return errText(err)
+			}
+			return fmt.Sprint(yes, showNode(mine))
+		})
+		if strings.HasPrefix(x, "PANIC") {
+			s.note("go panics")
+			return
+		}
+		s.seen("tree."+what, a+" in "+showNode(root), x, try(func() string {
+			yes, err := bloodTree(theirs, what, a, b, answers)
+			if err != nil {
+				return errText(err)
+			}
+			return fmt.Sprint(yes, showNode(theirs))
+		}))
+	}
+	run("set", path, value, false, func(n *yaml.Node) (bool, error) { setConfigScalar(n, strings.Split(path, "."), value); return false, nil })
+	run("remove", path, flag, true, func(n *yaml.Node) (bool, error) { return removeConfigPath(n, path, empty), nil })
+	run("conflicts", "", "", true, func(n *yaml.Node) (bool, error) { return removeConflictingConfigPaths(n), nil })
+	run("is-v8", "", "", true, func(n *yaml.Node) (bool, error) { return IsV8ConfigLayout(n), nil })
+	run("aliases", "", "", false, func(n *yaml.Node) (bool, error) { return false, NormalizeV8ConfigAliases(n) })
+	run("style", "", "", false, func(n *yaml.Node) (bool, error) { NormalizeCollectionNodeStyles(n); return false, nil })
+	run("flatten", "", "", false, func(n *yaml.Node) (bool, error) {
+		out, err := flattenV8(n)
+		if err == nil {
+			*n = *out
+		}
+		return false, err
+	})
+	project := []string{"oauth", "oauth.providers", "oauth.providers.claude", "providers.codex", "codex", path}[r.Intn(6)]
+	run("project", project, "", false, func(n *yaml.Node) (bool, error) { ProjectV8ConfigAliases(n, project); return false, nil })
+}
+
+var pieces = []string{"1", "2", "0", "9", ".", "h", "m", "s", "ms", "us", "µs", "μs", "ns", "-", "+", "a", "F", ":", "::", "/", "%", "%25", "%41", "%zz", "@", "[", "]", "255", "256", "0a", "10.0.0.1", "fe80", "http://", "https://", "HTTP:", "x.example", "?", "#", " ", "\t", "\u00a0", "\u3000", "é", "É", "İ", "\xff", "Bearer ", "bearer", "key=", "auth_token=", "&", ";", "=", "+", "{", "}", "\"", "null", "true", "1e5", "\\u0041", ",", "aaaaaaaa-", "4aaa-", "aaaaaaaaaaaa", "round-robin", "wrr", "ff"}
+
+func soup(r *rand.Rand) string {
+	good := []string{"1h2m3.5s", "127.0.0.1", "10.1.0.0/16", "2001:db8::1", "2001:db8::/32", "::ffff:1.2.3.4", "https://u:p@h.example:80/a%20b?q#f", "http://[::1]:8080/x", "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa", "Bearer abc", "key=a&auth_token=b&key=c%20d", "{\"a\":[1,2.5e3,null]}", "weighted-round-robin", "9223372036854775807ns", "2562047h47m16.854775807s", "0.000000001h"}
+	if r.Intn(2) == 0 {
+		s := []byte(good[r.Intn(len(good))])
+		for k := r.Intn(3); k > 0; k-- {
+			i := r.Intn(len(s))
+			p := pieces[r.Intn(len(pieces))]
+			s = append(s[:i:i], append([]byte(p), s[min(len(s), i+r.Intn(3)):]...)...)
+			if len(s) == 0 {
+				break
+			}
+		}
+		return strings.ToValidUTF8(string(s), "?")
+	}
+	out := ""
+	for i := r.Intn(8); i > 0; i-- {
+		out += pieces[r.Intn(len(pieces))]
+	}
+	return strings.ToValidUTF8(out, "?")
+}
+
+func TestDifferentialText(t *testing.T) {
+	parallel(t, func(r *rand.Rand, s *scores) {
+		x := soup(r)
+		s.seen("TrimSpace", x, strings.TrimSpace(x), bloodText("trim", x).text())
+		s.seen("ToLower", x, strings.ToLower(x), bloodText("lower", x).text())
+		d := "none"
+		if v, err := time.ParseDuration(x); err == nil {
+			d = strconv.FormatInt(int64(v), 10)
+		}
+		s.seen("ParseDuration", x, d, bloodText("duration", x).text())
+		s.seen("ParseIP", x, fmt.Sprint(net.ParseIP(x) != nil), fmt.Sprint(bloodText("ip", x).num() > 0))
+		s.seen("validateTrustedProxies", x, fmt.Sprint(validateTrustedProxies([]string{x}) == nil), fmt.Sprint(bloodText("proxy", x).flag()))
+		u, err := url.Parse(x)
+		s.seen("catalog URL", x, fmt.Sprint(err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != ""), fmt.Sprint(bloodText("url", x).flag()))
+		s.seen("json.Valid", x, fmt.Sprint(len(strings.TrimSpace(x)) > 0 && json.Valid([]byte(strings.TrimSpace(x)))), fmt.Sprint(bloodText("json", x).flag()))
+		root := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		setYAMLPath(root, "server.server-id", scalar("!!str", strings.TrimSpace(x)))
+		id, err := configuredServerID(root)
+		if err != nil || id == "" {
+			id = "none"
+		}
+		s.seen("server id", x, id, bloodText("uuid", strings.TrimSpace(x)).text())
+		name, _ := NormalizeRoutingStrategy(x)
+		s.seen("NormalizeRoutingStrategy", x, fmt.Sprint(map[string]int{"": 0, "round-robin": 0, "weighted-round-robin": 1, "fill-first": 2}[name]), fmt.Sprint(bloodText("strategy", x).num()))
+		q, _ := url.ParseQuery(x)
+		for _, name := range []string{"key", "auth_token"} {
+			for i, v := range q[name] {
+				if !utf8.ValidString(v) {
+					q[name][i] = "\x00not text: " + hex.EncodeToString([]byte(v))
+				}
+			}
+			s.seen("query", x, fmt.Sprintf("%q", append([]string{}, q[name]...)), fmt.Sprintf("%q", bloodText("query", x, name).texts()))
+		}
+	})
+}
+
+func TestDifferentialBcrypt(t *testing.T) {
+	const digits = "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+	parallel(t, func(r *rand.Rand, s *scores) {
+		size := []int{0, 1, 8, 71, 72, 73, 90}[r.Intn(7)]
+		if r.Intn(2) == 0 {
+			size = r.Intn(24)
+		}
+		pw := make([]byte, size)
+		r.Read(pw)
+		salt := make([]byte, 16)
+		r.Read(salt)
+		cost := 4
+		if r.Intn(50) == 0 {
+			cost = 5 + r.Intn(3)
+		}
+		b, err := bloodBcrypt("hash", string(pw), cost, string(salt))
+		if err != nil {
+			_, errGo := bcrypt.GenerateFromPassword(pw, cost)
+			s.seen("hash.error", pw, fmt.Sprint(errGo != nil), "true")
+			return
+		}
+		hash := b.text()
+		if size <= 72 {
+			s.seen("GenerateFromPassword", pw, "true", fmt.Sprint(bcrypt.CompareHashAndPassword([]byte(hash), pw) == nil))
+		}
+		tried := []byte(hash)
+		if r.Intn(2) == 0 {
+			tried[r.Intn(len(tried))] = (digits + "$xb2=")[r.Intn(69)]
+		}
+		if r.Intn(8) == 0 {
+			tried = tried[:r.Intn(len(tried)+1)]
+		}
+		if r.Intn(8) == 0 {
+			tried = append(tried, 'x')
+		}
+		// Costs above this take minutes.
+		if c, err := bcrypt.Cost(tried); err == nil && c < 9 {
+			other := pw
+			if r.Intn(4) == 0 {
+				other = append([]byte("x"), pw...)
+			}
+			got, _ := bloodBcrypt("matches", string(tried), string(other))
+			s.seen("CompareHashAndPassword", string(tried), fmt.Sprint(bcrypt.CompareHashAndPassword(tried, other) == nil), fmt.Sprint(got.flag()))
+		}
+		c, err := bcrypt.Cost(tried)
+		want := fmt.Sprint(c)
+		if err != nil {
+			want = "error"
+		}
+		have := "error"
+		if got, err := bloodBcrypt("cost", string(tried)); err == nil {
+			have = fmt.Sprint(got.num())
+		}
+		s.seen("Cost", string(tried), want, have)
+		is, _ := bloodBcrypt("is", string(tried))
+		s.seen("looksLikeBcrypt", string(tried), fmt.Sprint(looksLikeBcrypt(string(tried))), fmt.Sprint(is.flag()))
+	})
+}

@@ -1,0 +1,204 @@
+// Compares Go's client profiles and request keys with Blood's on random input.
+package configaccess
+
+import (
+	"context"
+	"fmt"
+	"math/rand"
+	"net/http"
+	"net/url"
+	"os"
+	"reflect"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clientprofiles"
+	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+)
+
+var refs = []string{"aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb", "6ea741d4-c122-4c46-924b-c93f15a99f39", "00000000-0000-0000-0000-000000000000", "AAAAAAAA-aaaa-4aaa-aaaa-aaaaaaaaaaaa", "", "x", "{aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa}", "aaaaaaaaaaaa4aaaaaaaaaaaaaaaaaaa"}
+var rawKeys = []string{"k1", "k2", " k1 ", "key three", "", " ", "\u00a0k2", "é", "k1\n", "Bearer k1"}
+var words = []string{"app", "key", "", " ", "\u00a0", "b"}
+
+// odd picks a good value most of the time.
+func odd(r *rand.Rand, list []string, good int) string {
+	if r.Intn(8) > 0 {
+		return list[r.Intn(good)]
+	}
+	return list[r.Intn(len(list))]
+}
+
+func policies(r *rand.Rand) map[string]clientprofiles.Policy {
+	m := map[string]clientprofiles.Policy{}
+	for _, name := range []string{"claude", "codex", "antigravity", "xai"} {
+		if chance := map[string]int{"claude": 15, "codex": 15, "antigravity": 8, "xai": 1}[name]; r.Intn(16) >= chance {
+			continue
+		}
+		p := clientprofiles.Policy{Mode: odd(r, []string{"automatic", "only", "", "prefer"}, 2)}
+		if p.Mode == "only" || r.Intn(20) == 0 {
+			p.AccountRef = odd(r, refs, 3)
+		}
+		m[name] = p
+	}
+	return m
+}
+
+type world struct {
+	keys     []string
+	profiles []clientprofiles.Profile
+	bindings []clientprofiles.Key
+	revoked  []string
+}
+
+func newWorld(r *rand.Rand) (w world) {
+	for i := r.Intn(4); i > 0; i-- {
+		w.keys = append(w.keys, rawKeys[r.Intn(len(rawKeys))])
+	}
+	for i := r.Intn(3); i > 0; i-- {
+		w.profiles = append(w.profiles, clientprofiles.Profile{Ref: odd(r, refs, 3), Label: odd(r, words, 2) + strconv.Itoa(r.Intn(3)), Revision: uint64(r.Intn(3)), Policies: policies(r)})
+	}
+	print := func() string {
+		if r.Intn(10) == 0 {
+			return []string{"", "zz", strings.ToUpper(clientprofiles.Fingerprint("k1")), clientprofiles.Fingerprint("other")}[r.Intn(4)]
+		}
+		if len(w.keys) > 0 && r.Intn(6) > 0 {
+			return clientprofiles.Fingerprint(w.keys[r.Intn(len(w.keys))])
+		}
+		return clientprofiles.Fingerprint(rawKeys[r.Intn(len(rawKeys))])
+	}
+	for i := r.Intn(3); i > 0; i-- {
+		k := clientprofiles.Key{Ref: odd(r, refs, 3), Label: odd(r, words, 2), ProfileRef: odd(r, refs, 3), Fingerprint: print(), Revision: uint64(r.Intn(3))}
+		if len(w.profiles) > 0 && r.Intn(4) > 0 {
+			k.ProfileRef = w.profiles[r.Intn(len(w.profiles))].Ref
+		}
+		w.bindings = append(w.bindings, k)
+	}
+	for r.Intn(5) == 0 {
+		w.revoked = append(w.revoked, print())
+	}
+	return w
+}
+
+func request(r *rand.Rand) *http.Request {
+	q := &http.Request{Header: http.Header{}, URL: &url.URL{}}
+	key := func() string { return rawKeys[r.Intn(len(rawKeys))] }
+	for i := r.Intn(8); i < 3; i++ {
+		scheme := []string{"Bearer ", "bearer ", "BEARER  ", "", "Basic ", "Bearer\t", "Bearer"}[r.Intn(7)]
+		q.Header.Add("Authorization", scheme+key())
+		if r.Intn(4) > 0 {
+			break
+		}
+	}
+	for _, h := range []string{"X-Goog-Api-Key", "X-Api-Key"} {
+		for r.Intn(4) == 0 {
+			q.Header.Add(h, key())
+		}
+	}
+	var parts []string
+	for r.Intn(3) == 0 {
+		name := []string{"key", "auth_token", "Key", "k%65y", "ke%zz", "a;key"}[r.Intn(6)]
+		value := []string{url.QueryEscape(key()), "k1", "k%31", "%zz", "k1;x", "key+three", ""}[r.Intn(7)]
+		parts = append(parts, name+[]string{"=", ""}[r.Intn(9)/8]+value)
+	}
+	q.URL.RawQuery = strings.Join(parts, []string{"&", "&&", ";"}[r.Intn(12)/5%3])
+	return q
+}
+
+func said(res *sdkaccess.Result, err *sdkaccess.AuthError) string {
+	if err != nil {
+		return fmt.Sprintf("%s %q %d", err.Code, err.Message, err.HTTPStatusCode())
+	}
+	if res == nil {
+		return "nobody"
+	}
+	return fmt.Sprintf("%q", []any{res.Provider, res.Principal, res.Metadata["source"], res.Metadata[clientprofiles.BindingMetadataKey], len(res.Metadata)})
+}
+
+func TestDifferentialAccess(t *testing.T) {
+	seed, _ := strconv.ParseInt(os.Getenv("BP_SEED"), 10, 64)
+	r := rand.New(rand.NewSource(seed*1000 + 1))
+	n, _ := strconv.Atoi(os.Getenv("BP_TRIALS"))
+	bad, seenKinds := map[string]int{}, map[string]int{}
+	seen := func(what string, in, a, b any) {
+		if a != b {
+			if bad[what]++; bad[what] <= 3 {
+				t.Errorf("%s(%+v)\n   go    %v\n   blood %v", what, in, a, b)
+			}
+		}
+	}
+	// Go walks policies in random order, so any of the answers it can give is right.
+	oneOf := func(what string, in any, b error, ask func() error) {
+		for i := 0; i < 400; i++ {
+			if fmt.Sprint(ask()) == fmt.Sprint(b) {
+				return
+			}
+		}
+		seen(what, in, fmt.Sprint(ask()), fmt.Sprint(b))
+	}
+	for i := 0; i < n; i++ {
+		w := newWorld(r)
+		oneOf("Validate", w, bloodValidate(w.profiles, w.bindings, w.keys), func() error { return clientprofiles.Validate(w.profiles, w.bindings, w.keys) })
+		oneOf("ValidateRevocations", w, bloodRevocations(w.bindings, w.revoked), func() error { return clientprofiles.ValidateRevocations(w.bindings, w.revoked) })
+		key := rawKeys[r.Intn(len(rawKeys))]
+		a, errA := clientprofiles.Binding(w.profiles, w.bindings, key)
+		b, errB, js, strict := bloodBinding(w.profiles, w.bindings, key)
+		if len(a.Policies) == 0 {
+			a.Policies = map[string]clientprofiles.Policy{}
+		}
+		seen("Binding", w, fmt.Sprintf("%+v", a), fmt.Sprintf("%+v", b))
+		oneOf("Binding.error", w, errB, func() error { _, err := clientprofiles.Binding(w.profiles, w.bindings, key); return err })
+		if errA == nil && a.Bound {
+			got, _ := clientprofiles.Capture(context.Background(), map[string]string{clientprofiles.BindingMetadataKey: js})
+			seen("Binding.json", js, fmt.Sprintf("%+v", a), fmt.Sprintf("%+v", clientprofiles.FromContext(got)))
+			seen("Strict", js, clientprofiles.Strict(got), strict)
+			later := newWorld(r)
+			if r.Intn(3) > 0 {
+				later = w
+				if r.Intn(2) == 0 && len(later.profiles) > 0 {
+					p := later.profiles[0]
+					p.Revision, p.Policies = uint64(r.Intn(3)), policies(r)
+					later.profiles = append([]clientprofiles.Profile{p}, later.profiles[1:]...)
+				}
+			}
+			oneOf("ValidateBinding", later, bloodCheckBinding(a, later.profiles, later.bindings, later.keys), func() error { return clientprofiles.ValidateBinding(a, later.profiles, later.bindings, later.keys) })
+		}
+		p, q := policies(r), policies(r)
+		same := func(what string, x, y map[string]clientprofiles.Policy) {
+			if len(x)+len(y) > 0 && !reflect.DeepEqual(x, y) {
+				seen(what, p, fmt.Sprint(x), fmt.Sprint(y))
+			}
+		}
+		same("WithDefaultPolicies", clientprofiles.WithDefaultPolicies(p), bloodDefaults(p))
+		same("WithSavedPolicies", clientprofiles.WithSavedPolicies(p, q), bloodSaved(p, q))
+		var accounts []clientprofiles.Account
+		for j := r.Intn(4); j > 0; j-- {
+			accounts = append(accounts, clientprofiles.Account{AccountRef: refs[r.Intn(3)], Provider: []string{"claude", "codex"}[r.Intn(2)], Available: r.Intn(3) > 0, TargetSupported: r.Intn(4) > 0})
+		}
+		pol := clientprofiles.Policy{Mode: odd(r, []string{"only", "automatic", ""}, 2), AccountRef: odd(r, append(refs, ""), 3)}
+		provider := odd(r, []string{"claude", "codex", "antigravity", "xai"}, 2)
+		seen("Resolve", accounts, clientprofiles.Resolve(provider, pol, accounts), bloodResolve(provider, pol, accounts))
+		seen("Fingerprint", key, clientprofiles.Fingerprint(key), bloodFingerprint(key))
+		ref := []byte(refs[r.Intn(len(refs))])
+		if len(ref) > 0 && r.Intn(2) == 0 {
+			ref[r.Intn(len(ref))] = "0fF-gz"[r.Intn(6)]
+		}
+		seen("ValidRef", string(ref), clientprofiles.ValidRef(string(ref)), bloodValidRef(string(ref)))
+		req := request(r)
+		cfg := &sdkconfig.SDKConfig{APIKeys: w.keys, ClientProfiles: w.profiles, ClientProfileKeys: w.bindings, RevokedClientProfileKeys: w.revoked}
+		m := sdkaccess.NewManager()
+		var list []sdkaccess.Provider
+		if inv := configuredProvider(cfg); len(inv.keys) > 0 {
+			list = append(list, inv)
+			g := said(inv.Authenticate(context.Background(), req))
+			seen("Authenticate", req, g, said(bloodAuthenticate(false, w.keys, w.profiles, w.bindings, w.revoked, req)))
+		}
+		m.SetProvidersAndCredentialOwner(list, NewCredentialOwner(cfg))
+		g := said(m.Authenticate(context.Background(), req))
+		seen("Manager.Authenticate", fmt.Sprintf("%+v %+v", w, req), g, said(bloodAuthenticate(true, w.keys, w.profiles, w.bindings, w.revoked, req)))
+		seenKinds[strings.Fields(g)[0]]++
+	}
+	t.Logf("%d rounds, answers %d kinds, differences: %v", n, len(seenKinds), bad)
+	t.Log(seenKinds)
+}

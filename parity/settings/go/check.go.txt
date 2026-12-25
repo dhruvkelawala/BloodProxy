@@ -1,0 +1,119 @@
+// A small stand-in for gopkg.in/check.v1, which yaml.v3's tests use and which is not in the module cache.
+package check
+
+import (
+	"fmt"
+	"reflect"
+	"regexp"
+	"runtime/debug"
+	"strings"
+	"testing"
+)
+
+type C struct{ t *testing.T }
+
+type stop struct{}
+
+type Checker func(args []interface{}) (bool, string)
+
+var suites []interface{}
+
+func Suite(s interface{}) interface{} { suites = append(suites, s); return s }
+
+func TestingT(t *testing.T) {
+	for _, s := range suites {
+		v := reflect.ValueOf(s)
+		for i := 0; i < v.NumMethod(); i++ {
+			name := v.Type().Method(i).Name
+			if !strings.HasPrefix(name, "Test") {
+				continue
+			}
+			m := v.Method(i)
+			t.Run(name, func(t *testing.T) {
+				defer func() {
+					if e := recover(); e != nil {
+						if _, ok := e.(stop); !ok {
+							t.Errorf("panic: %v\n%s", e, debug.Stack())
+						}
+					}
+				}()
+				if set := v.MethodByName("SetUpTest"); set.IsValid() {
+					set.Call([]reflect.Value{reflect.ValueOf(&C{t})})
+				}
+				m.Call([]reflect.Value{reflect.ValueOf(&C{t})})
+			})
+		}
+	}
+}
+
+func (c *C) Check(got interface{}, ch Checker, args ...interface{}) bool {
+	c.t.Helper()
+	var note string
+	if n := len(args); n > 0 {
+		if k, ok := args[n-1].(CommentInterface); ok {
+			note, args = k.CheckCommentString(), args[:n-1]
+		}
+	}
+	ok, why := ch(append([]interface{}{got}, args...))
+	if !ok {
+		c.t.Errorf("%s %s\n%s", why, note, debug.Stack())
+	}
+	return ok
+}
+func (c *C) Assert(got interface{}, ch Checker, args ...interface{}) {
+	c.t.Helper()
+	if !c.Check(got, ch, args...) {
+		panic(stop{})
+	}
+}
+func (c *C) Fatalf(f string, a ...interface{}) { c.t.Errorf(f, a...); panic(stop{}) }
+func (c *C) Fatal(a ...interface{})            { c.t.Error(a...); panic(stop{}) }
+func (c *C) Errorf(f string, a ...interface{}) { c.t.Errorf(f, a...) }
+func (c *C) Error(a ...interface{})            { c.t.Error(a...) }
+func (c *C) Logf(f string, a ...interface{})   { c.t.Logf(f, a...) }
+func (c *C) Log(a ...interface{})              { c.t.Log(a...) }
+
+type CommentInterface interface{ CheckCommentString() string }
+type comment string
+
+func (c comment) CheckCommentString() string { return string(c) }
+func Commentf(f string, a ...interface{}) CommentInterface {
+	return comment(fmt.Sprintf(f, a...))
+}
+
+func nilish(v interface{}) bool {
+	if v == nil {
+		return true
+	}
+	switch r := reflect.ValueOf(v); r.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Ptr, reflect.Slice, reflect.Interface:
+		return r.IsNil()
+	}
+	return false
+}
+
+var IsNil Checker = func(a []interface{}) (bool, string) { return nilish(a[0]), fmt.Sprintf("want nil, got %#v", a[0]) }
+var NotNil Checker = func(a []interface{}) (bool, string) { return !nilish(a[0]), "want something, got nil" }
+var Equals Checker = func(a []interface{}) (bool, string) {
+	return a[0] == a[1], fmt.Sprintf("got  %#v\nwant %#v", a[0], a[1])
+}
+var DeepEquals Checker = func(a []interface{}) (bool, string) {
+	return reflect.DeepEqual(a[0], a[1]), fmt.Sprintf("got  %#v\nwant %#v", a[0], a[1])
+}
+var FitsTypeOf Checker = func(a []interface{}) (bool, string) {
+	return reflect.TypeOf(a[0]) == reflect.TypeOf(a[1]), "types differ"
+}
+
+func matches(v, re interface{}) (bool, string) {
+	s := fmt.Sprint(v)
+	ok, err := regexp.MatchString("^("+re.(string)+")$", s)
+	return ok && err == nil && v != nil, fmt.Sprintf("got %q, want a match for %q", s, re)
+}
+
+var ErrorMatches Checker = func(a []interface{}) (bool, string) { return matches(a[0], a[1]) }
+var Matches Checker = ErrorMatches
+var PanicMatches Checker = func(a []interface{}) (ok bool, why string) {
+	defer func() { ok, why = matches(recover(), a[1]) }()
+	reflect.ValueOf(a[0]).Call(nil)
+	return false, "did not panic"
+}

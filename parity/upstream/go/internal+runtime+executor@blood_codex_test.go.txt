@@ -1,0 +1,183 @@
+package executor
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/MoeForge/moego/base64"
+	blood "github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+	"github.com/MoeForge/moego/ojson"
+)
+
+type captureWire struct {
+	url     string
+	headers http.Header
+	body    []byte
+}
+
+func (c *captureWire) RoundTrip(r *http.Request) (*http.Response, error) {
+	c.url, c.headers = r.URL.String(), r.Header.Clone()
+	c.body, _ = io.ReadAll(r.Body)
+	return nil, errors.New("captured")
+}
+
+func gptSignature(r *rand.Rand) string {
+	b := make([]byte, 73+16*r.Intn(3))
+	b[0] = 0x80
+	s := base64.URLEncoding.EncodeToString(b)
+	return blood.Pick(r, s, s, strings.TrimRight(s, "="), s+".abc", "gpt#"+s, " "+s, "bad", "", "claude#EgA=", s[:20])
+}
+
+func codexSchema(r *rand.Rand) string {
+	var many []string
+	for i := 0; i < 7+r.Intn(3); i++ {
+		many = append(many, blood.Pick(r, fmt.Sprintf(`{"const":%d}`, i), fmt.Sprintf(`{"const":"v%d","description":"d"}`, i), fmt.Sprintf(`{"const":%d.0,"title":"t"}`, i), `{"const":null}`))
+	}
+	prop := blood.Pick(r, `{"type":"string"}`, `{"oneOf":[`+strings.Join(many, ",")+`]}`, `{"anyOf":[`+strings.Join(many, ",")+`],"enum":[0,1,2,3,4,5,6]}`, `{"type":"string","pattern":"^\\p{L}+$"}`, `{"type":"string","pattern":"a\\0b"}`, `{"type":"integer","minimum":-9223372036854775809,"maximum":9223372036854775807}`, `{"type":"integer","maximum":1e19,"exclusiveMinimum":0.5}`, `{"type":"integer","maximum":18446744073709551615}`, `{"type":"array","uniqueItems":true,"items":{"type":"number","maximum":9.3e18}}`)
+	return object(r, `"type":"object"`, `"properties":`+object(r, `"a":`+prop, maybe(r, 5, `"b.c":`+prop), maybe(r, 2, `"é":{"type":"string","description":"<b>"}`)), maybe(r, 2, `"patternProperties":{"\\p{L}":{},"ok":{"uniqueItems":false}}`), maybe(r, 2, `"$defs":{"uniqueItems":{"type":"string"}}`), maybe(r, 2, `"additionalProperties":false`))
+}
+
+func codexTool(r *rand.Rand) string {
+	fn := object(r, `"type":"function"`, `"name":"`+blood.Pick(r, "shell", "image_gen.imagegen", "x")+`"`, maybe(r, 9, `"parameters":`+codexSchema(r)), maybe(r, 3, `"strict":false`))
+	return blood.Pick(r, fn, fn, fn, `{"type":"web_search_preview"}`, `{"type":"web_search"}`, `{"type":"custom","name":"apply_patch","format":{"type":"grammar"}}`, `{"type":"image_generation","complexity":"high"}`, `{"type":"namespace","name":"mcp__x","tools":[`+fn+`]}`, `{"type":"namespace","name":"image_gen","tools":[{"type":"function","name":"imagegen"}]}`)
+}
+
+func codexItem(r *rand.Rand) string {
+	id := maybe(r, 5, `"id":"`+blood.Pick(r, "msg_1", "rs_1", "fc_1", "x1", "x1", "a.b", "a:b", "ts_9", "msg_"+strings.Repeat("long", 20), strings.Repeat("é", 70), "", "fco_1")+`"`)
+	call := maybe(r, 7, `"`+blood.Pick(r, "call_id", "call_id", "call_id", "tool_call_id", "callId")+`":"`+blood.Pick(r, "c1", "c2", "c3", " ")+`"`)
+	name := maybe(r, 6, `"name":"`+blood.Pick(r, "shell", "x", "create_thread")+`"`)
+	part := func(r *rand.Rand) string {
+		return blood.Pick(r, `{"type":"input_text","text":`+text(r)+`}`, `{"type":"input_text","text":"a","prompt_cache_breakpoint":{"mode":"x"}}`, `{"type":"input_audio","input_audio":{"data":"AAAA","format":"mp3"}}`, `{"type":"input_audio","data":"data:audio/x;base64,AA"}`, `{"type":"reasoning_text","text":"why"}`, `"bare"`, `{"type":"input_image","image_url":"u"}`)
+	}
+	switch r.Intn(12) {
+	case 0, 1, 2:
+		return object(r, `"type":"message"`, id, `"role":"`+blood.Pick(r, "user", "assistant", "system", "developer")+`"`, `"content":`+blood.Pick(r, text(r), many(r, 3, part)))
+	case 3, 4:
+		return object(r, `"type":"function_call"`, id, call, name, `"arguments":`+blood.Pick(r, `"{}"`, `""`, `" "`, `"{\"a\":1}"`))
+	case 5, 6:
+		return object(r, `"type":"`+blood.Pick(r, "function_call_output", "function_call_output", "custom_tool_call_output")+`"`, id, call, maybe(r, 3, name), maybe(r, 1, `"namespace":"codex_app"`), `"output":`+blood.Pick(r, text(r), many(r, 3, part), `null`, `{"a": 1}`, `[]`))
+	case 7, 8:
+		return object(r, `"type":"reasoning"`, id, maybe(r, 7, `"summary":`+blood.Pick(r, `[]`, `[{"type":"summary_text","text":"s"}]`, `null`)), maybe(r, 3, `"content":`+many(r, 2, part)), maybe(r, 8, fmt.Sprintf(`"encrypted_content":%q`, gptSignature(r))))
+	case 9:
+		return object(r, `"type":"custom_tool_call"`, id, call, name, `"input":"p"`)
+	case 10:
+		return blood.Pick(r, `{"type":"web_search_call","id":"ws_1","status":"completed"}`, `{"type":"configuration_update","reasoning":{"effort":"high"}}`, `{"type":"additional_tools","tools":[{"type":"image_generation","complexity":1}]}`, `{"type":"compaction","encrypted_content":"x"}`)
+	}
+	return object(r, `"role":"user"`, `"content":"hi"`, maybe(r, 3, `"prompt_cache_breakpoint":1`))
+}
+
+func codexRequest(r *rand.Rand, model string) string {
+	return object(r, `"model":"`+model+`"`, maybe(r, 7, `"instructions":`+blood.Pick(r, `"You are Codex"`, `""`, `null`)), `"input":`+blood.Pick(r, many(r, 6, codexItem), many(r, 6, codexItem), many(r, 6, codexItem), text(r)),
+		maybe(r, 7, `"tools":`+many(r, 4, codexTool)), maybe(r, 5, `"tool_choice":`+blood.Pick(r, `"auto"`, `"required"`, `{"type":"web_search_preview"}`, `{"type":"image_generation"}`, `{"type":"allowed_tools","mode":"required","tools":[{"type":"image_generation"}]}`, `{"type":"allowed_tools","mode":"auto","tools":[{"type":"web_search_preview"}]}`)),
+		maybe(r, 5, `"parallel_tool_calls":`+blood.Pick(r, "true", "false")), maybe(r, 6, `"reasoning":{"effort":"`+blood.Pick(r, "low", "high", "xhigh", "max")+`"`+maybe(r, 5, `,"summary":"auto"`)+`}`), maybe(r, 6, `"store":`+blood.Pick(r, "true", "false")), `"stream":true`,
+		maybe(r, 6, `"include":`+blood.Pick(r, `["reasoning.encrypted_content"]`, `[]`, `["web_search_call.results","reasoning.encrypted_content","x"]`, `["reasoning.encrypted_content","web_search_call.action.sources","web_search_call.results"]`, `null`)),
+		maybe(r, 5, `"prompt_cache_key":"`+blood.Pick(r, "key-1", "", " k ")+`"`), maybe(r, 2, `"service_tier":`+blood.Pick(r, `"priority"`, `"fast"`, `"flex"`, `"ultrafast"`, `null`)), maybe(r, 1, `"temperature":0.5`), maybe(r, 1, `"top_p":1`), maybe(r, 1, `"max_tokens":9`), maybe(r, 1, `"max_output_tokens":`+blood.Pick(r, "5", "0", "16", "100", "null")), maybe(r, 1, `"user":"u"`), maybe(r, 1, `"truncation":"auto"`), maybe(r, 1, `"previous_response_id":"r"`), maybe(r, 1, `"context_management":[]`), maybe(r, 1, `"stream_options":`+blood.Pick(r, `{"include_usage":true}`, `{"reasoning_summary_delivery":"sequential_cutoff","a":1}`)), maybe(r, 1, `"safety_identifier":"s"`), maybe(r, 1, `"text":{"verbosity":"low"}`), maybe(r, 2, `"client_metadata":{"a":"b"}`))
+}
+
+func codexClientHeaders(r *rand.Rand) http.Header {
+	h := http.Header{}
+	add := func(p int, k, v string) {
+		if r.Intn(10) < p {
+			h.Set(k, v)
+		}
+	}
+	h.Set("User-Agent", "codex_cli_rs/0.177.0 (Mac OS 26.5; arm64)")
+	h.Set("Originator", blood.Pick(r, "codex_cli_rs", "codex-tui"))
+	add(6, "Session-Id", "01234567-89ab-cdef-0123-456789abcdef")
+	add(5, "X-Openai-Internal-Codex-Responses-Lite", blood.Pick(r, "true", "True", "false"))
+	add(5, "Thread-Id", "t1")
+	add(3, "X-Codex-Turn-Metadata", `{"a":1}`)
+	add(3, "X-Codex-Beta-Features", "x,y")
+	add(3, "X-Codex-Window-Id", "w")
+	add(3, "Version", "0.177.0")
+	add(2, "X-Codex-Exclude", "a")
+	h.Set("Authorization", "Bearer client-key")
+	h.Set("Chatgpt-Account-Id", "client-acct")
+	h.Set("Accept", "text/event-stream")
+	h.Set("Cookie", "a=b")
+	h.Set("X-Codex-Routing-Hint", "model=other")
+	return h
+}
+
+// listed binds the account's own entry for the model, as Go's conductor does for a Codex login.
+func listed(req cliproxyexecutor.Request, plan string) cliproxyexecutor.Request {
+	name := thinking.ParseSuffix(req.Model).ModelName
+	for _, m := range cliproxyauth.CodexModelsForPlan(plan, registry.GetCodexProModels, registry.GetCodexPlusModels, registry.GetCodexTeamModels, registry.GetCodexFreeModels) {
+		if strings.EqualFold(m.ID, name) {
+			req.Metadata = map[string]any{"cliproxy.resolved_codex_oauth_model_info": m}
+			break
+		}
+	}
+	return req
+}
+
+func TestBloodCodexNative(t *testing.T) {
+	d := blood.NewDiff(t)
+	r := rand.New(rand.NewSource(6))
+	cfg := &config.Config{}
+	cfg.Codex.DisableCodexCloaking = true
+	ex := NewCodexExecutor(cfg)
+	for i := 0; i < blood.N(); i++ {
+		model := blood.Pick(r, "gpt-6.3-astra", "gpt-6-luna", "gpt-5.6-sol", "codex-auto-review", "gpt-5.5", "gpt-unknown") + maybe(r, 1, "(high)")
+		src := codexRequest(r, model)
+		headers := codexClientHeaders(r)
+		plan := blood.Pick(r, "pro", "pro", "free")
+		compact := r.Intn(8) == 0
+		stream := !compact && r.Intn(3) > 0
+		wire := &captureWire{}
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(wire))
+		auth := &cliproxyauth.Auth{ID: "a", Provider: "codex", Attributes: map[string]string{"plan_type": plan}, Metadata: map[string]any{"access_token": "test-token", "account_id": "acct_1"}}
+		// The handler repairs orphan outputs before it hands the request over.
+		pre := ojson.NewDocString(src)
+		translatorcommon.SanitizeOrphanResponsesToolOutputsDoc(pre)
+		if compact {
+			_ = pre.Delete("stream")
+		}
+		body := pre.Bytes()
+		req := listed(cliproxyexecutor.Request{Model: model, Payload: body}, plan)
+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, OriginalRequest: bytes.Clone(body), Headers: headers, Stream: stream}
+		var err error
+		if compact {
+			opts.Alt = "responses/compact"
+		}
+		if stream {
+			_, err = ex.ExecuteStream(ctx, auth, req, opts)
+		} else {
+			_, err = ex.Execute(ctx, auth, req, opts)
+		}
+		one := func(b bool) []byte { return []byte(map[bool]string{true: "1"}[b]) }
+		args := [][]byte{[]byte(src), []byte(model), []byte(plan), one(stream), one(compact), nil}
+		for k, v := range headers {
+			args = append(args, []byte(k), []byte(v[0]))
+		}
+		got := blood.Call("codex", args...)
+		in := fmt.Sprintf("%s plan=%s stream=%v compact=%v lite=%s\n     %s", model, plan, stream, compact, headers.Get("X-Openai-Internal-Codex-Responses-Lite"), src)
+		msg := ""
+		if err != nil && !strings.Contains(err.Error(), "captured") {
+			msg = err.Error()
+		}
+		d.Same("codex.error", in, msg, string(got[0]))
+		if msg != "" || len(got) < 3 {
+			continue
+		}
+		d.Same("codex.url", in, wire.url, string(got[1]))
+		d.Same("codex.body", in, string(wire.body), string(got[2]))
+		d.Same("codex.headers", in, headerText(wire.headers), bloodHeaders(got[3:]))
+	}
+	d.Done()
+}

@@ -1,0 +1,256 @@
+/// One account as the dashboard lists it.
+namespace dashboard
+
+priv const SLOT: i64 = 600_000
+priv const SLOTS: i64 = 20
+
+/// An account with everything the list shows about it.
+priv struct Row { a: accounts.Account, live: Live, path: str, size: i64, modified_ns: i64 }
+
+/// The account's file name, by which the dashboard and its scripts call it.
+priv fn base_name(id: str) -> str { match id.rfind("/") catch { NotFound { .. } => return id.clone() } { at => id[at + 1..id.len()].clone() } }
+
+/// What the dashboard calls an account in every other request: a digest of its type and place.
+priv fn account_index(a: accounts.Account, path: str) -> str {
+    let kind = std.text.lower(accounts.field(a.doc, "type"))
+    index_of("${if kind == "" { a.provider.label() } else { kind }}:$path")
+}
+
+priv fn hour_minute(slot: i64, offset: i64) -> str {
+    let minutes = (slot * SLOT / 60_000 + offset / 60).rem_floor(1440)
+    "${pad2(minutes / 60)}:${pad2(minutes % 60)}"
+}
+priv fn pad2(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The last twenty stretches of ten minutes, labelled in local time.
+priv fn recent_requests(live: Live, now: i64) -> std.json.Value needs { std.sys.Clock } {
+    let last = now.div_floor(SLOT)
+    let out: Vec<std.json.Value> = []
+    for i in 0..SLOTS {
+        let slot = last - SLOTS + 1 + i
+        let b = Bucket { slot }
+        for x in live.recent { if x.slot == slot { b = x } }
+        let label = "${local_label(slot)}-${local_label(slot + 1)}"
+        out.push(obj([("time", text(label)), ("success", num(b.success)), ("failed", num(b.failed))]))
+    }
+    list(out)
+}
+priv fn local_label(slot: i64) -> str needs { std.sys.Clock } {
+    let offset = std.sys.Clock.zone_offset(std.time.Timestamp { ns: slot * SLOT * 1_000_000 }) catch { std.sys.IoError { .. } => 0 }
+    hour_minute(slot, offset)
+}
+
+priv fn quota_json(p: accounts.Provider, q: Quota) -> std.json.Value {
+    let signals: Vec<(str, std.json.Value)> = []
+    let out: Vec<(str, std.json.Value)> = []
+    if !(p is .Antigravity) {
+        for s in q.signals { signals.push((s.0.clone(), text(s.1))) }
+        if q.observed_at != NEVER { out.push(("observed_at", text(ms_text(q.observed_at)))) }
+    }
+    out.push(("signals", obj(signals)))
+    obj(out)
+}
+
+/// Go's reading of a whole number in a file: a number loses its fraction, text has to be whole.
+priv fn whole(v: Option<view std.json.Value>) -> Option<i64> {
+    let .Some(x) = v else { return .None }
+    match x {
+        .Number { .. } => match x.as_f64() { .Some(f) => .Some(f.to_i64()), .None => .None },
+        .Str { value } => go_atoi(accounts.trimmed(value)),
+        _ => .None,
+    }
+}
+/// A yes-or-no setting: a boolean, or text that says one.
+priv fn yes_no(v: Option<view std.json.Value>) -> Option<bool> {
+    let .Some(x) = v else { return .None }
+    if x.is_number() { .None } else { accounts.as_flag(v) }
+}
+
+/// What the ID token says of a ChatGPT plan.
+priv fn plan_json(a: accounts.Account) -> Option<std.json.Value> {
+    if !(a.provider is .Codex) { return .None }
+    let token = accounts.field(a.doc, "id_token")
+    let .Some(c) = accounts.read_claims(token) else { return .None }
+    let out: Vec<(str, std.json.Value)> = []
+    if accounts.trimmed(c.account_id) != "" { out.push(("chatgpt_account_id", text(accounts.trimmed(c.account_id)))) }
+    if accounts.trimmed(c.plan) != "" { out.push(("plan_type", text(accounts.trimmed(c.plan)))) }
+    let .Some(bytes) = accounts.from_base64url(token.split(".")[1]) else { return .None }
+    if whole_value(bytes) is .Some(v) { if pick(v, "https://api.openai.com/auth") is .Some(auth) {
+        for k in ["chatgpt_subscription_active_start", "chatgpt_subscription_active_until"] { if pick(auth, k) is .Some(x) { out.push((k.clone(), x.clone())) } }
+    } }
+    if out.len() == 0 { .None } else { .Some(obj(out)) }
+}
+
+/// `off`, `valid` or `invalid`: whether Codex's second sign-in is in use, and works.
+/// When Codex's second token really stops working. Its `expired` is early on purpose, so it doesn't count.
+priv fn siwc_ends(a: accounts.Account) -> i64 {
+    let s = accounts.section(a.doc, "siwc")
+    let at = accounts.time_field(s, ["expires_at", "expiresAt"]) ?? NEVER
+    if at != NEVER { return at }
+    for k in ["expires_in", "expiresIn"] {
+        let n = whole(s.get_view(k)) ?? 0
+        let from = accounts.time_field(s, ["last_refresh", "lastRefresh", "timestamp", "issued_at", "issuedAt"]) ?? NEVER
+        if n > 0 && from != NEVER { return accounts.later(from, std.num.min(n, 9_000_000_000) * accounts.SECOND) }
+    }
+    accounts.token_expiry(a.siwc("access_token")) ?? NEVER
+}
+priv fn siwc_status(a: accounts.Account, now: i64) -> str {
+    if !a.uses_siwc() { return "off" }
+    if a.siwc("access_token") == "" || !a.has_valid_token(now) || siwc_ends(a) <= now { "invalid" } else { "valid" }
+}
+
+priv const SIGN_IN_AGAIN: str = "Re-authenticate this account on this proxy instance via OAuth login; signing in on another machine or a client's separate direct login does not update this instance."
+
+priv fn renewal_state(a: accounts.Account, h: Health, now: i64) -> str {
+    let s = a.standing
+    if a.on_hold() && h.disabled { return "disabled" }
+    if s.needs_sign_in { return if h.refused || !a.has_valid_token(now) { "expired_sign_in_required" } else { "sign_in_required" } }
+    if s.refresh_error is .Some(e) { return if h.disabled && !e.retryable && s.next_refresh == NEVER { "disabled" } else { "retry_scheduled" } }
+    if s.last_refreshed != NEVER { "renewal_verified" } else { "awaiting_first_renewal" }
+}
+priv fn recovery_stage(a: accounts.Account, live: Live, h: Health, now: i64) -> str {
+    if a.standing.needs_sign_in { return "sign_in_required" }
+    if quota_blocked(h, now) { return "quota_blocked" }
+    if a.standing.last_refreshed != NEVER { return "renewal_verified" }
+    if live.verified_at != NEVER { "inference_verified" } else { "loaded" }
+}
+
+priv fn seconds_text(ms: i64) -> str { accounts.stamp(ms) }
+
+/// The entry for one account. `v8` adds what the old list never had. Tokens are never part of it.
+priv fn entry(r: Row, v8: bool, now: i64) -> std.json.Value needs { std.sys.Clock } {
+    let (a, live) = (r.a.clone(), r.live.clone())
+    let h = health(a, live, now)
+    let s = shown(h, now)
+    let label = { let e = accounts.field_raw(a.doc, "email"); if e == "" { a.provider.label() } else { e } }
+    let modified = text(time_text(r.modified_ns))
+    let updated = text(time_text(std.num.max(r.modified_ns, if a.standing.last_refreshed == NEVER { r.modified_ns } else { a.standing.last_refreshed * 1_000_000 })))
+    let message = shown_about(a, s.message)
+    let out: Vec<(str, std.json.Value)> = [
+        ("id", text(a.id)), ("auth_index", text(account_index(a, r.path))), ("name", text(base_name(a.id))), ("type", text(a.provider.label())), ("provider", text(a.provider.label())),
+        ("label", text(label)), ("disabled", flag(h.disabled)), ("unavailable", flag(s.unavailable)), ("status", text(s.status)), ("runtime_only", flag(false)),
+        ("source", text("file")), ("path", text(r.path)), ("size", num(r.size)), ("modtime", modified.clone()), ("created_at", modified), ("updated_at", updated),
+        ("success", num(live.success)), ("failed", num(live.failed)), ("recent_requests", recent_requests(live, now)), ("quota", quota_json(a.provider, live.quota)),
+    ]
+    let by_model: Vec<(str, std.json.Value)> = []
+    if !(a.provider is .Antigravity) { for m in live.models { if m.quota.observed_at != NEVER || m.quota.signals.len() > 0 { by_model.push((m.model.clone(), quota_json(a.provider, m.quota))) } } }
+    if by_model.len() > 0 { out.push(("model_quotas", obj(by_model))) }
+    if a.email() != "" { out.push(("email", text(a.email()))) }
+    if accounts.field(a.doc, "project_id") != "" { out.push(("project_id", text(accounts.field(a.doc, "project_id")))) }
+    if a.is_api_key() { out.push(("account_type", text("api_key"))) } else {
+        out.push(("account_type", text("oauth")))
+        if a.email() != "" { out.push(("account", text(a.email()))) }
+    }
+    if a.standing.last_refreshed != NEVER { out.push(("last_refresh", text(ms_text(a.standing.last_refreshed)))) }
+    if s.next_retry != NEVER { out.push(("next_retry_after", text(ms_text(s.next_retry)))) }
+    if plan_json(a) is .Some(p) { out.push(("id_token", p.clone())) }
+    if whole(a.doc.get_view("priority")) is .Some(n) { out.push(("priority", num(n))) }
+    if accounts.field(a.doc, "note") != "" { out.push(("note", text(accounts.field(a.doc, "note")))) }
+    if whole(a.doc.get_view("weight")) is .Some(n) { out.push(("weight", num(std.num.max(n, 0)))) }
+    if yes_no(a.doc.get_view("websockets")) is .Some(b) { out.push(("websockets", flag(b))) }
+    if whole(a.doc.get_view("request_retry")) is .Some(n) { if n >= 0 { out.push(("request_retry", num(n))) } }
+    if v8 { v8_fields(mut out, a, live, h, now, message, std.num.max(r.modified_ns.div_floor(1_000_000), a.standing.last_refreshed)) } else {
+        out.push(("status_message", text(message)))
+        if a.doc.get_view("quota_probe") is .Some(p) { if !p.is_null() { out.push(("supports_quota", flag(true))); out.push(("quota_probe", p.to_owned())) } }
+    }
+    obj(out)
+}
+
+priv fn v8_fields(mut out: Vec<(str, std.json.Value)>, a: accounts.Account, live: Live, h: Health, now: i64, said: str, since: i64) {
+    let s = a.standing
+    for k in ["tos_appeal_url", "tos_appeal_url_text"] { if accounts.field(a.doc, k) != "" { out.push((k.clone(), text(accounts.field(a.doc, k)))) } }
+    if yes_no(a.doc.get_view("http_to_websockets")) is .Some(b) { out.push(("http_to_websockets", flag(b))) }
+    let portal = std.text.lower(accounts.field(a.doc, "oauth_provider"))
+    if portal == "" { portal = std.text.lower(accounts.field(a.doc, "portal")) }
+    if portal != "" { out.push(("oauth_provider", text(portal))) }
+    if a.provider is .Claude { for k in ["organization_type", "rate_limit_tier"] { if accounts.field(a.doc, k) != "" { out.push((k.clone(), text(accounts.field(a.doc, k)))) } } }
+    let expiry = a.token_expiry() ?? NEVER
+    if a.access_token() == "" || expiry <= 0 { expiry = NEVER }
+    if expiry != NEVER { out.push(("access_token_expires_at", text(seconds_text(expiry)))) }
+    if s.next_refresh > now { out.push(("next_refresh_after", text(seconds_text(s.next_refresh)))) }
+    let held = a.on_hold() && h.disabled
+    out.push(("status_message", text(if said == "" && held { accounts.ON_HOLD } else { said })))
+    out.push(("requires_sign_in", flag(s.needs_sign_in)))
+    out.push(("renewal_state", text(renewal_state(a, h, now))))
+    let stage = recovery_stage(a, live, h, now)
+    out.push(("quota_blocked", flag(stage == "quota_blocked")))
+    out.push(("recovery_stage", text(stage)))
+    out.push(("adopted", flag(true)))
+    out.push(("adopted_at", text(seconds_text(since))))
+    out.push(("inference_verified", flag(live.verified_at != NEVER)))
+    if live.verified_at != NEVER { out.push(("last_inference_verified_at", text(seconds_text(live.verified_at)))) }
+    out.push(("renewal_verified", flag(s.last_refreshed != NEVER)))
+    if s.last_refreshed != NEVER { out.push(("last_renewal_verified_at", text(seconds_text(s.last_refreshed)))) }
+    let error: Option<accounts.Fault> = match s.refresh_error { .Some(e) => .Some(e.clone()), .None => if held { .Some(accounts.Fault { code: accounts.ON_HOLD, message: accounts.ON_HOLD, status: 400 }) } else { .None } }
+    if error is .Some(e) { out.push(("refresh_error", obj([("code", text(e.code)), ("message", text(shown_about(a, e.message))), ("http_status", num(e.status.to_i64()))]))) }
+    if s.needs_sign_in {
+        out.push(("next_action", text("sign_in")))
+        out.push(("recovery_hint", text(SIGN_IN_AGAIN)))
+        let event: Vec<(str, std.json.Value)> = [("type", text("renewal_sign_in_required")), ("auth_id", text(a.id)), ("provider", text(a.provider.label())), ("next_action", text("sign_in"))]
+        if s.sign_in_since != NEVER { event.push(("occurred_at", text(seconds_text(s.sign_in_since)))) }
+        if a.email() != "" { event.push(("account", text(a.email()))) }
+        if expiry != NEVER { event.push(("access_token_expires_at", text(seconds_text(expiry)))) }
+        out.push(("renewal_event", obj(event)))
+    }
+    if a.provider is .Codex {
+        out.push(("siwc_bind_supported", flag(!a.is_api_key() && accounts.field(a.doc, "access_token") != "" && accounts.field(a.doc, "refresh_token") != "")))
+        out.push(("use_siwc", flag(a.uses_siwc())))
+        out.push(("siwc_status", text(siwc_status(a, now))))
+        out.push(("siwc_bound", flag(a.siwc("access_token") != "" && a.siwc("refresh_token") != "" && a.siwc("client_id") != "")))
+        let second = accounts.section(a.doc, "siwc")
+        let until = accounts.stated_expiry(second) ?? NEVER
+        if until == NEVER { until = accounts.token_expiry(a.siwc("access_token")) ?? NEVER }
+        if until != NEVER { out.push(("siwc_expires_at", text(seconds_text(until)))) }
+    }
+}
+
+/// A message as the dashboard may show it: on one line, not too long, and without anything that looks
+/// like an address or a secret. The proxy writes its own messages, so this should never find one.
+priv fn shown_message(raw: str) -> str {
+    let out: Vec<str> = []
+    let after_bearer = false
+    for w in accounts.words_of(raw) {
+        let hidden = after_bearer || w.contains("://") || is_secret_word(w)
+        after_bearer = std.text.eq_ignore_ascii_case(w, "bearer")
+        out.push(if hidden { "[redacted]" } else { w.clone() })
+    }
+    let all = std.text.join(out, " ")
+    if all.len() <= 600 { all } else { "${all[0..all.floor_char_boundary(600)]}..." }
+}
+
+/// The same for a message about an account, which may quote what was sent for it.
+priv fn shown_about(a: accounts.Account, raw: str) -> str {
+    let out = raw.clone()
+    let own: Vec<str> = []
+    secrets_in(a.doc, mut own)
+    for t in own { out = out.replace(t, "[redacted]") }
+    shown_message(out)
+}
+/// Every text in an account file whose name says it's a secret.
+priv fn secrets_in(v: std.json.Value, mut out: Vec<str>) {
+    let .Object { keys, values } = v else { return }
+    for i in 0..keys.len() {
+        let name = std.text.lower(keys.get(i))
+        if values.get(i).as_str() is .Some(t) {
+            if t.len() >= 6 && (name.ends_with("token") || name.ends_with("secret") || name.ends_with("key") || name.ends_with("cookie") || name.ends_with("verifier")) { out.push(t.clone()) }
+        } else { secrets_in(values.get(i), mut out) }
+    }
+}
+
+/// Long runs that mix letters and digits, and the names that introduce a secret.
+priv fn is_secret_word(w: str) -> bool {
+    let low = std.text.lower(w)
+    for k in ["access_token", "refresh_token", "id_token", "client_secret", "code_verifier", "authorization", "api_key", "code=", "state=", "ya29.", "1//", "sk-", "plt="] {
+        if low.contains(k) { if low.contains("=") || low.contains(":") || k == "ya29." || k == "1//" || k == "sk-" { return true } }
+    }
+    let (letters, digits, run) = (false, false, 0u64)
+    for i in 0..w.len() {
+        let c = w.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '_' || c == '-' || c == '.' || c == '+' || c == '/' {
+            run += 1
+            if std.text.is_ascii_digit(c) { digits = true } else if std.text.is_ascii_alnum(c) { letters = true }
+            if run >= 24 && letters && digits { return true }
+        } else { run = 0; letters = false; digits = false }
+    }
+    false
+}

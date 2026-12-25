@@ -1,0 +1,91 @@
+/// The dashboard's web page. It's a file beside the config, fetched from its project's releases when it
+/// isn't there.
+namespace dashboard
+
+const PANEL_RELEASES: str = "https://api.github.com/repos/router-for-me/Cli-Proxy-API-Management-Center/releases/latest"
+const PANEL_FALLBACK: str = "https://cpamc.router-for.me/"
+const LARGEST_PANEL: u64 = 52_428_800
+
+priv fn panel_page(d: Dashboard, config: Option<settings.Settings>) -> Response needs { Panel, Outbound, Notes, std.sys.Clock } {
+    let .Some(s) = config else { return empty(404) }
+    if s.management.disable_control_panel { return empty(404) }
+    let found = Panel.page() catch { std.sys.IoError { .. } => return empty(500) }
+    if found is .None { install_panel(d, s); found = Panel.page() catch { std.sys.IoError { .. } => return empty(500) } }
+    match found { .Some(p) => Response { status: 200, headers: [accounts.head("Content-Type", "text/html; charset=utf-8")], body: p.clone() }, .None => empty(404) }
+}
+
+/// Fetches the page again if there's a newer one. The proxy calls this every few hours unless the config
+/// says not to.
+pub fn Dashboard.update_panel(d: Dashboard) needs { ConfigFile, Panel, Outbound, Notes, std.sys.Clock } {
+    if current_config(d) is .Some(s) { if !s.management.disable_control_panel && !s.management.disable_auto_update_panel { install_panel(d, s) } }
+}
+
+priv fn escape_path(p: str) -> str {
+    let out: str = ""
+    for i in 0..p.len() { let c = p.byte(i); if std.text.is_ascii_alnum(c) || settings.yml.one_of(c, "-_.~$$&+,/:;=@") { out.push(p[i..i + 1]) } else { out.push("%${std.text.upper(std.enc.hex_str([c]))}") } }
+    out
+}
+
+/// The address that names the newest release of a repository.
+priv fn release_address(repo: str) -> str {
+    let .Some(a) = read_address(accounts.trimmed(repo)) else { return PANEL_RELEASES }
+    let host = std.text.lower(a.host)
+    let path = if a.path.ends_with("/") { a.path[0..a.path.len() - 1].clone() } else { a.path.clone() }
+    if host == "api.github.com" {
+        let end = if std.text.lower(path).ends_with("/releases/latest") { "" } else { "/releases/latest" }
+        return "${a.scheme}://${a.host}${escape_path(path)}$end${if a.query == "" { "" } else { "?${a.query}" }}"
+    }
+    if host == "github.com" {
+        let parts = config_parts(path)
+        if parts.len() >= 2 && parts[0] != "" && parts[1] != "" { return "https://api.github.com/repos/${parts[0]}/${if parts[1].ends_with(".git") { parts[1][0..parts[1].len() - 4].clone() } else { parts[1].clone() }}/releases/latest" }
+    }
+    PANEL_RELEASES
+}
+
+/// The owner's GitHub token goes to GitHub's API and nowhere else.
+priv fn fetch(url: str, accept: str, proxy: str, token: str) -> Option<Vec<u8>> needs { Outbound } {
+    let c = Call { method: "GET", url: url.clone(), proxy: proxy.clone(), timeout: 15_000, headers: [accounts.head("User-Agent", accounts.USER_AGENT)] }
+    if accept != "" { c.headers.push(accounts.head("Accept", accept)) }
+    if token != "" && url.starts_with("https://api.github.com/") { c.headers.push(accounts.head("Authorization", "Bearer $token")) }
+    let a = Outbound.call(c) catch { Unreached { .. } => return .None }
+    if a.status == 200 && a.body.len() <= LARGEST_PANEL { .Some(a.body.clone()) } else { .None }
+}
+
+/// At most one attempt in half a minute, however often the page is asked for.
+priv fn install_panel(d: Dashboard, s: settings.Settings) needs { Panel, Outbound, Notes, std.sys.Clock } {
+    let now = accounts.now_ms()
+    if !d.panel_tried.with_mutex({ mut t => if t != NEVER && now - t < 30_000 { false } else { t = now; true } }) { return }
+    let have: Option<Vec<u8>> = try { Panel.page()? } catch { std.sys.IoError { .. } => .None }
+    let proxy = proxy_address(s.requests.proxy_url.value) ?? ""
+    let page: Option<Vec<u8>> = .None
+    match newest_asset(release_address(s.management.panel_repository), proxy, d.options.github_token) {
+        .Some((url, digest)) => {
+            if have is .Some(h) { if digest != "" && std.enc.hex_32(std.crypto.sha256(h)) == digest { return } }
+            page = fetch(url, "", proxy, "")
+            if page is .Some(p) { if digest != "" && std.enc.hex_32(std.crypto.sha256(p)) != digest { Notes.warn("the dashboard page that was downloaded isn't the one its release names, so it was dropped"); return } }
+        },
+        .None => {},
+    }
+    if page is .None && have is .None {
+        page = fetch(PANEL_FALLBACK, "", proxy, "")
+        if page is .Some(_) { Notes.warn("the dashboard page came from its fallback address, where its digest can't be checked") }
+    }
+    if page is .Some(p) { if (try Panel.install(p)) is .Err(_) { Notes.warn("the dashboard page can't be written") } } else if have is .None { Notes.warn("the dashboard page can't be downloaded") }
+}
+
+/// Where the newest page is, and its SHA-256 if the release gives one.
+priv fn newest_asset(releases: str, proxy: str, token: str) -> Option<(str, str)> needs { Outbound } {
+    let .Some(body) = fetch(releases, "application/vnd.github+json", proxy, token) else { return .None }
+    let .Some(v) = whole_value(body) else { return .None }
+    let .Some(assets) = pick(v, "assets") else { return .None }
+    let .List { items } = assets else { return .None }
+    for i in 0..items.len() {
+        let a = items.get(i)
+        if !std.text.eq_ignore_ascii_case(accounts.field_raw(a, "name"), "management.html") { continue }
+        let digest = accounts.field(a, "digest")
+        let colon = match try digest.find(":") { .Ok(i) => i + 1, .Err(_) => 0u64 }
+        let url = accounts.field(a, "browser_download_url")
+        return if url == "" { .None } else { .Some((url, std.text.lower(accounts.trimmed(digest[colon..digest.len()].clone())))) }
+    }
+    .None
+}

@@ -1,16 +1,7 @@
-/// `bridge.c` as a service, and the two things built on it: an upstream call and a loaded policy.
+/// Policies loaded from dylibs, vetted, and put to work.
 namespace proxy
 
-pub shareable extern service Bridge {
-    fn open(url: [u8], headers: [u8], body: [u8], ca: [u8], connect_ms: u32) -> u64 = "bp_open"
-    fn head(h: u64, client: i32, wait_ms: u32) -> i32 = "bp_head"
-    fn read(h: u64, client: i32, wait_ms: u32, mut out: [u8]) -> i64 = "bp_read"
-    fn info(h: u64, what: u32, mut out: [u8]) -> u32 = "bp_info"
-    fn close(h: u64) = "bp_close"
-    fn curl_version(mut out: [u8]) -> u32 = "bp_curl_version"
-    fn threads(n: u32) = "bp_threads"
-    fn wait_readable(fd: i32, wait_ms: u32) -> i32 = "bp_wait_readable"
-
+pub shareable extern service Loader {
     fn policy_load(path: [u8], mut err: [u8], mut err_n: u32) -> u64 = "bp_policy_load"
     fn policy_abi(h: u64) -> u32 = "bp_policy_abi"
     fn policy_name(h: u64, mut out: [u8]) -> u32 = "bp_policy_name"
@@ -18,44 +9,6 @@ pub shareable extern service Bridge {
     fn policy_decide(h: u64, fleet: [u32], request: [u32]) -> u64 = "bp_policy_decide"
     fn policy_settle(h: u64, mut fleet: [u32], args: [u32]) -> i32 = "bp_policy_settle"
     fn policy_advance(h: u64, mut fleet: [u32], dt: u32) -> i32 = "bp_policy_advance"
-}
-
-/// One request to a provider. Linear, so its connection can't be forgotten.
-pub linear struct Upstream { priv h: u64 }
-
-@derive(Copy, Eq) pub enum Head { Status(u32), Waiting, ClientGone, Failed(i32) }
-@derive(Copy, Eq) pub enum Pull { Bytes(u64), Waiting, ClientGone, End, Failed(i32) }
-
-pub fn Upstream.open(url: str, headers: str, body: [u8], ca: str) -> Option<Upstream> needs { Bridge } {
-    let h = Bridge.open(url, headers, body, ca, 10_000)
-    if h == 0 { .None } else { .Some(Upstream { h }) }
-}
-
-/// Waits up to `wait_ms` for the response head, watching the client's socket too.
-pub fn Upstream.head(u: Upstream, client: i32, wait_ms: u32) -> Head needs { Bridge } {
-    let n = Bridge.head(u.h, client, wait_ms)
-    if n > 0 { .Status(n.to_u32()) } else if n == 0 { .Waiting } else if n == -1 { .ClientGone } else { .Failed(-1 - n) }
-}
-
-pub fn Upstream.pull(u: Upstream, client: i32, wait_ms: u32, mut out: [u8]) -> Pull needs { Bridge } {
-    let n = Bridge.read(u.h, client, wait_ms, mut out)
-    if n > 0 { .Bytes(n.to_u64()) } else if n == 0 { .Waiting } else if n == -1 { .ClientGone } else if n == -2 { .End } else { .Failed((-2 - n).to_i32()) }
-}
-
-priv fn info(u: Upstream, what: u32) -> str needs { Bridge } {
-    let b: [u8; 256] = [0; 256]
-    let n = Bridge.info(u.h, what, mut b)
-    std.text.from_utf8_lossy(b[0..n.to_u64()])
-}
-pub fn Upstream.content_type(u: Upstream) -> str needs { Bridge } { info(u, 0) }
-pub fn Upstream.retry_after(u: Upstream) -> str needs { Bridge } { info(u, 1) }
-pub fn Upstream.error(u: Upstream) -> str needs { Bridge } { info(u, 3) }
-/// "https verified", or "plaintext" for a loopback upstream.
-pub fn Upstream.security(u: Upstream) -> str needs { Bridge } { info(u, 4) }
-
-pub fn Upstream.close(move u: Upstream) needs { Bridge } {
-    let Upstream { h } = move u
-    Bridge.close(h)
 }
 
 /// A policy dylib that has been loaded and vetted. `id` is what the ledger and `flight.db` call it.
@@ -82,7 +35,7 @@ priv fn find_handle(v: Vec<Loaded>, id: u64) -> u64 {
 }
 
 /// Thinks with the built-in policy or a loaded one, as the ledger says.
-pub layer quota.Mind.Switch: quota.Mind needs { Bridge, Minds } {
+pub layer quota.Mind.Switch: quota.Mind needs { Loader, Minds } {
     fn decide(id: u64, cfg: quota.Config, f: quota.Fleet, q: quota.Request) -> Option<quota.Decision> {
         if id == 0 { return .Some(quota.decide(quota.Strict {}, cfg, f, q)) }
         let h = Minds.handle(id)
@@ -97,7 +50,7 @@ pub layer quota.Mind.Switch: quota.Mind needs { Bridge, Minds } {
         quota.abi.put_fleet(f, mut w)
         let (tag, n) = quota.abi.put_outcome(out)
         let args: [u32; 5] = [g.pool.index().to_u32(), quota.abi.model_word(g.model), g.cost, tag, n]
-        if Bridge.policy_settle(h, mut w, args) != 1 { return .None }
+        if Loader.policy_settle(h, mut w, args) != 1 { return .None }
         .Some(quota.abi.get_fleet(w))
     }
     fn advance(id: u64, f: quota.Fleet, dt: u32) -> Option<quota.Fleet> {
@@ -106,16 +59,16 @@ pub layer quota.Mind.Switch: quota.Mind needs { Bridge, Minds } {
         if h == 0 { return .None }
         let w: [u32; 40] = [0; 40]
         quota.abi.put_fleet(f, mut w)
-        if Bridge.policy_advance(h, mut w, dt) != 1 { return .None }
+        if Loader.policy_advance(h, mut w, dt) != 1 { return .None }
         .Some(quota.abi.get_fleet(w))
     }
 }
 
 /// Asks the policy at `h`. `.None` if it trapped or answered something that isn't a decision.
-pub fn ask(h: u64, f: quota.Fleet, q: quota.Request) -> Option<quota.Decision> needs { Bridge } {
+pub fn ask(h: u64, f: quota.Fleet, q: quota.Request) -> Option<quota.Decision> needs { Loader } {
     let fw: [u32; 40] = [0; 40]; let qw: [u32; 8] = [0; 8]
     quota.abi.put_fleet(f, mut fw); quota.abi.put_request(q, mut qw)
-    quota.abi.get_decision(Bridge.policy_decide(h, fw, qw))
+    quota.abi.get_decision(Loader.policy_decide(h, fw, qw))
 }
 
 /// Why a policy may not run.
@@ -124,18 +77,18 @@ pub fn ask(h: u64, f: quota.Fleet, q: quota.Request) -> Option<quota.Decision> n
 /// Loads the dylib at `path` and puts it through its paces before anyone may adopt it: the right ABI,
 /// a sane config, and a lawful answer to every question of the sweep on fleets of every shape. It
 /// also has to move the books just as the verified code does for time, successes and suspensions.
-pub fn vet(path: str) -> (u64, str, quota.Config, u64) needs { Bridge } fails { Unfit } {
+pub fn vet(path: str) -> (u64, str, quota.Config, u64) needs { Loader } fails { Unfit } {
     let err: [u8; 256] = [0; 256]
     let err_n: u32 = 0
-    let h = Bridge.policy_load(path, mut err, mut err_n)
+    let h = Loader.policy_load(path, mut err, mut err_n)
     if h == 0 { fail Unfit { why: std.text.from_utf8_lossy(err[0..err_n.to_u64()]) } }
-    let abi = Bridge.policy_abi(h)
+    let abi = Loader.policy_abi(h)
     if abi != quota.abi.VERSION { fail Unfit { why: "it speaks ABI $abi, and this proxy speaks ${quota.abi.VERSION}" } }
     let w: [u32; 43] = [0; 43]
-    if Bridge.policy_config(h, mut w) != 1 { fail Unfit { why: "it wouldn't give its config" } }
+    if Loader.policy_config(h, mut w) != 1 { fail Unfit { why: "it wouldn't give its config" } }
     let .Some(cfg) = quota.abi.get_config(w) else { fail Unfit { why: "no fleet could run on its config" } }
     let b: [u8; 64] = [0; 64]
-    let name = std.text.from_utf8_lossy(b[0..Bridge.policy_name(h, mut b).to_u64()])
+    let name = std.text.from_utf8_lossy(b[0..Loader.policy_name(h, mut b).to_u64()])
 
     let t = std.tape.fresh(1)
     let asked: u64 = 0
@@ -154,11 +107,11 @@ pub fn vet(path: str) -> (u64, str, quota.Config, u64) needs { Bridge } fails { 
 
 /// Whether the policy at `h` books time and outcomes without losing anything. Cooldown length after
 /// a 429 is its own business; everything else must match the verified books.
-priv fn keeps_books(h: u64, cfg: quota.Config, f: quota.Fleet, mut t: std.Tape) -> bool needs { Bridge } {
+priv fn keeps_books(h: u64, cfg: quota.Config, f: quota.Fleet, mut t: std.Tape) -> bool needs { Loader } {
     let w: [u32; 40] = [0; 40]
     let dt = t.pick(5_000).to_u32()
     quota.abi.put_fleet(f, mut w)
-    if Bridge.policy_advance(h, mut w, dt) != 1 { return false }
+    if Loader.policy_advance(h, mut w, dt) != 1 { return false }
     let want = f
     quota.advance(quota.Strict {}, mut want, dt)
     if quota.abi.get_fleet(w) != want { return false }
@@ -170,7 +123,7 @@ priv fn keeps_books(h: u64, cfg: quota.Config, f: quota.Fleet, mut t: std.Tape) 
         for out in [quota.Outcome.Done { units: 2 }, quota.Outcome.RateLimited { retry_after: 9 }, quota.Outcome.Outage, quota.Outcome.AccountSuspended] {
             let (tag, n) = quota.abi.put_outcome(out)
             quota.abi.put_fleet(before, mut w)
-            if Bridge.policy_settle(h, mut w, [i.to_u32(), 0, 3, tag, n]) != 1 { return false }
+            if Loader.policy_settle(h, mut w, [i.to_u32(), 0, 3, tag, n]) != 1 { return false }
             let got = quota.abi.get_fleet(w)
             let good = before
             quota.settle(quota.Strict {}, cfg, mut good, g, out)

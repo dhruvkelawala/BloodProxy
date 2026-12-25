@@ -1,0 +1,152 @@
+// Go's Antigravity sign-in against Blood's on random input. run.sh adds it by overlay.
+package antigravity
+
+import (
+	"encoding/json"
+	"fmt"
+	"math/rand"
+	"net/http"
+	"net/url"
+	"reflect"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	bloodcall "github.com/router-for-me/CLIProxyAPI/v8/docs"
+)
+
+//COMMON
+
+func object(r *rand.Rand, fields map[string][]any) map[string]any {
+	doc := map[string]any{}
+	for k, vs := range fields {
+		if r.Intn(3) == 0 {
+			doc[k] = vs[r.Intn(len(vs))]
+			if r.Intn(20) == 0 {
+				doc[k] = []any{nil, 1, true, "", []any{}, map[string]any{}, 1.5, "x"}[r.Intn(8)]
+			}
+		}
+	}
+	return doc
+}
+
+func randomCloud(r *rand.Rand) map[string]any {
+	tier := func() any {
+		return object(r, map[string][]any{"id": {"free-tier", "g1-pro", "bad id", "", " x "}, "isDefault": {true, false}, "is_default": {true}, "name": {"x"}})
+	}
+	tiers := func() any { return []any{tier(), tier()} }
+	denied := func() any {
+		return []any{object(r, map[string][]any{"tierId": {"free-tier", "FREE-TIER", "g1-pro", "bad id"}, "tier_id": {"free-tier", "g1-pro"}, "reasonCode": {"DASHER_USER", "NEW_REASON", "RESTRICTED_AGE"}, "reason_code": {"DASHER_USER", "UNKNOWN_LOCATION"}})}
+	}
+	project := []any{"my-project-1", " projects/abc-def ", "Projects/x", "a/b", "outside-of-project", "", map[string]any{"id": "inner-proj"}, map[string]any{"id": 5}}
+	return object(r, map[string][]any{
+		"cloudaicompanionProject": project, "cloudaicompanion_project": project, "projectId": project, "project": project,
+		"paidTier": {tier(), tier()}, "paid_tier": {tier()}, "currentTier": {tier(), tier()}, "current_tier": {tier()}, "allowedTiers": {tiers()}, "allowed_tiers": {tiers()},
+		"ineligibleTiers": {denied(), []any{}}, "ineligible_tiers": {denied()}, "projectValidationError": {nil, "x"}, "region": {"GB", "a b", ""}, "regionCode": {"US"}, "region_code": {"FR"},
+	})
+}
+
+func TestBloodCompare(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	c := newTally(t)
+	defer c.report()
+	bits := []string{"a", "B", "9", "@", ".", " ", "\t", "\u00a0", "é", "/", "#", "&", "=", "+", "%", "~", "-", "_", "\"", "<", "'", "!", "(", ",", ";", "`", "{", "|", "\x7f", "🙂"}
+	for i := 0; i < rounds; i++ {
+		a, b, d := soup(r, 8, bits), soup(r, 6, bits), soup(r, 4, bits)
+		mail := a
+		if r.Intn(2) == 0 {
+			mail = soup(r, 3, bits[:3]) + soup(r, 2, bits) + "@" + soup(r, 3, []string{"x", ".com", ".", "-", "9", "_"})
+		}
+		c.same("NormalizeCredentialEmail", mail, NormalizeCredentialEmail(mail), bloodcall.Text("google.email", mail))
+		subject := soup(r, 6, []string{"1", "20", "x", "٣", " "})
+		c.same("LoginAccountBinding", subject, LoginAccountBinding(subject), bloodcall.Text("google.binding", subject))
+		c.same("BuildUnifiedAuthURLWithPKCE", a+"|"+b+"|"+d, (&AntigravityAuth{}).BuildUnifiedAuthURLWithPKCE(a, "http://x/"+b, d), bloodcall.Text("google.url", a, "http://x/"+b, d))
+		project := soup(r, 2, []string{"projects/", "PROJECTS/", " ", "", "\t"}) + pick(r, "my-project-1", "outside-of-project", "default-cli-project", a, "agy-sobi-project") + pick(r, "", " ", "\u00a0", "/x")
+		c.same("NormalizeQuotaProjectID", project, NormalizeQuotaProjectID(project), bloodcall.Text("google.project", project))
+		id := soup(r, 9, []string{"a", "bcd", "9", "-", "A", "_", "zz"})
+		c.same("ValidLoginProjectID", id, ValidLoginProjectID(id), bloodcall.Bool("google.is_project", id))
+		scope := soup(r, 5, append([]string{" ", "\t", "\u00a0", " ", "x"}, Scopes...))
+		var got []bool
+		bloodcall.Into(&got, "google.scopes", scope)
+		c.same("scopes", scope, []bool{HasRequiredAntigravityScopes(scope), HasAICodeScope(scope)}, got)
+		host := pick(r, "https://", "HTTPS://", "http://", "", " https://") + soup(r, 3, []string{"a", "daily-cloudcode-pa", ".", "-", "A", "_", "@", "é"}) + pick(r, ".googleapis.com", "googleapis.com", ".GoogleAPIs.com", ".evil.com") + pick(r, "", "", "", "/", "//", ":443", ":80", ":", "?x", "#", "/x", "."," ")
+		want, _ := ValidateAntigravityDynamicEndpointURL(host)
+		c.same("ValidateAntigravityDynamicEndpointURL", host, want, bloodcall.Text("google.host", host))
+		op := soup(r, 5, []string{"operations", "/", "abc", "v1internal", "/", "..", ".", "x:y", " ", "%", "é", "~"})
+		want, _ = buildOnboardLROPollURL("https://h.googleapis.com", op)
+		c.same("buildOnboardLROPollURL", op, want, bloodcall.Text("google.poll", "https://h.googleapis.com", op))
+		doc := object(r, map[string][]any{"oauth_client": {"unified", " GCP ", "consumer", "legacy", "x"}, "unified": {true, false, "true"}, "client_id": {UnifiedClientID, ClientID}})
+		c.same("IsUnifiedOAuthMetadata", fmt.Sprint(doc), IsUnifiedOAuthMetadata(doc), bloodcall.Bool("google.unified", doc))
+		h := http.Header{}
+		num := []string{"0", "5", "120", "-1", "+3", "1.5", " 7 ", "x", "9223372036854775807", "9223372036", "9223372037", "Thu, 24 Dec 2026 12:02:00 GMT", "Thu, 24 Dec 2026 11:00:00 GMT"}
+		if r.Intn(2) == 0 {
+			h.Set("Retry-After-Ms", pick(r, num...))
+		}
+		if r.Intn(3) > 0 {
+			h.Set("Retry-After", pick(r, num...))
+		}
+		now, flat := time.UnixMilli(1798113600000), map[string]string{}
+		for k := range h {
+			flat[k] = h.Get(k)
+		}
+		wait, waited := int64(-1), int64(-1)
+		if d := ParseRetryAfterHeaders(h, now); d != nil {
+			wait = d.Milliseconds()
+		}
+		bloodcall.Into(&waited, "google.wait", map[string]any{"headers": flat}, now.UnixMilli())
+		c.same("ParseRetryAfterHeaders", flat, wait, waited)
+	}
+	for i := 0; i < rounds; i++ {
+		doc := randomCloud(r)
+		raw, _ := json.Marshal(doc)
+		_ = json.Unmarshal(raw, &doc)
+		c.same("extractCloudaicompanionProject", string(raw), extractCloudaicompanionProject(doc), bloodcall.Text("google.project_in", doc))
+		tier := loginTierID(doc)
+		c.same("loginTierID", string(raw), tier, bloodcall.Text("google.tier", doc))
+		c.same("loginRegion", string(raw), loginRegion(doc), bloodcall.Text("google.region", doc))
+		if r.Intn(4) == 0 {
+			tier = pick(r, "", "free-tier", "g1-pro")
+		}
+		c.same("validateLoginEligibility", string(raw)+" "+tier, validateLoginEligibility(doc, tier) != nil, bloodcall.Bool("google.ineligible", doc, tier))
+		denial := object(r, map[string][]any{"error": {"invalid_grant", " INVALID_GRANT", "invalid_client", "token_revoked", "invalid_rapt", "x", map[string]any{"code": 403}}, "error_subtype": {"invalid_rapt", "x"},
+			"error_description": {"Token has been expired or revoked.", "refresh token expired", "Refresh token revoked..", "Bad Request"}})
+		body, _ := json.Marshal(denial)
+		status := []int{400, 401, 403, 500, 200}[r.Intn(5)]
+		c.same("ParseTerminalOAuthGrantError", fmt.Sprint(status, string(body)), string(ParseTerminalOAuthGrantError(status, body)), bloodcall.Text("google.ended", status, string(body)))
+	}
+	compareHidden(r, c)
+}
+
+// Errors inside a 200. Google's token endpoint has never been seen to send one, but its other endpoints do.
+func compareHidden(r *rand.Rand, c *tally) {
+	for i := 0; i < rounds; i++ {
+		e := object(r, map[string][]any{"code": {0, 3, 7, 16, 403, 429, 700, -1, "8", "x"}, "status": {"PERMISSION_DENIED", "unavailable", "", 5, "ODD"}, "message": {"no", "", "ACCESS_TOKEN_SCOPE_INSUFFICIENT here"}, "details": {[]any{}, []any{map[string]any{}}}})
+		var node any = e
+		if r.Intn(3) == 0 {
+			node = []any{nil, "", " ", "boom", "invalid_scope", true, false, 0, 1, []any{}, []any{1}, "ACCESS_TOKEN_SCOPE_INSUFFICIENT"}[r.Intn(12)]
+		}
+		doc := map[string]any{"ok": 1}
+		switch r.Intn(4) {
+		case 0:
+			doc["response"] = map[string]any{"error": node}
+		case 1:
+			doc["error"] = nil
+		default:
+			doc["error"] = node
+		}
+		var top any = doc
+		if r.Intn(5) == 0 {
+			top = []any{1, map[string]any{"a": 1}, doc}
+		}
+		body, _ := json.Marshal(top)
+		want, got := 0, 0
+		if rpc, found := ParseGoogleInBandRPCError(body); found {
+			want = MapGoogleRPCErrorToHTTPCode(rpc.Code, rpc.Status, rpc.IsScopeInsufficient)
+		}
+		bloodcall.Into(&got, "google.hidden", string(body))
+		c.same("ParseGoogleInBandRPCError", string(body), want, got)
+	}
+}
+
+var _, _, _ = url.Parse, strconv.Itoa, strings.TrimSpace

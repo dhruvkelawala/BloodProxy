@@ -1,0 +1,322 @@
+/// Reads a provider's failed answer: how long it says to wait, whether that is about the account, and what
+/// kind of fault it is.
+namespace router.failure
+
+/// A failed attempt as the caller reports it. `claude`, `codex` and `plain` fill one in from an HTTP
+/// answer; a broken connection is one with status 0.
+@derive(Eq, Hash, std.Json)
+pub struct Failure {
+    pub status: u32 = 0
+    /// The answer's body, or what went wrong when there was none.
+    pub text: str = ""
+    pub code: str = ""
+    pub retry_after: Option<i64> = .None
+    /// About the whole account, not one model.
+    pub whole: bool = false
+    /// About the request: no account will do better.
+    pub request: bool = false
+    /// The model is briefly full; no usage limit was reached.
+    pub busy: bool = false
+    /// The stream ended without its end marker.
+    pub cut_short: bool = false
+    /// Nothing else may be tried.
+    pub stop: bool = false
+    /// The token was refreshed for this answer already.
+    pub refreshed: bool = false
+    /// The provider was reached; false for a refusal made before anything was sent.
+    pub sent: bool = true
+    /// It came as the first thing in a stream that the provider had begun.
+    pub inside: bool = false
+    /// The provider's headers: the client gets some, and Claude's limits are read from them.
+    pub headers: Vec<router.text.Header> = []
+}
+
+pub fn Failure.shown(f: Failure) -> str { if f.silent() { "$SILENT: ${f.text}" } else if f.text != "" { f.text.clone() } else if f.status != 0 { "status ${f.status}" } else { f.code.clone() } }
+
+/// The fault to keep on the account.
+pub fn Failure.fault(f: Failure) -> router.fault.Fault {
+    let out = router.fault.Fault { code: router.text.trim(f.code), message: if f.silent() { f.text.clone() } else { f.shown() }, status: f.status }
+    let whole = f.whole || router.text.same(out.code, router.fault.QUOTA)
+    if whole {
+        let k = router.text.key(out.code)
+        if k == router.fault.BUSY || k == router.fault.REQUEST || k == router.fault.CUT_SHORT || k == router.fault.CLOSED || k == router.fault.TRANSPORT { out.code = router.fault.QUOTA }
+        return out
+    }
+    let named = out.code != ""
+    if f.cut_short { out.code = router.fault.CUT_SHORT
+    } else if f.busy { out.code = router.fault.BUSY
+    } else if out.missing_model("") { if !named || out.code == router.fault.REQUEST { out.code = "model_not_found" }
+    } else if f.request || blames_request(out) { out.code = router.fault.REQUEST
+    } else if f.status == 0 && !named {
+        if router.fault.closed_words(out.message) { out.code = router.fault.CLOSED } else if router.fault.transport_words(out.message) { out.code = router.fault.TRANSPORT }
+    }
+    out
+}
+
+/// Judged by the words and the status alone: a code here is the caller's, not the provider's.
+priv fn blames_request(f: router.fault.Fault) -> bool {
+    let g = router.fault.Fault { message: f.message.clone(), status: f.status }
+    g.request_invalid()
+}
+
+const LONGEST: i64 = (7 * 24 + 1) * 3_600_000_000_000
+const SECOND: i64 = 1_000_000_000
+
+priv fn value(h: [router.text.Header], name: str) -> str { router.text.header(h, name) }
+priv fn word(h: [router.text.Header], name: str) -> str { router.text.key(value(h, "Anthropic-Ratelimit-Unified-$name")) }
+priv fn seconds(raw: str) -> Option<f64> {
+    let x = std.num.parse_f64(router.text.trim(raw)) catch { std.Malformed { .. } => return .None }
+    if x > 0.0 { .Some(x) } else { .None }
+}
+
+/// A moment as Unix seconds, RFC 3339 or an HTTP date, in nanoseconds.
+fn moment(raw: str) -> Option<i64> {
+    if seconds(raw) is .Some(x) {
+        if x >= 9_000_000_000.0 { return .Some(std.i64.MAX) }
+        let whole = x.to_i64()
+        return .Some(whole * SECOND + ((x - whole.to_f64()) * 1e9).to_i64())
+    }
+    date(router.text.trim(raw))
+}
+
+/// `Retry-After` with fractions allowed, as Claude's reader takes it.
+fn retry_moment(raw: str, now: i64) -> Option<i64> {
+    if seconds(raw) is .Some(x) { return .Some(router.account.plus(now, if x >= 9_000_000_000.0 { std.i64.MAX } else { (x * 1e9).to_i64() })) }
+    date(router.text.trim(raw))
+}
+
+priv fn date(s: str) -> Option<i64> { if stamp(s) is .Some(t) { .Some(t) } else { http_date(s) } }
+
+/// An HTTP date in any of its three forms, in nanoseconds.
+pub fn http_date(s: str) -> Option<i64> {
+    let w: Vec<str> = []
+    for part in s.split(" ") { if part != "" { w.push(part.clone()) } }
+    if w.len() == 6 && w[0].ends_with(",") && router.text.same(w[5], "GMT") { return civil(w[3], w[2], w[1], w[4]) }
+    if w.len() == 4 && w[0].ends_with(",") {
+        let d = w[1].split("-")
+        if d.len() == 3 && d[2].len() == 2 {
+            let y = std.num.parse_u64(d[2]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+            return civil("${if y >= 69 { 1900 + y } else { 2000 + y }}", d[1], d[0], w[2])
+        }
+    }
+    if w.len() == 5 { return civil(w[4], w[1], w[2], w[3]) }
+    .None
+}
+
+priv fn stamp(s: str) -> Option<i64> {
+    let t = std.time.parse_rfc3339(s) catch { std.Malformed { .. } => return .None }
+    .Some(t.ns)
+}
+
+priv fn civil(year: str, month: str, day: str, clock: str) -> Option<i64> {
+    let m: u64 = 0
+    let names = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+    for i in 0..12u64 { if names[i] == std.text.lower(month) { m = i + 1 } }
+    if m == 0 || year.len() != 4 { return .None }
+    let dd = if day.len() == 1 { "0$day" } else { day.clone() }
+    stamp("$year-${if m < 10 { "0" } else { "" }}$m-${dd}T${clock}Z")
+}
+
+priv fn fine(status: str) -> bool { status == "allowed" || status == "allowed_warning" }
+priv fn healthy(raw: str) -> bool {
+    let x = std.num.parse_f64(router.text.trim(raw)) catch { std.Malformed { .. } => return false }
+    x >= 0.0 && x < 1.0
+}
+
+/// The refusal is about paid extra use or one model's own window; the account's shared windows are open.
+priv fn only_extra(h: [router.text.Header]) -> bool {
+    let (all, five, seven) = (word(h, "Status"), word(h, "5h-Status"), word(h, "7d-Status"))
+    if five == "rejected" || seven == "rejected" { return false }
+    let extra = word(h, "Representative-Claim").contains("overage")
+    if !(word(h, "7d_oi-Status") == "rejected" || word(h, "Overage-Status") == "rejected" || word(h, "Overage-Disabled-Reason") != "" || extra) { return false }
+    if fine(five) && fine(seven) { return true }
+    let (use5, use7) = (value(h, "Anthropic-Ratelimit-Unified-5h-Utilization"), value(h, "Anthropic-Ratelimit-Unified-7d-Utilization"))
+    if fine(seven) && five == "" && (healthy(use5) || (all == "rejected" && !router.text.has_header(h, "Anthropic-Ratelimit-Unified-5h-Utilization"))) { return true }
+    if fine(five) && seven == "" && healthy(use7) { return true }
+    all == "rejected" && five == "" && seven == "" && extra && (router.text.trim(use5) == "" || healthy(use5)) && (router.text.trim(use7) == "" || healthy(use7))
+}
+
+/// Claude says the whole account is out.
+pub fn claude_out(h: [router.text.Header]) -> bool {
+    word(h, "5h-Status") == "rejected" || word(h, "7d-Status") == "rejected" || (word(h, "Status") == "rejected" && !only_extra(h))
+}
+
+priv fn per_minute(body: str) -> bool {
+    let b = std.bytes.of_str(body)
+    if !router.json.valid(b) { return false }
+    let e = router.json.last(b, router.json.parse(b), "error")
+    if router.json.decoded(b, router.json.last(b, e, "type")) != "rate_limit_error" { return false }
+    let said = router.text.key(router.json.decoded(b, router.json.last(b, e, "message")))
+    ["requests", "input tokens", "output tokens"].any({ x => said == "this request would exceed the $x per minute rate limit. please try again later." })
+}
+
+/// How long Claude's headers say to wait, before anything is added to it. Of all the windows that refused,
+/// the last to open counts, and none longer than a week and an hour.
+pub fn claude_wait(h: [router.text.Header], body: str, now: i64) -> Option<i64> {
+    let no_reset = false
+    if per_minute(body) && !["Status", "5h-Status", "7d-Status", "7d_oi-Status", "Overage-Status"].any({ x => h.any({ l => router.text.same(l.name, "Anthropic-Ratelimit-Unified-$x") && router.text.trim(l.value) != "" }) }) {
+        let n: u64 = 0
+        for l in h { if router.text.same(l.name, "Retry-After") { n += 1 } }
+        if n == 1 { if retry_moment(value(h, "Retry-After"), now) is .Some(t) { no_reset = t > now && t - now <= LONGEST } }
+    }
+    let extra = only_extra(h)
+    let (all, five, seven, own) = (word(h, "Status"), word(h, "5h-Status"), word(h, "7d-Status"), word(h, "7d_oi-Status"))
+    let ends: Vec<Option<i64>> = []
+    if !extra { ends.push(retry_moment(value(h, "Retry-After"), now)) }
+    if five == "rejected" { ends.push(moment(value(h, "Anthropic-Ratelimit-Unified-5h-Reset"))) }
+    if seven == "rejected" { ends.push(moment(value(h, "Anthropic-Ratelimit-Unified-7d-Reset"))) }
+    if own == "rejected" && !extra { ends.push(moment(value(h, "Anthropic-Ratelimit-Unified-7d_oi-Reset"))) }
+    let refused = all == "rejected" || five == "rejected" || seven == "rejected" || own == "rejected" || (all == "" && !fine(five) && !fine(seven))
+    if !extra && refused && !no_reset {
+        let end = moment(value(h, "Anthropic-Ratelimit-Unified-Reset"))
+        // With paid extra use refused, this can be the day the bill turns over rather than a limit's end.
+        let bill = word(h, "Representative-Claim").contains("overage") && end is .Some(_) && end == moment(value(h, "Anthropic-Ratelimit-Unified-Overage-Reset"))
+        if !bill { ends.push(end) }
+    }
+    let last: i64 = 0
+    for e in ends { if e is .Some(t) { if t > now && t - now <= LONGEST && t > last { last = t } } }
+    if last == 0 { .None } else { .Some(last - now) }
+}
+
+/// A Claude answer. `extra` is the caller's 1 to 30 random seconds, which keep accounts from all waking at
+/// the same moment.
+pub fn claude(status: u32, headers: Vec<router.text.Header>, body: str, extra: i64, now: i64) -> Failure {
+    let f = Failure { status, text: body.clone(), headers: headers.clone() }
+    if status >= 400 && status < 600 { if claude_wait(headers, body, now) is .Some(d) { f.retry_after = .Some(d + extra) } }
+    if status != 429 { return f }
+    f.whole = claude_out(headers)
+    if !f.whole && fast_credits(body) { f.request = true }
+    f
+}
+
+/// Fast mode needs paid credits the account lacks: about this request, not the account's usage.
+priv fn fast_credits(body: str) -> bool {
+    let b = std.bytes.of_str(body)
+    let m = std.text.lower(router.json.text(b, router.json.get(b, router.json.parse(b), "error.message")))
+    if m == "" { m = std.text.lower(body) }
+    m.contains("fast request rejected") || (m.contains("fast") && (m.contains("usage credits") || m.contains("credits are required")))
+}
+
+/// Claude's `anthropic-ratelimit-unified-*` lines and its `Retry-After`, sorted, when one says "rejected".
+pub fn rejected_signals(provider: str, headers: [router.text.Header]) -> Vec<router.text.Header> {
+    let out: Vec<router.text.Header> = []
+    if router.text.key(provider) != "claude" { return out }
+    for h in headers {
+        let name = router.text.canonical(router.text.trim(h.name))
+        let low = std.text.lower(name)
+        let v = router.text.trim(h.value)
+        if low != "retry-after" && !low.starts_with("anthropic-ratelimit-unified-") { continue }
+        if v == "" || v.len() > 512 || std.bytes.of_str(v).find_index({ c => c < 0x20 || c == 0x7f }) is .Some(_) { continue }
+        if out.find_index({ x => x.name == name }) is .Some(i) { out[i].value = v } else { out.push(router.text.Header { name, value: v }) }
+    }
+    let hit = out.find_index({ x => std.text.lower(x.value) == "rejected" && (x.name == "Anthropic-Ratelimit-Unified-Status" || window(x.name) != "") }) is .Some(_)
+    if !hit { return [] }
+    out.sort_by({ a, b => a.name.cmp(b.name) })
+    out.truncate(64)
+    out
+}
+
+/// `5h` for `Anthropic-Ratelimit-Unified-5h-Status`, or nothing.
+pub fn window(name: str) -> str {
+    let rest = router.text.without_prefix(router.text.key(name), "anthropic-ratelimit-unified-") ?? return ""
+    if !rest.ends_with("-status") { return "" }
+    let w = router.text.part(rest, 0, rest.len() - 7)
+    if w == "overage" { "" } else { w }
+}
+
+priv fn at_any(b: [u8], root: router.json.Node, paths: [str], values: [str]) -> bool {
+    for p in paths { let v = router.text.key(router.json.text(b, router.json.get(b, root, p))); if values.any({ x => x == v }) { return true } }
+    false
+}
+const TYPES: [str; 4] = ["error.type", "type", "body.error.type", "response.error.type"]
+const CODES: [str; 4] = ["error.code", "code", "body.error.code", "response.error.code"]
+
+/// A Codex answer. Usage limits arrive under several statuses; they are all treated as 429.
+pub fn codex(status: u32, headers: Vec<router.text.Header>, body: str, now: i64) -> Failure {
+    let b = std.bytes.of_str(body)
+    let root = router.json.parse(b)
+    let usage = at_any(b, root, ["error.type", "type", "body.error.type", "error.code", "code", "body.error.code"], ["usage_limit_reached"])
+    let account = at_any(b, root, TYPES, ["insufficient_quota"]) || at_any(b, root, CODES, ["insufficient_quota", "credit_balance_exhausted", "subscription_sharing_usage_limit_exceeded"])
+    let busy = !usage && !account && full(b, root)
+    let code = if usage || account || busy || at_any(b, root, TYPES, ["model_cooldown"]) || at_any(b, root, CODES, ["model_cooldown"]) { 429 } else { status }
+    let text = explained(code, body)
+    Failure { status: code, text, whole: usage || account, busy, headers: headers.clone()
+        retry_after: codex_wait(code, text, now) ?? (if code == 429 || router.fault.passing(code) { retry_after(headers, now) } else { Option<i64>.None }) }
+}
+
+priv fn code_of(b: [u8], root: router.json.Node) -> str {
+    for p in ["error.code", "code", "body.error.code"] { let c = router.text.key(router.json.text(b, router.json.get(b, root, p))); if c != "" { return c } }
+    ""
+}
+
+/// The model is at capacity for a moment, or this turn went too fast.
+priv fn full(b: [u8], root: router.json.Node) -> bool {
+    let code = code_of(b, root)
+    if code != "" && code != "turn_rate_limit_exceeded" && code != "model_at_capacity" && code != "model_is_at_capacity" { return false }
+    let texts: Vec<str> = []
+    for p in ["error.message", "message"] { texts.push(router.text.key(router.json.text(b, router.json.get(b, root, p)))) }
+    texts.push(router.text.key(std.text.from_utf8_lossy(b)))
+    for m in texts { if m.contains("model_at_capacity") || m.contains("model_is_at_capacity") || (m.contains("model") && m.contains("at capacity")) { return true } }
+    if code == "turn_rate_limit_exceeded" { return true }
+    if code != "" || !at_any(b, root, ["error.type", "type", "body.error.type"], ["rate_limit_error"]) { return false }
+    for p in ["error.message", "message", "body.error.message"] { if router.text.key(router.json.text(b, router.json.get(b, root, p))).contains("at capacity") { return true } }
+    false
+}
+
+/// Some errors get a code and type that clients know, with the provider's words kept.
+priv fn explained(status: u32, body: str) -> str {
+    let b = std.bytes.of_str(body)
+    let root = router.json.parse(b)
+    let said = router.json.text(b, router.json.get(b, root, "error.message"))
+    let other = router.json.text(b, router.json.get(b, root, "message"))
+    let m = if router.text.trim(said) == "" { router.text.key(other) } else { router.text.key(said) }
+    if said == "" { said = other }
+    let low = router.text.key(body)
+    let code = router.text.key(router.json.text(b, router.json.get(b, root, "error.code")))
+    let kind = router.text.key(router.json.text(b, router.json.get(b, root, "error.type")))
+    let asking = kind == "" || kind == "invalid_request_error"
+    let (new_code, new_kind) = if status == 413 || code == "context_length_exceeded" || code == "context_too_large" || (asking && ["context length", "context_length", "maximum context", "too many tokens"].any({ x => m.contains(x) })) { ("context_too_large", "invalid_request_error")
+    } else if low.contains("invalid signature in thinking block") || low.contains("invalid_encrypted_content") { ("thinking_signature_invalid", "invalid_request_error")
+    } else if low.contains("previous_response_not_found") || (low.contains("previous_response_id") && low.contains("not found")) { ("previous_response_not_found", "invalid_request_error")
+    } else if status == 401 || kind == "authentication_error" || code == "invalid_api_key" || low.contains("invalid or expired token") || low.contains("refresh_token_reused") { ("auth_unavailable", "authentication_error")
+    } else { return body.clone() }
+    if said == "" { said = router.text.trim(body) }
+    if said == "" { said = router.text.status(status) }
+    "{\"error\":{\"message\":${router.json.quoted(said)},\"type\":\"$new_kind\",\"code\":\"$new_code\"}}"
+}
+
+/// When a usage limit's body says it opens again.
+priv fn codex_wait(status: u32, body: str, now: i64) -> Option<Option<i64>> {
+    if status != 429 { return .None }
+    let b = std.bytes.of_str(body)
+    let root = router.json.parse(b)
+    for path in ["error", "", "body.error", "response.error"] {
+        let q = if path == "" { root } else { router.json.get(b, root, path) }
+        if !at_any(b, q, ["type"], ["usage_limit_reached"]) && !at_any(b, q, ["code"], ["usage_limit_reached", "subscription_sharing_usage_limit_exceeded"]) { continue }
+        let end = router.json.int(b, router.json.get(b, q, "resets_at"))
+        if end > 0 { let t = if end > 9_000_000_000 { std.i64.MAX } else { end * SECOND }; if t > now { return .Some(.Some(t - now)) } }
+        let wait = router.json.int(b, router.json.get(b, q, "resets_in_seconds"))
+        if wait > 0 { return .Some(.Some(if wait > 9_000_000_000 { std.i64.MAX } else { wait * SECOND })) }
+    }
+    .None
+}
+
+/// `Retry-After` as whole seconds or an HTTP date; a date that has passed is no wait at all.
+pub fn retry_after(headers: [router.text.Header], now: i64) -> Option<i64> {
+    let raw = router.text.trim(value(headers, "Retry-After"))
+    if raw == "" { return .None }
+    let n: Option<u64> = try std.num.parse_u64(raw)
+    if n is .Some(n) { return .Some(if n > 9_223_372_036 { std.i64.MAX } else { n.to_i64() * SECOND }) }
+    let t = http_date(raw)?
+    .Some(std.num.max(t - now, 0))
+}
+
+/// Any other provider's answer.
+/// A stream that ended before it said anything, with the headers it began with.
+pub fn silent(headers: Vec<router.text.Header>) -> Failure { Failure { headers: headers.clone(), code: SILENT, text: "upstream stream closed before first payload", inside: true } }
+const SILENT: str = "empty_stream"
+pub fn Failure.silent(f: Failure) -> bool { f.code == SILENT }
+
+pub fn plain(status: u32, headers: Vec<router.text.Header>, body: str, now: i64) -> Failure {
+    Failure { status, text: body.clone(), headers: headers.clone(), retry_after: retry_after(headers, now) }
+}

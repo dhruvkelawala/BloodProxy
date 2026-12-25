@@ -1,0 +1,120 @@
+/// Requests to providers over the system's libcurl, and the few other things only C can do.
+namespace pipe
+
+pub shareable extern service Bridge {
+    fn open(url: [u8], headers: [u8], body: [u8], ca: [u8], connect_ms: u32) -> u64 = "bp_open"
+    fn head(h: u64, client: i32, wait_ms: u32) -> i32 = "bp_head"
+    fn read(h: u64, client: i32, wait_ms: u32, mut out: [u8]) -> i64 = "bp_read"
+    fn info(h: u64, what: u32, mut out: [u8]) -> u32 = "bp_info"
+    fn close(h: u64) = "bp_close"
+    fn once(h: u64, method: [u8]) -> i32 = "bp_once"
+    fn via(h: u64, proxy: [u8], ca: [u8]) -> i32 = "bp_via"
+    fn sent(h: u64) -> i32 = "bp_sent"
+    fn head_lines(h: u64, mut out: [u8]) -> u64 = "bp_head_lines"
+    fn curl_version(mut out: [u8]) -> u32 = "bp_curl_version"
+    fn threads(n: u32) = "bp_threads"
+    fn wait_readable(fd: i32, wait_ms: u32) -> i32 = "bp_wait_readable"
+    fn ask(line: [u8], headers: [u8], body: [u8], unpack: u32, connect_ms: u32) -> u64 = "bp_ask"
+    /// Closes connections to providers that have been idle for long.
+    fn tidy() = "bp_tidy"
+    /// Call it once, before any socket is used.
+    fn ready() = "bp_ready"
+    fn ring() = "bp_ring"
+    fn poll(fds: [i32], mut out: [u8], wait_ms: u32) -> i32 = "bp_poll"
+    fn put(fd: i32, bytes: [u8], stall_ms: u32) -> i32 = "bp_put"
+    /// Counts requests waiting for a worker. While there are any, `put` gives up on a stuck client sooner.
+    fn in_line(more: i32) = "bp_in_line"
+    /// From now on `put` waits for nobody.
+    fn end_all() = "bp_end_all"
+    fn gone(fd: i32) -> i32 = "bp_gone"
+    fn peer(fd: i32, mut out: [u8]) -> u32 = "bp_peer"
+    fn in_net(ip: [u8], net: [u8]) -> i32 = "bp_in_net"
+    fn accept(listener: i32) -> i32 = "bp_accept"
+    fn take(fd: i32, mut out: [u8]) -> i64 = "bp_take"
+    fn hang_up(fd: i32) = "bp_hang_up"
+    fn say_done(fd: i32) = "bp_say_done"
+    fn quit(code: i32) = "bp_quit"
+    fn listen_for_stop() = "bp_listen_for_stop"
+    /// How many times this process was asked to stop.
+    fn told_to_stop() -> u32 = "bp_told_to_stop"
+    fn pid() -> i32 = "bp_pid"
+}
+
+/// One request to a provider. Linear, so its connection can't be forgotten.
+pub linear struct Upstream { priv h: u64 }
+
+@derive(Copy, Eq) pub enum Head { Status(u32), Waiting, ClientGone, Failed(i32) }
+@derive(Copy, Eq) pub enum Pull { Bytes(u64), Waiting, ClientGone, End, Failed(i32) }
+
+pub fn Upstream.open(url: str, headers: str, body: [u8], ca: str) -> Option<Upstream> needs { Bridge } {
+    let h = Bridge.open(url, headers, body, ca, 10_000)
+    if h == 0 { .None } else { .Some(Upstream { h }) }
+}
+
+/// How to reach a provider.
+pub struct Way {
+    /// A CA bundle to trust instead of the system's, or empty.
+    pub ca: str = ""
+    /// `http`, `https`, `socks5` or `socks5h` and an address. Empty, `direct` or `none` means no proxy.
+    pub proxy: str = ""
+    pub connect_ms: u32 = 30_000
+    /// The answer may come compressed. It's given out plain.
+    pub unpack: bool = true
+}
+
+/// Whether text can stand in a request without starting a line of its own.
+pub fn is_one_line(s: str) -> bool { for i in 0..s.len() { let c = s.byte(i); if c == '\n' || c == '\r' || c == 0 { return false } }; true }
+
+/// Starts an ordinary request, on a kept connection when there is one. `.None` when it can't be made.
+/// It's never sent twice, and redirects come back as they are.
+pub fn Upstream.ask(method: str, url: str, headers: Vec<(str, str)>, body: [u8], way: Way) -> Option<Upstream> needs { Bridge } {
+    let lines: str = "Expect:\n"
+    for h in headers {
+        if !is_one_line(h.0) || !is_one_line(h.1) { return .None }
+        // libcurl takes `Name:` as an order to leave the header out, and `Name;` as a blank one.
+        lines.push(if h.1 == "" { "${h.0};\n" } else { "${h.0}: ${h.1}\n" })
+    }
+    // libcurl would send an Accept of its own.
+    if !headers.any({ h => std.text.eq_ignore_ascii_case(h.0, "accept") }) { lines.push("Accept:\n") }
+    let p = std.text.lower(way.proxy.trim())
+    let proxy: str = if p == "direct" || p == "none" { "" } else { way.proxy.trim().clone() }
+    for s in [method.clone(), url.clone(), way.ca.clone(), proxy.clone()] { if !is_one_line(s) { return .None } }
+    let h = Bridge.ask("$method\n$url\n${way.ca}\n$proxy\n", lines, body, if way.unpack { 1 } else { 0 }, way.connect_ms)
+    if h == 0 { .None } else { .Some(Upstream { h }) }
+}
+
+/// Every header of the answer, in order.
+pub fn Upstream.headers(u: Upstream) -> Vec<(str, str)> needs { Bridge } {
+    let out: Vec<(str, str)> = []
+    for h in read_heads(u) { out.push((h.name.clone(), h.value.clone())) }
+    out
+}
+/// Whether any part of the request may have left.
+pub fn Upstream.sent(u: Upstream) -> bool needs { Bridge } { Bridge.sent(u.h) != 0 }
+
+/// Waits up to `wait_ms` for the response head, watching the client's socket too.
+pub fn Upstream.head(u: Upstream, client: i32, wait_ms: u32) -> Head needs { Bridge } {
+    let n = Bridge.head(u.h, client, wait_ms)
+    if n > 0 { .Status(n.to_u32()) } else if n == 0 { .Waiting } else if n == -1 { .ClientGone } else { .Failed(-1 - n) }
+}
+
+pub fn Upstream.pull(u: Upstream, client: i32, wait_ms: u32, mut out: [u8]) -> Pull needs { Bridge } {
+    let n = Bridge.read(u.h, client, wait_ms, mut out)
+    if n > 0 { .Bytes(n.to_u64()) } else if n == 0 { .Waiting } else if n == -1 { .ClientGone } else if n == -2 { .End } else { .Failed((-2 - n).to_i32()) }
+}
+
+priv fn info(u: Upstream, what: u32) -> str needs { Bridge } {
+    let b: [u8; 256] = [0; 256]
+    let n = Bridge.info(u.h, what, mut b)
+    std.text.from_utf8_lossy(b[0..n.to_u64()])
+}
+pub fn Upstream.content_type(u: Upstream) -> str needs { Bridge } { info(u, 0) }
+pub fn Upstream.retry_after(u: Upstream) -> str needs { Bridge } { info(u, 1) }
+pub fn Upstream.error(u: Upstream) -> str needs { Bridge } { info(u, 3) }
+/// "https verified", or "plaintext" for a loopback upstream.
+pub fn Upstream.security(u: Upstream) -> str needs { Bridge } { info(u, 4) }
+
+pub fn Upstream.close(move u: Upstream) needs { Bridge } {
+    let Upstream { h } = move u
+    Bridge.close(h)
+}

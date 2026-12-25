@@ -1,0 +1,224 @@
+/// Pieces the translations between dialects share: tool names, `apply_patch`, and parts that can't be
+/// sent.
+namespace upstream
+
+const NAME_LIMIT: u64 = 64
+
+priv fn joined(items: Vec<str>) -> str {
+    let out: str = "["
+    for i in 0..items.len() { if i > 0 { out.push(",") }; out.push(items[i]) }
+    out.push("]")
+    out
+}
+
+/// A string cut to at most `most` bytes, never through a character.
+priv fn cut_to(s: str, most: u64) -> str { if s.len() <= most { s.clone() } else { s[..s.floor_char_boundary(most)].clone() } }
+
+/// Copies a value the way Go does after decoding it: numbers respelled, object keys sorted.
+priv fn put_value(mut d: Doc, path: str, v: Json) {
+    if v.is_text() { let _ = Doc.put(mut d, path, v.text()); return }
+    let out = std.bytes.Bytes.new()
+    push_value(mut out, v)
+    let _ = Doc.put_raw(mut d, path, out)
+}
+
+priv fn push_value(mut out: std.bytes.Bytes, v: Json) {
+    if v.is_text() { push_string(mut out, v.text(), true); return }
+    if v.is_number() { out.push_str(go_float(v.number())); return }
+    if v.is_array() {
+        let items = v.items()
+        out.push_byte('[')
+        for i in 0..items.len() { if i > 0 { out.push_byte(',') }; push_value(mut out, items[i]) }
+        out.push_byte(']')
+        return
+    }
+    if !v.is_object() { out.push_str(if v.is_true() { "true" } else if v.is_false() { "false" } else { "null" }); return }
+    let names: Vec<str> = []
+    for m in v.members() { let n = m.name(); if !names.contains(n) { names.push(n) } }
+    names.sort_by { a, b => a.cmp(b) }
+    out.push_byte('{')
+    for i in 0..names.len() {
+        if i > 0 { out.push_byte(',') }
+        push_string(mut out, names[i], true)
+        out.push_byte(':')
+        push_value(mut out, v.last(names[i]))
+    }
+    out.push_byte('}')
+}
+
+/// A tool name Codex accepts: safe characters, at most 64, and only the last part of a long MCP name.
+priv fn short_name(name: str) -> str {
+    let safe: str = ""
+    for c in name.chars() {
+        let ok = c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '_' || c == '-')
+        if ok { safe.push_byte(c.to_u8()) } else { safe.push("_") }
+    }
+    if safe.len() <= NAME_LIMIT { return safe }
+    if safe.starts_with("mcp__") {
+        let at: u64 = 0
+        for i in 0..safe.len() - 1 { if safe.byte(i) == '_' && safe.byte(i + 1) == '_' { at = i } }
+        if at > 0 { return cut_to("mcp__${safe[at + 2..]}", NAME_LIMIT) }
+    }
+    cut_to(safe, NAME_LIMIT)
+}
+
+/// Each name with the short one that stands for it upstream, no two alike.
+priv struct Names { long: Vec<str>, short: Vec<str> }
+
+priv fn short_names(names: Vec<str>) -> Names { unlike(names, true) }
+
+/// `plain` also replaces the characters Codex refuses.
+priv fn unlike(names: Vec<str>, plain: bool) -> Names {
+    let used: Set<str> = Set.new()
+    let long: Vec<str> = []
+    let short: Vec<str> = []
+    for n in names {
+        if long.contains(n) { continue }
+        long.push(n.clone())
+        let base = if plain { short_name(n) } else { cut_name(n) }
+        let made = base.clone()
+        let i: u64 = 0
+        while used.contains(made) { i += 1; let tail: str = "_$i"; made = "${cut_to(base, NAME_LIMIT - tail.len())}$tail" }
+        used.insert(made.clone())
+        short.push(made)
+    }
+    Names { long, short }
+}
+
+priv fn shortened(n: Names, name: str) -> str { for i in 0..n.long.len() { if n.long[i] == name { return n.short[i].clone() } }; short_name(name) }
+priv fn restored(n: Names, name: str) -> str { for i in 0..n.short.len() { if n.short[i] == name { return n.long[i].clone() } }; name.clone() }
+
+priv fn is_patch_tool(tool: Json) -> bool { tool.get("type").is("custom") && trim(tool.get("name").text()) == "apply_patch" }
+priv fn wrap_patch(input: str) -> str { "{\"input\":${quoted(input, true)}}" }
+priv fn patch_piece(piece: str) -> str { let q = quoted(piece, true); q[1..q.len() - 1].clone() }
+
+/// The patch inside `{"input":"..."}`, when the arguments are exactly that.
+priv fn unwrap_patch(arguments: str) -> Option<str> {
+    if !is_json(arguments) || !json(arguments).is_object() { return .None }
+    let m = json(arguments).members()
+    if m.len() != 1 || decoded(m[0].key, true) != "input" || !m[0].value.is_text() { return .None }
+    .Some(decoded(contents(m[0].value), true))
+}
+
+/// A tool's name as Codex qualifies it with its namespace.
+priv fn full_name(group: str, name: str) -> str {
+    let child = trim(name)
+    let space = trim(group)
+    if child == "" || space == "" || child.starts_with("mcp__") || child == space || child.starts_with("${space}__") { return child }
+    if space.ends_with("__") { "$space$child" } else { "${space}__$child" }
+}
+
+/// Parts of a user's turn that have no counterpart upstream. A turn left with nothing is refused.
+priv struct Drops { turn: str = "", first: str = "" }
+
+priv fn drop_part(mut d: Drops, kind: str) { if d.turn == "" { d.turn = kind.clone() } }
+priv fn end_turn(mut d: Drops, sendable: u64) {
+    if d.turn != "" && sendable == 0 && d.first == "" { d.first = d.turn.clone() }
+    d.turn = ""
+}
+priv fn unsupported(kind: str) -> Refused { Refused { message: "unsupported content part: $kind" } }
+
+/// Reads Codex's events one line at a time, for every dialect it is translated to.
+priv struct Reader { lines: Lines, joiner: Joiner, items: Finished, spoke: bool = false }
+
+priv fn new_reader() -> Reader { Reader { lines: Lines.new(), joiner: new_joiner(), items: no_items() } }
+
+priv enum Step { Skip, Event(std.bytes.Bytes), Last(std.bytes.Bytes), Broken(Failure) }
+
+priv fn read_step(mut r: Reader, line: [u8], now: i64) -> Step {
+    if !begins(line, "data:") { return .Skip }
+    let data = bare(line[5..])
+    let e = json(data)
+    if codex_event_failure(data, now) is .Some(f) { return .Broken(copy_failure(f)) }
+    if says_something(e) { r.spoke = true }
+    if made_nothing(e, count_items(r.items), r.spoke) { return .Broken(Failure { status: 502, text: NOTHING_MADE, blame: .Request }) }
+    let kind = e.get("type").text()
+    if kind == "response.output_item.done" && (e.get("item").is_object() || e.get("item").is_array()) { keep_item(mut r.items, e) }
+    if kind == "response.completed" || kind == "response.incomplete" || kind == "response.done" {
+        let d = doc(complete_output(data, r.items))
+        if kind == "response.done" { let _ = d.put("type", "response.completed") }
+        return .Last(d.take())
+    }
+    let own = std.bytes.Bytes.new()
+    own.push_bytes(data)
+    .Event(own)
+}
+
+priv fn copy_failure(f: Failure) -> Failure { Failure { status: f.status, text: f.text.clone(), blame: f.blame, retry_at: f.retry_at, limits: f.limits.clone() } }
+
+/// A stream of `/v1/chat/completions` chunks as the client gets it, whoever answers upstream.
+@derive(Copy)
+priv struct ChatOut { started: bool = false, finished: bool = false, broken: bool = false }
+
+/// Writes a chunk. It answers false when the chunk was an error, which ends the stream.
+priv fn put_chunk(mut o: ChatOut, chunk: str, mut out: std.bytes.Bytes) -> bool {
+    let c = json(chunk)
+    o.started = true
+    out.push_str("data: $chunk\n\n")
+    if !c.get("choices").exists() && c.get("error").is_object() { o.finished = true; o.broken = true; return false }
+    for x in c.get("choices").items() { let r = x.get("finish_reason"); if r.has() && r.text() != "" { o.finished = true } }
+    true
+}
+
+/// Ends the stream and answers how it failed, if it did. Before the first chunk nothing is written:
+/// the caller sends the failure as an HTTP error.
+priv fn end_chat(o: ChatOut, move failure: Option<Failure>, mut out: std.bytes.Bytes) -> Option<Failure> {
+    let why = failure
+    if !o.started { return if why.is_some() { why } else { .Some(empty_stream()) } }
+    if o.broken { return why }
+    if why is .None && !o.finished { why = .Some(Failure { status: 502, text: "upstream stream closed before any chunk carried finish_reason" }) }
+    if why is .Some(f) { out.push_str("data: ${openai_error(f.status, f.text)}\n\n") } else { out.push_str("data: [DONE]\n\n") }
+    why
+}
+
+/// Upstream said yes and then nothing.
+priv fn empty_stream() -> Failure { Failure { status: 500, text: "empty_stream: upstream stream closed before first payload" } }
+
+/// Carries over what the client said about showing reasoning, which no translation does itself.
+priv fn carry_summary(mut d: Doc, source: [u8], from: str, to: str, model: str) { write_summary(mut d, to, find(to, model) ?? Model { id: model.clone() }, summary_in(json(source), from, to)) }
+
+/// `cluster-1a2b3c4d_tool`, as some MCP gateways name a server's tools, without the hexadecimal part.
+priv fn without_gateway_id(s: str) -> Option<str> {
+    for skip in [true, false] {
+        if skip && !s.starts_with("mcp_") { continue }
+        let t: str = if skip { s[4..].clone() } else { s.clone() }
+        if t == "" || t.byte(0) < 'a' || t.byte(0) > 'z' { continue }
+        let i: u64 = 1
+        while i < t.len() {
+            if t.byte(i) == '-' && after_hex(t, i) is .Some(rest) { return .Some("${t[..i]}_$rest") }
+            let c = t.byte(i)
+            if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { break }
+            i += 1
+        }
+    }
+    .None
+}
+
+/// What follows `-1a2b3c-4d_` at `at`.
+priv fn after_hex(t: str, at: u64) -> Option<str> {
+    let i = at
+    let first = true
+    while i < t.len() && t.byte(i) == '-' {
+        let from = i + 1
+        i = from
+        while i < t.len() && ((t.byte(i) >= '0' && t.byte(i) <= '9') || (t.byte(i) >= 'a' && t.byte(i) <= 'f')) { i += 1 }
+        if i - from < (if first { 6 } else { 1 }) { return .None }
+        first = false
+    }
+    if i + 1 >= t.len() || t.byte(i) != '_' || t[i + 1..].contains("\n") { return .None }
+    .Some(t[i + 1..].clone())
+}
+
+/// A tool name cut to 64 bytes, and nothing else changed.
+priv fn cut_name(name: str) -> str {
+    if name.len() <= NAME_LIMIT { return name.clone() }
+    if !name.starts_with("mcp__") { return cut_to(name, NAME_LIMIT) }
+    let at: u64 = 0
+    for i in 0..name.len() - 1 { if name.byte(i) == '_' && name.byte(i + 1) == '_' { at = i } }
+    let made: str = "mcp__${name[at + 2..]}"
+    if made.len() <= NAME_LIMIT { return made }
+    if without_gateway_id(name[at + 2..]) is .Some(s) && s.len() + 5 <= NAME_LIMIT { return "mcp__$s" }
+    cut_to(made, NAME_LIMIT)
+}
+
+priv fn cut_for(n: Names, name: str) -> str { for i in 0..n.long.len() { if n.long[i] == name { return n.short[i].clone() } }; cut_name(name) }

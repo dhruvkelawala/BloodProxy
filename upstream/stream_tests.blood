@@ -1,0 +1,150 @@
+/// The streams, whatever the bytes and however they are cut.
+namespace upstream
+
+const NOW: i64 = 1790000000
+
+/// What a client saw and what the stream reported.
+@derive(Eq)
+priv struct Seen { text: str, failure: str, usage: Usage, started: bool }
+
+priv fn told(f: Option<Failure>) -> str { if f is .Some(x) { "${x.status} ${x.text}" } else { "" } }
+
+/// Runs `s` through a stream of kind `which` in the pieces that `cuts` makes of it.
+priv fn run_through(which: u64, s: [u8], cuts: Vec<u64>) -> Seen {
+    let request: str = "{\"model\":\"m\",\"tools\":[{\"type\":\"function\",\"name\":\"shell\",\"function\":{\"name\":\"shell\"}}]}"
+    let out = std.bytes.Bytes.new()
+    let pieces: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    for c in cuts { pieces.push(s[from..c].to_vec()); from = c }
+    pieces.push(s[from..].to_vec())
+    let failure: str = ""
+    let usage = Usage {}
+    let started = false
+    match which {
+        0 => { let x = ClaudeStream.new(); for p in pieces { if !x.feed(p, mut out) { break } }; x.finish(.None, mut out); failure = told(x.failure); usage = x.usage; started = x.started }
+        1 => { let x = ClaudeChatStream.new(request, "m"); for p in pieces { if !x.feed(p, NOW, mut out) { break } }; x.finish(NOW, mut out); failure = told(x.failure); usage = x.usage; started = x.started }
+        2 => { let x = ClaudeResponsesStream.new([], request, "m"); for p in pieces { if !x.feed(p, NOW, mut out) { break } }; x.finish(NOW, mut out); failure = told(x.failure); usage = x.usage; started = x.started }
+        3 => { let x = CodexStream.new([], request, "m"); for p in pieces { if !x.feed(p, NOW, mut out) { break } }; x.finish(NOW, mut out); failure = told(x.failure); usage = x.usage; started = x.started }
+        4 => { let x = CodexChatStream.new(request, "m"); for p in pieces { if !x.feed(p, NOW, mut out) { break } }; x.finish(NOW, mut out); failure = told(x.failure); usage = x.usage; started = x.started }
+        _ => { let x = CodexMessagesStream.new(request, 7); for p in pieces { if !x.feed(p, NOW, mut out) { break } }; x.finish(NOW, mut out); failure = told(x.failure); usage = x.usage; started = x.started }
+    }
+    Seen { text: text_of(out), failure, usage, started }
+}
+
+priv fn one(mut t: std.Tape, all: Vec<str>) -> str { all[t.pick(all.len())].clone() }
+
+priv fn sse(mut out: str, mut t: std.Tape, data: str) {
+    let end = one(mut t, ["\n", "\n", "\r\n"])
+    if t.pick(6) > 0 { out.push("event: ${json(data).get("type").text()}$end") }
+    out.push("data: $data$end$end")
+    if t.pick(8) == 0 { out.push(": ping$end$end") }
+}
+
+priv fn claude_answer(mut t: std.Tape) -> str {
+    let s: str = ""
+    sse(mut s, mut t, "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-6\",\"content\":[],\"usage\":{\"input_tokens\":12,\"cache_read_input_tokens\":3,\"output_tokens\":1}}}")
+    for i in 0..t.pick(4) {
+        match t.pick(3) {
+            0 => {
+                sse(mut s, mut t, "{\"type\":\"content_block_start\",\"index\":$i,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}")
+                for _ in 0..t.pick(4) { let w = one(mut t, ["hi", "é", "漢", "\\n", "\\ud83d\\ude42", "<b>"]); sse(mut s, mut t, "{\"type\":\"content_block_delta\",\"index\":$i,\"delta\":{\"type\":\"text_delta\",\"text\":\"$w\"}}") }
+            }
+            1 => {
+                sse(mut s, mut t, "{\"type\":\"content_block_start\",\"index\":$i,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}")
+                sse(mut s, mut t, "{\"type\":\"content_block_delta\",\"index\":$i,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hm\"}}")
+            }
+            _ => {
+                sse(mut s, mut t, "{\"type\":\"content_block_start\",\"index\":$i,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_$i\",\"name\":\"shell\",\"input\":{}}}")
+                sse(mut s, mut t, "{\"type\":\"content_block_delta\",\"index\":$i,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"a\\\":1}\"}}")
+            }
+        }
+        sse(mut s, mut t, "{\"type\":\"content_block_stop\",\"index\":$i}")
+    }
+    if t.pick(6) == 0 { sse(mut s, mut t, "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}") }
+    sse(mut s, mut t, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}")
+    sse(mut s, mut t, "{\"type\":\"message_stop\"}")
+    s
+}
+
+priv fn codex_answer(mut t: std.Tape) -> str {
+    let s: str = ""
+    sse(mut s, mut t, "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6-luna\",\"status\":\"in_progress\",\"output\":[]}}")
+    for i in 0..t.pick(4) {
+        if t.pick(3) > 0 {
+            for _ in 0..t.pick(4) { let w = one(mut t, ["hi", "é", "漢", "\\n", "\\ud83d\\ude42", "<b>"]); sse(mut s, mut t, "{\"type\":\"response.output_text.delta\",\"output_index\":$i,\"delta\":\"$w\"}") }
+            sse(mut s, mut t, "{\"type\":\"response.output_item.done\",\"output_index\":$i,\"item\":{\"type\":\"message\",\"id\":\"msg_$i\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}}")
+        } else {
+            let call = "{\"type\":\"function_call\",\"id\":\"fc_$i\",\"call_id\":\"call_$i\",\"name\":\"shell\",\"arguments\":\"{\\\"a\\\":1}\"}"
+            sse(mut s, mut t, "{\"type\":\"response.output_item.added\",\"output_index\":$i,\"item\":$call}")
+            sse(mut s, mut t, "{\"type\":\"response.output_item.done\",\"output_index\":$i,\"item\":$call}")
+        }
+    }
+    let usage: str = "\"usage\":{\"input_tokens\":12,\"input_tokens_details\":{\"cached_tokens\":3},\"output_tokens\":9,\"total_tokens\":21}"
+    match t.pick(8) {
+        0 => sse(mut s, mut t, "{\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}}"),
+        1 => sse(mut s, mut t, "{\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_1\",\"status\":\"incomplete\",\"output\":[{\"type\":\"message\",\"content\":[]}],$usage}}"),
+        _ => sse(mut s, mut t, "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[],$usage}}"),
+    }
+    s
+}
+
+/// An answer for the stream `which`, whole or broken off somewhere.
+priv fn answer_for(which: u64, mut t: std.Tape) -> Vec<u8> {
+    let b = std.bytes.of_str(if which < 3 { claude_answer(mut t) } else { codex_answer(mut t) })
+    if t.pick(3) == 0 { let n = t.pick(b.len() + 1); return b[0..n].to_vec() }
+    b
+}
+
+test "a stream gives the same bytes, failure and counts however it is cut" {
+    verify.property(name: "cuts", seed: 1u64, trials: 1500u64) { mut t =>
+        let which = t.pick(6)
+        let b = answer_for(which, mut t)
+        let cuts: Vec<u64> = []
+        for _ in 0..t.pick(12) { cuts.push(t.pick(b.len() + 1)) }
+        cuts.sort()
+        run_through(which, b, []) == run_through(which, b, cuts)
+    }
+}
+
+test "byte by byte is no different" {
+    verify.property(name: "bytes", seed: 2u64, trials: 60u64) { mut t =>
+        let which = t.pick(6)
+        let b = answer_for(which, mut t)
+        let cuts: Vec<u64> = []
+        for i in 0..b.len() { cuts.push(i) }
+        run_through(which, b, []) == run_through(which, b, cuts)
+    }
+}
+
+test "an answer cut short is always reported, and one that never began writes nothing" {
+    verify.property(name: "short", seed: 3u64, trials: 1500u64) { mut t =>
+        let which = t.pick(6)
+        let b = std.bytes.of_str(if which < 3 { claude_answer(mut t) } else { codex_answer(mut t) })
+        // Up to the last event. That one counts, as in Go, even if it is cut off once its name has come.
+        let text = text_of(b)
+        let last: u64 = 0
+        for mark in ["{\"type\":\"message_delta\"", "{\"type\":\"response.failed\"", "{\"type\":\"response.incomplete\"", "{\"type\":\"response.completed\""] { last = last + (text.find(mark) catch { NotFound => 0 }) }
+        let s = run_through(which, b[0..t.pick(last)], [])
+        s.failure != "" && (s.started || s.text == "")
+    }
+}
+
+test "random bytes never stop a stream from ending" {
+    verify.property(name: "noise", seed: 4u64, trials: 1500u64) { mut t =>
+        let which = t.pick(6)
+        let b: Vec<u8> = []
+        for _ in 0..t.pick(60) { for c in std.bytes.of_str(one(mut t, ["data: ", "event: x", "\n", "\r", "\n\n", "{", "}", "\"type\":", "\"message_start\"", "[", "é", "\\", "null", ":", " "])) { b.push(c) }; if t.pick(6) == 0 { b.push(t.pick(256).to_u8()) } }
+        run_through(which, b, []).failure != ""
+    }
+}
+
+test "counts come from what passed" {
+    let whole = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"c\",\"usage\":{\"input_tokens\":12,\"cache_read_input_tokens\":3,\"output_tokens\":1}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    let s = run_through(0, whole, [])
+    assert s.text == whole && s.failure == "" && s.usage.input == 12 && s.usage.output == 9 && s.usage.cache_read == 3
+}
+
+test "a prompt that is refused before the first event becomes an HTTP error" {
+    let s = run_through(3, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"usage_limit_reached\",\"message\":\"limit\",\"resets_in_seconds\":60}}\n\n", [])
+    assert !s.started && s.text == "" && s.failure.starts_with("429 ")
+}

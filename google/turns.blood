@@ -1,0 +1,628 @@
+/// Puts a conversation's tool calls and tool results in the order and shape Gemini insists on.
+namespace google.turns
+
+const NAMED: [str; 4] = ["functionCall", "functionResponse", "function_call", "function_response"]
+
+fn call_in(part: google.json.J) -> Option<view google.json.J> from { part } {
+    if part.object_at("functionCall") { part.member("functionCall") } else if part.object_at("function_call") { part.member("function_call") } else { .None }
+}
+
+fn result_in(part: google.json.J) -> Option<view google.json.J> from { part } {
+    if part.object_at("functionResponse") { part.member("functionResponse") } else if part.object_at("function_response") { part.member("function_response") } else { .None }
+}
+
+priv fn result_key(part: google.json.J) -> str { if part.object_at("functionResponse") || !part.object_at("function_response") { "functionResponse" } else { "function_response" } }
+
+priv fn parts_of(turn: google.json.J) -> Vec<google.json.J> {
+    match turn.member("parts") { .Some(p) => if p.is_list() { p.items.clone() } else { [] }, .None => [] }
+}
+
+/// An image or other attachment as Gemini wants it. Nothing when it has no data or no proper type.
+fn attachment(mime: str, data: str) -> google.json.J {
+    let inner = google.json.object()
+    inner.put("mimeType", google.json.text(mime))
+    inner.put("data", google.json.text(data))
+    let out = google.json.object()
+    out.put("inlineData", move inner)
+    out
+}
+
+fn mime_in(media: google.json.J) -> str {
+    let m = media.str_at("mimeType")
+    if m != "" { m } else { media.str_at("mime_type") }
+}
+
+priv fn token(s: str) -> bool {
+    if s == "" { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c <= 32 || c >= 127 || "()<>@,;:\\\"/[]?=".contains(s[i..i + 1]) { return false }
+    }
+    true
+}
+
+/// Why a type can't be an attachment's, or nothing when it can.
+fn bad_mime(value: str) -> Option<str> {
+    let semi = value.find(";") catch { NotFound => value.len() }
+    let base = std.text.lower(value[0..semi].trim())
+    let slash = base.find("/") catch { NotFound => { return .Some("attachment requires a valid MIME type") } }
+    let kind = base[0..slash].clone()
+    let sub = base[slash + 1..].clone()
+    if !token(kind) || !token(sub) || kind == "*" || sub == "*" || !params(value[semi..]) { return .Some("attachment requires a valid MIME type") }
+    if base == "application/octet-stream" || base == "binary/octet-stream" { return .Some("attachment with an octet-stream MIME type") }
+    .None
+}
+
+/// Whether what follows a type is `; name=value` any number of times.
+priv fn params(rest: str) -> bool {
+    let left = rest.trim().clone()
+    while left != "" {
+        if !left.starts_with(";") { return false }
+        left = left[1..].trim().clone()
+        if left == "" { return true }
+        let eq = left.find("=") catch { NotFound => return false }
+        if !token(left[0..eq].trim()) { return false }
+        left = left[eq + 1..].trim().clone()
+        if left.starts_with("\"") {
+            let i: u64 = 1
+            while i < left.len() && left.byte(i) != '"' { i += if left.byte(i) == '\\' { 2 } else { 1 } }
+            if i >= left.len() { return false }
+            left = left[i + 1..].trim().clone()
+        } else {
+            let end = left.find(";") catch { NotFound => left.len() }
+            if !token(left[0..end].trim()) { return false }
+            left = left[end..].clone()
+        }
+    }
+    true
+}
+
+priv fn check_parts(parts: google.json.J) -> Option<str> {
+    let all: Vec<google.json.J> = if parts.is_list() { parts.items.clone() } else if parts.is_object() { [parts.clone()] } else { [] }
+    for part in all {
+        for (camel, snake) in [("inlineData", "inline_data"), ("fileData", "file_data")] {
+            let key = if part.object_at(camel) { camel } else { snake }
+            if part.member(key) is .Some(media) && media.is_object() {
+                let why = bad_mime(mime_in(media))
+                if why is .Some(_) { return why }
+            }
+        }
+        for key in ["functionResponse", "function_response"] {
+            if part.get("$key.parts") is .Some(inner) {
+                let why = check_parts(inner)
+                if why is .Some(_) { return why }
+            }
+        }
+    }
+    .None
+}
+
+/// Why an attachment in the request can't be sent, or nothing.
+pub fn bad_media(root: google.json.J) -> Option<str> {
+    if root.member("contents") is .Some(contents) && contents.is_list() {
+        for turn in contents.items {
+            if turn.member("parts") is .Some(p) {
+                let why = check_parts(p)
+                if why is .Some(_) { return why }
+            }
+        }
+    }
+    for key in ["systemInstruction", "system_instruction"] {
+        if root.member(key) is .Some(s) && s.is_object() { return match s.member("parts") { .Some(p) => check_parts(p), .None => .None } }
+    }
+    .None
+}
+
+/// Calls the model made in one turn, waiting for their results.
+priv struct Group { ids: Vec<str>, names: Vec<str> }
+
+/// Splits a turn into its tool results, with images beside a result moved inside it, and the rest.
+priv fn split_turn(parts: Vec<google.json.J>) -> (Vec<google.json.J>, Vec<google.json.J>) {
+    let results: Vec<google.json.J> = []
+    let others: Vec<google.json.J> = []
+    let early: Vec<google.json.J> = []
+    for part in parts {
+        if result_in(part) is .Some(_) {
+            results.push(part.clone())
+            let last = results.len() - 1
+            for image in early { attach(mut results[last], image) }
+            early.clear()
+            continue
+        }
+        let media = if part.object_at("inlineData") { part.copy_member("inlineData") } else { part.copy_member("inline_data") }
+        let image: Option<google.json.J> = match media {
+            .Some(m) => if m.is_object() && m.str_at("data") != "" && bad_mime(mime_in(m)) is .None { .Some(attachment(mime_in(m), m.str_at("data"))) } else { .None },
+            .None => .None,
+        }
+        match image {
+            .None => others.push(part.clone()),
+            .Some(i) => if results.len() > 0 {
+                let last = results.len() - 1
+                attach(mut results[last], i)
+            } else { early.push(i.clone()) },
+        }
+    }
+    (move results, move others)
+}
+
+priv fn attach(mut result: google.json.J, image: google.json.J) {
+    let key = result_key(result)
+    let list = result.copy_at("$key.parts") ?? google.json.list([])
+    list.items.push(image.clone())
+    result.set("$key.parts", move list)
+}
+
+/// Takes the results that answer `group` out of `pool`: by id, then by name, then in order.
+priv fn take(mut pool: Vec<google.json.J>, group: Group) -> Vec<google.json.J> {
+    let need = group.names.len()
+    if pool.len() <= need || !group.ids.any({ i => i != "" }) {
+        let n = if pool.len() < need { pool.len() } else { need }
+        let out = pool.slice(0, n)
+        pool.drop_front(n)
+        return out
+    }
+    let ids = pool.map { p => match result_in(p) { .Some(r) => r.str_at("id"), .None => "" } }
+    let names = pool.map { p => match result_in(p) { .Some(r) => r.str_at("name"), .None => "" } }
+    let used = Vec.filled(pool.len(), false)
+    let chosen: Vec<Option<u64>> = Vec.filled(need, Option<u64>.None)
+    for slot in 0..need {
+        if group.ids[slot] == "" { continue }
+        for i in 0..pool.len() { if chosen[slot] is .None && !used[i] && ids[i] == group.ids[slot] { chosen[slot] = .Some(i); used[i] = true } }
+    }
+    for slot in 0..need {
+        if chosen[slot] is .Some(_) || group.names[slot] == "" { continue }
+        for i in 0..pool.len() { if chosen[slot] is .None && !used[i] && names[i] == group.names[slot] { chosen[slot] = .Some(i); used[i] = true } }
+        for i in 0..pool.len() { if chosen[slot] is .None && !used[i] && names[i] == "" { chosen[slot] = .Some(i); used[i] = true } }
+    }
+    for slot in 0..need {
+        for i in 0..pool.len() { if chosen[slot] is .None && !used[i] { chosen[slot] = .Some(i); used[i] = true } }
+    }
+    let out: Vec<google.json.J> = []
+    for c in chosen { if c is .Some(i) { out.push(pool[i].clone()) } }
+    let rest: Vec<google.json.J> = []
+    for i in 0..pool.len() { if !used[i] { rest.push(pool[i].clone()) } }
+    pool = move rest
+    out
+}
+
+priv fn answer_turn(results: Vec<google.json.J>, group: Group) -> google.json.J {
+    let parts: Vec<google.json.J> = []
+    for i in 0..results.len() {
+        let one = results[i].clone()
+        let name: str = ""
+        let id = match result_in(one) { .Some(r) => r.str_at("id"), .None => "" }
+        if id != "" { for k in 0..group.ids.len() { if name == "" && group.ids[k] == id { name = group.names[k].clone() } } }
+        if name == "" && i < group.names.len() { name = group.names[i].clone() }
+        let key = result_key(one)
+        if name != "" && one.str_at("$key.name").trim() == "" { one.set("$key.name", google.json.text(name)) }
+        parts.push(move one)
+    }
+    let out = google.json.object()
+    out.put("parts", google.json.list(move parts))
+    out.put("role", google.json.text("function"))
+    out
+}
+
+/// Gathers each run of tool calls and its results into two neighbouring turns. Anything a client put
+/// between them moves after.
+pub fn group(mut contents: google.json.J) {
+    let any = false
+    for turn in contents.items { if !turn.is_object() || parts_of(turn).any({ p => result_in(p) is .Some(_) }) { any = true } }
+    if !any { return }
+    let out: Vec<google.json.J> = []
+    let waiting: Vec<Group> = []
+    let pool: Vec<google.json.J> = []
+    let later: Vec<google.json.J> = []
+    for turn in contents.items {
+        let parts = parts_of(turn)
+        let (results, others) = split_turn(parts)
+        if results.len() > 0 {
+            for r in results { pool.push(r.clone()) }
+            while waiting.len() > 0 && pool.len() >= waiting[0].names.len() {
+                let first = waiting.remove(0) catch { NotFound => break }
+                let mine = take(mut pool, first)
+                if mine.len() > 0 { out.push(answer_turn(mine, first)) }
+                if waiting.len() == 0 {
+                    for l in later { out.push(l.clone()) }
+                    later.clear()
+                }
+            }
+            if waiting.len() == 0 { pool.clear() }
+            if others.len() > 0 && turn.is_object() {
+                let own = turn.clone()
+                own.put("role", google.json.text("user"))
+                own.put("parts", google.json.list(others.clone()))
+                if waiting.len() > 0 { later.push(move own) } else { out.push(move own) }
+            }
+            continue
+        }
+        if !turn.is_object() { continue }
+        let role = turn.str_at("role")
+        let calls = parts.any { p => call_in(p) is .Some(_) }
+        if role == "model" || (role != "user" && calls) {
+            out.push(turn.clone())
+            if calls {
+                let g = Group { ids: [], names: [] }
+                for p in parts {
+                    if call_in(p) is .Some(c) {
+                        g.ids.push(c.str_at("id"))
+                        g.names.push(c.str_at("name"))
+                    }
+                }
+                waiting.push(move g)
+            }
+        }
+        else if waiting.len() > 0 { later.push(turn.clone()) }
+        else { out.push(turn.clone()) }
+    }
+    for g in waiting {
+        if pool.len() >= g.names.len() {
+            let mine = take(mut pool, g)
+            if mine.len() > 0 { out.push(answer_turn(mine, g)) }
+        }
+    }
+    for l in later { out.push(l.clone()) }
+    contents.items = move out
+}
+
+/// The order that lines `pool` up with the calls of `group`, and after it whatever answers no call.
+/// A result goes to the call with its id and name, else its id, else its name, else the next free one.
+priv fn lined_up(pool: Vec<google.json.J>, group: Group) -> Vec<google.json.J> {
+    let need = group.names.len()
+    let ids = pool.map { p => match result_in(p) { .Some(r) => r.str_at("id"), .None => "" } }
+    let names = pool.map { p => match result_in(p) { .Some(r) => r.str_at("name").trim().clone(), .None => "" } }
+    let used = Vec.filled(pool.len(), false)
+    let chosen: Vec<Option<u64>> = Vec.filled(need, Option<u64>.None)
+    for round in 0..5 {
+        for slot in 0..need {
+            let id = group.ids[slot].clone()
+            let name = group.names[slot].clone()
+            for i in 0..pool.len() {
+                if used[i] || chosen[slot] is .Some(_) { continue }
+                let same_id = id != "" && ids[i] == id
+                let same_name = name != "" && names[i] == name
+                let fits = if round == 0 { same_id && same_name } else if round == 1 { same_id } else if round == 2 { same_name } else if round == 3 { name != "" && names[i] == "" } else { true }
+                if fits {
+                    chosen[slot] = .Some(i)
+                    used[i] = true
+                }
+            }
+        }
+    }
+    let out: Vec<google.json.J> = []
+    for c in chosen { if c is .Some(i) { out.push(pool[i].clone()) } }
+    for i in 0..pool.len() { if !used[i] { out.push(pool[i].clone()) } }
+    out
+}
+
+priv fn out_of_line(results: Vec<google.json.J>, group: Group) -> bool {
+    if results.len() != group.names.len() || results.len() < 2 { return false }
+    for i in 0..results.len() {
+        let .Some(r) = result_in(results[i]) else { continue }
+        let name = r.str_at("name").trim().clone()
+        if group.ids[i] != "" && r.str_at("id") != group.ids[i] { return true }
+        if group.names[i] != "" && name != "" && name != group.names[i] { return true }
+    }
+    false
+}
+
+/// What [[group]] does for Antigravity, done the gentler way the public API wants: only a history with
+/// results that are scattered or out of order is touched.
+pub fn gather_results(mut contents: google.json.J) {
+    let out: Vec<google.json.J> = []
+    let waiting = Group { ids: [], names: [] }
+    let pool: Vec<google.json.J> = []
+    let later: Vec<google.json.J> = []
+    let turns: u64 = 0
+    let needed = false
+    // One more round than there are turns, to let go of what the last one left waiting.
+    for t in 0..contents.items.len() + 1 {
+        let last = t == contents.items.len()
+        let turn = if last { google.json.object() } else { contents.items[t].clone() }
+        let parts = parts_of(turn)
+        let model = turn.str_at("role") == "model"
+        let calls = parts.any { p => call_in(p) is .Some(_) }
+        let wall = last || !turn.is_object() || model || (waiting.names.len() > 0 && (parts.len() == 0 || calls))
+        if wall {
+            if pool.len() > 0 {
+                let turn_of_results = google.json.object()
+                turn_of_results.put("role", google.json.text("user"))
+                turn_of_results.put("parts", google.json.list(lined_up(pool, waiting)))
+                out.push(move turn_of_results)
+                pool.clear()
+            }
+            for l in later { out.push(l.clone()) }
+            later.clear()
+            waiting = Group { ids: [], names: [] }
+            turns = 0
+            if last { break }
+            if model {
+                for p in parts {
+                    if call_in(p) is .Some(c) {
+                        waiting.ids.push(c.str_at("id"))
+                        waiting.names.push(c.str_at("name"))
+                    }
+                }
+            }
+            out.push(move turn)
+            continue
+        }
+        if waiting.names.len() == 0 {
+            out.push(move turn)
+            continue
+        }
+        let results = parts.filter { p => result_in(p) is .Some(_) }
+        let others = parts.filter { p => result_in(p) is .None }
+        if results.len() == 0 {
+            later.push(move turn)
+            continue
+        }
+        turns += 1
+        if turns > 1 || later.len() > 0 || others.len() > 0 || out_of_line(results, waiting) { needed = true }
+        for x in results { pool.push(x.clone()) }
+        if others.len() > 0 {
+            turn.put("role", google.json.text("user"))
+            turn.put("parts", google.json.list(move others))
+            later.push(move turn)
+        }
+    }
+    if needed { contents.items = move out }
+}
+
+/// Gives every turn the role `user` or `model`, however it was spelled.
+pub fn plain_roles(mut contents: google.json.J) {
+    for i in 0..contents.items.len() {
+        let role = std.text.lower(contents.items[i].str_at("role").trim())
+        if contents.items[i].is_object() && (role == "user" || role == "model") { contents.items[i].put("role", google.json.text(role)) }
+    }
+    roles(mut contents)
+}
+
+/// Gives every turn the role `user` or `model`.
+pub fn roles(mut contents: google.json.J) {
+    let before: str = ""
+    for i in 0..contents.items.len() {
+        let role = contents.items[i].str_at("role")
+        if role != "user" && role != "model" {
+            let answers = parts_of(contents.items[i]).any { p => result_in(p) is .Some(_) }
+            role = if answers || before == "" || before == "model" { "user" } else { "model" }
+            contents.items[i].put("role", google.json.text(role))
+        }
+        before = move role
+    }
+}
+
+/// Renames every function mentioned in the history.
+pub fn rename(mut contents: google.json.J, names: google.names.Names) {
+    for t in 0..contents.items.len() {
+        let .Some(p) = contents.items[t].find("parts") else { continue }
+        for n in 0..contents.items[t].items[p].items.len() {
+            for key in NAMED {
+                let had = contents.items[t].items[p].items[n].copy_at("$key.name")
+                let .Some(old) = had else { continue }
+                if old.show() == "" { continue }
+                let sent = names.send(old.show())
+                if !old.is_text() || sent != old.show() { contents.items[t].items[p].items[n].set("$key.name", google.json.text(sent)) }
+            }
+        }
+    }
+}
+
+priv fn camel(mut holder: google.json.J, snake: str, name: str) {
+    let .Some(v) = holder.copy_member(snake) else { return }
+    if holder.find(name) is .None { holder.put(name, move v) }
+    let _ = holder.drop(snake)
+}
+
+/// Spells attachments the way the Antigravity service reads them, inside tool results too.
+pub fn camel_media(mut parts: google.json.J) {
+    if !parts.is_list() { return }
+    for i in 0..parts.items.len() {
+        for (snake, name) in [("inline_data", "inlineData"), ("file_data", "fileData")] {
+            camel(mut parts.items[i], snake, name)
+            if parts.items[i].find(name) is .Some(m) {
+                camel(mut parts.items[i].items[m], "mime_type", "mimeType")
+                if name == "fileData" { camel(mut parts.items[i].items[m], "file_uri", "fileUri") }
+            }
+        }
+        for key in ["functionResponse", "function_response"] {
+            if parts.items[i].find(key) is .Some(f) && parts.items[i].items[f].find("parts") is .Some(q) { camel_media(mut parts.items[i].items[f].items[q]) }
+        }
+    }
+}
+
+/// A result of just `{"result": "text"}` becomes `{"output": "text"}`, which is what the service expects.
+pub fn results_to_output(mut contents: google.json.J) {
+    for t in 0..contents.items.len() {
+        let .Some(p) = contents.items[t].find("parts") else { continue }
+        for n in 0..contents.items[t].items[p].items.len() {
+            for key in ["functionResponse", "function_response"] {
+                let only: Option<google.json.J> = match contents.items[t].items[p].items[n].get("$key.response") {
+                    .Some(r) => if r.is_object() && r.items.len() > 0 && r.keys.all({ k => k.name == "result" }) && r.items[0].is_text() { .Some(r.items[0].clone()) } else { .None },
+                    .None => .None,
+                }
+                if only is .Some(v) {
+                    let made = google.json.object()
+                    made.put("output", v.clone())
+                    contents.items[t].items[p].items[n].set("$key.response", move made)
+                }
+            }
+        }
+    }
+}
+
+/// Fills in the name of a result that has only an id, puts results in the order of their calls, and
+/// gives a turn of nothing but results the role this service wants on it.
+pub fn settle_results(mut contents: google.json.J) {
+    let ids: Vec<str> = []
+    let names: Vec<str> = []
+    for turn in contents.items {
+        for p in parts_of(turn) {
+            if call_in(p) is .Some(c) {
+                let id = c.str_at("id").trim().clone()
+                let name = c.str_at("name").trim().clone()
+                if id != "" && name != "" && name != "unknown" {
+                    ids.push(move id)
+                    names.push(move name)
+                }
+            }
+        }
+    }
+    let waiting: Vec<(str, str)> = []
+    for t in 0..contents.items.len() {
+        let .Some(p) = contents.items[t].find("parts") else { waiting.clear(); continue }
+        if !contents.items[t].items[p].is_list() || contents.items[t].items[p].items.len() == 0 {
+            waiting.clear()
+            continue
+        }
+        for n in 0..contents.items[t].items[p].items.len() {
+            let part = contents.items[t].items[p].items[n].clone()
+            if result_in(part) is .Some(r) {
+                let id = r.str_at("id").trim().clone()
+                let name = r.str_at("name").trim().clone()
+                if id == "" || (name != "" && name != "unknown") { continue }
+                let known: str = ""
+                for k in 0..ids.len() { if ids[k] == id { known = names[k].clone() } }
+                if known != "" { contents.items[t].items[p].items[n].set("${result_key(part)}.name", google.json.text(known)) }
+            }
+        }
+        let parts = contents.items[t].items[p].items.clone()
+        let calls = parts.filter { x => call_in(x) is .Some(_) }
+        let results = parts.filter { x => result_in(x) is .Some(_) }
+        let others = parts.filter { x => call_in(x) is .None && result_in(x) is .None }
+        if results.len() == 0 {
+            if calls.len() > 0 {
+                waiting.clear()
+                for c in calls { if call_in(c) is .Some(f) { waiting.push((f.str_at("id"), f.str_at("name"))) } }
+            } else if others.len() > 0 { waiting.clear() }
+            continue
+        }
+        if calls.len() > 0 {
+            waiting.clear()
+            continue
+        }
+        if waiting.len() > 0 {
+            let order: Vec<google.json.J> = []
+            let used = Vec.filled(results.len(), false)
+            for w in waiting {
+                for i in 0..results.len() {
+                    if used[i] { continue }
+                    let id = match result_in(results[i]) { .Some(r) => r.str_at("id"), .None => "" }
+                    let name = match result_in(results[i]) { .Some(r) => r.str_at("name"), .None => "" }
+                    if (w.0 != "" && id == w.0) || (w.0 == "" && w.1 != "" && name == w.1) {
+                        used[i] = true
+                        order.push(results[i].safe())
+                        break
+                    }
+                }
+            }
+            for i in 0..results.len() { if !used[i] { order.push(results[i].safe()) } }
+            for o in others { order.push(o.safe()) }
+            contents.items[t].items[p] = google.json.list(move order)
+        }
+        waiting.clear()
+        if others.len() == 0 && contents.items[t].str_at("role") != "model" { contents.items[t].put("role", google.json.text("model")) }
+    }
+}
+
+priv fn by_model(turn: google.json.J) -> bool { turn.str_at("role") == "model" || turn.str_at("role") == "assistant" }
+
+priv fn only_thoughts(turn: google.json.J) -> bool {
+    let parts = parts_of(turn)
+    by_model(turn) && parts.len() > 0 && parts.all({ p => p.true_at("thought") && !NAMED.any({ k => p.has(k) }) })
+}
+
+const BLANK: str = "{\"role\":\"user\",\"parts\":[{\"text\":\"\"}]}"
+
+/// Drops trailing turns of bare thoughts, which Gemini won't continue from.
+pub fn drop_thoughts(mut contents: google.json.J) {
+    while contents.items.len() > 1 && only_thoughts(contents.items[contents.items.len() - 1]) { let _ = contents.items.try_pop() }
+}
+
+pub fn start_with_user(mut contents: google.json.J) {
+    if contents.items.len() == 0 || !by_model(contents.items[0]) { return }
+    let rest: Vec<google.json.J> = [google.json.known(BLANK)]
+    for t in contents.items { rest.push(t.clone()) }
+    contents.items = move rest
+}
+
+/// Adds an empty question after a last turn by the model, unless that turn is tool results.
+pub fn end_with_user(mut contents: google.json.J) {
+    if contents.items.len() == 0 || !by_model(contents.items[contents.items.len() - 1]) { return }
+    let parts = parts_of(contents.items[contents.items.len() - 1])
+    let results = false
+    let media = false
+    for p in parts {
+        for k in ["functionResponse", "function_response"] {
+            if p.has(k) { results = true }
+            if p.get("$k.parts") is .Some(inner) {
+                for x in inner.items { if x.has("inlineData") || x.has("inline_data") || x.has("fileData") || x.has("file_data") { media = true } }
+            }
+        }
+    }
+    if !results || media { contents.items.push(google.json.known(BLANK)) }
+}
+
+priv struct Ref { id: str, name: str, at: str }
+
+/// Why Google would refuse this history of calls and results, or nothing.
+pub fn mismatch(contents: google.json.J) -> Option<str> {
+    let waiting: Vec<Ref> = []
+    let q: str = "\""
+    for t in 0..contents.items.len() {
+        let here = "request.contents[$t]"
+        let turn = contents.items[t]
+        let parts = parts_of(turn)
+        if parts.len() == 0 {
+            if waiting.len() > 0 { return .Some("$here: content appears before ${waiting.len()} pending functionResponse part(s)") }
+            continue
+        }
+        let calls: Vec<Ref> = []
+        let results: Vec<Ref> = []
+        for n in 0..parts.len() {
+            let at = "$here.parts[$n]"
+            if call_in(parts[n]) is .Some(c) {
+                if c.str_at("name") == "" { return .Some("$at: missing functionCall.name") }
+                calls.push(Ref { id: c.str_at("id"), name: c.str_at("name"), at: at.clone() })
+            }
+            if result_in(parts[n]) is .Some(r) { results.push(Ref { id: r.str_at("id"), name: r.str_at("name"), at: move at }) }
+        }
+        if calls.len() > 0 && results.len() > 0 { return .Some("$here: functionCall and functionResponse parts must not be interleaved in the same content") }
+        if calls.len() > 0 {
+            if waiting.len() > 0 { return .Some("$here: functionCall appears before ${waiting.len()} pending functionResponse part(s)") }
+            waiting = move calls
+            continue
+        }
+        if results.len() == 0 {
+            if waiting.len() > 0 && std.text.lower(turn.str_at("role").trim()) == "model" { return .Some("$here: model content appears before ${waiting.len()} pending functionResponse part(s)") }
+            continue
+        }
+        if waiting.len() == 0 { return .Some("$here: functionResponse without preceding functionCall") }
+        if results.len() != waiting.len() { return .Some("$here: functionResponse count ${results.len()} does not match pending functionCall count ${waiting.len()}") }
+        let used = Vec.filled(waiting.len(), false)
+        let free = waiting.len() <= 1 || waiting.any { w => w.id == "" }
+        for i in 0..results.len() {
+            let r = results[i]
+            let c: u64 = i
+            if !free {
+                let beside = i
+                if used[i] { for k in 0..waiting.len() { if !used[k] { beside = k; break } } }
+                if r.id == "" { return .Some("${r.at}: missing functionResponse.id for ${waiting[beside].at}") }
+                let hit: Option<u64> = .None
+                if !used[i] && waiting[i].id == r.id && (waiting[i].name == "" || r.name == "" || waiting[i].name == r.name) { hit = .Some(i) }
+                for k in 0..waiting.len() { if hit is .None && !used[k] && waiting[k].id == r.id && (waiting[k].name == "" || waiting[k].name == r.name) { hit = .Some(k) } }
+                for k in 0..waiting.len() { if hit is .None && !used[k] && waiting[k].id == r.id { hit = .Some(k) } }
+                let .Some(h) = hit else { return .Some("${r.at}: functionResponse.id $q${r.id}$q does not match functionCall.id $q${waiting[beside].id}$q at ${waiting[beside].at}") }
+                used[h] = true
+                c = h
+            } else if waiting[i].id != "" {
+                if r.id == "" { return .Some("${r.at}: missing functionResponse.id for ${waiting[i].at}") }
+                if r.id != waiting[i].id { return .Some("${r.at}: functionResponse.id $q${r.id}$q does not match functionCall.id $q${waiting[i].id}$q at ${waiting[i].at}") }
+            }
+            if r.name == "" { return .Some("${r.at}: missing functionResponse.name") }
+            if waiting[c].name != "" && r.name != waiting[c].name { return .Some("${r.at}: functionResponse.name $q${r.name}$q does not match functionCall.name $q${waiting[c].name}$q at ${waiting[c].at}") }
+        }
+        waiting.clear()
+    }
+    .None
+}

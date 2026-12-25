@@ -1,0 +1,449 @@
+package PKG
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math/rand"
+	"net/http"
+	"os"
+	"sort"
+	"strconv"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+)
+
+type bWho struct {
+	Headers   []bHeader `json:"headers"`
+	Format    string    `json:"format"`
+	Scope     string    `json:"scope"`
+	Execution string    `json:"execution"`
+}
+type bAsking struct {
+	Who       bWho   `json:"who"`
+	Body      string `json:"body"`
+	Keepalive bool   `json:"keepalive"`
+	Note      string `json:"-"`
+}
+type bSeat struct {
+	ID       string `json:"id"`
+	Provider string `json:"provider"`
+	Priority int    `json:"priority"`
+	Weight   int64  `json:"weight"`
+}
+type bTurn struct {
+	Op       string   `json:"op"`
+	Now      int64    `json:"now"`
+	Ask      int      `json:"ask"`
+	Model    string   `json:"model"`
+	Ready    []bSeat  `json:"ready"`
+	Away     []string `json:"away"`
+	Account  string   `json:"account"`
+	Provider string   `json:"provider"`
+	Fault    *bFault  `json:"fault"`
+	All      bool     `json:"all"`
+	wait     time.Duration
+}
+type bBond struct {
+	Keys     []string `json:"keys"`
+	Account  string   `json:"account"`
+	Session  string   `json:"session"`
+	Aliases  []string `json:"aliases"`
+	Provider string   `json:"provider"`
+	Moved    bool     `json:"moved"`
+	Expires  int64    `json:"expires"`
+}
+type bOutcome struct {
+	Account    string  `json:"account"`
+	Code       string  `json:"code"`
+	Status     int     `json:"status"`
+	Canonical  string  `json:"canonical"`
+	Session    string  `json:"session"`
+	Parent     string  `json:"parent"`
+	Fork       bool    `json:"fork"`
+	Compaction bool    `json:"compaction"`
+	Moved      bool    `json:"moved"`
+	Count      uint64  `json:"count"`
+	Bonds      []bBond `json:"bonds"`
+}
+type bPlay struct {
+	TTL       int64     `json:"ttl"`
+	Rebind    string    `json:"rebind"`
+	Fixed     []string  `json:"fixed"`
+	Subagents bool      `json:"subagents"`
+	Strategy  string    `json:"strategy"`
+	Asks      []bAsking `json:"asks"`
+	Ops       []bTurn   `json:"ops"`
+}
+
+// The number Antigravity's client derives from a cascade id, found by asking for one that is recognised.
+func bCascadeNumber(cascade string) string {
+	h := uint64(14695981039346656037)
+	for _, c := range []byte(cascade) {
+		h = (h ^ uint64(c)) * 1099511628211
+	}
+	return strconv.FormatInt(int64(h), 10)
+}
+
+// Requests from the owner's clients and others, over few enough ids that conversations meet.
+func bAsk(r *rand.Rand) bAsking {
+	id := func() string { return bPick(r, "s1", "s2", "s3", "s4") }
+	a := bAsking{Who: bWho{Headers: []bHeader{}, Scope: bPick(r, "me", "me", "me", "you", "")}}
+	h := func(k, v string) { a.Who.Headers = append(a.Who.Headers, bHeader{k, v}) }
+	turns := func(user, assistant string) string {
+		n := 1 + r.Intn(3)
+		opening := bPick(r, "fix the bug", "write tests")
+		out := fmt.Sprintf(`{"role":"%s","content":"%s"}`, user, opening)
+		for i := 1; i <= n; i++ {
+			out += fmt.Sprintf(`,{"role":"%s","content":"answer %d %s"},{"role":"%s","content":"more %d"}`, assistant, i, bPick(r, "", "", "", "other"), user, i)
+		}
+		return out
+	}
+	switch k := r.Intn(12); k {
+	case 0, 1:
+		a.Note, a.Who.Format = "claude code", "claude"
+		sid := id()
+		if k == 0 {
+			h("X-Claude-Code-Session-Id", sid)
+			if r.Intn(2) == 0 {
+				h("X-Claude-Code-Agent-Id", bPick(r, "main", "a1", "a2"))
+				if r.Intn(2) == 0 {
+					h("X-Claude-Code-Parent-Agent-Id", bPick(r, "main", "a1"))
+				}
+			}
+			a.Body = `{"messages":[` + turns("user", "assistant") + `]}`
+		} else {
+			a.Body = fmt.Sprintf(`{"metadata":{"user_id":"{\"session_id\":\"%s\"%s}"},"messages":[%s]}`, sid, bPick(r, "", `,\"parent_session_id\":\"`+id()+`\"`, `,\"agent_id\":\"a1\"`), turns("user", "assistant"))
+		}
+	case 2, 3:
+		a.Note, a.Who.Format = "codex", "openai-response"
+		h("Session-Id", id())
+		if r.Intn(2) == 0 {
+			h("Thread-Id", id())
+		}
+		if r.Intn(3) == 0 {
+			h("X-Codex-Parent-Thread-Id", id())
+		}
+		if r.Intn(3) == 0 {
+			h("X-Openai-Subagent", bPick(r, "guardian", "review"))
+		}
+		body := `"input":[` + turns("user", "assistant") + `]`
+		if r.Intn(3) == 0 {
+			body += `,"forked_from_thread_id":"` + id() + `"`
+		}
+		if r.Intn(2) == 0 {
+			body += `,"prompt_cache_key":"` + id() + `"`
+		}
+		a.Body = "{" + body + "}"
+	case 4, 5, 6:
+		a.Note, a.Who.Format = "antigravity", "antigravity"
+		cascade := bPick(r, "c1", "c2", "c:3")
+		labels := `"cascade_id":"` + cascade + `"`
+		if r.Intn(3) == 0 {
+			labels += `,"parent_cascade_id":"` + bPick(r, "c1", "c2") + `"`
+		}
+		if r.Intn(4) == 0 {
+			labels += `,"root_cascade_id":"` + bPick(r, "c1", "c2") + `"`
+		}
+		if r.Intn(5) == 0 {
+			a.Keepalive = true
+			labels += bPick(r, `,"prompt_cache_keep_alive":"true"`, `,"request_id":"x-keepalive-1"`)
+		}
+		sid := ""
+		if r.Intn(3) > 0 {
+			sid = `"sessionId":"` + bPick(r, bCascadeNumber("c1"), bCascadeNumber("c2"), bCascadeNumber("c-3"), "77") + `",`
+		}
+		if r.Intn(3) == 0 {
+			labels = `"other":"1"`
+			if a.Keepalive {
+				labels = `"prompt_cache_keep_alive":true`
+			}
+		}
+		if r.Intn(4) == 0 {
+			sid = ""
+		}
+		a.Body = fmt.Sprintf(`{"request":{%s"labels":{%s},"contents":[{"role":"user","parts":[{"text":"%s"}]}%s]}}`, sid, labels, bPick(r, "hello there", "hi again"), bPick(r, "", `,{"role":"model","parts":[{"text":"yes"}]},{"role":"user","parts":[{"text":"go on"}]}`))
+	case 7:
+		a.Note, a.Who.Format = "headers", "openai"
+		h(bPick(r, "X-Session-ID", "X-Session-Affinity", "X-Thread-Id", "X-Client-Request-Id"), id())
+		if r.Intn(2) == 0 {
+			h("X-Parent-Session-Id", id())
+		}
+		a.Body = `{"messages":[` + turns("user", "assistant") + `]}`
+	case 8:
+		a.Note, a.Who.Format = "cache key", "openai-response"
+		a.Body = fmt.Sprintf(`{"prompt_cache_key":"%s","conversation":"%s","input":[%s]}`, id(), id(), turns("user", "assistant"))
+	case 9, 10:
+		a.Note, a.Who.Format = "turns", bPick(r, "claude", "openai", "openai-response")
+		key := "messages"
+		if a.Who.Format == "openai-response" {
+			key = "input"
+		}
+		a.Body = `{"` + key + `":[` + turns("user", "assistant") + `]}`
+	case 11:
+		a.Note, a.Who.Format = "little", "openai"
+		a.Body = bPick(r, "", "{}", `{"messages":[]}`, `{"messages":[{"role":"user","content":"hi"}]}`)
+	}
+	return a
+}
+
+func bOptions(a bAsking) cliproxyexecutor.Options {
+	h := http.Header{}
+	for _, l := range a.Who.Headers {
+		h.Add(l.Name, l.Value)
+	}
+	meta := map[string]any{}
+	if a.Who.Scope != "" {
+		meta[cliproxyexecutor.CallerScopeMetadataKey] = a.Who.Scope
+	}
+	opts := cliproxyexecutor.Options{Headers: h, OriginalRequest: []byte(a.Body), SourceFormat: sdktranslator.FromString(a.Who.Format), Metadata: meta}
+	_, opts = cliproxysession.Enrich(cliproxyexecutor.Request{Payload: []byte(a.Body)}, opts)
+	if opts.Metadata == nil {
+		opts.Metadata = map[string]any{}
+	}
+	delete(opts.Metadata, cliproxyexecutor.CanonicalSessionIDMetadataKey)
+	delete(opts.Metadata, cliproxyexecutor.ParentSessionIDMetadataKey)
+	if a.Keepalive {
+		opts.Metadata[antigravityKeepaliveMetadataKey] = true
+	}
+	return opts
+}
+
+func bText(m map[string]any, k string) string { s, _ := m[k].(string); return s }
+func bTrue(m map[string]any, k string) bool   { b, _ := m[k].(bool); return b }
+
+// Plays a history on Go's selector with a clock that only moves between operations.
+func bGoPlay(t *testing.T, p bPlay) (out []bOutcome) {
+	synctest.Test(t, func(t *testing.T) {
+		var fallback Selector = &RoundRobinSelector{}
+		if p.Strategy == "Weighted" {
+			fallback = &WeightedRoundRobinSelector{}
+		} else if p.Strategy == "FillFirst" {
+			fallback = &FillFirstSelector{}
+		}
+		start := time.Now()
+		s := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: fallback, TTL: time.Duration(p.TTL), SubagentAffinity: &p.Subagents, RebindOn: p.Rebind, RebindOnModels: p.Fixed})
+		opts := make([]cliproxyexecutor.Options, len(p.Asks))
+		for i, a := range p.Asks {
+			opts[i] = bOptions(a)
+		}
+		for _, o := range p.Ops {
+			time.Sleep(start.Add(time.Duration(o.Now - p.Ops[0].Now)).Sub(time.Now()))
+			synctest.Wait()
+			var r bOutcome
+			switch o.Op {
+			case "pick":
+				var auths []*Auth
+				for _, seat := range o.Ready {
+					auths = append(auths, &Auth{ID: seat.ID, Provider: seat.Provider, Status: StatusActive, Attributes: map[string]string{"priority": strconv.Itoa(seat.Priority), "weight": strconv.FormatInt(seat.Weight, 10)}})
+				}
+				away := map[string]struct{}{}
+				for _, id := range o.Away {
+					away[id] = struct{}{}
+				}
+				ctx := context.WithValue(context.Background(), prevalidatedAuthCandidatesKey{}, true)
+				got, err := s.Pick(withSessionAffinityTransientAuthIDs(ctx, away), "mixed", o.Model, opts[o.Ask], auths)
+				if err != nil {
+					r.Code, r.Status = errorCodeFromError(err), statusCodeFromError(err)
+				} else {
+					r.Account = got.ID
+				}
+			case "result":
+				res := Result{AuthID: o.Account, Provider: o.Provider, Model: o.Model, RouteModel: o.Model, Success: o.Fault == nil, Options: opts[o.Ask]}
+				if o.Fault != nil {
+					res.Error = &Error{Code: o.Fault.Code, Message: o.Fault.Message, HTTPStatus: o.Fault.Status}
+				}
+				s.OnResult(res)
+			case "account":
+				if o.All {
+					r.Count = uint64(s.InvalidateAuthCount(o.Account).Removed)
+				} else {
+					s.InvalidateDisabledAuth(o.Account)
+				}
+			case "session":
+				r.Count = uint64(s.InvalidateSession(o.Account).Removed)
+			}
+			if o.Op == "pick" {
+				m := opts[o.Ask].Metadata
+				r.Canonical, r.Session, r.Parent = bText(m, cliproxyexecutor.CanonicalSessionIDMetadataKey), bText(m, cliproxyexecutor.LCPAffinitySessionIDMetadataKey), bText(m, cliproxyexecutor.ParentSessionIDMetadataKey)
+				r.Fork, r.Compaction, r.Moved = bTrue(m, cliproxyexecutor.IsForkMetadataKey), bTrue(m, cliproxyexecutor.IsCompactionMetadataKey), bTrue(m, cliproxyexecutor.CrossAccountFailoverMetadataKey)
+			}
+			s.cache.mu.RLock()
+			for _, g := range s.cache.groups {
+				if time.Now().Before(g.expiresAt) {
+					r.Bonds = append(r.Bonds, bBond{g.aliases, g.authID, g.binding.sessionID, g.binding.aliasSessionIDs, g.binding.provider, g.crossAccount, p.Ops[0].Now + int64(g.expiresAt.Sub(start))})
+				}
+			}
+			s.cache.mu.RUnlock()
+			out = append(out, r)
+		}
+		s.Stop()
+	})
+	return out
+}
+
+func bSortBonds(o []bOutcome) {
+	for i := range o {
+		sort.Slice(o[i].Bonds, func(x, y int) bool { return o[i].Bonds[x].Keys[0] < o[i].Bonds[y].Keys[0] })
+		// What was learnt matters only when an account was found.
+		if o[i].Code != "" {
+			o[i].Canonical, o[i].Session, o[i].Parent, o[i].Fork, o[i].Compaction, o[i].Moved = "", "", "", false, false, false
+		}
+	}
+}
+
+func TestBloodAffinity(t *testing.T) {
+	seed, _ := strconv.ParseInt(os.Getenv("BP_SEED"), 10, 64)
+	r := rand.New(rand.NewSource(seed + 4))
+	total, bad, varies := 0, 0, 0
+	seen := map[string]int{}
+	pool := []bSeat{{"ag1", "antigravity", 0, 1}, {"ag2", "antigravity", 0, 2}, {"cl1", "claude", 0, 1}, {"cl2", "claude", 0, 3}, {"cx1", "codex", 0, 1}}
+	for total < bloodTrials() && bad < 4 {
+		p := bPlay{TTL: int64(time.Hour), Rebind: bPick(r, "any", "any", "any", "quota", "never"), Fixed: []string{}, Subagents: r.Intn(4) > 0, Strategy: bPick(r, "RoundRobin", "RoundRobin", "Weighted", "FillFirst")}
+		if r.Intn(4) == 0 {
+			p.Fixed = append(p.Fixed, bPick(r, "m1", "M2(high)"))
+		}
+		for range 2 + r.Intn(5) {
+			p.Asks = append(p.Asks, bAsk(r))
+		}
+		seats := append([]bSeat(nil), pool...)
+		for i := range seats {
+			if r.Intn(4) == 0 {
+				seats[i].Priority = 1
+			}
+		}
+		// Most histories keep to one provider's accounts, as real models do.
+		only := bPick(r, "", "claude", "antigravity", "antigravity")
+		now := int64(1_790_000_000) * int64(time.Second)
+		now -= now % int64(30*time.Minute)
+		last := map[int]string{}
+		for range 2 + r.Intn(14) {
+			o := bTurn{Op: "pick", Ask: r.Intn(len(p.Asks)), Model: bPick(r, "m1", "m1", "m1(high)", "m2"), Ready: []bSeat{}, Away: []string{}}
+			if len(p.Ops) > 0 {
+				now += int64(bPick(r, 0, 1, 1, 30, 600, 1500, 1799, 1800, 3000, 3600)) * int64(time.Second)
+			}
+			o.Now = now
+			switch k := r.Intn(12); {
+			case k < 6:
+				for _, s := range seats {
+					if (only == "" || s.Provider == only) && r.Intn(4) > 0 {
+						o.Ready = append(o.Ready, s)
+					} else if r.Intn(2) == 0 {
+						o.Away = append(o.Away, s.ID)
+					}
+				}
+			case k < 10:
+				if last[o.Ask] == "" {
+					continue
+				}
+				o.Op = "result"
+				o.Account = last[o.Ask]
+				if r.Intn(8) == 0 {
+					o.Account = seats[r.Intn(len(seats))].ID
+				}
+				for _, s := range seats {
+					if s.ID == o.Account {
+						o.Provider = s.Provider
+					}
+				}
+				if r.Intn(2) == 0 {
+					f := bPick(r, bFaults...)
+					o.Fault = &f
+				}
+			case k == 10:
+				o.Op, o.Account, o.All = "account", seats[r.Intn(len(seats))].ID, r.Intn(2) == 0
+			default:
+				o.Op, o.Account = "session", bPick(r, "s1", "s2", "claude:s1", "codex:s3", "session:c1", bCascadeNumber("c1"), "c2", "derived:x")
+			}
+			p.Ops = append(p.Ops, o)
+			// The next result is most likely about the account just chosen.
+			if o.Op == "pick" {
+				got := bGoPlay(t, p)
+				if id := got[len(got)-1].Account; id != "" {
+					last[o.Ask] = id
+				}
+			}
+		}
+		if len(p.Ops) == 0 {
+			continue
+		}
+		var got []bOutcome
+		bloodJSON("play", p, nil, &got)
+		bSortBonds(got)
+		for i := range got {
+			if p.Ops[i].Op == "account" && !p.Ops[i].All {
+				got[i].Count = 0
+			}
+			if got[i].Moved {
+				seen["moved"]++
+			}
+			if got[i].Fork {
+				seen["fork"]++
+			}
+			if got[i].Compaction {
+				seen["compaction"]++
+			}
+			if got[i].Code != "" {
+				seen[got[i].Code]++
+			} else if p.Ops[i].Op == "pick" {
+				seen["picked"]++
+				if got[i].Session != "" {
+					seen["by turns"]++
+				}
+			}
+		}
+		total += len(p.Ops)
+		// Go's own answer can hang on the order its maps are walked in, so it gets several tries.
+		at, want := -1, []bOutcome(nil)
+		for try := range 60 {
+			w := bGoPlay(t, p)
+			bSortBonds(w)
+			i := 0
+			for i < len(w) && bNorm(w[i]) == bNorm(got[i]) {
+				i++
+			}
+			if i == len(w) {
+				if try > 0 {
+					varies++
+				}
+				at = -1
+				break
+			}
+			if i > at {
+				at, want = i, w
+			}
+		}
+		if at >= 0 {
+			bad++
+			text := fmt.Sprintf("rebind %s fixed %v subagents %v %s\n", p.Rebind, p.Fixed, p.Subagents, p.Strategy)
+			used := map[int]bool{}
+			for _, o := range p.Ops[:at+1] {
+				used[o.Ask] = true
+			}
+			for i, a := range p.Asks {
+				if used[i] {
+					text += fmt.Sprintf(" ask %d %s %v %s scope %q %s\n", i, a.Note, a.Who.Headers, a.Who.Format, a.Who.Scope, a.Body)
+				}
+			}
+			for i, o := range p.Ops[:at+1] {
+				ids := []string{}
+				for _, s := range o.Ready {
+					ids = append(ids, s.ID)
+				}
+				f := ""
+				if o.Fault != nil {
+					f = fmt.Sprintf("%d %s %s", o.Fault.Status, o.Fault.Code, o.Fault.Message)
+				}
+				b, _ := json.Marshal(want[i])
+				text += fmt.Sprintf(" %d +%ds %s ask %d %s ready %v away %v account %s all %v fault %q\n     go %s\n", i, (o.Now-p.Ops[0].Now)/1e9, o.Op, o.Ask, o.Model, ids, o.Away, o.Account, o.All, f, b)
+			}
+			t.Errorf("%s%s", text, bDiff(want[at], got[at]))
+		}
+	}
+	t.Logf("%d operations, %d histories where Go's own answer varies, %v", total, varies, seen)
+}

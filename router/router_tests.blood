@@ -1,0 +1,270 @@
+/// What a client and the owner see, spelled out with the values Go gives.
+namespace router.tests
+
+const SECOND: i64 = 1_000_000_000
+const NOW: i64 = 1_790_000_000 * SECOND
+
+priv fn account(id: str, provider: str, offers: Vec<str>) -> router.account.Account { router.account.Account { id: id.clone(), provider: provider.clone(), offers: offers.clone() } }
+
+priv fn house(rounds: i64) -> router.Router {
+    let r = router.new(router.Config { rounds }, .RoundRobin, 3600 * SECOND, "any", [], true)
+    r.put(account("ana", "claude", ["opus"]), NOW)
+    r.put(account("bob", "claude", ["opus"]), NOW)
+    r
+}
+priv fn talk(session: str) -> router.session.Request {
+    router.session.Request { headers: [router.text.Header { name: "X-Claude-Code-Session-Id", value: session.clone() }], body: std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"), format: "claude", caller_scope: "me", execution: "" }
+}
+priv fn ask(session: str) -> router.Ask { router.Ask { request: talk(session), model: "opus" } }
+priv fn on(step: router.Step) -> str { match step { .Send { send } => send.account.clone(), .Refresh { account } => "refresh $account", .Check { .. } => "check", .Wait { .. } => "wait", .Done => "done", .Fail { .. } => "fail" } }
+priv fn reply(step: router.Step, format: str = "claude", now: i64 = NOW) -> router.refusal.Reply {
+    match step { .Fail { refusal } => refusal.reply(format, 0, now), _ => router.refusal.Reply { status: 0, headers: [], extra: [], body: "not a refusal" } }
+}
+priv fn header(r: router.refusal.Reply, name: str) -> str { match r.headers.find_index({ h => h.name == name }) { .Some(i) => r.headers[i].value.clone(), .None => "" } }
+priv fn limit(wait: i64, whole: bool) -> router.failure.Failure { router.failure.Failure { status: 429, text: "too much", retry_after: .Some(wait * SECOND), whole } }
+priv fn failed(f: router.failure.Failure) -> router.Report { router.Report { failure: .Some(f.clone()) } }
+
+/// Serves one request to its end, well.
+priv fn serve(mut r: router.Router, session: str, now: i64) -> str {
+    let (run, step) = r.begin(ask(session), now)
+    let where = on(step)
+    let _s = r.report(mut run, router.Report {}, now)
+    where
+}
+
+test "new conversations take turns and old ones stay" {
+    let r = house(0)
+    assert serve(mut r, "one", NOW) == "ana"
+    assert serve(mut r, "two", NOW) == "bob"
+    assert serve(mut r, "one", NOW) == "ana"
+    assert serve(mut r, "one", NOW + SECOND) == "ana"
+    assert serve(mut r, "two", NOW + SECOND) == "bob"
+}
+
+test "a conversation is forgotten an hour after it was last heard" {
+    let r = house(0)
+    assert serve(mut r, "one", NOW) == "ana"
+    assert serve(mut r, "one", NOW + 3_599 * SECOND) == "ana"
+    assert serve(mut r, "one", NOW + 7_300 * SECOND) == "bob"
+}
+
+test "a limited account passes its conversation on, and the client learns when all are limited" {
+    let r = house(0)
+    let (run, step) = r.begin(ask("one"), NOW)
+    assert on(step) == "ana"
+    let next = r.report(mut run, failed(limit(100, false)), NOW)
+    assert on(next) == "bob"
+    let last = r.report(mut run, failed(limit(300, false)), NOW)
+    let told = reply(last)
+    assert told.status == 429
+    assert header(told, "Retry-After") == "100"
+    assert told.body.contains("rate_limit_error")
+}
+
+test "a conversation that may not move is told to come back" {
+    let r = router.new(router.Config { rounds: 0 }, .RoundRobin, 3600 * SECOND, "never", [], true)
+    r.put(account("ana", "claude", ["opus"]), NOW)
+    r.put(account("bob", "claude", ["opus"]), NOW)
+    assert serve(mut r, "one", NOW) == "ana"
+    let (run, step) = r.begin(ask("one"), NOW)
+    assert on(step) == "ana"
+    let end = r.report(mut run, failed(router.failure.Failure { status: 503, text: "down" }), NOW)
+    let told = reply(end)
+    assert told.status == 503
+    assert told.body.contains("session_auth_retry")
+}
+
+test "a refused token is replaced once, then the account must sign in" {
+    let r = house(0)
+    let refused = failed(router.failure.Failure { status: 401, text: "Invalid bearer token" })
+    let (run, step) = r.begin(ask("one"), NOW)
+    assert on(step) == "ana"
+    assert on(r.report(mut run, refused, NOW)) == "refresh ana"
+    assert on(r.refreshed(mut run, router.Token { rotated: true }, NOW)) == "ana"
+    assert on(r.report(mut run, router.Report {}, NOW)) == "done"
+    let (again, first) = r.begin(ask("one"), NOW)
+    assert on(first) == "ana"
+    assert on(r.report(mut again, refused, NOW)) == "refresh ana"
+    let gone = router.Token { failure: .Some(router.failure.Failure { status: 401, text: "invalid_grant" }) }
+    assert on(r.refreshed(mut again, gone, NOW)) == "bob"
+    assert r.accounts[0].signed_out()
+    assert serve(mut r, "two", NOW + 86_400 * SECOND) == "bob"
+}
+
+test "a bad request is the client's own, and hurts no account" {
+    let r = house(3)
+    let (run, step) = r.begin(ask("one"), NOW)
+    assert on(step) == "ana"
+    let end = r.report(mut run, failed(router.failure.Failure { status: 400, text: "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"messages: too long\"}}" }), NOW)
+    assert reply(end).status == 400
+    assert serve(mut r, "one", NOW) == "ana"
+}
+
+test "between rounds the request waits for the first account back" {
+    let r = house(1)
+    let (run, step) = r.begin(ask("one"), NOW)
+    assert on(step) == "ana"
+    assert on(r.report(mut run, failed(limit(25, false)), NOW)) == "bob"
+    let rest = r.report(mut run, failed(limit(20, false)), NOW)
+    if rest is .Wait { until, .. } { assert until == NOW + 20 * SECOND } else { assert false }
+    assert on(r.resume(mut run, NOW + 20 * SECOND)) == "bob"
+}
+
+test "once an answer has begun no other account takes over, but the failure counts" {
+    let r = house(2)
+    let (run, step) = r.begin(ask("one"), NOW)
+    assert on(step) == "ana"
+    let end = r.report(mut run, router.Report { failure: .Some(limit(600, true)), begun: true }, NOW)
+    assert on(end) == "fail"
+    assert r.accounts[0].block("opus", false, NOW) == router.account.Block { why: .Cooldown, until: NOW + 600 * SECOND }
+}
+
+test "a profile that names one account uses it or nothing" {
+    let r = house(0)
+    let ref = "9f3e0c1a-1111-4222-8333-444455556666"
+    r.accounts[1].account_ref = ref.clone()
+    let only = router.profile.Profile { rules: [router.profile.Rule { provider: "claude", only: ref }] }
+    let a = ask("one")
+    a.profile = .Some(only.clone())
+    let (run, step) = r.begin(a, NOW)
+    assert on(step) == "bob"
+    let end = r.report(mut run, failed(limit(600, true)), NOW)
+    assert reply(end).status == 429
+    let b = ask("one")
+    b.profile = .Some(only)
+    let (later, first) = r.begin(b, NOW + SECOND)
+    assert on(first) == "check"
+    let refused = r.checked(mut later, [router.Checked { account: "bob" }], NOW + SECOND)
+    assert reply(refused, "openai").status == 503
+    assert reply(refused, "openai").body == "{\"error\":{\"code\":\"target_unavailable\",\"field\":\"claude\"}}"
+}
+
+test "waits after a limit without an end double from one second to half an hour" {
+    let level: u32 = 0
+    let waits: Vec<i64> = []
+    for _i in 0..13u64 { let (d, next) = router.account.wait(level); waits.push(d / SECOND); level = next }
+    assert waits == [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 1800, 1800]
+}
+
+test "Claude's headers say when a limit ends, and Codex's body does" {
+    let h: Vec<router.text.Header> = [router.text.Header { name: "Anthropic-Ratelimit-Unified-Status", value: "rejected" }, router.text.Header { name: "Anthropic-Ratelimit-Unified-Reset", value: "1790000600" }, router.text.Header { name: "Anthropic-Ratelimit-Unified-Representative-Claim", value: "five_hour" }]
+    let c = router.failure.claude(429, h, "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"limit\"}}", 0, NOW)
+    assert c.retry_after == .Some(600 * SECOND)
+    assert c.whole
+    let x = router.failure.codex(429, [], "{\"error\":{\"type\":\"usage_limit_reached\",\"message\":\"The usage limit has been reached\",\"resets_in_seconds\":45}}", NOW)
+    assert x.retry_after == .Some(45 * SECOND)
+}
+
+test "a subagent's conversation follows its parent to the same account" {
+    let r = house(0)
+    assert serve(mut r, "one", NOW) == "ana"
+    let a = ask("one")
+    a.request.headers.push(router.text.Header { name: "X-Claude-Code-Agent-Id", value: "helper" })
+    let (_run, step) = r.begin(a, NOW)
+    if step is .Send { send } {
+        assert send.account == "ana"
+        assert send.session == "claude:one:agent:helper"
+        assert send.parent == "claude:one"
+    } else { assert false }
+}
+
+test "a Claude thread goes on where it began, for its own caller only" {
+    let r = house(0)
+    r.own_thread("me", "msg_1", "bob", NOW)
+    let a = ask("new")
+    a.request.body = std.bytes.of_str("{\"thread\":{\"previous_message_id\":\"msg_1\"},\"messages\":[]}")
+    let (run, step) = r.begin(a.clone(), NOW)
+    assert on(step) == "bob"
+    let end = r.report(mut run, failed(limit(600, true)), NOW)
+    assert reply(end).status == 404
+    assert reply(end).body.contains("thread_not_found")
+    a.request.caller_scope = "someone else"
+    let (_other, first) = r.begin(a, NOW)
+    assert on(first) == "ana"
+}
+
+test "rests outlive a restart, without anything secret" {
+    let r = house(0)
+    let (run, step) = r.begin(ask("one"), NOW)
+    assert on(step) == "ana"
+    let _s = r.report(mut run, failed(limit(600, true)), NOW)
+    let kept = r.saved(NOW)
+    let fresh = house(0)
+    assert fresh.restore(kept, NOW + 10 * SECOND)
+    assert fresh.accounts[0].block("opus", false, NOW + 10 * SECOND).until == NOW + 600 * SECOND
+    assert !fresh.accounts[1].block("opus", false, NOW + 10 * SECOND).blocked()
+    let late = house(0)
+    assert late.restore(kept, NOW + 700 * SECOND)
+    assert !late.accounts[0].block("opus", false, NOW + 700 * SECOND).blocked()
+    assert !late.restore("nonsense", NOW)
+}
+
+test "what a provider says to a refused refresh is kept without its secrets" {
+    let r = house(0)
+    let said = "status 400: {\"error\":\"invalid_grant\",\"refresh_token\":\"sk-ant-ort01-SECRETSECRETSECRET\"} see https://claude.ai/x?code=SECRET Bearer SECRET"
+    r.no_token("ana", router.failure.Failure { status: 400, text: said }, NOW)
+    assert (match r.accounts[0].last { .Some(f) => f.message, .None => "" }).contains("invalid_grant")
+    assert !std.json.encode(r.accounts[0]).contains("SECRET")
+}
+
+test "an unknown model is refused in the client's own words" {
+    let r = house(0)
+    let a = ask("one")
+    a.model = "gpt-9"
+    let (_run, step) = r.begin(a, NOW)
+    assert reply(step, "openai").status == 400
+    assert reply(step, "openai").body == "{\"error\":{\"message\":\"unknown provider for model gpt-9\",\"type\":\"invalid_request_error\",\"code\":\"model_not_found\",\"param\":\"model\"}}"
+}
+
+test "new settings keep what is known, and a removed account frees its conversations" {
+    let r = house(0)
+    let (run, step) = r.begin(ask("one"), NOW)
+    assert on(step) == "ana"
+    let _s = r.report(mut run, failed(limit(600, true)), NOW)
+    let changed = account("ana", "claude", ["opus", "sonnet"])
+    r.put(changed, NOW)
+    assert r.accounts[0].offers == ["opus", "sonnet"]
+    assert r.accounts[0].block("opus", false, NOW).until == NOW + 600 * SECOND
+    assert serve(mut r, "two", NOW) == "bob"
+    r.remove("bob", NOW + 700 * SECOND)
+    assert serve(mut r, "two", NOW + 700 * SECOND) == "ana"
+}
+
+test "an account turned off keeps its conversations for when it is back" {
+    let r = house(0)
+    assert serve(mut r, "one", NOW) == "ana"
+    assert serve(mut r, "two", NOW) == "bob"
+    r.disable("bob", true, NOW)
+    assert serve(mut r, "three", NOW) == "ana"
+    r.disable("bob", false, NOW)
+    assert serve(mut r, "two", NOW) == "bob"
+}
+
+test "requests that waited for one new token don't make each other's answers count for nothing" {
+    let r = house(0)
+    let refused = router.failure.Failure { status: 401, text: "Invalid bearer token" }
+    let pinned = router.Ask { pin: "ana", ..ask("one") }
+    let (first, _a) = r.begin(pinned.clone(), NOW)
+    let (second, _b) = r.begin(pinned, NOW)
+    assert on(r.report(mut first, failed(refused), NOW)) == "refresh ana"
+    assert on(r.report(mut second, failed(refused), NOW)) == "refresh ana"
+    // One refresh served both, and both are told of it.
+    assert on(r.refreshed(mut first, router.Token { until: NOW + 3_600 * SECOND }, NOW)) == "ana"
+    assert on(r.refreshed(mut second, router.Token { until: NOW + 3_600 * SECOND }, NOW)) == "ana"
+    // What the provider says to the first still counts.
+    let _s = r.report(mut first, failed(limit(100, true)), NOW)
+    let (_third, step) = r.begin(ask("three"), NOW)
+    assert on(step) == "bob"
+    let (_fourth, next) = r.begin(ask("four"), NOW)
+    assert on(next) == "bob"
+}
+
+test "waits and lifetimes longer than time itself last forever instead of ending the process" {
+    let r = router.new(router.Config { rounds: 0, passing_seconds: std.i64.MAX }, .RoundRobin, std.i64.MAX, "any", [], true)
+    r.put(account("ana", "claude", ["opus"]), NOW)
+    assert serve(mut r, "one", NOW) == "ana" && serve(mut r, "one", NOW + SECOND) == "ana"
+    let (run, _s) = r.begin(ask("two"), NOW)
+    let _t = r.report(mut run, failed(router.failure.Failure { status: 503, text: "down" }), NOW)
+    let (_r, step) = r.begin(ask("three"), NOW + SECOND)
+    assert on(step) == "fail"
+}

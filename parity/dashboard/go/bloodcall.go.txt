@@ -1,0 +1,169 @@
+// Package bloodcall asks the Blood port of the management API (dashboard/) for an answer. It exists only in
+// the overlay that parity/dashboard/run.sh builds.
+package bloodcall
+
+/*
+#include <stdint.h>
+#include <stddef.h>
+int64_t bp_go_dashboard(const uint8_t *, size_t, const uint8_t *, size_t, uint8_t *, size_t);
+*/
+import "C"
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+	"unsafe"
+)
+
+// M is a JSON object.
+type M = map[string]any
+
+var (
+	mu    sync.Mutex
+	asked = map[string]bool{}
+	pool  = sync.Pool{New: func() any { b := make([]byte, 1<<22); return &b }}
+)
+
+// caller names the Go test on whose goroutine we are, so that the report can say which tests Blood answered.
+func caller() string {
+	pcs := make([]uintptr, 64)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(3, pcs)])
+	for {
+		f, more := frames.Next()
+		name := f.Function[strings.LastIndexByte(f.Function, '/')+1:]
+		if parts := strings.Split(name, "."); len(parts) > 1 && strings.HasPrefix(parts[1], "Test") && strings.HasSuffix(f.File, "_test.go") {
+			return parts[0] + "." + parts[1]
+		}
+		if !more {
+			return ""
+		}
+	}
+}
+
+func note(op string) {
+	path := os.Getenv("BLOOD_CALLS")
+	if path == "" {
+		return
+	}
+	who := caller()
+	mu.Lock()
+	defer mu.Unlock()
+	if asked[who+" "+op] {
+		return
+	}
+	asked[who+" "+op] = true
+	if f, err := os.OpenFile(fmt.Sprintf("%s.%d", path, os.Getpid()), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+		_, _ = fmt.Fprintln(f, op, who)
+		_ = f.Close()
+	}
+}
+
+// Raw returns the JSON answer to op. It never asks twice, because an op may have changed a file.
+func Raw(op string, args M) []byte {
+	note(op)
+	var in bytes.Buffer
+	enc := json.NewEncoder(&in)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(args); err != nil {
+		panic(err)
+	}
+	name, src, buf := []byte(op), in.Bytes(), pool.Get().(*[]byte)
+	defer pool.Put(buf)
+	out := *buf
+	n := int(C.bp_go_dashboard((*C.uint8_t)(unsafe.Pointer(&name[0])), C.size_t(len(name)), (*C.uint8_t)(unsafe.Pointer(&src[0])), C.size_t(len(src)), (*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out))))
+	if n <= 0 || n > len(out) {
+		panic(fmt.Sprintf("bloodcall: %s gave %d", op, n))
+	}
+	return bytes.Clone(out[:n])
+}
+
+// Into decodes the answer to op into out. JSON null leaves out alone and returns false.
+func Into(out any, op string, args M) bool {
+	raw := Raw(op, args)
+	if string(raw) == "null" {
+		return false
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		panic(fmt.Sprintf("bloodcall: %s gave %.300s: %v", op, raw, err))
+	}
+	return true
+}
+
+func Text(op string, args M) string { var s string; Into(&s, op, args); return s }
+func Flag(op string, args M) bool   { var s bool; Into(&s, op, args); return s }
+
+// B64 carries bytes.
+func B64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
+
+// Ms is a time as Blood takes it, null for none.
+func Ms(t time.Time) any {
+	if t.IsZero() {
+		return nil
+	}
+	return t.UnixMilli()
+}
+
+type broken struct{ err error }
+
+func (b broken) Read([]byte) (int, error) { return 0, b.err }
+
+// Request carries a request. The body can still be read afterwards.
+// It is nil when the body can't be read; the proxy answers that before it asks the dashboard.
+func Request(r *http.Request) M {
+	var body []byte
+	if r.Body != nil {
+		var err error
+		if body, err = io.ReadAll(r.Body); err != nil {
+			r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), broken{err}))
+			return nil
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+	}
+	heads := [][2]string{}
+	for k, vs := range r.Header {
+		for _, v := range vs {
+			heads = append(heads, [2]string{k, v})
+		}
+	}
+	return M{"method": r.Method, "path": r.URL.EscapedPath(), "query": r.URL.RawQuery, "headers": heads, "body": B64(body)}
+}
+
+// Response is an answer from Blood, or the call it wants made first.
+type Response struct {
+	Status  int         `json:"status"`
+	Headers [][2]string `json:"headers"`
+	Body    string      `json:"body"`
+	Call    *Call       `json:"call"`
+	Notes   []string    `json:"notes"`
+}
+type Call struct {
+	Method, URL, Host, Proxy, Body string
+	Headers                        [][2]string
+}
+
+func (r Response) Bytes() []byte { return Bytes(r.Body) }
+func Bytes(s string) []byte {
+	b, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// Write puts the answer on w.
+func (r Response) Write(w http.ResponseWriter) {
+	for _, h := range r.Headers {
+		w.Header().Set(h[0], h[1])
+	}
+	w.WriteHeader(r.Status)
+	_, _ = w.Write(r.Bytes())
+}

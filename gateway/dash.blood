@@ -1,0 +1,81 @@
+/// What the dashboard needs from the rest of the proxy.
+namespace gateway
+
+/// Live traffic, from the router and the desk. `dir` is the account folder, for a test request's token.
+pub layer Traffic.Real(dir: str): dashboard.Traffic needs { Desk, Log, pipe.Bridge, accounts.Wire, accounts.Power, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn in_flight() -> dashboard.InFlight { Desk.in_flight() }
+    fn live(id: str) -> dashboard.Live { Desk.live(id) }
+    fn reset(id: str) -> Vec<str> { Desk.reset(id, gateway.seam.now_ns()) }
+    fn release_session(session: str) -> dashboard.Released { Desk.release_session(session, gateway.seam.now_ns()) }
+    fn release_account(id: str) -> dashboard.Released { Desk.release_account(id, gateway.seam.now_ns()) }
+    fn verify(id: str, model: str) fails { dashboard.Unverified } { try_out(dir, id, model)? }
+    fn take_usage(most: i64) -> Vec<str> { Desk.take_usage(most) }
+    fn config_saved(file: Vec<u8>) { let _ = take_config(file) }
+    fn accounts_changed() { Desk.note_accounts() }
+}
+
+/// Puts a config in force. An unusable one changes nothing and says why.
+pub fn take_config(file: Vec<u8>) -> Result<(), str> needs { Desk, std.sys.Clock } {
+    let s = settings.Settings.parse(file) catch { settings.Refused { message } => return .Err(message.clone()) }
+    if s.server.tls.enable { return .Err("server.tls is on, and this proxy doesn't serve HTTPS") }
+    Desk.use_settings(s, gateway.seam.now_ns())
+    Desk.note_accounts()
+    Desk.note_config()
+    .Ok(())
+}
+
+/// The model to test an account with: a small one it has.
+priv fn small_model(seat: Seat) -> str {
+    for word in ["haiku", "luna", "flash-lite", "flash", ""] {
+        for m in seat.offered { let id = upstream.json(m.entry).get("id").text(); if id.contains(word) && !id.starts_with("gpt-image") { return id } }
+    }
+    ""
+}
+
+/// One small request through one account, whatever the router thinks of it.
+priv fn try_out(dir: str, id: str, asked: str) needs { Desk, pipe.Bridge, accounts.Wire, accounts.Power, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { dashboard.Unverified } {
+    let .Some(seat) = Desk.seat(id) else { fail dashboard.Unverified { status: 404, message: "no such account" } }
+    let model = if asked.trim() == "" { small_model(seat) } else { asked.trim().clone() }
+    if model == "" { fail dashboard.Unverified { status: 400, message: "the account offers no model" } }
+    let token = seat.key.clone()
+    if token == "" { 
+        // Another keeper on the same folder is safe: a file lock lets one renew a token at a time.
+        let k = accounts.Keeper.open(dir, accounts.Policy {}) catch { std.sys.IoError { .. } => fail dashboard.Unverified { status: 502, message: "the account folder can't be read" } }
+        let got = try k.token(id)
+        accounts.Keeper.close(move k)
+        match got { .Ok(t) => token = t.clone(), .Err(f) => fail dashboard.Unverified { status: if f.status == 0 { 502 } else { f.status }, message: f.message.clone() } }
+     }
+    let name = upstream.quoted(model, true)
+    let (kind, body): (Kind, str) = match seat.provider {
+        "claude" => (.Messages, "{\"model\":$name,\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}"),
+        "codex" => (.Responses, "{\"model\":$name,\"input\":\"Hi\",\"stream\":true}"),
+        _ => (.Gemini, "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Hi\"}]}],\"generationConfig\":{\"maxOutputTokens\":1}}"),
+    }
+    let job = Job { id: new_id(), kind, model: model.clone(), body: std.bytes.of_str(body), headers: [] }
+    let made = make(job, router.Send { account: id.clone(), provider: seat.provider.clone(), model }, seat, token) catch { f => fail dashboard.Unverified { status: f.status, message: f.text.clone() } }
+    let .Some(r) = fetch("POST", made.url, for_wire(made.headers, seat.headers), made.body, seat.proxy, 60_000) else { fail dashboard.Unverified { status: 502, message: "the provider couldn't be reached" } }
+    if r.status < 200 || r.status > 299 { fail dashboard.Unverified { status: r.status, message: upstream.safe_error(r.status.to_u16(), upstream.text_of(r.body)) } }
+}
+
+priv fn shown_model(m: upstream.Served) -> dashboard.Model {
+    let e = upstream.json(m.entry)
+    dashboard.Model { id: e.get("id").text(), display_name: e.get("display_name").text(), kind: e.get("type").text(), owned_by: e.get("owned_by").text() }
+}
+priv fn listed(models: Vec<upstream.Served>) -> str { let out: str = ""; for m in models { if out != "" { out.push(",") }; out.push(m.entry) }; "[$out]" }
+
+pub layer Catalog.Real(dir: str): dashboard.Catalog needs { Desk, pipe.Bridge, std.sys.Fs, std.sys.Clock } {
+    fn served(id: str) -> Vec<dashboard.Model> { let out: Vec<dashboard.Model> = []; if Desk.seat(id) is .Some(s) { for m in s.offered { out.push(shown_model(m)) } }; out }
+    fn channel(name: str) -> Option<str> {
+        match name { "claude" => .Some(listed(upstream.served("claude"))), "codex" => .Some(listed(upstream.served("codex-pro"))), "antigravity" => .Some(ANTIGRAVITY_MODELS.clone()), "gemini" | "gemini-interactions" => .Some(GEMINI_MODELS.clone()), _ => .None }
+    }
+    /// Only Google's lists come from outside; the others are built in.
+    fn refresh() -> str fails { dashboard.CatalogError } { ask_again(dir)? }
+}
+
+priv fn ask_again(dir: str) -> str needs { Desk, pipe.Bridge, std.sys.Fs, std.sys.Clock } fails { dashboard.CatalogError } {
+    let k = accounts.Keeper.open(dir, accounts.Policy {}) catch { std.sys.IoError { .. } => fail dashboard.CatalogError { message: "the account folder can't be read" } }
+    let changed = refresh_catalogs(k, true)
+    accounts.Keeper.close(move k)
+    if changed { Desk.note_accounts() }
+    "{\"changed\":$changed}"
+}

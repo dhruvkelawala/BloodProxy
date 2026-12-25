@@ -1,0 +1,59 @@
+package chat_completions
+
+import (
+	"context"
+	"strings"
+
+	"github.com/MoeForge/moego/ojson"
+	blood "github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitycatalog"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+)
+
+func convertOpenAIRequestToAntigravityWithModelInfo(modelName string, inputRawJSON []byte, _ bool, modelInfo *registry.ModelInfo) ([]byte, error) {
+	search := blood.BloodFlag(antigravitySupportsNativeOpenAIWebSearch(modelName, modelInfo))
+	out, ok := blood.BloodCall(4, modelName, search, string(inputRawJSON))
+	if !ok && out == "not google" && !util.IsClaudeModel(modelName) {
+		// Many tests call their model "m" or "model". Blood refuses such names, so those tests borrow a
+		// real one. Claude's names are not helped along: Blood refuses them, and the tests that need
+		// them are listed in run.sh.
+		if out, ok = blood.BloodCall(4, "gemini-3-flash", search, string(inputRawJSON)); ok {
+			named, _ := ojson.SetBytes([]byte(out), "model", modelName)
+			return named, nil
+		}
+	}
+	if ok {
+		return []byte(out), nil
+	}
+	if kind, found := strings.CutPrefix(out, "unsupported content part: "); found {
+		// Go's registry wants some JSON beside an error. Blood returns the error alone.
+		return []byte("{}"), &translatorcommon.UnsupportedPartError{Type: kind}
+	}
+	return []byte("{}"), &translatorcommon.UnsupportedPartError{Type: out}
+}
+
+type bloodStream struct{ seen []string }
+
+func ConvertAntigravityResponseToOpenAI(ctx context.Context, _ string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) [][]byte {
+	s, ok := (*param).(*bloodStream)
+	if !ok {
+		s = &bloodStream{}
+		*param = s
+	}
+	s.seen = append(s.seen, string(rawJSON))
+	out, _ := blood.BloodCall(18, append([]string{"openai", string(originalRequestRawJSON), ""}, s.seen...)...)
+	if out == "" {
+		return [][]byte{}
+	}
+	var chunks [][]byte
+	for _, line := range strings.Split(out, "\n") {
+		chunks = append(chunks, []byte(line))
+	}
+	return chunks
+}
+
+func ConvertAntigravityResponseToOpenAINonStream(_ context.Context, _ string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, _ *any) []byte {
+	out, _ := blood.BloodCall(7, string(originalRequestRawJSON), string(rawJSON))
+	return []byte(out)
+}

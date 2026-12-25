@@ -1,0 +1,293 @@
+/// The accounts and upstream keys as the router wants them: what each offers, under which names, and
+/// how it behaves.
+namespace gateway
+
+priv fn text_at(doc: std.json.Value, names: [str]) -> str { for n in names { let t = accounts.field(doc, n); if t != "" { return t } }; "" }
+priv fn int_at(doc: std.json.Value, names: [str]) -> Option<i64> {
+    for n in names {
+        let .Some(v) = doc.get_view(n) else { continue }
+        if v.as_i64() is .Some(x) { return .Some(x) }
+        if v.as_str() is .Some(t) { let n: Option<i64> = try std.num.parse_i64(t.trim()); if n is .Some(x) { return .Some(x) } }
+    }
+    .None
+}
+priv fn list_at(doc: std.json.Value, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if doc.get_view(name) is .Some(v) {
+        if v.as_str() is .Some(t) { for p in t.split(",") { if p.trim() != "" { out.push(p.trim().clone()) } } }
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { if x.as_str() is .Some(t) { if t.trim() != "" { out.push(t.trim().clone()) } } } }
+    }
+    out
+}
+
+/// Go's patterns for models left out: `*` stands for any text. Both sides are lower case.
+pub fn matches(pattern: str, name: str) -> bool {
+    if pattern == "" { return false }
+    let parts = pattern.split("*")
+    if parts.len() == 1 { return pattern == name }
+    if !name.starts_with(parts[0]) { return false }
+    let at = parts[0].len()
+    for i in 1..parts.len() {
+        if i == parts.len() - 1 { return parts[i] == "" || (name.len() - at >= parts[i].len() && name.ends_with(parts[i])) }
+        if parts[i] == "" { continue }
+        let found = name.find_from(parts[i], at) ?? return false
+        at = found + parts[i].len()
+    }
+    true
+}
+
+priv fn id_in(m: upstream.Served) -> str { upstream.json(m.entry).get("id").text() }
+/// The same model under another name.
+priv fn renamed(m: upstream.Served, id: str, title: str) -> upstream.Served {
+    let old = id_in(m)
+    let d = upstream.doc(m.entry)
+    let _ = d.put("id", id)
+    if d.get("name").exists() { let _ = d.put("name", d.get("name").text().replace(old, id)) }
+    if title != "" { let _ = d.put("display_name", title) }
+    upstream.Served { entry: d.str(), by: m.by.clone(), like: if m.like == "" { old } else { m.like.clone() } }
+}
+
+/// The models of an account after the owner's exclusions, aliases and prefix, in Go's order of doing it.
+pub fn arrange(models: Vec<upstream.Served>, excluded: Vec<str>, aliases: Vec<settings.ModelAlias>, prefix: str, only_prefixed: bool) -> Vec<upstream.Served> {
+    let left: Vec<upstream.Served> = []
+    for m in models { let id = std.text.lower(id_in(m)); if !excluded.any({ p => matches(std.text.lower(p.trim()), id) }) { left.push(m.clone()) } }
+    let named: Vec<upstream.Served> = []
+    let seen: Set<str> = Set.new()
+    for m in left {
+        let id = id_in(m)
+        let mine: Vec<settings.ModelAlias> = []
+        for a in aliases { if a.name.trim() != "" && a.alias.trim() != "" && a.name.trim() != a.alias.trim() && std.text.lower(a.name.trim()) == std.text.lower(id) { mine.push(a.clone()) } }
+        let made: Vec<upstream.Served> = []
+        for a in mine { let to = a.alias.trim().clone(); if to != id && !seen.contains(to) && !made.any({ x => id_in(x) == to }) { made.push(renamed(m, to, a.display_name.trim())) } }
+        if (mine.len() == 0 || made.len() == 0 || mine.any({ a => a.fork })) && !seen.contains(id) { seen.insert(id); named.push(m.clone()) }
+        for x in made { seen.insert(id_in(x)); named.push(x.clone()) }
+    }
+    let p = prefix.trim().clone()
+    if p == "" { return named }
+    let out: Vec<upstream.Served> = []
+    let used: Set<str> = Set.new()
+    for m in named {
+        let id = id_in(m)
+        if (!only_prefixed || p == id) && !used.contains(id) { used.insert(id.clone()); out.push(m.clone()) }
+        let long = "$p/$id"
+        if !used.contains(long) { used.insert(long.clone()); out.push(renamed(m, long, "")) }
+    }
+    out
+}
+
+/// Google's models an account has, bare families too.
+pub fn google_models(c: google.Catalog) -> Vec<upstream.Served> {
+    let known = upstream.json(ANTIGRAVITY_MODELS).items()
+    let out: Vec<upstream.Served> = []
+    for o in google.api.offers(c) {
+        let id = o.model.name()
+        let entry: str = ""
+        for k in known { if k.get("id").is(id) { entry = upstream.text_of(k.raw) } }
+        if entry == "" {
+            let d = upstream.doc("{\"id\":\"\",\"object\":\"model\",\"owned_by\":\"antigravity\",\"type\":\"antigravity\",\"display_name\":\"\",\"name\":\"\"}")
+            for f in ["id", "display_name", "name"] { let _ = d.put(f, id) }
+            // A bare family thinks at the levels its variants are for.
+            let levels: str = ""
+            for m in c.models { let v = google.variant_of(m); if v != "" && v != "tiered" && m == "$id-$v" { if levels != "" { levels.push(",") }; levels.push(upstream.quoted(v, true)) } }
+            if levels != "" { let _ = d.put_raw("thinking", "{\"levels\":[$levels]}") }
+            entry = d.str()
+        }
+        out.push(upstream.Served { entry, by: ["antigravity"] })
+    }
+    out
+}
+
+/// The catalogue for a ChatGPT plan. One nobody knows gets the largest, as in Go.
+pub fn codex_family(plan: str) -> str {
+    match std.text.lower(plan.trim()) {
+        "plus" => "codex-plus", "team" | "business" | "go" => "codex-team", "free" => "codex-free", _ => "codex-pro",
+    }
+}
+
+priv fn aliases_for(list: Vec<settings.ModelAlias>) -> Vec<router.model.Alias> {
+    let out: Vec<router.model.Alias> = []
+    for a in list { out.push(router.model.Alias { name: a.name.clone(), alias: a.alias.clone(), force: a.force_mapping }) }
+    out
+}
+priv fn names_of(models: Vec<upstream.Served>) -> Vec<str> { let out: Vec<str> = []; for m in models { out.push(id_in(m)) }; out }
+priv fn weight_of(w: Option<i64>) -> u64 { match w { .Some(n) => std.num.max(n, 0).to_u64(), .None => 1 } }
+priv fn clean_prefix(p: str) -> str {
+    let t = p.trim().clone()
+    while t.starts_with("/") { t = t[1..t.len()].clone() }
+    while t.ends_with("/") { t = t[0..t.len() - 1].clone() }
+    if t.contains("/") { "" } else { t }
+}
+
+/// One saved login as a seat and as the router's account.
+pub fn seat_of(a: accounts.Account, path: str, s: settings.Settings, catalog: Option<google.Catalog>) -> (Seat, router.account.Account) {
+    let provider = a.provider.label()
+    let d = a.doc
+    let kind = std.text.lower(accounts.field(d, "type"))
+    let plan = text_at(d, ["plan_type"])
+    if a.provider is .Codex && plan == "" { if accounts.read_claims(accounts.field(d, "id_token")) is .Some(c) { plan = c.plan.clone() } }
+    let excluded = list_at(d, "excluded_models")
+    if excluded.len() == 0 { excluded = s.oauth.excluded_models.lookup(provider) ?? [] }
+    let aliases = s.oauth.model_alias.lookup(provider) ?? []
+    let prefix = clean_prefix(accounts.field(d, "prefix"))
+    let all = match a.provider { .Claude => upstream.served("claude"), .Codex => upstream.served(codex_family(plan)), .Antigravity => match catalog { .Some(c) => google_models(c), .None => [] } }
+    let offered = arrange(all, excluded, aliases, prefix, s.routing.force_model_prefix)
+    let account_id = text_at(d, ["account_id"])
+    if a.provider is .Codex && account_id == "" { if accounts.read_claims(accounts.field(d, "id_token")) is .Some(c) { account_id = c.account_id.clone() } }
+    let headers: Vec<(str, str)> = []
+    let own = accounts.section(d, "headers")
+    for k in accounts.keys_of(own) { headers.push((k.clone(), accounts.field(own, k))) }
+    let seat = Seat {
+        id: a.id.clone(), provider: provider.clone(), index: gateway.seam.account_index(if kind == "" { provider.clone() } else { kind }, path), base_url: text_at(d, ["base_url"]), proxy: text_at(d, ["proxy_url"]),
+        headers, plan, account_id, project: text_at(d, ["project_id"]), unified: a.provider is .Antigravity && accounts.google.is_unified(d), offered: offered.clone(),
+    }
+    let r = router.account.Account {
+        id: a.id.clone(), provider, priority: int_at(d, ["priority"]) ?? 0, weight: weight_of(int_at(d, ["weight"])), disabled: a.is_disabled(), offers: names_of(offered), prefix, aliases: aliases_for(aliases),
+        account_ref: accounts.field(d, "account_ref"), never_cools: accounts.as_flag(match d.get_view("disable_cooling") { .Some(v) => .Some(v), .None => d.get_view("disable-cooling") }), rounds: int_at(d, ["request_retry", "request-retry"]),
+        can_refresh: !a.is_api_key() && a.refresh_token() != "", token_until: gateway.seam.token_until(a), shut: a.is_disabled() && a.is_blocked(), sign_in: a.standing.needs_sign_in,
+        refresh_at: gateway.seam.ns_of_ms(a.standing.next_refresh),
+    }
+    (seat, r)
+}
+
+/// An upstream key's models: the ones its config lists, or the provider's own.
+priv fn key_models(k: settings.UpstreamKey, provider: str) -> (Vec<upstream.Served>, Vec<settings.ModelAlias>) {
+    let all: Vec<upstream.Served> = if provider == "claude" { upstream.served("claude") } else if provider == "codex" { upstream.served("codex-pro") } else {
+        let out: Vec<upstream.Served> = []
+        for m in upstream.json(GEMINI_MODELS).items() { out.push(upstream.Served { entry: upstream.text_of(m.raw), by: ["gemini"] }) }
+        out
+    }
+    if k.models.len() == 0 { return (all, []) }
+    let listed: Vec<upstream.Served> = []
+    let aliases: Vec<settings.ModelAlias> = []
+    for m in k.models {
+        let name = m.name.trim().clone()
+        if name == "" { continue }
+        let shown = if m.alias.trim() == "" { name.clone() } else { m.alias.trim().clone() }
+        let entry: Option<upstream.Served> = .None
+        for x in all { if id_in(x) == name { entry = .Some(x.clone()) } }
+        let base = entry ?? upstream.Served { entry: "{\"id\":${upstream.quoted(name, true)},\"object\":\"model\",\"owned_by\":\"$provider\",\"type\":\"$provider\",\"display_name\":${upstream.quoted(name, true)}}", by: [provider.clone()] }
+        listed.push(if shown == name { base } else { renamed(base, shown, m.display_name.trim()) })
+        if shown != name { aliases.push(settings.ModelAlias { name, alias: shown, display_name: m.display_name.clone(), fork: false, force_mapping: m.force_mapping }) }
+    }
+    (listed, aliases)
+}
+
+priv fn key_seat(u: dashboard.UpKey, k: settings.UpstreamKey, s: settings.Settings) -> (Seat, router.account.Account) {
+    let (all, aliases) = key_models(k, u.provider)
+    let prefix = clean_prefix(k.prefix)
+    let offered = arrange(all, k.excluded_models, [], prefix, s.routing.force_model_prefix)
+    let headers: Vec<(str, str)> = []
+    for h in k.headers { headers.push((h.name.clone(), h.value.clone())) }
+    let seat = Seat { id: u.id.clone(), provider: u.provider.clone(), index: u.index.clone(), key: u.api_key.clone(), base_url: u.base_url.clone(), proxy: u.proxy_url.clone(), headers, account_id: k.account_id.clone(), offered: offered.clone(), mark: "key" }
+    let r = router.account.Account {
+        id: u.id.clone(), provider: u.provider.clone(), priority: k.priority, weight: weight_of(k.weight), offers: names_of(offered), prefix, aliases: aliases_for(aliases), never_cools: k.disable_cooling, rounds: k.request_retry,
+        rules: gateway.seam.rules(k.error_rules), can_refresh: false,
+    }
+    (seat, r)
+}
+
+/// Everyone who can serve requests under these settings. One account file read twice, through a link or
+/// a copy with the same id, counts once.
+pub fn everyone(all: Vec<accounts.Account>, folder: accounts.Folder, s: settings.Settings) -> (Vec<Seat>, Vec<router.account.Account>) needs { Desk } {
+    let seats: Vec<Seat> = []
+    let states: Vec<router.account.Account> = []
+    for a in all {
+        let catalog = if a.provider is .Antigravity { Desk.catalog(a.id) } else { Option<google.Catalog>.None }
+        let (seat, state) = seat_of(a, folder.path(a.id), s, catalog)
+        seats.push(seat); states.push(state)
+    }
+    for u in dashboard.up_keys(s) {
+        let k: Option<settings.UpstreamKey> = match u.provider { "claude" => if u.at < s.claude_keys.len() { .Some(s.claude_keys[u.at].common.clone()) } else { .None }, "codex" => if u.at < s.codex_keys.len() { .Some(s.codex_keys[u.at].common.clone()) } else { .None }, _ => if u.at < s.gemini_keys.len() { .Some(s.gemini_keys[u.at].common.clone()) } else { .None } }
+        if k is .Some(x) { let (seat, state) = key_seat(u, x, s); seats.push(seat); states.push(state) }
+    }
+    (seats, states)
+}
+
+pub fn mark_of(token: str) -> str { accounts.short_hash(token) }
+
+/// Puts the accounts as `accounts` knows them before the router, with any token or trouble that is new.
+pub fn seat_everyone(k: accounts.Keeper) needs { Desk, std.sys.Fs, std.sys.Clock } {
+    let now = gateway.seam.now_ns()
+    let all = k.all()
+    let (seats, states) = everyone(all, k.folder, Desk.settings())
+    Desk.seat_all(seats, states, now)
+    tell_tokens(k)
+}
+
+/// Tells the router of tokens that were renewed, or couldn't be, since it was last told.
+pub fn tell_tokens(k: accounts.Keeper) needs { Desk, std.sys.Fs, std.sys.Clock } {
+    let now = gateway.seam.now_ns()
+    for a in k.all() {
+        if a.access_token() != "" { Desk.token(a.id, mark_of(a.access_token()), renewal_of(a), now) }
+        if a.provider is .Claude && a.standing.last_refreshed != accounts.NEVER { settle_file(k, a.id) }
+        if a.standing.refresh_error is .Some(f) {
+            let (why, quiet) = gateway.seam.from_fault(a.provider, f)
+            if !quiet { Desk.no_token(a.id, "${f.code} ${a.standing.refresh_failures}", why, now) }
+        }
+    }
+}
+/// Go writes `disabled` into an account's file when it first uses it, and other tools look for it there.
+pub fn settle_file(k: accounts.Keeper, id: str) needs { Desk, std.sys.Fs } {
+    let .Some(a) = k.get(id) else { return }
+    if accounts.has_key(a.doc, "disabled") || !Desk.first_use(id) { return }
+    let _ = k.folder.edit(id, [("disabled", .Some(accounts.flag_value(false)))])
+}
+
+pub fn renewal_of(a: accounts.Account) -> router.account.Renewal { router.account.Renewal { until: gateway.seam.token_until(a), next: gateway.seam.ns_of_ms(a.standing.next_refresh), rotated: !(a.provider is .Antigravity) } }
+
+/// Where Go keeps an account's catalogue, so that either proxy has it at once after a restart.
+const CATALOG_FIELD: str = "antigravity_capability_hints"
+
+/// The catalogue saved in an account's file, if it is this project's.
+pub fn saved_catalog(a: accounts.Account) -> Option<google.Catalog> {
+    let h = accounts.section(a.doc, CATALOG_FIELD)
+    let ids = list_at(h, "model_ids")
+    if ids.len() == 0 || accounts.field(h, "project_id") != accounts.field(a.doc, "project_id") { return .None }
+    .Some(google.Catalog { models: ids })
+}
+
+priv fn catalog_value(a: accounts.Account, c: google.Catalog, base: str, now: i64) -> std.json.Value {
+    let ids = c.models.clone()
+    ids.sort()
+    let list: str = ""
+    for id in ids { if list != "" { list.push(",") }; list.push(upstream.quoted(id, true)) }
+    let v = accounts.parse_doc("{\"model_ids\":[$list]}") ?? accounts.empty_doc()
+    accounts.put_known(mut v, "project_id", accounts.field(a.doc, "project_id"))
+    accounts.put_text(mut v, "endpoint", base)
+    accounts.put_text(mut v, "route_fingerprint", accounts.hash_hex("$base\0${google.request.AGENT}"))
+    accounts.put_text(mut v, "grant_fingerprint", accounts.hash_hex("${a.outer_token()}\0${a.refresh_token()}\0${std.text.lower(a.email())}\0${std.text.lower(accounts.field(a.doc, "account_id"))}"))
+    accounts.put_text(mut v, "updated_at", accounts.stamp(now))
+    accounts.put_text(mut v, "expires_at", accounts.stamp(now + 3 * accounts.HOUR))
+    v
+}
+
+/// Asks Google what each account may use, when that's due. True when something changed.
+pub fn refresh_catalogs(k: accounts.Keeper, now_or_never: bool) -> bool needs { Desk, pipe.Bridge, std.sys.Fs, std.sys.Clock } {
+    let changed = false
+    for a in k.all() {
+        let now = accounts.now_ms()
+        if !(a.provider is .Antigravity) || a.is_disabled() || !a.has_valid_token(now) || (!now_or_never && !Desk.catalog_due(a.id, now)) { continue }
+        let .Some(seat) = Desk.seat(a.id) else { continue }
+        let who = google.request.Account { token: a.access_token(), project: seat.project.clone(), base_url: seat.base_url.clone(), unified: seat.unified }
+        let sent = google.request.ask_catalog(who)
+        let got = fetch("POST", sent.url, sent.headers, std.bytes.of_str(sent.body), seat.proxy, 30_000)
+        let c: Option<google.Catalog> = match got { .Some(r) => if r.status == 200 { google.read_catalog(r.body) } else { .None }, .None => .None }
+        if c is .Some(x) {
+            if x.models.len() > 0 {
+                Desk.set_catalog(a.id, .Some(x.clone()), now)
+                changed = true
+                let old = accounts.section(a.doc, CATALOG_FIELD)
+                let fresh = catalog_value(a, x, google.request.address(who), now)
+                if !accounts.same_field(old, fresh, "model_ids") || !accounts.same_field(old, fresh, "grant_fingerprint") || !accounts.has_key(a.doc, "disabled") {
+                    let edits: Vec<(str, Option<std.json.Value>)> = [(CATALOG_FIELD.clone(), .Some(fresh))]
+                    if !accounts.has_key(a.doc, "disabled") { edits.push(("disabled", .Some(accounts.flag_value(false)))) }
+                    let _ = k.folder.edit(a.id, edits)
+                }
+                continue
+            }
+        }
+        Desk.set_catalog(a.id, .None, now)
+    }
+    if changed { let _ = try k.reload() }
+    changed
+}

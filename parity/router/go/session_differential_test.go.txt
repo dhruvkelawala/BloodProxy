@@ -1,0 +1,396 @@
+package session
+
+import (
+	"fmt"
+	"math/rand"
+	"net/http"
+	"os"
+	"reflect"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+)
+
+func trials() int {
+	n, _ := strconv.Atoi(os.Getenv("BP_TRIALS"))
+	return max(n, 1)
+}
+
+func pick[T any](r *rand.Rand, from []T) T { return from[r.Intn(len(from))] }
+
+var idWords = []string{"a", "b", "s1", "s2", "main", "root", "false", "0", " s1 ", "s1:agent:x", "s1:agent~y", "", " ", "x:y", "11111111-2222-3333-4444-555555555555", "\u00e9\u00e8", "\u0007", "-7",
+	"/root/worker", "/worker", "thread_spawn", "guardian", "user_abc_account__session_aaaa-bbbb", "_session_", `{"session_id":"s1","parent_session_id":"s2","agent_id":"b"}`, `{"session_id":"s3","subagent_id":"main"}`,
+	`{"session_id":5}`, "{bad", strings.Repeat("k", 256), strings.Repeat("k", 257), strings.Repeat("\u00e9", 120), "\u00a0s1", "s\x7f1"}
+
+var bodyKeys = []string{"metadata", "request", "contents", "labels", "extra_body", "conversation", "id", "session_id", "sessionId", "sessionID", "child_session_id", "childSessionId", "task_id", "taskId", "taskID",
+	"action_id", "actionId", "actionID", "thread_id", "threadId", "conversation_id", "conversationId", "chat_id", "chatId", "prompt_cache_key", "promptCacheKey", "parent_session_id", "parentSessionId", "parentSessionID",
+	"parent_thread_id", "parentThreadId", "parentThreadID", "forked_from_thread_id", "forked_from_id", "parent_conversation_id", "parentConversationID", "parent_id", "parentId", "parentID", "parent_task_id", "parentTaskId",
+	"parent_action_id", "parentActionId", "parent_session", "parentSession", "parent_subagent_id", "parentSubagentId", "forkSource", "fork_source", "previousSessionId", "previous_session_id", "parent_agent_id", "parentAgentId",
+	"agent_id", "subagent_id", "user_id", "cachedContent", "cached_content", "cascade_id", "root_cascade_id", "parent_cascade_id"}
+
+var headerNames = []string{"X-Claude-Code-Session-Id", "X-Claude-Code-Agent-Id", "X-Claude-Code-Parent-Agent-Id", "Session-Id", "Session_id", "Thread-Id", "Thread_id", "X-Codex-Parent-Thread-Id", "X-Codex-Turn-Metadata",
+	"X-Openai-Subagent", "X-Http-Session-Id", "X-Session-Id", "X-Session-Affinity", "X-Parent-Session-Id", "X-Parent-Session-Affinity", "X-Parent-Id", "X-Slot-Session-Id", "X-Parent-Slot-Session-Id", "X-Task-Id", "X-Task_id",
+	"X-Parent-Task-Id", "X-Conversation-Id", "X-Parent-Conversation-Id", "X-Thread-Id", "X-Parent-Thread-Id", "X-Client-Request-Id", "X-Agent-Id", "X-Parent-Agent-Id"}
+
+func gap(r *rand.Rand) string { return pick(r, []string{"", "", "", " ", "\n", "\t "}) }
+
+func quote(r *rand.Rand, s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, c := range s {
+		switch {
+		case c == '"' || c == '\\':
+			b.WriteByte('\\')
+			b.WriteRune(c)
+		case c < 32 || c == 0x7f || r.Intn(25) == 0:
+			if c > 0xffff {
+				c -= 0x10000
+				fmt.Fprintf(&b, `\u%04x\u%04x`, 0xd800+c>>10, 0xdc00+c&0x3ff)
+			} else {
+				fmt.Fprintf(&b, `\u%04x`, c)
+			}
+		case c == '/' && r.Intn(2) == 0:
+			b.WriteString(`\/`)
+		default:
+			b.WriteRune(c)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func scalar(r *rand.Rand, words []string) string {
+	switch r.Intn(14) {
+	case 0:
+		return pick(r, []string{"null", "true", "false"})
+	case 1:
+		return pick(r, []string{"0", "7", "-7", "1.5", "1e3", "123456789012345678901234567890", "1.0", "-0.25", "2e-7", "1E+2"})
+	}
+	return quote(r, pick(r, words))
+}
+
+func object(r *rand.Rand, keys, words []string, members, depth int) string {
+	var b strings.Builder
+	b.WriteString("{" + gap(r))
+	for i := r.Intn(members + 1); i > 0; i-- {
+		k := pick(r, keys)
+		b.WriteString(quote(r, k) + gap(r) + ":" + gap(r))
+		nested := k == "metadata" || k == "request" || k == "labels" || k == "extra_body" || k == "conversation" || k == "forkSource" || k == "fork_source"
+		switch {
+		case depth > 0 && (nested && r.Intn(5) > 0 || r.Intn(20) == 0):
+			b.WriteString(object(r, keys, words, 3, depth-1))
+		case r.Intn(30) == 0:
+			b.WriteString("[" + scalar(r, words) + "," + gap(r) + scalar(r, words) + "]")
+		default:
+			b.WriteString(scalar(r, words))
+		}
+		b.WriteString(gap(r))
+		if i > 1 {
+			b.WriteString("," + gap(r))
+		}
+	}
+	b.WriteString("}")
+	return b.String()
+}
+
+func differ(t *testing.T, bad *int, format string, args ...any) {
+	*bad++
+	if *bad <= 8 {
+		t.Errorf(format, args...)
+	}
+}
+
+func TestDifferentialSessionInfo(t *testing.T) {
+	r, bad, named := rand.New(rand.NewSource(1)), 0, 0
+	for i := 0; i < trials(); i++ {
+		h := http.Header{}
+		for n := r.Intn(4); n > 0; n-- {
+			name := pick(r, headerNames)
+			v := pick(r, idWords)
+			if name == "X-Codex-Turn-Metadata" {
+				v = object(r, []string{"session_id", "thread_id", "parent_thread_id", "forked_from_thread_id", "forked_from_id", "agent_name", "subagent_kind"}, idWords, 4, 0)
+			}
+			h.Add(name, v)
+		}
+		keys := bodyKeys
+		if r.Intn(2) == 0 { // a few keys, so that they meet
+			keys = []string{pick(r, bodyKeys), pick(r, bodyKeys), pick(r, bodyKeys), "metadata", "request", "labels", "session_id", "user_id", "cascade_id"}
+		}
+		body := object(r, keys, idWords, 6, 2)
+		if r.Intn(12) == 0 {
+			body = ""
+		}
+		meta := map[string]any{}
+		if r.Intn(6) == 0 {
+			meta[cliproxyexecutor.ExecutionSessionMetadataKey] = pick(r, idWords)
+		}
+		if r.Intn(3) == 0 {
+			meta[cliproxyexecutor.CallerScopeMetadataKey] = "scope"
+		}
+		want, okWant := goExtractSessionInfo(h, []byte(body), meta)
+		got, ok := ExtractSessionInfo(h, []byte(body), meta)
+		if okWant {
+			named++
+		}
+		if ok != okWant || !reflect.DeepEqual(got, want) {
+			differ(t, &bad, "headers %q body %s\n  go    %+v %v\n  blood %+v %v", h, body, want, okWant, got, ok)
+		}
+		if w, g := goClaudeMetadataSessionID([]byte(body)), ClaudeMetadataSessionID([]byte(body)); w != g {
+			differ(t, &bad, "claude session of %s: go %q blood %q", body, w, g)
+		}
+	}
+	t.Logf("differential session info: %d inputs, %d named a session, %d differences", trials(), named, bad)
+}
+
+var talkKeys = []string{"system", "messages", "role", "content", "text", "type", "input", "instructions", "parts", "contents", "systemInstruction", "system_instruction", "request", "image_url", "inlineData", "inline_data",
+	"fileData", "source", "media_type", "mimeType", "mime_type", "url", "uri", "data", "cachedContent", "cached_content", "steps", "tool_calls", "function_call", "functionCall", "functionResponse", "thought", "thoughtSignature",
+	"extra_content", "google", "cache_control", "id", "arguments"}
+var talkWords = []string{"user", "assistant", "system", "developer", "model", "tool", " User ", "hello", "hello world, this is a longer line of text that goes on past fifty characters for sure", "text", "image", "input_text",
+	"output_text", "message", "user_input", "system_instruction", "developer_instruction", "thinking", "reasoning", "function_call", "function_call_output", "tool_use", "tool_result", "compaction", "", "  ", "a\r\nb\rc",
+	"<think>x</think> after", "one <THINKING>\n y</thinking>\n two", "<think>open", "at 2026-12-24T10:11:12Z ok", "2026-12-24 10:11:12.123+0100", "x2026-12-24T10:11:12", "2026-12-24T10:11:12.5x",
+	"id 11111111-2222-4333-8444-555555555555.", "11111111-2222-7333-8444-555555555555", "\u00e9 caf\u00e9 \u4f60\u597d", "<b>&\u2028\u2029", "\U0001F600 smile", "\u00a0nbsp\u00a0"}
+
+func talk(r *rand.Rand, depth int) string {
+	switch n := r.Intn(10); {
+	case depth == 0 || n < 3:
+		return scalar(r, talkWords)
+	case n < 5:
+		var b strings.Builder
+		b.WriteString("[")
+		for i := r.Intn(4); i >= 0; i-- {
+			b.WriteString(gap(r) + talk(r, depth-1))
+			if i > 0 {
+				b.WriteString(",")
+			}
+		}
+		return b.String() + "]"
+	}
+	var b strings.Builder
+	b.WriteString("{")
+	for i := r.Intn(4); i >= 0; i-- {
+		b.WriteString(quote(r, pick(r, talkKeys)) + ":" + gap(r) + talk(r, depth-1))
+		if i > 0 {
+			b.WriteString("," + gap(r))
+		}
+	}
+	return b.String() + "}"
+}
+
+func turn(r *rand.Rand, roles []string, name string) string {
+	return "{" + quote(r, "role") + ":" + quote(r, pick(r, roles)) + "," + quote(r, name) + ":" + talk(r, 2) + "}"
+}
+
+func conversation(r *rand.Rand) (sdktranslator.Format, string) {
+	many := func(roles []string, name string) string {
+		var s []string
+		for i := r.Intn(5); i >= 0; i-- {
+			if r.Intn(6) == 0 {
+				s = append(s, talk(r, 2))
+			} else {
+				s = append(s, turn(r, roles, name))
+			}
+		}
+		return "[" + strings.Join(s, ",") + "]"
+	}
+	switch r.Intn(6) {
+	case 0:
+		return "claude", `{"system":` + talk(r, 2) + `,"messages":` + many([]string{"user", "assistant", "system"}, "content") + "}"
+	case 1:
+		return "openai", `{"messages":` + many([]string{"user", "assistant", "system", "developer", "tool"}, "content") + "}"
+	case 2:
+		return pick(r, []sdktranslator.Format{"openai-response", "codex"}), `{"instructions":` + talk(r, 1) + `,"input":` + many([]string{"user", "assistant", "developer"}, "content") + "}"
+	case 3:
+		g := `{"systemInstruction":` + talk(r, 2) + `,"contents":` + many([]string{"user", "model", ""}, "parts") + "}"
+		if r.Intn(2) == 0 {
+			return "antigravity", `{"request":` + g + "}"
+		}
+		return "gemini", g
+	case 4:
+		return "interactions", `{"system_instruction":` + talk(r, 1) + `,"input":` + talk(r, 3) + "}"
+	}
+	return pick(r, []sdktranslator.Format{"claude", "openai", "openai-response", "codex", "gemini", "antigravity", "interactions", ""}), talk(r, 4)
+}
+
+func TestDifferentialDerivedID(t *testing.T) {
+	r, bad, made := rand.New(rand.NewSource(2)), 0, 0
+	for i := 0; i < trials(); i++ {
+		f, body := conversation(r)
+		scope := pick(r, []string{"", " s ", "caller<&>"})
+		want, got := goDeriveID(f, []byte(body), scope), DeriveID(f, []byte(body), scope)
+		if want != "" {
+			made++
+		}
+		if want != got {
+			differ(t, &bad, "%s %s\n  go    %q\n  blood %q", f, body, want, got)
+		}
+	}
+	t.Logf("differential derived id: %d inputs, %d got an id, %d differences", trials(), made, bad)
+}
+
+func TestDifferentialTurns(t *testing.T) {
+	r, bad, count := rand.New(rand.NewSource(3)), 0, 0
+	for i := 0; i < trials(); i++ {
+		f, body := conversation(r)
+		if i%200 == 0 { // something past the sampling threshold
+			body = strings.Replace(body, "hello", strings.Repeat("hello \u00e9 <think>a</think> ", 1500), 1)
+		}
+		want, got := goExtractCanonicalTurns(f, []byte(body)), ExtractCanonicalTurns(f, []byte(body))
+		count += len(want)
+		if len(want) != len(got) || len(want) > 0 && !reflect.DeepEqual(want, got) {
+			differ(t, &bad, "%s %.600s\n  go    %+.900v\n  blood %+.900v", f, body, want, got)
+			continue
+		}
+		for k := range want {
+			if a, b := goFastTurnFingerprint(want[k]), FastTurnFingerprint(want[k]); a != b {
+				differ(t, &bad, "fingerprint of %+v: go %s blood %s", want[k], a, b)
+			}
+		}
+	}
+	t.Logf("differential turns: %d inputs, %d turns, %d differences", trials(), count, bad)
+}
+
+// Random histories of one matcher, each run whole in Blood and step by step in Go.
+func TestDifferentialMatcher(t *testing.T) {
+	r, bad, asked, random := rand.New(rand.NewSource(4)), 0, 0, 0
+	base := bloodEpoch
+	for asked < trials() {
+		now := base
+		cfg := MerklePrefixMatcherConfig{TTL: 10 * time.Minute, NowFunc: func() time.Time { return now }}
+		if r.Intn(3) == 0 {
+			cfg.MaxGroups = 3 + r.Intn(4)
+		}
+		if r.Intn(4) == 0 {
+			cfg.MaxTurns = 3
+		}
+		m := NewMerklePrefixMatcherWithConfig(cfg)
+		run := bloodRun{TTL: int64(m.ttl), Turns: m.maxTurns, Groups: m.maxGroups, Marks: m.maxPrefixes, All: true}
+		var want []bloodAnswer
+		var sessions = []string{"lcp:none"}
+		words := []string{"a", "b", "c", "d"}[:2+r.Intn(3)]
+		for step := 5 + r.Intn(40); step > 0; step-- {
+			now = now.Add(time.Duration(r.Intn(200)) * time.Second)
+			var marks []string
+			least := 1 + r.Intn(2)
+			for n := least + r.Intn(6); n > 0; n-- {
+				marks = append(marks, pick(r, words))
+			}
+			if least == 2 {
+				marks[0] = "sys"
+			}
+			space := pick(r, []string{"lcp:v1::claude::m::c", "lcp:v1::antigravity::*::c"})
+			tail, env := extractTailFingerprints(marks), fallbackEnvironmentDigest(marks, least)
+			account, session := pick(r, []string{"x", "y", "z"}), ""
+			if r.Intn(3) == 0 {
+				session = pick(r, sessions)
+			}
+			o := bloodOp{Now: now.Sub(bloodEpoch).Nanoseconds() + 1<<40, Space: space, Trail: trailOf(marks, tail, env, least), Account: account, Session: session, Sessions: []string{}}
+			generation := int(m.goCurrentGeneration()) + 1
+			switch r.Intn(13) {
+			case 0, 1, 2:
+				o.Op = "find"
+			case 3:
+				o.Op = "peek"
+			case 4, 5, 6:
+				o.Op, o.Fenced = "bind", r.Intn(2) == 0
+				if o.Fenced {
+					o.Since = uint64(r.Intn(generation))
+				}
+			case 7:
+				o.Op = "touch"
+			case 8:
+				o.Op, o.Since = "remove", uint64(r.Intn(generation))
+			case 9:
+				o.Op, o.Session, o.Since = "unbind", pick(r, sessions), uint64(r.Intn(generation))
+			case 10:
+				o.Op = "release_account"
+			case 11:
+				o.Op, o.Sessions = "release_sessions", []string{pick(r, sessions), pick(r, sessions)}
+			case 12:
+				o.Op, o.Session = "holder", pick(r, sessions)
+			}
+			past := "past"
+			if cfg.MaxGroups > 0 {
+				past = "" // with room for three releases, what is remembered depends on Go's map order
+			}
+			for _, x := range []bloodOp{o, {Op: past, Now: o.Now, Space: space, Trail: o.Trail, Sessions: []string{}}, {Op: "clock", Now: o.Now, Trail: trailOf(nil, nil, "", 0), Sessions: []string{}}} {
+				run.Ops = append(run.Ops, x)
+				want = append(want, goStep(m, x))
+			}
+			if a := want[len(want)-3]; o.Op == "bind" && a.OK {
+				sessions = append(sessions, a.Session)
+			}
+			asked++
+		}
+		var got []bloodAnswer
+		bloodJSON("prefix", run, nil, &got)
+		for i := range got {
+			got[i].Accounts = nil
+		}
+		if reflect.DeepEqual(got, want) {
+			continue
+		}
+		// Go walks its maps in random order, so some histories have several right answers.
+		same := false
+		for try := 0; try < 1000 && !same; try++ {
+			again := NewMerklePrefixMatcherWithConfig(cfg)
+			var other []bloodAnswer
+			for _, x := range run.Ops {
+				now = bloodEpoch.Add(time.Duration(x.Now - 1<<40))
+				other = append(other, goStep(again, x))
+			}
+			same = reflect.DeepEqual(got, other)
+		}
+		if same {
+			random++
+			continue
+		}
+		for i := range want {
+			if !reflect.DeepEqual(got[i], want[i]) {
+				differ(t, &bad, "step %d of %d: %+v\n  go    %+v\n  blood %+v", i/3, len(want)/3, run.Ops[i], want[i], got[i])
+				break
+			}
+		}
+	}
+	t.Logf("differential matcher: %d operations, %d histories where Go's answer varies and Blood's is one of them, %d differences", asked, random, bad)
+}
+
+func goStep(m *MerklePrefixMatcher, o bloodOp) (a bloodAnswer) {
+	marks, tail, env, least := o.Trail.Marks, o.Trail.Tail, o.Trail.Setting, o.Trail.Least
+	switch o.Op {
+	case "find":
+		a = answerOf(m.goMatchFingerprintsWithContext(o.Space, marks, tail, env, least))
+	case "peek":
+		a = answerOf(m.goPeekFingerprintsWithContext(o.Space, marks, tail, env, least))
+	case "bind":
+		x, ok := m.gobindFingerprintsWithSessionIDGuarded(o.Space, marks, tail, env, least, o.Account, o.Session, o.Since, o.Fenced)
+		a = bloodAnswer{OK: ok, Session: x.SessionID, Parent: x.ParentSessionID, Fork: x.IsFork, Compaction: x.IsCompaction, Moved: x.CrossAccount, Kind: x.NodeKind, Touched: x.AccessNumber}
+	case "touch":
+		a.OK = m.gotouchFingerprintsWithSessionIDGuarded(o.Space, marks, tail, env, least, o.Account, o.Session, 0, false)
+	case "remove":
+		a.OK = m.goRemoveFingerprintsBefore(o.Space, marks, o.Account, o.Since)
+	case "unbind":
+		a.OK = m.goUnbindSessionBefore(o.Space, o.Session, o.Account, o.Since)
+	case "release_account":
+		a.Count = uint64(m.goInvalidateAuthCount(o.Account))
+	case "release_sessions":
+		a.Count = uint64(m.goInvalidateSessions(o.Sessions))
+	case "holder":
+		if x, ok := m.gopeekLatestSessionBinding(o.Space, o.Session); ok {
+			a = bloodAnswer{OK: true, Account: x.AuthID, Moved: x.CrossAccount}
+		}
+	case "past":
+		a.Account, a.Moved, a.OK = m.goReleasedHistory(o.Space, marks, least)
+	case "clock":
+		a.Touched = m.goCurrentGeneration()
+	}
+	return a
+}
+
+func answerOf(x MerklePrefixMatch, ok bool) bloodAnswer {
+	return bloodAnswer{OK: ok, Account: x.AuthID, Last: x.PreviousAuthID, Session: x.SessionID, Bound: x.BoundSessionID, Parent: x.ParentSessionID, Length: x.PrefixLength, Fork: x.IsFork,
+		Compaction: x.IsCompaction, Moved: x.CrossAccount, Kind: x.NodeKind, Touched: x.AccessNumber}
+}

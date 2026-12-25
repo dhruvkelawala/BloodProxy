@@ -1,0 +1,236 @@
+/// The id derived from how a conversation opens: a hash of its instructions' first characters and its
+/// first user turn, which every later turn of the conversation repeats.
+namespace router.session
+
+const INSTRUCTION_CHARS: u64 = 50
+
+/// Collects either one instruction's opening characters or the user turn's parts, never both.
+priv struct Sink { instructing: bool, chars: u64 = 0, text: Vec<u8> = [], parts: Vec<u8> = [], count: u64 = 0 }
+
+priv fn full(s: Sink) -> bool { s.instructing && s.chars >= INSTRUCTION_CHARS }
+
+priv fn push_text(mut s: Sink, value: [u8]) {
+    if full(s) || value.len() == 0 { return }
+    if s.chars > 0 {
+        s.text.push('\n')
+        s.chars += 1
+        if full(s) { return }
+    }
+    let i: u64 = 0
+    while i < value.len() && !full(s) {
+        let n = std.num.max(router.json.width(value, i), 1)
+        for k in 0..n { s.text.push(value[i + k]) }
+        s.chars += 1
+        i += n
+    }
+}
+
+priv fn part(mut s: Sink, kind: str, mime: [u8], value: [u8]) {
+    if s.instructing {
+        if kind == "text" { push_text(mut s, value) }
+        return
+    }
+    if s.count > 0 { s.parts.push(',') }
+    s.count += 1
+    router.json.push(mut s.parts, "{\"kind\":")
+    router.json.push_quoted(mut s.parts, std.bytes.of_str(kind))
+    if mime.len() > 0 { router.json.push(mut s.parts, ",\"mime\":"); router.json.push_quoted(mut s.parts, mime) }
+    router.json.push(mut s.parts, ",\"value\":")
+    router.json.push_quoted(mut s.parts, value)
+    s.parts.push('}')
+}
+
+priv fn trimmed(b: [u8], options: [router.json.Node]) -> Vec<u8> {
+    for n in options {
+        if !n.present() { continue }
+        return if n.is_text() { std.bytes.of_str(router.text.trim(router.json.decoded(b, n))) } else { [] }
+    }
+    []
+}
+
+priv fn low(b: [u8], n: router.json.Node) -> str { if n.is_text() { router.text.key(router.json.decoded(b, n)) } else { "" } }
+priv fn at_last(b: [u8], o: router.json.Node, name: str) -> router.json.Node { router.json.last(b, o, name) }
+priv fn one_of(a: router.json.Node, c: router.json.Node) -> router.json.Node { if a.present() { a } else { c } }
+
+priv fn visit(b: [u8], v: router.json.Node, role: str, mut s: Sink) {
+    if !v.present() || full(s) { return }
+    if v.is_text() {
+        let t = std.bytes.of_str(router.json.decoded(b, v))
+        if !t.is_empty() { part(mut s, "text", [], t) }
+        return
+    }
+    if v.is_array() {
+        let at: u64 = 0
+        while router.json.next(b, v, mut at) is .Some(m) {
+            visit(b, m.value, "", mut s)
+            if full(s) { return }
+        }
+        return
+    }
+    if !v.is_object() {
+        if !s.instructing && router.json.canonical(b, v, "") is .Some(t) { part(mut s, "json", [], t) }
+        return
+    }
+    let text = at_last(b, v, "text")
+    if text.is_text() {
+        let t = std.bytes.of_str(router.json.decoded(b, text))
+        if !t.is_empty() { part(mut s, "text", [], t) }
+        return
+    }
+    let content = at_last(b, v, "content")
+    if content.present() { visit(b, content, "", mut s); return }
+    let parts = at_last(b, v, "parts")
+    if parts.present() { visit(b, parts, "", mut s); return }
+    let image = at_last(b, v, "image_url")
+    if image.present() { media(b, "image", image, "", mut s); return }
+    let inline_camel = at_last(b, v, "inlineData")
+    let inline_snake = at_last(b, v, "inline_data")
+    if one_of(inline_camel, inline_snake).present() { media(b, "inline_data", one_of(inline_camel, inline_snake), "", mut s); return }
+    let file_camel = at_last(b, v, "fileData")
+    let file_snake = at_last(b, v, "file_data")
+    if one_of(file_camel, file_snake).present() { media(b, "file", one_of(file_camel, file_snake), "", mut s); return }
+    let source = at_last(b, v, "source")
+    if source.present() { media(b, low(b, at_last(b, v, "type")), source, low(b, at_last(b, v, "media_type")), mut s); return }
+    for n in [content, parts, image, inline_camel, inline_snake, file_camel, file_snake, source] { if n.exists() { return } }
+    if s.instructing { return }
+    if router.json.canonical(b, v, role) is .Some(t) { part(mut s, "json", [], t) }
+}
+
+priv fn media(b: [u8], named: str, v: router.json.Node, mime: str, mut s: Sink) {
+    let kind = if named == "" { "media" } else { named.clone() }
+    if v.is_text() {
+        let t = std.bytes.of_str(router.json.decoded(b, v))
+        if !t.is_empty() { part(mut s, kind, std.bytes.of_str(mime), t) }
+        return
+    }
+    if !v.is_object() { visit(b, v, "", mut s); return }
+    if s.instructing && kind != "text" { return }
+    let own = trimmed(b, [at_last(b, v, "mimeType"), at_last(b, v, "mime_type"), at_last(b, v, "media_type")])
+    let data = trimmed(b, [at_last(b, v, "url"), at_last(b, v, "uri"), at_last(b, v, "fileUri"), at_last(b, v, "file_uri"), at_last(b, v, "data")])
+    if !data.is_empty() { part(mut s, kind, if own.is_empty() { std.bytes.of_str(mime) } else { own }, data) }
+}
+
+/// A turn's content by whichever of its three names holds it, or the turn itself when it has none.
+priv fn content_of(b: [u8], o: router.json.Node) -> (router.json.Node, bool) {
+    let any = false
+    for name in ["content", "parts", "text"] {
+        let n = at_last(b, o, name)
+        if n.present() { return (n, false) }
+        any = any || n.exists()
+    }
+    if any { (router.json.Node {}, false) } else { (o, true) }
+}
+
+priv fn instruct(b: [u8], v: router.json.Node, role: str, mut notes: Vec<Vec<u8>>) {
+    let s = Sink { instructing: true }
+    visit(b, v, role, mut s)
+    if s.chars > 0 { notes.push(s.text) }
+}
+
+priv fn instruct_whole(b: [u8], v: router.json.Node, mut notes: Vec<Vec<u8>>) {
+    instruct(b, if v.is_object() { content_of(b, v).0 } else { v }, "", mut notes)
+}
+
+/// Reads turns until the first user turn with something in it.
+priv fn turns(b: [u8], list: router.json.Node, mut notes: Vec<Vec<u8>>, mut user: Sink) {
+    if !list.is_array() { return }
+    let at: u64 = 0
+    while router.json.next(b, list, mut at) is .Some(m) {
+        if !m.value.is_object() { continue }
+        let content = at_last(b, m.value, "content")
+        match low(b, at_last(b, m.value, "role")) {
+            "system" | "developer" => instruct(b, content, "", mut notes),
+            "user" => { visit(b, content, "", mut user); if user.count > 0 { return } },
+            _ => {},
+        }
+    }
+}
+
+/// One entry of an `interactions` input. True once the user's own turn has been read.
+priv fn entry(b: [u8], v: router.json.Node, inherited: str, mut notes: Vec<Vec<u8>>, mut user: Sink) -> bool {
+    if v.is_array() { return entries(b, v, inherited, mut notes, mut user) }
+    if v.is_text() { visit(b, v, "", mut user); return true }
+    if !v.is_object() { return false }
+    let own = low(b, at_last(b, v, "role"))
+    let role = if own == "" { inherited.clone() } else { own.clone() }
+    let steps = at_last(b, v, "steps")
+    if steps.is_array() { return entries(b, steps, role, mut notes, mut user) }
+    let (content, itself) = content_of(b, v)
+    let passed = if itself && role != "" && own == "" { role.clone() } else { "" }
+    let kind = low(b, at_last(b, v, "type"))
+    if role == "system" || role == "developer" || kind == "system_instruction" || kind == "developer_instruction" {
+        instruct(b, content, passed, mut notes)
+        return false
+    }
+    if role == "user" || kind == "user_input" || ((kind == "message" || kind == "") && role == "") {
+        visit(b, content, passed, mut user)
+        return true
+    }
+    false
+}
+
+priv fn entries(b: [u8], list: router.json.Node, role: str, mut notes: Vec<Vec<u8>>, mut user: Sink) -> bool {
+    let at: u64 = 0
+    while router.json.next(b, list, mut at) is .Some(m) { if entry(b, m.value, role, mut notes, mut user) { return true } }
+    false
+}
+
+priv fn field(mut h: Vec<u8>, name: str, value: [u8]) {
+    router.json.push(mut h, name)
+    router.json.push_quoted(mut h, value)
+}
+
+/// `ctx:v1:` and a hash, or nothing when no user turn has any content.
+pub fn derive(format: str, body: [u8], caller_scope: str) -> str {
+    if !router.json.valid(body) { return "" }
+    let root = router.json.parse(body)
+    if !root.is_object() || router.json.overflows(body) { return "" }
+    let kind = router.text.trim(format)
+    let notes: Vec<Vec<u8>> = []
+    let user = Sink { instructing: false }
+    let resource: Vec<u8> = []
+    if router.text.same(kind, "gemini") || router.text.same(kind, "antigravity") {
+        let inner = at_last(body, root, "request")
+        let g = if inner.is_object() { inner } else { root }
+        resource = trimmed(body, [at_last(body, g, "cachedContent"), at_last(body, g, "cached_content")])
+        let system = one_of(at_last(body, g, "systemInstruction"), at_last(body, g, "system_instruction"))
+        if system.present() { instruct_whole(body, system, mut notes) }
+        gemini_turns(body, at_last(body, g, "contents"), mut user)
+    } else if router.text.same(kind, "interactions") {
+        let system = one_of(at_last(body, root, "system_instruction"), at_last(body, root, "systemInstruction"))
+        if system.present() { instruct_whole(body, system, mut notes) }
+        let _found = entry(body, at_last(body, root, "input"), "", mut notes, mut user)
+    } else if router.text.same(kind, "openai-response") || router.text.same(kind, "codex") {
+        instruct(body, at_last(body, root, "instructions"), "", mut notes)
+        let input = at_last(body, root, "input")
+        if input.is_text() { visit(body, input, "", mut user) } else { turns(body, input, mut notes, mut user) }
+    } else {
+        if router.text.same(kind, "claude") { instruct(body, at_last(body, root, "system"), "", mut notes) }
+        turns(body, at_last(body, root, "messages"), mut notes, mut user)
+    }
+    if user.count == 0 { return "" }
+    let h: Vec<u8> = []
+    field(mut h, "{\"version\":", std.bytes.of_str("cpa-session-root-v1"))
+    field(mut h, ",\"format\":", std.bytes.of_str(format))
+    field(mut h, ",\"caller_scope\":", std.bytes.of_str(router.text.trim(caller_scope)))
+    for i in 0..notes.len() { field(mut h, if i == 0 { ",\"instructions\":[" } else { "," }, notes[i]) }
+    if !notes.is_empty() { h.push(']') }
+    router.json.push(mut h, ",\"user\":[")
+    for c in user.parts { h.push(c) }
+    h.push(']')
+    if !resource.is_empty() { field(mut h, ",\"resource\":", resource) }
+    h.push('}')
+    "ctx:v1:${router.text.hex(std.crypto.sha256(h))}"
+}
+
+priv fn gemini_turns(b: [u8], contents: router.json.Node, mut user: Sink) {
+    if !contents.is_array() { return }
+    let at: u64 = 0
+    while router.json.next(b, contents, mut at) is .Some(m) {
+        if !m.value.is_object() { continue }
+        let role = at_last(b, m.value, "role")
+        if role.present() && (!role.is_text() || !(low(b, role) == "" || low(b, role) == "user")) { continue }
+        visit(b, content_of(b, m.value).0, "", mut user)
+        if user.count > 0 { return }
+    }
+}

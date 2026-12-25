@@ -1,0 +1,142 @@
+// Package bloodcall asks the Blood port of the auth code (accounts/) for an answer. It exists only in the
+// overlay that parity/accounts/run.sh builds.
+package bloodcall
+
+/*
+#include <stdint.h>
+#include <stddef.h>
+int64_t bp_go_accounts(const uint8_t *, size_t, const uint8_t *, size_t, uint8_t *, size_t);
+*/
+import "C"
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+	"unsafe"
+)
+
+var (
+	mu    sync.Mutex
+	asked = map[string]bool{}
+)
+
+// caller names the Go test on whose goroutine we are, so that the report can say which tests Blood answered.
+func caller() string {
+	pcs := make([]uintptr, 64)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(3, pcs)])
+	for {
+		f, more := frames.Next()
+		name := f.Function[strings.LastIndexByte(f.Function, '/')+1:]
+		if parts := strings.Split(name, "."); len(parts) > 1 && strings.HasPrefix(parts[1], "Test") && strings.HasSuffix(f.File, "_test.go") {
+			return name[:len(parts[0])] + "." + parts[1]
+		}
+		if !more {
+			return ""
+		}
+	}
+}
+
+// Raw returns the JSON answer to op.
+func Raw(op string, args ...any) string {
+	who := caller()
+	mu.Lock()
+	if path := os.Getenv("BLOOD_CALLS"); path != "" && !asked[who+" "+op] {
+		asked[who+" "+op] = true
+		if f, err := os.OpenFile(fmt.Sprintf("%s.%d", path, os.Getpid()), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+			_, _ = fmt.Fprintln(f, op, who)
+			_ = f.Close()
+		}
+	}
+	mu.Unlock()
+	if args == nil {
+		args = []any{}
+	}
+	var in bytes.Buffer
+	enc := json.NewEncoder(&in)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(args); err != nil {
+		panic(err)
+	}
+	name, src := []byte(op), in.Bytes()
+	for size := 8192; ; {
+		out := make([]byte, size)
+		n := int(C.bp_go_accounts((*C.uint8_t)(unsafe.Pointer(&name[0])), C.size_t(len(name)), (*C.uint8_t)(unsafe.Pointer(&src[0])), C.size_t(len(src)), (*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(size)))
+		if n <= 0 {
+			panic(fmt.Sprintf("bloodcall: %s(%s) gave %d", op, src, n))
+		}
+		if n <= size {
+			return string(out[:n])
+		}
+		size = n
+	}
+}
+
+// Answers with times in them, which a float64 can't hold.
+var exact = map[string]bool{"fail": true}
+
+// Into decodes the answer to op into out. JSON null leaves out alone and returns false.
+func Into(out any, op string, args ...any) bool {
+	raw := Raw(op, args...)
+	if raw == "null" {
+		return false
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	if exact[op] {
+		dec.UseNumber()
+	}
+	if err := dec.Decode(out); err != nil {
+		panic(fmt.Sprintf("bloodcall: %s answered %s: %v", op, raw, err))
+	}
+	return true
+}
+
+func Text(op string, args ...any) string {
+	var s string
+	Into(&s, op, args...)
+	return s
+}
+
+func Bool(op string, args ...any) bool {
+	var b bool
+	Into(&b, op, args...)
+	return b
+}
+
+// Never is how Blood writes Go's zero time.
+const Never = -9223372036854775808
+
+func Ms(t time.Time) int64 {
+	if t.IsZero() {
+		return Never
+	}
+	return t.UnixMilli()
+}
+
+func Time(ms int64) time.Time {
+	if ms == Never {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms)
+}
+
+// Near gives back a time Blood computed from now. Blood counts milliseconds, so what's left of now below
+// that is added again unless the answer is a whole second, which came from a file.
+func Near(ms int64, now time.Time) time.Time {
+	if ms == Never {
+		return time.Time{}
+	}
+	if ms == now.UnixMilli() {
+		return now
+	}
+	if ms%1000 == 0 {
+		return time.UnixMilli(ms)
+	}
+	return now.Add(time.Duration(ms-now.UnixMilli()) * time.Millisecond)
+}
+

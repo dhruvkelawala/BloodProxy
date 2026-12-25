@@ -1,0 +1,557 @@
+/// CLIProxyAPI's config file, client keys and client profiles.
+///
+/// `Settings.parse` reads the owner's v8 YAML file as Go does. `edit` changes one path of the file and
+/// keeps its comments. `Access` decides who may call the proxy, and `Gate` who may manage it.
+///
+/// Nothing here reads files, clocks or random numbers; callers pass those in.
+namespace settings
+
+pub struct Server {
+    /// The deployment's UUID, or empty when the file has none yet; see `prepare`.
+    id: str
+    /// Empty means every interface.
+    host: str
+    port: i64
+    trusted_proxies: Vec<str>
+    tls: Tls
+    discovery: Discovery
+    max_request_body_bytes: i64
+    shutdown_timeout_seconds: i64
+    commercial_mode: bool
+    compress_responses: bool
+    /// Smaller responses are sent as they are.
+    compress_min_bytes: i64
+    github_token: Secret
+}
+
+pub struct Tls { enable: bool, cert: str, key: str }
+
+pub struct Discovery {
+    enabled: bool
+    service_name: str
+    service_type: str
+    subtypes: Vec<str>
+    include: Vec<str>
+    exclude: Vec<str>
+    auth_required: Option<bool>
+    advertise_management: bool
+}
+
+/// Text that `Show` must not print. Read `value` where it is needed.
+pub struct Secret { value: str }
+
+impl std.Show for Secret { fn show(x: Self, mut out: str) { out.push(if x.value == "" { "(none)" } else { "(hidden)" }) } }
+
+@derive(Copy, Eq, Show)
+pub enum Strategy { RoundRobin, WeightedRoundRobin, FillFirst }
+
+@derive(Copy, Eq, Show)
+pub enum RebindOn { Any, Quota, Never }
+
+pub struct Routing {
+    strategy: Strategy
+    session_affinity: bool
+    session_ttl_ns: i64
+    /// Whether subagents follow their parent's account.
+    session_subagents: bool
+    rebind_on: RebindOn
+    never_rebind_models: Vec<str>
+    force_model_prefix: bool
+    disable_cooling: bool
+    save_cooldown_status: bool
+    /// 0 keeps the default of 60 seconds; negative turns these cooldowns off.
+    transient_cooldown_seconds: i64
+    /// What clients get when every account is cooling down: 400 to 599.
+    cooldown_status: i64
+    request_retry: i64
+    /// 0 tries every account.
+    max_retry_credentials: i64
+    max_retry_interval_seconds: i64
+    switch_project: bool
+    switch_preview_model: bool
+}
+
+pub struct Observability {
+    debug: bool
+    log_to_file: bool
+    logs_max_total_mb: i64
+    request_log: bool
+    error_logs_max_files: i64
+    pprof: bool
+    pprof_addr: str
+    usage_statistics: bool
+    usage_queue_seconds: i64
+}
+
+pub struct Requests {
+    /// May hold a proxy password.
+    proxy_url: Secret
+    tls_handshake_timeout_seconds: i64
+    passthrough_headers: bool
+    nonstream_keepalive_seconds: i64
+    stream_keepalive_seconds: i64
+    stream_bootstrap_retries: i64
+    keepalive_before_first_token: bool
+    payload: Payload
+}
+
+/// Rules that change request bodies before they go upstream.
+pub struct Payload {
+    defaults: Vec<PayloadRule>
+    default_raw: Vec<PayloadRule>
+    overrides: Vec<PayloadRule>
+    override_raw: Vec<PayloadRule>
+    filters: Vec<PayloadFilter>
+    replacements: Vec<PayloadReplace>
+}
+
+/// JSON values by path. In the raw lists each value is a string that holds JSON.
+pub struct PayloadRule { models: Vec<PayloadModel>, params: Vec<PayloadParam> }
+pub struct PayloadParam { path: str, value: std.json.Value }
+pub struct PayloadFilter { models: Vec<PayloadModel>, paths: Vec<str> }
+
+pub struct PayloadModel {
+    name: str
+    protocol: str
+    from_protocol: str
+    headers: Vec<Header>
+    matches: Vec<Vec<PayloadParam>>
+    not_matches: Vec<Vec<PayloadParam>>
+    exist: Vec<str>
+    not_exist: Vec<str>
+}
+
+pub struct PayloadReplace {
+    models: Vec<PayloadModel>
+    /// `system`, `developer` or `user`; empty when `paths` says where.
+    role: str
+    positions: Vec<i64>
+    all: bool
+    paths: Vec<str>
+    changes: Vec<TextChange>
+}
+
+/// With `regex`, `from` is a pattern in Go's syntax. One that does not compile must be skipped, as Go does.
+pub struct TextChange { from: str, to: str, regex: bool }
+
+pub struct Header { name: str, value: str }
+
+pub struct Management {
+    allow_remote: bool
+    /// Plain or bcrypt, as the file has it.
+    secret: Secret
+    disable_control_panel: bool
+    disable_auto_update_panel: bool
+    panel_repository: str
+}
+
+pub struct ModelAlias { name: str, alias: str, display_name: str, fork: bool, force_mapping: bool }
+pub struct ModelLimit { name: str, alias: str, max_context_length: i64 }
+pub struct ErrorRule { status: i64, contains: Vec<str>, regex: Vec<str>, action: str }
+
+pub struct Oauth {
+    /// Where account files are; `~` is not expanded. Go falls back to `~/.cli-proxy-api`.
+    auth_dir: str
+    /// 0 or less means the default number.
+    refresh_workers: i64
+    model_alias: Map<str, Vec<ModelAlias>>
+    excluded_models: Map<str, Vec<str>>
+    model_limits: Map<str, Vec<ModelLimit>>
+    error_rules: Map<str, Vec<ErrorRule>>
+}
+
+@derive(Copy)
+pub struct ClaudeUpstream { model_level_cooling: bool, tool_search: bool, compress_requests: bool }
+
+@derive(Copy)
+pub struct CodexUpstream {
+    model_level_cooling: bool
+    websocket_compression: bool
+    compress_requests: bool
+    compress_min_bytes: i64
+    stream_bootstrap_buffering: bool
+    /// 0 waits without a limit.
+    stream_bootstrap_timeout_ns: i64
+    orphan_delegation_compatibility: bool
+    response_steering: bool
+}
+
+pub struct Thinking { min: i64, max: i64, zero_allowed: bool, dynamic_allowed: bool, disable_type: str, levels: Vec<str>, modes: Vec<str> }
+
+pub struct KeyModel { name: str, alias: str, display_name: str, max_context_length: i64, force_mapping: bool, is_compat: bool, thinking: Option<Thinking> }
+
+/// Reuse of upstream connections. `None` fields take the defaults of whoever pools them.
+pub struct Pool { enabled: Option<bool>, idle_timeout: str, max_idle_per_host: Option<i64> }
+
+/// One upstream API key with its group's settings filled in.
+pub struct UpstreamKey {
+    api_key: Secret
+    account_id: str
+    priority: i64
+    /// `None` means 1. 0 or less leaves the key out of weighted routing.
+    weight: Option<i64>
+    prefix: str
+    base_url: str
+    proxy_url: Secret
+    pool: Option<Pool>
+    models: Vec<KeyModel>
+    headers: Vec<Header>
+    excluded_models: Vec<str>
+    disable_cooling: Option<bool>
+    request_retry: Option<i64>
+    error_rules: Vec<ErrorRule>
+}
+
+pub struct ClaudeKey { common: UpstreamKey, rebuild_mid_system_message: bool, native_tool_search: bool }
+
+pub struct CodexKey {
+    common: UpstreamKey
+    websockets: bool
+    http_to_websockets: bool
+    alpha_search: bool
+    /// 0 off, 1 all, 2 in chat only, 3 passed through. `None` follows the global setting.
+    disable_images: Option<i64>
+}
+
+pub struct GeminiKey { common: UpstreamKey, allow_vertex_signatures: bool }
+
+pub struct Settings {
+    server: Server
+    /// An http(s) address or an absolute path; empty uses the built-in list.
+    model_catalog: str
+    codex_catalog: str
+    routing: Routing
+    plugins_enabled: bool
+    observability: Observability
+    api_keys: Vec<Secret>
+    profiles: Vec<Profile>
+    profile_keys: Vec<ProfileKey>
+    revoked_keys: Vec<str>
+    requests: Requests
+    management: Management
+    oauth: Oauth
+    claude: ClaudeUpstream
+    codex: CodexUpstream
+    claude_keys: Vec<ClaudeKey>
+    codex_keys: Vec<CodexKey>
+    gemini_keys: Vec<GeminiKey>
+    /// Settings Go knows and this proxy leaves alone, by v8 path. An edit keeps them.
+    ignored: Vec<str>
+    /// Settings Go does not know either. An edit turns them into comments, as Go does.
+    unknown: Vec<str>
+}
+
+/// Reads a v8 config file.
+///
+/// A file in the flat layout from before v8 is refused. A v8 file may still hold a few flat settings;
+/// where both are present the v8 one counts.
+pub fn Settings.parse(file: [u8]) -> Settings fails { Refused } {
+    let s = read_stream(file)?
+    if s.docs.len() > 0 { refuse_flat(mut s)? }
+    let l = load(file)?
+    clean(mut l.config)
+    let root = root_of(l.stream)
+    let unknown = unknown_sections(mut l.stream, root)?
+    let ignored = ignored_sections(mut l.stream.tree, root)
+    named(l, ignored, unknown)
+}
+
+/// The keys and profiles of these settings, ready to check requests.
+pub fn Settings.access(s: Settings) -> Access {
+    let keys: Vec<str> = []
+    for k in s.api_keys { keys.push(k.value.clone()) }
+    Access.new(keys, s.profiles, s.profile_keys, s.revoked_keys)
+}
+
+/// `env_password` is the value of `MANAGEMENT_PASSWORD`, or empty.
+pub fn Settings.gate_rules(s: Settings, env_password: str) -> GateRules {
+    GateRules { allow_remote: s.management.allow_remote, secret: s.management.secret.value.clone(), env_secret: trimmed(env_password) }
+}
+
+priv fn refuse_flat(mut s: Stream) fails { Refused } {
+    let root = root_of(s)
+    if s.tree.kind(root) != .Mapping || is_v8(mut s.tree, root) { return }
+    let view_root = expand(mut s.tree, root)
+    let found: str = ""
+    for m in V8_PATHS { if found == "" && m.old != m.current && legacy_at(s.tree, view_root, m.old) != settings.yml.NONE { found = m.old.clone() } }
+    for f in KEY_FAMILIES { if found == "" && has_path(s.tree, view_root, f.old) { found = f.old.clone() } }
+    if found != "" {
+        fail Refused { message: "this config uses the flat layout from before v8 (it sets `$found` at the top); save it once through CLIProxyAPI's /v8/management, or move its settings by hand and add `config-version: 8`" }
+    }
+}
+
+priv fn unknown_sections(mut s: Stream, root: u32) -> Vec<str> fails { Refused } {
+    // Moving everything to v8 first leaves only what no layout knows.
+    let copy = Stream { tree: s.tree.clone(), docs: [s.docs[0]] }
+    let _ = root
+    let out: Vec<str> = []
+    for a in migrate_tree(mut copy)? { out.push(a.section.clone()) }
+    out
+}
+
+priv const IGNORED: [str; 22] = [
+    "server.kv-store.", "credentials.", "multimedia.", "client.", "plugins.", "upstream.xai.", "upstream.meta.",
+    "upstream.claude.cloak.", "upstream.claude.disable-claude-cloak-mode.", "upstream.claude.disable-cloaking-model-list.",
+    "upstream.claude.header-defaults.", "upstream.claude.session-date-pin-days.", "upstream.claude.server-side-fallback.",
+    "upstream.codex.disable-codex-cloaking.", "oauth.providers.", "models.devin-catalog.", "management.base-url.",
+    "api-keys.xai.", "api-keys.meta.", "api-keys.vertex.", "api-keys.interactions.", "api-keys.openai-compatibility.",
+]
+
+priv fn ignored_sections(mut t: settings.yml.Tree, root: u32) -> Vec<str> {
+    let seen = expand(mut t, root)
+    let out: Vec<str> = []
+    let all: Vec<str> = []
+    for m in V8_PATHS { all.push(m.current.clone()) }
+    for f in KEY_FAMILIES { all.push("api-keys.${f.current}") }
+    for name in ["models.devin-catalog", "plugins.dir", "plugins.store-sources", "plugins.store-auth", "plugins.configs", "client.codex", "client.claude"] { all.push(name.clone()) }
+    for path in all {
+        let dotted = "$path."
+        for p in IGNORED { if dotted.starts_with(p) { if has_path(t, seen, path) { out.push(path.clone()) }; break } }
+    }
+    out
+}
+
+priv fn secret_at(v: Val, path: str) -> Secret { Secret { value: text_at(v, path) } }
+priv fn maybe_bool(v: Val, path: str) -> Option<bool> { match look(v, path) { .Bool { value } => .Some(value), _ => .None } }
+priv fn maybe_int(v: Val, path: str) -> Option<i64> { match look(v, path) { .Int { value } => .Some(value), _ => .None } }
+
+/// Go falls back to round robin for a name it does not know.
+pub fn strategy_named(s: str) -> Strategy {
+    let n = trimmed_lower(s)
+    if one_word(n, "weighted-round-robin weightedroundrobin wrr") { .WeightedRoundRobin } else if one_word(n, "fill-first fillfirst ff") { .FillFirst } else { .RoundRobin }
+}
+
+priv fn named(l: Loaded, ignored: Vec<str>, unknown: Vec<str>) -> Settings {
+    let c: view Val = l.config
+    let keys: Vec<Secret> = []
+    for k in texts_at(c, "api-keys") { keys.push(Secret { value: k.clone() }) }
+    let claude_keys: Vec<ClaudeKey> = []
+    for k in list_at(c, "claude-api-key") {
+        claude_keys.push(ClaudeKey { common: key_named(k), rebuild_mid_system_message: bool_at(k, "rebuild-mid-system-message"), native_tool_search: bool_at(k, "native-tool-search") })
+    }
+    let codex_keys: Vec<CodexKey> = []
+    for k in list_at(c, "codex-api-key") {
+        codex_keys.push(CodexKey { common: key_named(k), websockets: bool_at(k, "websockets"), http_to_websockets: bool_at(k, "http-to-websockets"), alpha_search: bool_at(k, "alpha-search"), disable_images: maybe_int(k, "disable-image-generation") })
+    }
+    let gemini_keys: Vec<GeminiKey> = []
+    for k in list_at(c, "gemini-api-key") { gemini_keys.push(GeminiKey { common: key_named(k), allow_vertex_signatures: bool_at(k, "allow-vertex-signatures") }) }
+    Settings {
+        server: Server {
+            id: l.server_id.clone(), host: text_at(c, "host"), port: int_at(c, "port"), trusted_proxies: texts_at(c, "trusted-proxies"),
+            tls: Tls { enable: bool_at(c, "tls.enable"), cert: text_at(c, "tls.cert"), key: text_at(c, "tls.key") },
+            discovery: Discovery {
+                enabled: bool_at(c, "discovery.enabled"), service_name: text_at(c, "discovery.service-name"), service_type: text_at(c, "discovery.service-type"),
+                subtypes: texts_at(c, "discovery.subtypes"), include: texts_at(c, "discovery.interfaces.include"), exclude: texts_at(c, "discovery.interfaces.exclude"),
+                auth_required: maybe_bool(c, "discovery.auth-required"), advertise_management: bool_at(c, "discovery.advertise-management"),
+            },
+            max_request_body_bytes: int_at(c, "max-request-body-bytes"), shutdown_timeout_seconds: int_at(c, "shutdown-timeout"), commercial_mode: bool_at(c, "commercial-mode"),
+            compress_responses: maybe_bool(c, "response-compression.enabled") ?? true, compress_min_bytes: at_least_one(int_at(c, "response-compression.min-bytes"), 1024),
+            github_token: secret_at(c, "github-token"),
+        },
+        model_catalog: text_at(c, "models.catalog"), codex_catalog: text_at(c, "models.codex-catalog"),
+        routing: routing_named(c),
+        plugins_enabled: bool_at(c, "plugins.enabled"),
+        observability: Observability {
+            debug: bool_at(c, "debug"), log_to_file: bool_at(c, "logging-to-file"), logs_max_total_mb: int_at(c, "logs-max-total-size-mb"), request_log: bool_at(c, "request-log"),
+            error_logs_max_files: int_at(c, "error-logs-max-files"), pprof: bool_at(c, "pprof.enable"), pprof_addr: text_at(c, "pprof.addr"),
+            usage_statistics: bool_at(c, "usage-statistics-enabled"), usage_queue_seconds: int_at(c, "redis-usage-queue-retention-seconds"),
+        },
+        api_keys: move keys, profiles: profiles_of(c), profile_keys: keys_of(c), revoked_keys: texts_at(c, "revoked-client-profile-keys"),
+        requests: Requests {
+            proxy_url: secret_at(c, "proxy-url"), tls_handshake_timeout_seconds: int_at(c, "tls-handshake-timeout-seconds"), passthrough_headers: bool_at(c, "passthrough-headers"),
+            nonstream_keepalive_seconds: int_at(c, "nonstream-keepalive-interval"), stream_keepalive_seconds: int_at(c, "streaming.keepalive-seconds"),
+            stream_bootstrap_retries: int_at(c, "streaming.bootstrap-retries"), keepalive_before_first_token: bool_at(c, "streaming.send-keepalive-before-ft"),
+            payload: Payload {
+                defaults: rules_named(look(c, "payload.default")), default_raw: rules_named(look(c, "payload.default-raw")),
+                overrides: rules_named(look(c, "payload.override")), override_raw: rules_named(look(c, "payload.override-raw")),
+                filters: filters_named(look(c, "payload.filter")), replacements: replaces_named(look(c, "payload.replace")),
+            },
+        },
+        management: Management {
+            allow_remote: bool_at(c, "remote-management.allow-remote"), secret: secret_at(c, "remote-management.secret-key"), disable_control_panel: bool_at(c, "remote-management.disable-control-panel"),
+            disable_auto_update_panel: bool_at(c, "remote-management.disable-auto-update-panel"), panel_repository: text_at(c, "remote-management.panel-github-repository"),
+        },
+        oauth: oauth_named(c),
+        claude: ClaudeUpstream { model_level_cooling: bool_at(c, "claude.model-level-cooling"), tool_search: bool_at(c, "claude.tool-search"), compress_requests: bool_at(c, "claude.upstream-request-compression") },
+        codex: CodexUpstream {
+            model_level_cooling: bool_at(c, "codex.model-level-cooling"), websocket_compression: maybe_bool(c, "codex.websocket-compression") ?? true,
+            compress_requests: bool_at(c, "codex.upstream-request-compression"), compress_min_bytes: at_least_one(int_at(c, "codex.upstream-request-compression-min-bytes"), 1024),
+            stream_bootstrap_buffering: bool_at(c, "codex.stream-bootstrap-buffering"), stream_bootstrap_timeout_ns: bootstrap_timeout(text_at(c, "codex.stream-bootstrap-timeout")),
+            orphan_delegation_compatibility: bool_at(c, "codex.orphan-delegation-compatibility"), response_steering: bool_at(c, "codex.response-steering"),
+        },
+        claude_keys: move claude_keys, codex_keys: move codex_keys, gemini_keys: move gemini_keys, ignored: ignored.clone(), unknown: unknown.clone(),
+    }
+}
+
+priv fn at_least_one(n: i64, otherwise: i64) -> i64 { if n <= 0 { otherwise } else { n } }
+
+/// Go duration, or whole seconds, or a word for no limit. Anything else is no limit too.
+priv fn bootstrap_timeout(raw: str) -> i64 {
+    let s = trimmed(raw)
+    if duration(s) is .Some(d) { if d >= 0 { return d } }
+    if settings.yml.go_int(s, 10) is .Some(n) { if n >= 0 && n <= 9223372036 { return n * SECOND } }
+    0
+}
+
+priv fn routing_named(c: Val) -> Routing {
+    let ttl = duration(trimmed(text_at(c, "routing.session-affinity-ttl"))) ?? 0
+    let rebind = trimmed_lower(text_at(c, "routing.session-affinity-rebind-on"))
+    let status = int_at(c, "cooldown-status-code")
+    Routing {
+        strategy: strategy_named(text_at(c, "routing.strategy")), session_affinity: bool_at(c, "routing.session-affinity"),
+        session_ttl_ns: if ttl > 0 { std.num.max(ttl, SECOND) } else { 3600 * SECOND }, session_subagents: maybe_bool(c, "routing.session-affinity-subagents") ?? true,
+        rebind_on: if rebind == "quota" { .Quota } else if rebind == "never" { .Never } else { .Any },
+        never_rebind_models: texts_at(c, "routing.session-affinity-rebind-on-models"), force_model_prefix: bool_at(c, "force-model-prefix"),
+        disable_cooling: bool_at(c, "disable-cooling"), save_cooldown_status: bool_at(c, "save-cooldown-status"),
+        transient_cooldown_seconds: int_at(c, "transient-error-cooldown-seconds"), cooldown_status: if status < 400 || status > 599 { 429 } else { status },
+        request_retry: int_at(c, "request-retry"), max_retry_credentials: int_at(c, "max-retry-credentials"), max_retry_interval_seconds: int_at(c, "max-retry-interval"),
+        switch_project: bool_at(c, "quota-exceeded.switch-project"), switch_preview_model: bool_at(c, "quota-exceeded.switch-preview-model"),
+    }
+}
+
+priv fn headers_named(v: Val) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for p in pairs_of(v) { out.push(Header { name: p.0.clone(), value: val_text(p.1) }) }
+    out
+}
+
+priv fn errors_named(v: Val) -> Vec<ErrorRule> {
+    let out: Vec<ErrorRule> = []
+    for e in items_of(v) { out.push(ErrorRule { status: int_at(e, "status"), contains: texts_at(e, "match"), regex: texts_at(e, "match-regexr"), action: text_at(e, "action") }) }
+    out
+}
+
+priv fn key_named(k: Val) -> UpstreamKey {
+    let models: Vec<KeyModel> = []
+    for m in list_at(k, "models") {
+        let t = look(m, "thinking")
+        let thinking: Option<Thinking> = if t is .Struct { .. } {
+            .Some(Thinking {
+                min: int_at(t, "min"), max: int_at(t, "max"), zero_allowed: bool_at(t, "zero-allowed"), dynamic_allowed: bool_at(t, "dynamic-allowed"),
+                disable_type: text_at(t, "disable-type"), levels: texts_at(t, "levels"), modes: texts_at(t, "modes"),
+            })
+        } else { .None }
+        models.push(KeyModel {
+            name: text_at(m, "name"), alias: text_at(m, "alias"), display_name: text_at(m, "display-name"), max_context_length: int_at(m, "max-context-length"),
+            force_mapping: bool_at(m, "force-mapping"), is_compat: bool_at(m, "is-compat"), thinking: move thinking,
+        })
+    }
+    let p = look(k, "connection-pool")
+    let pool: Option<Pool> = if p is .Struct { .. } {
+        .Some(Pool { enabled: maybe_bool(p, "enabled"), idle_timeout: text_at(p, "idle-conn-timeout"), max_idle_per_host: maybe_int(p, "max-idle-conns-per-host") })
+    } else { .None }
+    UpstreamKey {
+        api_key: secret_at(k, "api-key"), account_id: text_at(k, "account-id"), priority: int_at(k, "priority"), weight: maybe_int(k, "weight"), prefix: text_at(k, "prefix"),
+        base_url: text_at(k, "base-url"), proxy_url: secret_at(k, "proxy-url"), pool: move pool, models: move models, headers: headers_named(look(k, "headers")),
+        excluded_models: texts_at(k, "excluded-models"), disable_cooling: maybe_bool(k, "disable-cooling"), request_retry: maybe_int(k, "request-retry"),
+        error_rules: errors_named(look(k, "request-scoped-errors")),
+    }
+}
+
+priv fn oauth_named(c: Val) -> Oauth {
+    let o = Oauth { auth_dir: text_at(c, "auth-dir"), refresh_workers: int_at(c, "auth-auto-refresh-workers"), model_alias: Map.new(), excluded_models: Map.new(), model_limits: Map.new(), error_rules: Map.new() }
+    for p in pairs_of(look(c, "oauth-model-alias")) {
+        let list: Vec<ModelAlias> = []
+        for a in items_of(p.1) { list.push(ModelAlias { name: text_at(a, "name"), alias: text_at(a, "alias"), display_name: text_at(a, "display-name"), fork: bool_at(a, "fork"), force_mapping: bool_at(a, "force-mapping") }) }
+        o.model_alias.insert(p.0.clone(), move list)
+    }
+    for p in pairs_of(look(c, "oauth-excluded-models")) { o.excluded_models.insert(p.0.clone(), texts_of(p.1)) }
+    for p in pairs_of(look(c, "oauth-settings")) {
+        let list: Vec<ModelLimit> = []
+        for a in items_of(p.1) { list.push(ModelLimit { name: text_at(a, "name"), alias: text_at(a, "alias"), max_context_length: int_at(a, "max-context-length") }) }
+        o.model_limits.insert(p.0.clone(), move list)
+    }
+    for p in pairs_of(look(c, "oauth-request-scoped-errors")) { o.error_rules.insert(p.0.clone(), errors_named(p.1)) }
+    o
+}
+
+/// An untyped YAML value as JSON. JSON has no infinities, so those become null.
+priv fn json_of(v: Val) -> std.json.Value {
+    let text: str = ""
+    push_json(mut text, v)
+    std.json.decode_value_bytes(std.bytes.of_str(text), std.json.MAX_VALUE_DEPTH) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn push_json(mut out: str, v: Val) {
+    match v {
+        .Null | .Raw { .. } | .Struct { .. } => out.push("null"),
+        .Bool { value } => out.push("$value"),
+        .Int { value } => out.push("$value"),
+        .Uint { value } => out.push("$value"),
+        .Float { value } => if value - value == 0.0 { out.push(std.json.encode(value)) } else { out.push("null") },
+        .Text { value } | .Time { value } => out.push(std.json.encode(value)),
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() { if i > 0 { out.push(",") }; push_json(mut out, items[i]) }
+            out.push("]")
+        },
+        .Dict { keys, values } => {
+            out.push("{")
+            for i in 0..keys.len() {
+                if i > 0 { out.push(",") }
+                out.push(std.json.encode(key_name(keys[i])))
+                out.push(":")
+                push_json(mut out, values[i])
+            }
+            out.push("}")
+        },
+    }
+}
+
+priv fn key_name(k: Val) -> str {
+    match k { .Text { value } => value.clone(), .Int { value } => "$value", .Uint { value } => "$value", .Bool { value } => "$value", .Float { value } => "$value", .Time { value } => value.clone(), _ => "null" }
+}
+
+priv fn params_named(v: Val) -> Vec<PayloadParam> {
+    let out: Vec<PayloadParam> = []
+    for p in pairs_of(v) { out.push(PayloadParam { path: p.0.clone(), value: json_of(p.1) }) }
+    out
+}
+
+priv fn models_named(v: Val) -> Vec<PayloadModel> {
+    let out: Vec<PayloadModel> = []
+    for m in items_of(v) {
+        let yes: Vec<Vec<PayloadParam>> = []
+        for x in list_at(m, "match") { yes.push(params_named(x)) }
+        let no: Vec<Vec<PayloadParam>> = []
+        for x in list_at(m, "not-match") { no.push(params_named(x)) }
+        out.push(PayloadModel {
+            name: text_at(m, "name"), protocol: text_at(m, "protocol"), from_protocol: text_at(m, "from-protocol"), headers: headers_named(look(m, "headers")),
+            matches: move yes, not_matches: move no, exist: texts_at(m, "exist"), not_exist: texts_at(m, "not-exist"),
+        })
+    }
+    out
+}
+
+priv fn rules_named(v: Val) -> Vec<PayloadRule> {
+    let out: Vec<PayloadRule> = []
+    for r in items_of(v) { out.push(PayloadRule { models: models_named(look(r, "models")), params: params_named(look(r, "params")) }) }
+    out
+}
+
+priv fn filters_named(v: Val) -> Vec<PayloadFilter> {
+    let out: Vec<PayloadFilter> = []
+    for r in items_of(v) { out.push(PayloadFilter { models: models_named(look(r, "models")), paths: texts_at(r, "params") }) }
+    out
+}
+
+priv fn replaces_named(v: Val) -> Vec<PayloadReplace> {
+    let out: Vec<PayloadReplace> = []
+    for r in items_of(v) {
+        let changes: Vec<TextChange> = []
+        for x in list_at(r, "replacements") {
+            let pairs = pairs_of(x)
+            if pairs.len() == 1 { changes.push(TextChange { from: pairs[0].0.clone(), to: val_text(pairs[0].1), regex: false }); continue }
+            let change = TextChange { from: "", to: "", regex: true }
+            for p in pairs { if p.0 == "pattern" { change.from = val_text(p.1) } else { change.to = val_text(p.1) } }
+            // Go skips an empty pattern as if it did not compile.
+            if change.from != "" { changes.push(move change) }
+        }
+        let positions: Vec<i64> = []
+        for p in list_at(r, "target.positions") { positions.push(val_int(p)) }
+        if changes.len() > 0 {
+            out.push(PayloadReplace { models: models_named(look(r, "models")), role: text_at(r, "target.role"), positions: move positions, all: bool_at(r, "target.all"), paths: texts_at(r, "target.paths"), changes: move changes })
+        }
+    }
+    out
+}

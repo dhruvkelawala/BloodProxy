@@ -1,0 +1,894 @@
+package executor
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/rand"
+	"net/http"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	blood "github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitycatalog"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+	log "github.com/sirupsen/logrus"
+)
+
+func bloodRounds() int {
+	if n, err := strconv.Atoi(os.Getenv("BLOOD_ROUNDS")); err == nil {
+		return n
+	}
+	return 100000
+}
+
+type soup struct{ *rand.Rand }
+
+func (r soup) pick(s ...string) string { return s[r.Intn(len(s))] }
+func (r soup) one(n int) bool          { return r.Intn(n) == 0 }
+
+// One signature this account gave out, and one that came from another.
+var bloodForeignSignature = base64.StdEncoding.EncodeToString([]byte{0x12, 0x11, 0x0a, 0x0f, 0x08, 0x0a, 0x0f, 0x08, 0x01, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11})
+
+var bloodRealSignature = base64.StdEncoding.EncodeToString([]byte{0x12, 0x0a, 0x0a, 0x08, 0x01, 2, 3, 4, 5, 6, 7, 8})
+
+func (r soup) text() string {
+	return r.pick(`"hello"`, `"é <b> & c"`, `"line\nbreak"`, `"x"`, `""`, `"  "`, `"A \u0041 \"q\""`)
+}
+
+func (r soup) signature() string {
+	return r.pick("", "", `,"thoughtSignature":"`+bloodRealSignature+`"`, `,"thoughtSignature":"gemini#`+bloodRealSignature+`"`, `,"thought_signature":"`+bloodRealSignature+`"`, `,"thoughtSignature":"`+bloodForeignSignature+`"`, `,"thoughtSignature":"junk"`, `,"thoughtSignature":"skip_thought_signature_validator"`, `,"thoughtSignature":""`)
+}
+
+func (r soup) schema(depth int) string {
+	if depth <= 0 || r.one(3) {
+		return r.pick(`{"type":"string"}`, `{"type":"integer","minimum":1}`, `{"type":["string","null"],"description":"d"}`, `{"type":"string","enum":["a","b"]}`, `{"type":"boolean"}`, `{"type":"string","format":"date"}`)
+	}
+	switch r.Intn(4) {
+	case 0:
+		return `{"type":"array","items":` + r.schema(depth-1) + `}`
+	case 1:
+		return `{"anyOf":[` + r.schema(depth-1) + `,` + r.schema(depth-1) + `]}`
+	default:
+		return `{"type":"object","properties":{"a":` + r.schema(depth-1) + `,"b":` + r.schema(depth-1) + `}` + r.pick("", `,"required":["a"]`, `,"required":["a","zz"]`, `,"additionalProperties":false`) + `}`
+	}
+}
+
+func (r soup) functionName() string { return r.pick("get_weather", "read file", "a.b", "read_file", "9lives") }
+
+func (r soup) geminiBody() string {
+	var turns []string
+	id := 0
+	for n := 1 + r.Intn(4); n > 0; n-- {
+		switch r.Intn(5) {
+		case 0, 1:
+			role := r.pick(`"role":"user",`, `"role":"user",`, ``)
+			part := `{"text":` + r.text() + `}`
+			if r.one(6) {
+				part += `,{"inline_data":{"mime_type":"image/png","data":"iVBORw0KGgo="}}`
+			}
+			turns = append(turns, `{`+role+`"parts":[`+part+`]}`)
+		case 2:
+			turns = append(turns, `{"role":"model","parts":[`+r.pick("", `{"thought":true,"text":"hm"`+r.signature()+`},`)+`{"text":`+r.text()+r.signature()+`}]}`)
+		default:
+			count := 1 + r.Intn(2)
+			var calls, results []string
+			for i := 0; i < count; i++ {
+				id++
+				name := r.functionName()
+				callID, resultID, resultName := "", "", strconv.Quote(name)
+				if r.one(2) {
+					callID = fmt.Sprintf(`"id":"c%d",`, id)
+					resultID = callID
+				}
+				if r.one(6) {
+					resultName = `""`
+				}
+				calls = append(calls, `{"functionCall":{`+callID+`"name":`+strconv.Quote(name)+`,"args":{"q":`+r.text()+`}}`+r.signature()+`}`)
+				results = append(results, `{"functionResponse":{`+resultID+`"name":`+resultName+`,"response":`+r.pick(`{"result":"ok"}`, `{"output":1}`, `{"result":{"a":1}}`, `{"result":"é<"}`)+`}}`)
+			}
+			if count == 2 && r.one(2) {
+				results[0], results[1] = results[1], results[0]
+			}
+			if r.one(5) {
+				results = append(results, `{"text":"note"}`)
+			}
+			turns = append(turns, `{"role":"model","parts":[`+strings.Join(calls, ",")+`]}`)
+			if !r.one(8) {
+				turns = append(turns, `{"role":`+r.pick(`"user"`, `"function"`, `"tool"`)+`,"parts":[`+strings.Join(results, ",")+`]}`)
+			}
+		}
+	}
+	fields := []string{`"contents":[` + strings.Join(turns, ",") + `]`}
+	if r.one(2) {
+		fields = append(fields, `"`+r.pick("systemInstruction", "system_instruction")+`":{`+r.pick("", `"role":"system",`)+`"parts":[{"text":`+r.text()+`}`+r.pick("", `,{"text":"more"}`, `,{}`)+`]}`)
+	}
+	if r.one(2) {
+		dec := func() string {
+			return `{"name":` + strconv.Quote(r.functionName()) + r.pick("", `,"description":"d"`) + r.pick("", `,"parameters":`+r.schema(2), `,"parametersJsonSchema":`+r.schema(2), `,"parameters":`+r.schema(2)+`,"response":`+r.schema(1)) + `}`
+		}
+		fields = append(fields, `"tools":[{"`+r.pick("functionDeclarations", "function_declarations")+`":[`+r.pick("", dec(), dec()+","+dec())+`]}`+r.pick("", `,{"googleSearch":{}}`)+`]`)
+	}
+	if r.one(4) {
+		fields = append(fields, r.pick(`"toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["read file"]}}`, `"tool_config":{"function_calling_config":{"mode":"AUTO"}}`))
+	}
+	if r.one(2) {
+		var g []string
+		if r.one(2) {
+			g = append(g, `"temperature":`+r.pick("0", "0.7", "1", "1e0"))
+		}
+		if r.one(2) {
+			g = append(g, `"`+r.pick("maxOutputTokens", "max_output_tokens")+`":`+r.pick("10", "100000", "65536", "0"))
+		}
+		if r.one(2) {
+			g = append(g, `"`+r.pick("thinkingConfig", "thinking_config")+`":{`+r.pick(`"thinkingBudget":0`, `"thinkingBudget":-1`, `"thinkingBudget":4000`, `"thinkingBudget":999999`, `"thinkingLevel":"HIGH"`, `"thinkingLevel":"low"`, `"thinking_level":"minimal"`, `"thinkingLevel":"xhigh"`, `"thinkingLevel":3`, `"includeThoughts":true`, `"includeThoughts":true,"thinkingLevel":"medium"`, `"include_thoughts":false,"thinking_budget":2048`)+`}`)
+		}
+		if r.one(3) {
+			g = append(g, `"responseMimeType":"application/json","`+r.pick("responseSchema", "responseJsonSchema", "response_schema")+`":`+r.schema(2))
+		}
+		fields = append(fields, `"`+r.pick("generationConfig", "generationConfig", "generation_config")+`":{`+strings.Join(g, ",")+`}`)
+	}
+	if r.one(5) {
+		fields = append(fields, `"safetySettings":[{"category":"HARM_CATEGORY_HARASSMENT","threshold":"BLOCK_NONE"}]`)
+	}
+	if r.one(5) {
+		fields = append(fields, `"model":"models/other"`)
+	}
+	return `{` + strings.Join(fields, ",") + `}`
+}
+
+func (r soup) chatBody() string {
+	var ms []string
+	id := 0
+	if r.one(2) {
+		ms = append(ms, `{"role":"`+r.pick("system", "developer")+`","content":`+r.pick(r.text(), `[{"type":"text","text":"a"},{"type":"text","text":"b"}]`)+`}`)
+	}
+	for n := 1 + r.Intn(4); n > 0; n-- {
+		switch r.Intn(5) {
+		case 0, 1:
+			ms = append(ms, `{"role":"user","content":`+r.pick(r.text(), `[{"type":"text","text":`+r.text()+`}]`, `[{"type":"text","text":"see"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]`, `[{"type":"image_url","image_url":{"url":"https://x.test/a.png"}}]`, `[{"type":"file","file":{"filename":"a.PDF","file_data":"JVBERi0="}}]`, `[{"type":"input_audio","input_audio":{"format":"mp3","data":"SUQz"}}]`)+`}`)
+		case 2:
+			ms = append(ms, `{"role":"assistant","content":`+r.text()+r.pick("", `,"reasoning_content":"hm"`)+`}`)
+		case 3:
+			ms = append(ms, `{"role":"system","content":`+r.text()+`}`)
+		default:
+			var calls, results []string
+			for i := 1 + r.Intn(2); i > 0; i-- {
+				id++
+				callID := r.pick(fmt.Sprintf("call_%d", id), fmt.Sprintf("call:%d", id), fmt.Sprintf("c %d", id))
+				calls = append(calls, `{"id":"`+callID+`","type":"function","function":{"name":`+strconv.Quote(r.functionName())+`,"arguments":`+r.pick(`"{\"q\":1}"`, `""`, `"not json"`, `"[1]"`, `"{ \"a\" : \"<\" }"`)+`}}`)
+				results = append(results, `{"role":"tool","tool_call_id":"`+callID+`","content":`+r.pick(r.text(), `[{"type":"text","text":"t"}]`, `[{"type":"text","text":"t"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]`)+`}`)
+			}
+			if len(results) == 2 && r.one(2) {
+				results[0], results[1] = results[1], results[0]
+			}
+			if r.one(6) {
+				results = results[1:]
+			}
+			ms = append(ms, `{"role":"assistant","content":`+r.pick("null", r.text())+`,"tool_calls":[`+strings.Join(calls, ",")+`]}`)
+			ms = append(ms, results...)
+		}
+	}
+	fields := []string{`"model":"m"`, `"messages":[` + strings.Join(ms, ",") + `]`}
+	add := func(n int, s ...string) {
+		if r.one(n) {
+			fields = append(fields, r.pick(s...))
+		}
+	}
+	add(2, `"reasoning_effort":"high"`, `"reasoning_effort":"none"`, `"reasoning_effort":"minimal"`, `"reasoning_effort":"auto"`, `"reasoning_effort":"xhigh"`)
+	add(4, `"extra_body":{"google":{"thinking_config":{"thinking_budget":3000,"include_thoughts":true}}}`, `"extra_body":{"google":{"thinking_config":{"thinking_level":"low"}}}`)
+	add(3, `"temperature":0.7`, `"temperature":1.0`, `"temperature":2e-1`)
+	add(4, `"top_p":0.95`)
+	add(3, `"max_tokens":100`, `"max_completion_tokens":5000.0`)
+	add(5, `"stop":"END"`, `"stop":["a","","<b>"]`)
+	add(5, `"n":2`)
+	add(4, `"response_format":{"type":"json_object"}`, `"response_format":{"type":"json_schema","json_schema":{"schema":`+r.schema(2)+`}}`)
+	add(6, `"include_reasoning":true`, `"reasoning":{"exclude":true}`, `"reasoning":{"summary":"auto"}`)
+	add(6, `"modalities":["text","image"]`)
+	add(8, `"image_config":{"aspect_ratio":"16:9","size":"2k","output_format":"png","foo_bar":1}`)
+	if r.one(2) {
+		tool := func() string {
+			return `{"type":"function","function":{"name":` + strconv.Quote(r.functionName()) + r.pick("", `,"parameters":`+r.schema(2)) + r.pick("", `,"strict":true`) + `}}`
+		}
+		fields = append(fields, `"tools":[`+r.pick(tool(), tool()+","+tool(), tool()+`,{"google_search":{}}`, `{"google_search":{}}`, tool()+`,{"code_execution":{}}`)+`]`)
+		add(2, `"tool_choice":"auto"`, `"tool_choice":"required"`, `"tool_choice":"none"`, `"tool_choice":{"type":"function","function":{"name":"read file"}}`, `"tool_choice":{"type":"allowed_tools","allowed_tools":{"mode":"required","tools":[{"type":"function","function":{"name":"a.b"}}]}}`)
+	}
+	return `{` + strings.Join(fields, ",") + `}`
+}
+
+// What Go sends to look like the desktop app, and ids that are different every time.
+func bloodPlain(raw []byte) string {
+	var v map[string]any
+	d := json.NewDecoder(strings.NewReader(string(raw)))
+	d.UseNumber()
+	if d.Decode(&v) != nil {
+		return "not json: " + string(raw)
+	}
+	delete(v, "userAgent")
+	delete(v, "requestId")
+	if q, ok := v["request"].(map[string]any); ok {
+		delete(q, "labels")
+		delete(q, "sessionId")
+	}
+	out, _ := json.Marshal(v)
+	return string(out)
+}
+
+func bloodAuth(url string) *cliproxyauth.Auth {
+	return &cliproxyauth.Auth{ID: "blood", Provider: "antigravity", Metadata: map[string]any{"access_token": "token-123", "refresh_token": "refresh", "expired": time.Now().Add(24 * time.Hour).Format(time.RFC3339), "project_id": "project-1"}, Attributes: map[string]string{"base_url": url}}
+}
+
+// bloodWire answers in memory, so a run of 100,000 requests opens no sockets.
+type bloodWire func(path, body string) (int, http.Header, io.ReadCloser)
+
+func (w bloodWire) RoundTrip(q *http.Request) (*http.Response, error) {
+	var raw []byte
+	if q.Body != nil {
+		raw, _ = io.ReadAll(q.Body)
+		_ = q.Body.Close()
+	}
+	status, head, body := w(q.URL.RequestURI(), string(raw))
+	return &http.Response{StatusCode: status, Status: strconv.Itoa(status), Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Header: head, Body: body, ContentLength: -1, Request: q}, nil
+}
+
+func bloodOver(w bloodWire) context.Context {
+	return context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(w))
+}
+
+func TestBloodCompareRequests(t *testing.T) {
+	log.SetOutput(io.Discard)
+	var path, body string
+	ctx := bloodOver(func(p, b string) (int, http.Header, io.ReadCloser) {
+		path, body = p, b
+		answer := `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}}`
+		if strings.Contains(p, "countTokens") {
+			answer = `{"totalTokens":3}`
+		} else if strings.Contains(p, "stream") {
+			answer = "data: " + answer + "\n\n"
+		}
+		return 200, http.Header{}, io.NopCloser(strings.NewReader(answer))
+	})
+	registry.GetGlobalRegistry().RegisterClient("blood", "antigravity", registry.GetAntigravityModels())
+	defer registry.GetGlobalRegistry().UnregisterClient("blood")
+	e := NewAntigravityExecutor(&config.Config{})
+	auth := bloodAuth("http://test.invalid")
+	recordAntigravityResponseThoughtSignatures(context.Background(), auth, []byte(`{"response":{"candidates":[{"content":{"parts":[{"text":"","thoughtSignature":"`+bloodRealSignature+`"}]}}]}}`))
+	r := soup{rand.New(rand.NewSource(11))}
+	bad, refused, rounds := map[string]int{}, 0, bloodRounds()
+	for i := 0; i < rounds; i++ {
+		model := r.pick("gemini-3-flash", "gemini-4-neon", "gemini-4-neon-xhigh", "gemini-3.1-pro-low", "gemini-3-pro-high", "gemini-3.1-flash-lite", "gemini-helium-high", "gemini-3-pro-image", "gemini-3.1-flash-image", "gemini-3.5-flash-lite", "GEMINI-4-neon") + r.pick("", "", "", "(high)", "(none)", "(8192)", "(auto)", "(minimal)", "(what)")
+		verb := r.pick("generate", "generate", "stream", "count")
+		format, dialect, in := sdktranslator.FormatGemini, "gemini", ""
+		if r.one(2) {
+			format, dialect, in = sdktranslator.FormatOpenAI, "openai", r.chatBody()
+		} else {
+			in = r.geminiBody()
+		}
+		path, body = "", ""
+		req := cliproxyexecutor.Request{Model: model, Payload: []byte(in)}
+		opts := cliproxyexecutor.Options{SourceFormat: format, ResponseFormat: format, OriginalRequest: []byte(in), Stream: verb == "stream"}
+		var err error
+		switch verb {
+		case "count":
+			_, err = e.CountTokens(ctx, auth, req, opts)
+		case "stream":
+			var s *cliproxyexecutor.StreamResult
+			if s, err = e.ExecuteStream(ctx, auth, req, opts); err == nil {
+				for range s.Chunks {
+				}
+			}
+		default:
+			_, err = e.Execute(ctx, auth, req, opts)
+		}
+		out, ok := blood.BloodCall(19, model, dialect, verb, "", "", in)
+		what := dialect + "/" + verb
+		note := func(kind, a, b string) {
+			if bad[what+" "+kind]++; bad[what+" "+kind] <= 2 {
+				t.Errorf("%s %s %s\n  in    %s\n  go    %s\n  blood %s", what, kind, model, in, a, b)
+			}
+		}
+		if body == "" {
+			refused++
+			if ok {
+				note("only Go refuses", fmt.Sprint(err), out)
+			} else if _, why, _ := strings.Cut(out, "|"); why != fmt.Sprint(err) {
+				note("reason", fmt.Sprint(err), why)
+			}
+			continue
+		}
+		if !ok {
+			note("only Blood refuses", body, out)
+			continue
+		}
+		lines := strings.SplitN(out, "\n", 3)
+		if lines[0] != "http://test.invalid"+path {
+			note("url", path, lines[0])
+		}
+		if a, b := bloodPlain([]byte(body)), bloodPlain([]byte(lines[2])); a != b {
+			note("body", a, b)
+		}
+	}
+	t.Logf("requests: %d inputs, %d refused by both, differences: %v", rounds, refused, bad)
+}
+
+func (r soup) answerPart() string {
+	switch r.Intn(12) {
+	case 0, 1, 2, 3:
+		return `{"text":` + r.text() + r.pick("", "", r.signature()) + `}`
+	case 4, 5:
+		return `{"text":` + r.text() + `,"thought":true` + r.signature() + `}`
+	case 6, 7:
+		return `{"functionCall":{` + r.pick("", `"id":"c1",`, `"id":"c 2",`) + `"name":` + strconv.Quote(r.pick("get_weather", "read_file", "_9lives", "a.b")) + r.pick("", `,"args":{}`, `,"args":{"q":"é <b>","n":1.50}`) + `}` + r.signature() + `}`
+	case 8:
+		return `{"inlineData":{"mimeType":"` + r.pick("image/png", "audio/wav") + `","data":"iVBORw0KGgo="}}`
+	case 9:
+		return r.pick(`{"executableCode":{"language":"PYTHON","code":"print(1)"}}`, `{"codeExecutionResult":{"outcome":"OUTCOME_OK","output":"1"}}`)
+	case 10:
+		return `{"text":""` + r.signature() + `}`
+	default:
+		return r.pick(`{}`, `{"thought":true}`, `{"text":null}`)
+	}
+}
+
+func (r soup) usage() string {
+	return `{` + r.pick("", `"promptTokenCount":10,`) + r.pick("", `"thoughtsTokenCount":7,`) + r.pick("", `"cachedContentTokenCount":4,`) + r.pick("", `"toolUsePromptTokenCount":2,`) + `"candidatesTokenCount":` + r.pick("0", "5") + `,"totalTokenCount":22}`
+}
+
+// answers gives the payloads of one stream.
+func (r soup) answers() []string {
+	var out []string
+	n, trace := 1+r.Intn(5), fmt.Sprintf(`,"traceId":"t%d"`, r.Int63())
+	for i := 0; i < n; i++ {
+		last := i == n-1
+		cand := `"content":{` + r.pick(`"role":"model",`, "") + `"parts":[`
+		var parts []string
+		for k := r.Intn(3); k >= 0; k-- {
+			parts = append(parts, r.answerPart())
+		}
+		cand += strings.Join(parts, ",") + `]}`
+		if r.one(12) {
+			cand = `"index":0`
+		}
+		if last && !r.one(5) {
+			cand += `,"finishReason":"` + r.pick("STOP", "STOP", "STOP", "MAX_TOKENS", "SAFETY", "MALFORMED_FUNCTION_CALL", "OTHER", "stop") + `"`
+		}
+		if r.one(12) {
+			cand += `,"groundingMetadata":{"webSearchQueries":["q"],"groundingChunks":[{"web":{"uri":"https://x.test/","title":"t"}}]}`
+		}
+		in := `"candidates":[{` + cand + `}]`
+		if r.one(14) {
+			in = r.pick(`"candidates":[]`, `"promptFeedback":{"blockReason":"SAFETY"}`)
+		}
+		if r.one(20) {
+			cand += r.pick(`,"citationMetadata":{"citations":[{"uri":"u"}]}`, `,"citationMetadata":{}`, `,"citation_metadata":{"citation_sources":[{"uri":"u"},{"uri":"v"}]}`, `,"avgLogprobs":-0.5`, `,"safetyRatings":[{"category":"C","probability":"LOW"}]`, `,"logprobsResult":{}`)
+			in = `"candidates":[{` + cand + `}]`
+		}
+		if last && !r.one(6) || r.one(4) {
+			in += `,"usageMetadata":` + r.usage()
+		}
+		if r.one(2) {
+			in += `,"modelVersion":"gemini-x","responseId":"r1"` + r.pick("", `,"createTime":"2026-01-02T03:04:05.123Z"`)
+		}
+		out = append(out, `{"response":{`+in+`}`+r.pick("", trace)+`}`)
+	}
+	if r.one(25) {
+		out = append(out, r.pick(`{"error":{"code":429,"message":"slow down","status":"RESOURCE_EXHAUSTED"}}`, `{"error":{"code":503,"message":"busy","status":"UNAVAILABLE"}}`))
+	}
+	return out
+}
+
+// paused makes some answers stop halfway with a token to go on with. A Gemini client gets that token
+// and asks again itself. For a chat client Go asks again on its own, which is the router's work here.
+func (r soup) paused(payloads []string) []string {
+	if r.one(8) {
+		i := r.Intn(len(payloads))
+		payloads[i] = strings.Replace(payloads[i], `"finishReason":"STOP"`, `"finishReason":"CONTINUATION"`+r.pick("", `,"continuationToken":"A"`, `,"continuation_token":"B"`, `,"continuationToken":"A","continuation_token":"B"`, `,"continuation_token":"B","continuationToken":"A"`), 1)
+	}
+	return payloads
+}
+
+// sse writes payloads as Google does, or a little worse.
+func (r soup) sse(payloads []string) string {
+	var b strings.Builder
+	eol := r.pick("\n", "\n", "\r\n")
+	for _, p := range payloads {
+		if r.one(10) {
+			b.WriteString(r.pick(": ping", "event: message", "id: 1") + eol)
+			if r.one(2) {
+				b.WriteString(eol)
+			}
+		}
+		// Go misses the count in a payload that came in several lines, and so doesn't hide it.
+		if r.one(6) && !strings.Contains(p, "usageMetadata") {
+			at := strings.Index(p, ",") + 1
+			b.WriteString("data: " + p[:at] + eol + "data: " + p[at:] + eol + eol)
+			continue
+		}
+		b.WriteString(r.pick("data: ", "data: ", "data:") + p + eol + eol)
+	}
+	if r.one(8) {
+		b.WriteString("data: [DONE]" + eol + eol)
+	}
+	out := b.String()
+	if r.one(6) {
+		out = strings.TrimRight(out, "\r\n")
+	}
+	return out
+}
+
+// cut hands bytes over in pieces of any size.
+type cut struct {
+	rest string
+	r    soup
+}
+
+func (c *cut) Read(p []byte) (int, error) {
+	if c.rest == "" {
+		return 0, io.EOF
+	}
+	n := 1 + c.r.Intn(40)
+	if n > len(p) {
+		n = len(p)
+	}
+	n = copy(p[:n], c.rest)
+	c.rest = c.rest[n:]
+	return n, nil
+}
+func (c *cut) Close() error { return nil }
+
+var bloodMadeID = regexp.MustCompile(`"id":"([^"]+?)-(?:\d{12,}|salt)-\d+"`)
+
+// bloodSame rewrites every JSON text in s with sorted keys and no spaces, and ids that were made up
+// with one name. Go passes line breaks inside a payload on, which would end a client's event early.
+func bloodSame(s string) string {
+	var out strings.Builder
+	for s != "" {
+		at := strings.IndexByte(s, '{')
+		if at < 0 {
+			break
+		}
+		out.WriteString(s[:at])
+		s = s[at:]
+		d := json.NewDecoder(strings.NewReader(s))
+		d.UseNumber()
+		var v any
+		if d.Decode(&v) != nil {
+			break
+		}
+		plain, _ := json.Marshal(v)
+		out.Write(plain)
+		s = s[d.InputOffset():]
+	}
+	out.WriteString(s)
+	return bloodMadeID.ReplaceAllString(out.String(), `"id":"$1-made"`)
+}
+
+func TestBloodCompareStreams(t *testing.T) {
+	log.SetOutput(io.Discard)
+	r := soup{rand.New(rand.NewSource(12))}
+	var reply string
+	ctx := bloodOver(func(string, string) (int, http.Header, io.ReadCloser) {
+		return 200, http.Header{"Content-Type": {"text/event-stream"}}, &cut{reply, r}
+	})
+	e := NewAntigravityExecutor(&config.Config{})
+	auth := bloodAuth("http://test.invalid")
+	bad, failed, rounds := map[string]int{}, 0, bloodRounds()
+	original := `{"contents":[{"role":"user","parts":[{"text":"q"}]}],"tools":[{"functionDeclarations":[{"name":"9lives"},{"name":"get_weather"},{"name":"read file"}]}]}`
+	chat := `{"model":"m","messages":[{"role":"user","content":"q"}],"tools":[{"type":"function","function":{"name":"9lives"}},{"type":"function","function":{"name":"get_weather"}},{"type":"function","function":{"name":"read file"}}]}`
+	for i := 0; i < rounds; i++ {
+		format, dialect, in, alt := sdktranslator.FormatGemini, "gemini", original, r.pick("", "", "", "json")
+		if r.one(2) {
+			format, dialect, in, alt = sdktranslator.FormatOpenAI, "openai", chat, ""
+		}
+		all := r.answers()
+		if dialect == "gemini" {
+			all = r.paused(all)
+		}
+		reply = r.sse(all)
+		sent := reply
+		s, err := e.ExecuteStream(ctx, auth, cliproxyexecutor.Request{Model: "gemini-4-neon", Payload: []byte(in)}, cliproxyexecutor.Options{SourceFormat: format, ResponseFormat: format, OriginalRequest: []byte(in), Stream: true, Alt: alt})
+		var out strings.Builder
+		if err == nil {
+			for c := range s.Chunks {
+				if c.Err != nil {
+					err = c.Err
+					continue
+				}
+				if alt == "" {
+					out.WriteString("data: " + string(c.Payload) + "\n\n")
+				} else {
+					out.Write(c.Payload)
+				}
+			}
+		}
+		want := out.String()
+		if err != nil {
+			failed++
+			code := 0
+			if se, ok := err.(interface{ StatusCode() int }); ok {
+				code = se.StatusCode()
+			}
+			want += fmt.Sprintf("|%d|%s", code, err.Error())
+		} else if dialect == "openai" {
+			want += "data: [DONE]\n\n"
+		}
+		got, ok := blood.BloodCall(5, sent, dialect, in, alt, strconv.Itoa(1+r.Intn(60)))
+		if a, b := bloodSame(want), bloodSame(got); a != b || ok != (err == nil) {
+			what := dialect + alt
+			if err != nil || !ok {
+				what += " failing"
+			}
+			if bad[what]++; bad[what] <= 3 {
+				t.Errorf("stream %s\n  in    %q\n  go    %q\n  blood %q", what, sent, a, b)
+			}
+		}
+	}
+	t.Logf("streams: %d inputs, %d failed in Go, differences: %v", rounds, failed, bad)
+}
+
+func TestBloodCompareAnswers(t *testing.T) {
+	log.SetOutput(io.Discard)
+	r := soup{rand.New(rand.NewSource(13))}
+	var reply string
+	ctx := bloodOver(func(string, string) (int, http.Header, io.ReadCloser) { return 200, http.Header{}, &cut{reply, r} })
+	e := NewAntigravityExecutor(&config.Config{})
+	auth := bloodAuth("http://test.invalid")
+	bad, failed, rounds := map[string]int{}, 0, bloodRounds()
+	original := `{"contents":[{"role":"user","parts":[{"text":"q"}]}],"tools":[{"functionDeclarations":[{"name":"9lives"},{"name":"get_weather"},{"name":"read file"}]}]}`
+	chat := `{"model":"m","messages":[{"role":"user","content":"q"}],"tools":[{"type":"function","function":{"name":"9lives"}},{"type":"function","function":{"name":"get_weather"}},{"type":"function","function":{"name":"read file"}}]}`
+	for i := 0; i < rounds; i++ {
+		format, dialect, in := sdktranslator.FormatGemini, "gemini", original
+		if r.one(2) {
+			format, dialect, in = sdktranslator.FormatOpenAI, "openai", chat
+		}
+		model, gathered, all := "gemini-4-neon", r.one(2), r.answers()
+		if dialect == "gemini" {
+			all = r.paused(all)
+		}
+		if gathered {
+			model, reply = r.pick("gemini-3-pro-image", "gemini-3.1-flash-image"), r.sse(all)
+		} else {
+			reply = all[r.Intn(len(all))]
+		}
+		sent := reply
+		out, err := e.Execute(ctx, auth, cliproxyexecutor.Request{Model: model, Payload: []byte(in)}, cliproxyexecutor.Options{SourceFormat: format, ResponseFormat: format, OriginalRequest: []byte(in)})
+		want := string(out.Payload)
+		if err != nil {
+			failed++
+			code := 0
+			if se, ok := err.(interface{ StatusCode() int }); ok {
+				code = se.StatusCode()
+			}
+			want = fmt.Sprintf("%d|%s", code, err.Error())
+		}
+		got, ok := blood.BloodCall(21, sent, dialect, in, blood.BloodFlag(gathered))
+		if a, b := bloodSame(want), bloodSame(got); a != b || ok != (err == nil) {
+			what := fmt.Sprint(dialect, " gathered=", gathered, " failed=", err != nil)
+			if bad[what]++; bad[what] <= 3 {
+				t.Errorf("answer %s\n  in    %q\n  go    %q\n  blood %q", what, sent, a, b)
+			}
+		}
+	}
+	t.Logf("answers: %d inputs, %d failed in Go, differences: %v", rounds, failed, bad)
+}
+
+func (r soup) wait() string {
+	return r.pick("5s", "0.34s", "340ms", "1h2m3s", "26h", "299.5s", "300s", "301s", "3600s", "59m", "0s", "-3s", "junk", "", "1.000000001s", "2m", "12", "10s.")
+}
+
+func (r soup) detail() string {
+	reason := r.pick("RATE_LIMIT_EXCEEDED", "QUOTA_EXHAUSTED", "MODEL_CAPACITY_EXHAUSTED", "INSUFFICIENT_G1_CREDITS_BALANCE", "TOS_VIOLATION", "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT", "VALIDATION_REQUIRED", "ACCESS_TOKEN_EXPIRED", "API_KEY_INVALID", "BILLING_DISABLED", "SERVICE_DISABLED", "CONSUMER_SUSPENDED", "SECURITY_POLICY_VIOLATED", "UNSUPPORTED_LOCATION", "INVALID_ARGUMENT", "rate_limit_exceeded", "", "OTHER")
+	domain := r.pick("cloudcode-pa.googleapis.com", "googleapis.com", "daily-cloudcode-pa.googleapis.com", "example.com", "")
+	switch r.Intn(9) {
+	case 0, 1, 2:
+		return `{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + reason + `","domain":"` + domain + `","metadata":{` + r.pick("", `"model":"gemini-4-neon"`, `"quotaResetDelay":"`+r.wait()+`"`, `"quotaResetTimeStamp":"2030-01-02T03:04:05Z"`, `"quota_limit":"RequestsPerMinute"`, `"quota_limit":"RequestsPerDay"`, `"appeal_url":"https://support.google.com/a","appeal_url_link_text":"Appeal"`, `"validation_url":"https://accounts.google.com/v"`, `"retryDelay":"`+r.wait()+`"`) + `}}`
+	case 3, 4:
+		return `{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"` + r.wait() + `"}`
+	case 5:
+		return `{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"` + r.pick("GenerateRequestsPerDayPerProject", "GenerateRequestsPerMinute", "RequestsDailyPerUser", "x") + `","quotaMetric":"` + r.pick("generativelanguage.googleapis.com/daily_requests", "requests") + `","description":"` + r.pick("Quota exceeded for daily limit", "per minute", "") + `"}]}`
+	case 6:
+		return `{"@type":"type.googleapis.com/google.rpc.Help","links":[{"description":"` + r.pick("Learn more", "Verify your account") + `","url":"https://accounts.google.com/verify"}]}`
+	case 7:
+		return `{"reason":"` + reason + `","domain":"` + domain + `"}`
+	default:
+		return r.pick(`{}`, `null`, `"text"`, `{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","message":"daily limit reached"}`)
+	}
+}
+
+func (r soup) words() string {
+	return r.pick("slow down", "", "Resource has been exhausted (e.g. check quota).", "You have exhausted your capacity on this model. Your quota will reset after "+r.wait()+".", "Please retry in "+r.wait(), "daily limit reached", "Your daily quota is used up", "Quota exceeded for quota metric 'Requests' and limit 'Requests per minute'", "No capacity available for model gemini-4-neon on the server", "Verify your account to continue.", "This service has been disabled in this account for violation of Terms of Service.", "The caller does not have permission", "Permission denied on resource project x.", "Request contains an invalid argument.", "unexpected EOF", "Internal error encountered.", "The model is overloaded. Please try again later.", "User location is not supported for the API use.", "Individual quota reached. Resets in 3h20m.", "é daily", "billing account disabled", "quota_exhausted", "QUOTA_EXHAUSTED", "try again after "+r.wait()+" at daily-cloudcode-pa.googleapis.com")
+}
+
+func (r soup) errorBody(status int) string {
+	if r.one(12) {
+		return r.pick("", "Bad Gateway", "<html><title>502</title>Server Error</html>", "upstream connect error or disconnect/reset before headers", "null", "[]", `{"message":"no"}`, "daily limit, retry after "+r.wait(), "\xff\xfe", "Service Unavailable")
+	}
+	e := `"message":` + strconv.Quote(r.words())
+	if !r.one(5) {
+		e = `"code":` + r.pick(strconv.Itoa(status), strconv.Itoa(status), strconv.Itoa(status), "8", "14", "7") + `,` + e
+	}
+	if !r.one(5) {
+		names := map[int]string{429: "RESOURCE_EXHAUSTED", 403: "PERMISSION_DENIED", 401: "UNAUTHENTICATED", 400: "INVALID_ARGUMENT", 503: "UNAVAILABLE", 500: "INTERNAL", 404: "NOT_FOUND"}
+		name := names[status]
+		if name == "" || r.one(6) {
+			name = r.pick("RESOURCE_EXHAUSTED", "UNAVAILABLE", "FAILED_PRECONDITION", "ABORTED", "resource_exhausted", "")
+		}
+		e += `,"status":"` + name + `"`
+	}
+	if !r.one(3) {
+		var ds []string
+		for n := r.Intn(4); n > 0; n-- {
+			ds = append(ds, r.detail())
+		}
+		e += `,"details":[` + strings.Join(ds, ",") + `]`
+	}
+	out := `{"error":{` + e + `}}`
+	switch r.Intn(16) {
+	case 0:
+		return `[` + out + `]`
+	case 1:
+		return `{"response":` + out + `}`
+	case 2:
+		return out[:r.Intn(len(out)+1)]
+	}
+	return out
+}
+
+func TestBloodCompareFaults(t *testing.T) {
+	log.SetOutput(io.Discard)
+	r := soup{rand.New(rand.NewSource(14))}
+	e := &AntigravityExecutor{}
+	auth := bloodAuth("http://test.invalid")
+	bad, rounds := map[string]int{}, bloodRounds()
+	flags := func(b ...bool) string { return fmt.Sprint(b) }
+	for i := 0; i < rounds; i++ {
+		status := []int{429, 429, 429, 403, 403, 401, 400, 402, 404, 500, 502, 503}[r.Intn(12)]
+		body := r.errorBody(status)
+		headers, soft := http.Header{}, false
+		if r.one(4) {
+			switch r.Intn(4) {
+			case 0:
+				headers.Set("Retry-After", r.pick("5", "0", "1.5", "400", "junk", "-1", "", "99999999999999999999"))
+			case 1:
+				headers.Set("Retry-After", time.Now().Add(time.Duration(r.Intn(900))*time.Second).UTC().Format(http.TimeFormat))
+				soft = true
+			case 2:
+				headers.Set("Retry-After-Ms", r.pick("1500", "0", "x"))
+			default:
+				headers.Set("X-RateLimit-Reset-After", r.pick("7", "3.5s", "x"))
+			}
+		}
+		raw := []byte(body)
+		f := bloodFault(status, headers, raw)
+		waitDiffers := func(want *time.Duration, got string) bool {
+			b := bloodWait(got)
+			if want == nil || b == nil {
+				return (want == nil) != (b == nil)
+			}
+			d := *want - *b
+			// The clock moves between the two calls when a wait is given as a time of day.
+			if soft || strings.Contains(body, "quotaResetTimeStamp") {
+				return d > 2*time.Second || d < -2*time.Second
+			}
+			return d != 0
+		}
+		note := func(kind, a, b string) {
+			if bad[kind]++; bad[kind] <= 3 {
+				t.Errorf("fault %s\n  in    %q\n  go    %q\n  blood %q", kind, fmt.Sprint(status, " ", headers, " ", body), a, b)
+			}
+		}
+		if status == 429 {
+			d := gorefdecideAntigravity429WithHeaders(raw, headers)
+			b := decideAntigravity429WithHeaders(raw, headers)
+			if d.kind != b.kind || d.reason != b.reason || waitDiffers(d.retryAfter, f[2]) {
+				note("limit", fmt.Sprintln(d.kind, d.reason, d.retryAfter), fmt.Sprintln(b.kind, b.reason, b.retryAfter))
+			}
+		}
+		g, b := gorefnewAntigravityStatusErrWithHeaders(status, headers, raw), newAntigravityStatusErrWithHeaders(status, headers, raw)
+		if x, y := flags(g.credentialScoped, g.requestScoped, g.requestStop, g.terminalUnauthorized, g.validationRequired, g.tosViolation), flags(b.credentialScoped, b.requestScoped, b.requestStop, b.terminalUnauthorized, b.validationRequired, b.tosViolation); x != y {
+			note("scope", x, y)
+		}
+		if g.tosAppealURL != b.tosAppealURL || g.tosAppealURLText != b.tosAppealURLText {
+			note("appeal", g.tosAppealURL+" "+g.tosAppealURLText, b.tosAppealURL+" "+b.tosAppealURLText)
+		}
+		if waitDiffers(g.retryAfter, f[2]) {
+			note("wait", fmt.Sprint(g.retryAfter), f[2])
+		}
+		if again, _ := e.shouldAntigravitySameAuthMicroRetry(context.Background(), auth, status, headers, raw); again != (f[11] == "true" || f[0] == "Again") {
+			note("retry", fmt.Sprint(again), f[11]+" "+f[0])
+		}
+	}
+	t.Logf("faults: %d inputs, differences: %v", rounds, bad)
+}
+
+// Gemini requests with an API key.
+func TestBloodCompareKeyRequests(t *testing.T) {
+	log.SetOutput(io.Discard)
+	var path, body string
+	ctx := bloodOver(func(p, b string) (int, http.Header, io.ReadCloser) {
+		path, body = p, b
+		answer := `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"totalTokens":3}`
+		if strings.Contains(p, "stream") {
+			answer = "data: " + answer + "\n\n"
+		}
+		return 200, http.Header{}, io.NopCloser(strings.NewReader(answer))
+	})
+	e := NewGeminiExecutor(&config.Config{})
+	auth := &cliproxyauth.Auth{ID: "key", Provider: "gemini", Attributes: map[string]string{"api_key": "key-123", "base_url": "http://test.invalid"}}
+	r := soup{rand.New(rand.NewSource(15))}
+	bad, refused, rounds := map[string]int{}, 0, bloodRounds()
+	for i := 0; i < rounds; i++ {
+		model := r.pick("gemini-3-flash", "gemini-3-flash-preview", "gemini-4-neon", "gemini-2.5-flash", "gemini-2.5-pro", "gemini-3-pro-image", "gemini-3.5-flash-lite", "gemini-9-new") + r.pick("", "", "", "(high)", "(none)", "(8192)", "(auto)", "(what)")
+		verb, alt, in := r.pick("generate", "stream", "count"), r.pick("", "", "", "json"), r.geminiBody()
+		path, body = "", ""
+		req := cliproxyexecutor.Request{Model: model, Payload: []byte(in)}
+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, ResponseFormat: sdktranslator.FormatGemini, OriginalRequest: []byte(in), Stream: verb == "stream", Alt: alt}
+		var err error
+		switch verb {
+		case "count":
+			_, err = e.CountTokens(ctx, auth, req, opts)
+		case "stream":
+			var s *cliproxyexecutor.StreamResult
+			if s, err = e.ExecuteStream(ctx, auth, req, opts); err == nil {
+				for range s.Chunks {
+				}
+			}
+		default:
+			_, err = e.Execute(ctx, auth, req, opts)
+		}
+		out, ok := blood.BloodCall(22, model, verb, alt, in)
+		note := func(kind, a, b string) {
+			if bad[verb+" "+kind]++; bad[verb+" "+kind] <= 3 {
+				t.Errorf("key %s %s %s\n  in    %s\n  go    %s\n  blood %s", verb, kind, model, in, a, b)
+			}
+		}
+		if body == "" {
+			refused++
+			if _, why, _ := strings.Cut(out, "|"); ok || why != fmt.Sprint(err) {
+				note("reason", fmt.Sprint(err), out)
+			}
+			continue
+		}
+		if !ok {
+			note("only Blood refuses", body, out)
+			continue
+		}
+		lines := strings.SplitN(out, "\n", 3)
+		if lines[0] != "http://test.invalid"+path {
+			note("url", path, lines[0])
+		}
+		if a, b := bloodSame(body), bloodSame(lines[2]); a != b {
+			note("body", a, b)
+		}
+	}
+	t.Logf("key requests: %d inputs, %d refused by both, differences: %v", rounds, refused, bad)
+}
+
+// Answers from the public API, whole and streamed. It has no envelope around them.
+func TestBloodCompareKeyAnswers(t *testing.T) {
+	log.SetOutput(io.Discard)
+	r := soup{rand.New(rand.NewSource(16))}
+	var reply string
+	ctx := bloodOver(func(string, string) (int, http.Header, io.ReadCloser) { return 200, http.Header{}, &cut{reply, r} })
+	e := NewGeminiExecutor(&config.Config{})
+	auth := &cliproxyauth.Auth{ID: "key", Provider: "gemini", Attributes: map[string]string{"api_key": "key-123", "base_url": "http://test.invalid"}}
+	bad, failed, rounds := map[string]int{}, 0, bloodRounds()
+	in := `{"contents":[{"role":"user","parts":[{"text":"q"}]}]}`
+	for i := 0; i < rounds; i++ {
+		var all []string
+		for _, p := range r.answers() {
+			var v struct {
+				Response json.RawMessage `json:"response"`
+			}
+			if json.Unmarshal([]byte(p), &v) == nil && len(v.Response) > 0 {
+				p = string(v.Response)
+			}
+			all = append(all, p)
+		}
+		stream, alt := r.one(2), r.pick("", "", "json")
+		req := cliproxyexecutor.Request{Model: "gemini-3-flash", Payload: []byte(in)}
+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, ResponseFormat: sdktranslator.FormatGemini, OriginalRequest: []byte(in), Stream: stream, Alt: alt}
+		var out strings.Builder
+		var err error
+		size := 0
+		if stream {
+			reply, size = r.sse(all), 1+r.Intn(60)
+		} else {
+			reply = all[r.Intn(len(all))]
+		}
+		sent := reply
+		if stream {
+			var s *cliproxyexecutor.StreamResult
+			if s, err = e.ExecuteStream(ctx, auth, req, opts); err == nil {
+				for c := range s.Chunks {
+					if c.Err != nil {
+						err = c.Err
+					} else if alt == "" {
+						out.WriteString("data: " + string(c.Payload) + "\n\n")
+					} else {
+						out.Write(c.Payload)
+					}
+				}
+			}
+		} else {
+			var a cliproxyexecutor.Response
+			a, err = e.Execute(ctx, auth, req, opts)
+			out.Write(a.Payload)
+		}
+		want := out.String()
+		if err != nil {
+			failed++
+			code := 0
+			if se, ok := err.(interface{ StatusCode() int }); ok {
+				code = se.StatusCode()
+			}
+			if stream {
+				want += "|"
+			}
+			want += fmt.Sprintf("%d|%s", code, err.Error())
+		}
+		got, ok := blood.BloodCall(24, sent, alt, strconv.Itoa(size))
+		if a, b := bloodSame(want), bloodSame(got); a != b || ok != (err == nil) {
+			what := fmt.Sprint("stream=", stream, " alt=", alt, " failed=", err != nil)
+			if bad[what]++; bad[what] <= 2 {
+				t.Errorf("key answer %s\n  in    %q\n  go    %q\n  blood %q", what, sent, a, b)
+			}
+		}
+	}
+	t.Logf("key answers: %d inputs, %d failed in Go, differences: %v", rounds, failed, bad)
+}
+
+// Token counts, both the service's odd answers and the good ones.
+func TestBloodCompareCounts(t *testing.T) {
+	log.SetOutput(io.Discard)
+	r := soup{rand.New(rand.NewSource(17))}
+	var reply string
+	ctx := bloodOver(func(string, string) (int, http.Header, io.ReadCloser) { return 200, http.Header{}, io.NopCloser(strings.NewReader(reply)) })
+	e, auth := NewAntigravityExecutor(&config.Config{}), bloodAuth("http://test.invalid")
+	in := `{"contents":[{"role":"user","parts":[{"text":"q"}]}]}`
+	bad, rounds := 0, bloodRounds()
+	for i := 0; i < rounds; i++ {
+		n := r.pick(strconv.Itoa(r.Intn(1<<30)), strconv.Itoa(r.Intn(9)), "9223372036854775807", "9223372036854775808", "-1", "1.5", "1e3", `"5"`, "null", "0")
+		reply = r.pick("", " ", "\n") + r.pick(`{"totalTokens":`+n+`}`, `{"a":1,"totalTokens":`+n+`,"b":[]}`, `{"totalTokens":`+n, `[`+n+`]`, `{"other":`+n+`}`, `{"error":null,"totalTokens":`+n+`}`)
+		out, err := e.CountTokens(ctx, auth, cliproxyexecutor.Request{Model: "gemini-4-neon", Payload: []byte(in)}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, ResponseFormat: sdktranslator.FormatGemini, OriginalRequest: []byte(in)})
+		got, ok := blood.BloodCall(23, reply)
+		if ok != (err == nil) || ok && got != string(out.Payload) {
+			if bad++; bad <= 5 {
+				t.Errorf("count one\n  in    %q\n  go    %q\n  blood %q", reply, string(out.Payload)+fmt.Sprint(err), got)
+			}
+		}
+	}
+	t.Logf("counts: %d inputs, differences: %d", rounds, bad)
+}
+
+// Secrets in Google's errors.
+func TestBloodCompareSecrets(t *testing.T) {
+	r, bad, hidden, rounds := soup{rand.New(rand.NewSource(18))}, 0, 0, bloodRounds()
+	for i := 0; i < rounds; i++ {
+		var b strings.Builder
+		for n := 1 + r.Intn(9); n > 0; n-- {
+			b.WriteString(r.pick("ya29.", "1//", "sk-", "plt=", "PLT=", "\\u0026plt=", "?plt=", "[REDACTED]", "[redacted]", "abcDEF-_.0123456789", "a", " ", "\"", "é", "}", ",", "\\", "&", "x1//y", "0123456789abcdef", "\n", "]", "'", ">", "=", "sk-0123456789abcde"))
+		}
+		in := b.String()
+		want := logging.RedactCredentialSecrets(in)
+		if want != in {
+			hidden++
+		}
+		if got, _ := blood.BloodCall(25, in); got != want {
+			if bad++; bad <= 5 {
+				t.Errorf("secrets one\n  in    %q\n  go    %q\n  blood %q", in, want, got)
+			}
+		}
+	}
+	t.Logf("secrets: %d inputs, %d with one, differences: %d", rounds, hidden, bad)
+}

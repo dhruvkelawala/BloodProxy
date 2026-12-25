@@ -1,0 +1,238 @@
+/// When an account's token should be refreshed.
+namespace accounts
+
+/// The loop looks again at least this often, because a sleeping machine's timers stand still.
+pub const LONGEST_WAIT: i64 = 30 * SECOND
+/// How often an account that can't be refreshed yet is looked at again.
+pub const CHECK_EVERY: i64 = 5 * SECOND
+/// How long before it expires Codex's second token is refreshed.
+pub const SIWC_LEAD: i64 = 5 * MINUTE
+
+const EXPIRY_KEYS: [str; 6] = ["expired", "expire", "expires_at", "expiresAt", "expiry", "expires"]
+
+priv fn whole_of(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { .. } => match v.as_f64() { .Some(f) => .Some(f.to_i64()), .None => .None },
+        .Str { value } => parse_int(trimmed(value)),
+        _ => .None,
+    }
+}
+
+/// `expires_in`, when it's there and positive, in seconds.
+priv fn lasts(doc: std.json.Value) -> Option<i64> {
+    for k in ["expires_in", "expiresIn"] { if doc.get_view(k) is .Some(v) { if whole_of(v) is .Some(n) { if n > 0 { return .Some(std.num.min(n, 9_000_000_000)) } } } }
+    .None
+}
+
+/// The expiry a file states: a date, or a lifetime counted from when the token was issued.
+pub fn stated_expiry(doc: std.json.Value) -> Option<i64> {
+    if time_field(doc, EXPIRY_KEYS) is .Some(t) { return .Some(t) }
+    if lasts(doc) is .Some(n) {
+        for k in ["timestamp", "issued_at", "issuedAt"] {
+            if doc.get_view(k) is .Some(v) { if time_of(v) is .Some(t) { if t != NEVER { return .Some(later(t, n * SECOND)) } } }
+        }
+    }
+    for k in ["token", "Token"] { if doc.get_view(k) is .Some(v) { if v.is_object() { if stated_expiry(v) is .Some(t) { return .Some(t) } } } }
+    .None
+}
+
+/// When the main token stops working. One the provider has refused is as good as expired in 1970.
+pub fn Account.outer_expiry(a: Account) -> Option<i64> {
+    let t = a.outer_token()
+    if t != "" {
+        if t == a.standing.rejected_access { return .Some(0) }
+        if token_expiry(t) is .Some(e) { return .Some(e) }
+    }
+    stated_expiry(a.doc)
+}
+
+priv fn Account.siwc_refused(a: Account) -> bool {
+    let t = a.siwc("access_token")
+    t != "" && (t == a.standing.rejected_siwc_access || t == a.standing.rejected_access)
+}
+
+/// `expired` in the second sign-in is a few minutes early on purpose; `expires_at` is the real time.
+priv fn Account.siwc_real_expiry(a: Account) -> Option<i64> {
+    let s = section(a.doc, "siwc")
+    if time_field(s, ["expires_at", "expiresAt"]) is .Some(t) { if t != NEVER { return .Some(t) } }
+    if lasts(s) is .Some(n) { if time_field(s, ["last_refresh", "lastRefresh", "timestamp", "issued_at", "issuedAt"]) is .Some(t) { if t != NEVER { return .Some(later(t, n * SECOND)) } } }
+    if token_expiry(field(s, "access_token")) is .Some(t) { if t != NEVER { return .Some(t) } }
+    .None
+}
+
+priv fn Account.siwc_expiry(a: Account) -> Option<i64> {
+    let s = section(a.doc, "siwc")
+    if stated_expiry(s) is .Some(t) { if t != NEVER { return .Some(t) } }
+    if token_expiry(field(s, "access_token")) is .Some(t) { if t != NEVER { return .Some(t) } }
+    .None
+}
+
+pub fn Account.expiry(a: Account) -> Option<i64> {
+    if a.uses_siwc() { return if a.siwc_refused() { .Some(0) } else { a.siwc_expiry() } }
+    a.outer_expiry()
+}
+
+/// When the token requests use stops working, by what the token itself says if it says.
+pub fn Account.token_expiry(a: Account) -> Option<i64> {
+    let t = a.access_token()
+    if t == "" { return .None }
+    if t == a.standing.rejected_access || (a.uses_siwc() && a.siwc_refused()) { return .Some(0) }
+    if token_expiry(t) is .Some(e) { return .Some(e) }
+    if a.uses_siwc() { if a.siwc_real_expiry() is .Some(e) { return .Some(e) } }
+    a.expiry()
+}
+
+pub fn Account.has_valid_token(a: Account, now: i64) -> bool {
+    if a.access_token() == "" { return false }
+    match a.token_expiry() { .Some(e) => e > now, .None => true }
+}
+
+priv fn Account.last_refresh(a: Account) -> i64 {
+    let t = time_field(a.doc, ["last_refresh", "lastRefresh", "last_refreshed_at", "lastRefreshedAt"]) ?? NEVER
+    if t != NEVER { t } else { a.standing.last_refreshed }
+}
+
+/// A refresh interval the owner set in the file, in milliseconds, or `0`.
+priv fn Account.interval(a: Account) -> i64 {
+    for k in ["refresh_interval_seconds", "refreshIntervalSeconds", "refresh_interval", "refreshInterval"] {
+        if a.doc.get_view(k) is .Some(v) { let d = span_of(v); if d > 0 { return std.num.max(d / 1_000_000, 1) } }
+    }
+    0
+}
+
+/// The next refresh for a token of this age and expiry: `interval` after the last one if the owner set
+/// it, else `lead` before it expires. `now` means it's due.
+pub fn next_refresh(now: i64, last: i64, expiry: i64, interval: i64, lead: i64) -> i64 {
+    let at = if interval > 0 {
+        if last == NEVER { return now }
+        let by_age = later(last, interval)
+        if expiry != NEVER { std.num.min(by_age, later(expiry, 0 - interval)) } else { by_age }
+    } else if expiry != NEVER { later(expiry, 0 - lead) } else if last != NEVER { later(last, lead) } else { return now }
+    std.num.max(at, now)
+}
+
+/// Where one refreshable sign-in stands: `.None` when there's nothing to refresh, else when it's due.
+pub fn Account.outer_due(a: Account, now: i64) -> Option<i64> {
+    let token = a.refresh_token()
+    if token == "" { return .None }
+    if token == a.standing.rejected_refresh {
+        let .Some(e) = a.outer_expiry() else { return .None }
+        if e == NEVER { return .None }
+        if e > now { return .Some(e) }
+        return if a.uses_siwc() { .None } else { .Some(now) }
+    }
+    let t = a.outer_token()
+    if t == "" || t == a.standing.rejected_access { return .Some(now) }
+    .Some(next_refresh(now, a.last_refresh(), a.outer_expiry() ?? NEVER, a.interval(), a.provider.lead()))
+}
+
+pub fn Account.siwc_due(a: Account, now: i64) -> Option<i64> {
+    let s = section(a.doc, "siwc")
+    let token = field(s, "refresh_token")
+    if token == "" || field(s, "client_id") == "" { return .None }
+    if token == a.standing.rejected_siwc_refresh {
+        let .Some(e) = a.siwc_expiry() else { return .None }
+        if e > now { return .Some(e) }
+        return if a.uses_siwc() { .Some(now) } else { .None }
+    }
+    let due = now
+    if field(s, "access_token") != "" && !a.siwc_refused() {
+        let e = a.siwc_real_expiry() ?? (a.siwc_expiry() ?? NEVER)
+        if e != NEVER { due = later(e, 0 - SIWC_LEAD) }
+        else if time_field(s, ["last_refresh", "lastRefresh"]) is .Some(t) { if t != NEVER { due = later(t, SIWC_LEAD) } }
+    }
+    due = std.num.max(due, a.siwc_earliest())
+    .Some(std.num.max(due, now))
+}
+
+/// The server's word on how early the second sign-in may be refreshed.
+pub fn Account.siwc_earliest(a: Account) -> i64 { time_field(section(a.doc, "siwc"), ["earliest_refresh_at"]) ?? NEVER }
+
+/// Every refresh token this account has was refused, and none has been replaced since.
+pub fn Account.all_grants_refused(a: Account) -> bool {
+    if !a.standing.needs_sign_in { return false }
+    let (outer, siwc) = (a.refresh_token(), a.siwc("refresh_token"))
+    (outer == "" || outer == a.standing.rejected_refresh) && (siwc == "" || siwc == a.standing.rejected_siwc_refresh)
+}
+
+/// Out of use until someone signs in: a refused token, and nothing scheduled that could mend it.
+pub fn Account.is_dead(a: Account) -> bool {
+    let .Some(e) = a.standing.last_error else { return false }
+    a.standing.unavailable && a.standing.status is .Error && a.standing.next_refresh == NEVER && a.standing.next_retry == NEVER
+        && (e.status == 401 || std.text.eq_ignore_ascii_case(e.code, "unauthorized"))
+}
+
+/// Turned off, and refused by the provider besides.
+pub fn Account.is_shut_by_grant(a: Account) -> bool {
+    let .Some(e) = a.standing.last_error else { return false }
+    a.is_disabled() && (says_invalid_grant(e.message) || says_invalid_grant(e.code))
+}
+
+pub const ON_HOLD: str = "account_on_hold"
+
+/// Anthropic has put the account on hold. Refreshing it again would only repeat the refusal.
+pub fn Account.on_hold(a: Account) -> bool {
+    if !(a.provider is .Claude) || !a.is_disabled() { return false }
+    std.text.eq_ignore_ascii_case(field(a.doc, "disabled_reason"), ON_HOLD) || held_by(a.standing.refresh_error) || held_by(a.standing.last_error)
+        || std.text.eq_ignore_ascii_case(a.standing.status_message.bare(), ON_HOLD)
+}
+priv fn held_by(f: Option<Fault>) -> bool { match f { .Some(x) => std.text.eq_ignore_ascii_case(x.code.bare(), ON_HOLD), .None => false } }
+
+pub fn is_tos_reason(s: str) -> bool {
+    let r = std.text.upper(s.bare())
+    r == "TOS_VIOLATION" || r == "TOS_VIOLATION_CONTACT_SUPPORT" || r == "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT"
+}
+
+/// Google has suspended the account for breaking its terms.
+pub fn Account.tos_violation(a: Account) -> bool {
+    if !(a.provider is .Antigravity) || (!a.is_disabled() && a.standing.status is .Active) { return false }
+    if is_tos_reason(field(a.doc, "disabled_reason")) || (as_flag(a.doc.get_view("tos_violation")) ?? false) { return true }
+    if a.is_disabled() && (field(a.doc, "tos_appeal_url") != "" || field(a.doc, "tos_appeal_url_text") != "") { return true }
+    let status: u32 = match a.standing.last_error { .Some(e) => { if (e.status == 403 && e.code == "tos_violation") || google.is_tos_body(e.status, e.message) { return true }; e.status }, .None => 0 }
+    let said = a.standing.status_message.bare()
+    (std.text.eq_ignore_ascii_case(said, "tos_violation") && (status == 0 || status == 403)) || google.is_tos_body(status, said)
+}
+
+/// Waiting out a failure that a later refresh may mend.
+pub fn Account.is_blocked(a: Account) -> bool {
+    let s = a.standing
+    let .Some(e) = s.refresh_error else { return false }
+    !a.is_disabled() && s.unavailable && s.next_refresh != NEVER && !s.needs_sign_in && !Failure.of_fault(e).is_final(a.provider)
+}
+
+/// When to look at the account next, or `.None` to leave it alone until its file changes. At or before
+/// `now` means refresh it.
+pub fn Account.next_check(a: Account, now: i64, policy: Policy) -> Option<i64> {
+    let s = a.standing
+    let google = a.provider is .Antigravity
+    if a.provider is .Codex && field(a.doc, "refresh_token") == "" && a.siwc_due(now) is .None { return .None }
+    if google && ((policy.lazy && !a.is_blocked()) || (policy.skip_tos && a.tos_violation())) { return .None }
+    if a.is_dead() || a.is_shut_by_grant() || a.on_hold() || a.is_api_key() { return .None }
+    if s.next_refresh > now { return .Some(s.next_refresh) }
+    if a.all_grants_refused() {
+        // The access token still works for a while. Look again when it stops.
+        if a.has_valid_token(now) { return match a.token_expiry() { .Some(e) => .Some(e), .None => .None } }
+        return if a.is_disabled() { .None } else { .Some(now) }
+    }
+    if a.is_blocked() { return .Some(now) }
+    if a.siwc_due(now) is .Some(siwc) { return .Some(std.num.max(std.num.min(siwc, a.outer_due(now) ?? siwc), now)) }
+    let last = if s.last_refreshed != NEVER { s.last_refreshed } else { a.last_refresh() }
+    let lead = if google && policy.lead > 0 { policy.lead } else { a.provider.lead() }
+    .Some(next_refresh(now, last, a.expiry() ?? NEVER, a.interval(), lead))
+}
+
+pub fn Account.is_due(a: Account, now: i64, policy: Policy) -> bool { match a.next_check(now, policy) { .Some(t) => t <= now, .None => false } }
+
+/// How long the refresh loop may sleep: until the first account is due, but never long.
+pub fn next_wait(all: Vec<Account>, now: i64, policy: Policy) -> i64 {
+    let wait = LONGEST_WAIT
+    for a in all { if a.next_check(now, policy) is .Some(t) { wait = std.num.min(wait, std.num.max(t - now, 0)) } }
+    wait
+}
+
+/// Whether an Antigravity token has enough life left for a request that starts now.
+pub fn Account.ready_for_request(a: Account, now: i64, policy: Policy) -> bool {
+    if a.access_token() == "" { return false }
+    let window = if a.provider is .Antigravity { if policy.lead > 0 { policy.lead } else { 5 * MINUTE } } else { 0 }
+    match a.expiry() { .Some(e) => e > later(now, window), .None => !(a.provider is .Antigravity) }
+}

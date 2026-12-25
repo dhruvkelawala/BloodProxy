@@ -1,0 +1,754 @@
+/// Which conversation a request belongs to: the harness's own session id when it sends one, in the Go
+/// proxy's order of precedence, else an id made from how the conversation opens.
+namespace router.session
+
+/// The parts of a request that say who is talking.
+@derive(Eq, Hash)
+pub struct Request {
+    pub headers: Vec<router.text.Header> = []
+    pub body: Vec<u8> = []
+    /// The wire format the client spoke: `claude`, `openai`, `openai-response`, `codex`, `gemini`, `antigravity` or `interactions`.
+    pub format: str = ""
+    /// Which client key asked. Conversations of two callers never share an account binding.
+    pub caller_scope: str = ""
+    /// A session id the transport itself holds, such as a websocket's.
+    pub execution: str = ""
+}
+
+pub struct Info {
+    pub id: str = ""
+    pub parent: str = ""
+    pub root: str = ""
+    pub aliases: Vec<str> = []
+    pub agent: str = ""
+    pub client: str = ""
+    pub caller_scope: str = ""
+    pub fork: bool = false
+    pub subagent: bool = false
+}
+
+priv struct Field { name: str, value: router.json.Node }
+
+/// An object's members read once, since a body can be megabytes and there are some hundred places to look.
+priv struct Object { node: router.json.Node, fields: Vec<Field> }
+
+priv fn open(b: [u8], node: router.json.Node) -> Object {
+    let o = Object { node, fields: [] }
+    let at: u64 = 0
+    while router.json.next(b, node, mut at) is .Some(m) { o.fields.push(Field { name: router.json.text(b, m.key), value: m.value }) }
+    o
+}
+
+priv fn Object.find(o: Object, b: [u8], path: str) -> router.json.Node {
+    let (head, rest) = router.text.cut(path, ".") ?? (path.clone(), "")
+    let strict = head == "labels" || head == "request" || head == "metadata"
+    for f in o.fields {
+        if f.name != head { continue }
+        if rest == "" { return f.value }
+        if strict { return router.json.first(b, f.value, rest) }
+        let inner = router.json.get(b, f.value, rest)
+        if inner.exists() { return inner }
+    }
+    router.json.Node {}
+}
+
+/// An id a client may choose: no control characters, trimmed, at most 256 bytes; anything else is no id.
+pub fn clean(raw: str) -> str {
+    for c in raw.chars() {
+        let n: u32 = c
+        if n < 32 || (n >= 127 && n < 160) { return "" }
+    }
+    let s = router.text.trim(raw)
+    if s.len() > 256 { "" } else { s }
+}
+
+/// The document, and the `request` object that Antigravity wraps a Gemini body in.
+priv struct Body { bytes: Vec<u8>, root: Object, inner: Option<Object> }
+
+priv fn read(bytes: [u8]) -> Body {
+    let root = open(bytes, router.json.parse(bytes))
+    let wrapped = root.find(bytes, "request")
+    let inner: Option<Object> = if wrapped.exists() && !root.find(bytes, "contents").exists() { .Some(open(bytes, wrapped)) } else { .None }
+    Body { bytes: bytes.to_vec(), root, inner }
+}
+
+priv fn Body.outer(d: Body, path: str) -> str { clean(router.json.text(d.bytes, d.root.find(d.bytes, path))) }
+priv fn Body.nested(d: Body, path: str) -> str {
+    match d.inner { .Some(o) => clean(router.json.text(d.bytes, o.find(d.bytes, path))), .None => "" }
+}
+/// The id at `path`, in the document or else in its `request`.
+priv fn Body.id(d: Body, path: str) -> str {
+    let s = d.outer(path)
+    if s != "" { s } else { d.nested(path) }
+}
+priv fn Body.id_of(d: Body, paths: [str]) -> str {
+    for p in paths {
+        let s = d.id(p)
+        if s != "" { return s }
+    }
+    ""
+}
+/// As `id_of`, but every path is tried on the document before any is tried on its `request`.
+priv fn Body.outer_first(d: Body, paths: [str]) -> str {
+    for p in paths {
+        let s = d.outer(p)
+        if s != "" { return s }
+    }
+    for p in paths {
+        let s = d.nested(p)
+        if s != "" { return s }
+    }
+    ""
+}
+
+/// The header's first line that holds an id.
+pub fn header_id(h: [router.text.Header], name: str) -> str {
+    let exact = router.text.canonical(name)
+    for x in h { if x.name == exact {
+        let s = clean(x.value)
+        if s != "" { return s }
+        break
+    } }
+    for x in h { if router.text.same(x.name, name) {
+        let s = clean(x.value)
+        if s != "" { return s }
+    } }
+    ""
+}
+
+priv fn header_of(h: [router.text.Header], names: [str]) -> str {
+    for n in names {
+        let s = header_id(h, n)
+        if s != "" { return s }
+    }
+    ""
+}
+
+const PARENTS: [str; 69] = [
+    "parent_session_id", "parentSessionId", "parentSessionID",
+    "parent_thread_id", "parentThreadId", "parentThreadID",
+    "forked_from_thread_id", "forked_from_id",
+    "parent_conversation_id", "parentConversationId", "parentConversationID",
+    "parent_id", "parentId", "parentID",
+    "parent_task_id", "parentTaskId", "parentTaskID",
+    "parent_action_id", "parentActionId", "parentActionID",
+    "parent_session", "parentSession",
+    "parent_subagent_id", "parentSubagentId",
+    "forkSource.sessionId", "fork_source.session_id",
+    "previousSessionId", "previous_session_id",
+    "metadata.parent_session_id", "metadata.parentSessionId", "metadata.parentSessionID",
+    "metadata.parent_thread_id", "metadata.parentThreadId",
+    "metadata.forked_from_thread_id", "metadata.forked_from_id",
+    "metadata.parent_id", "metadata.parentId", "metadata.parentID",
+    "metadata.parent_task_id", "metadata.parentTaskId", "metadata.parentTaskID",
+    "metadata.parent_action_id", "metadata.parentActionId",
+    "metadata.parent_subagent_id", "metadata.parentSubagentId",
+    "metadata.parent_session", "metadata.parentSession",
+    "metadata.parent_agent_id", "metadata.parentAgentId",
+    "metadata.forkSource.sessionId", "metadata.previousSessionId",
+    "extra_body.parent_session_id", "extra_body.parentSessionId", "extra_body.parentSessionID",
+    "extra_body.parent_thread_id", "extra_body.parentThreadId",
+    "extra_body.forked_from_thread_id", "extra_body.forked_from_id",
+    "extra_body.parent_id", "extra_body.parentId", "extra_body.parentID",
+    "extra_body.parent_task_id", "extra_body.parentTaskId",
+    "extra_body.parent_action_id", "extra_body.parentActionId",
+    "extra_body.parent_subagent_id", "extra_body.parentSubagentId",
+    "extra_body.parent_session", "extra_body.parentSession",
+]
+
+const FORKS: [str; 14] = [
+    "forked_from_thread_id", "forked_from_id",
+    "forkSource.sessionId", "fork_source.session_id",
+    "previousSessionId", "previous_session_id",
+    "metadata.forked_from_thread_id", "metadata.forked_from_id",
+    "metadata.forkSource.sessionId", "metadata.previousSessionId",
+    "extra_body.forked_from_thread_id", "extra_body.forked_from_id",
+    "extra_body.forkSource.sessionId", "extra_body.previousSessionId",
+]
+
+/// `:agent:` separates a session from its subagent, so an id that contains it is written another way.
+priv fn encode(raw: str) -> str { swap(raw, [":agent~", ":agent:"], [":agent~~", ":agent~;"]) }
+priv fn decode(s: str) -> str { swap(s, [":agent~;", ":agent~~"], [":agent:", ":agent~"]) }
+
+priv fn swap(s: str, from: [str], to: [str]) -> str {
+    if !s.contains(":agent") { return s.clone() }
+    let out: str = ""
+    let at: u64 = 0
+    let start: u64 = 0
+    while at < s.len() {
+        let hit = false
+        for i in 0..from.len() {
+            if s.byte(at) != ':' || !std.text.matches_at(s, at, from[i]) { continue }
+            out.push(s[start..at])
+            out.push(to[i])
+            at += from[i].len()
+            start = at
+            hit = true
+            break
+        }
+        if !hit { at += 1 }
+    }
+    out.push(s[start..s.len()])
+    out
+}
+
+/// An id cut to 256 bytes: longer ones keep their first 190 and a hash of the whole.
+pub fn bound(id: str) -> str {
+    if id.len() <= 256 { return id.clone() }
+    let hash = router.text.sha256(id)
+    let n = std.text.floor_char_boundary(id, 190)
+    "${router.text.part(id, 0, n)}#$hash"
+}
+
+priv fn fnv(b: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for c in b { h = (h ^ c.to_u64()).wrapping_mul(1099511628211) }
+    h
+}
+
+/// The numeric session id Antigravity's own client sends for a cascade.
+priv fn cascade_number(cascade: str) -> str {
+    let s: str = ""
+    s.push_i64(fnv(std.bytes.of_str(cascade)).to_i64())
+    s
+}
+
+/// Whether `candidate` is the numeric id Antigravity derives from the cascade `canonical` names.
+pub fn is_number_of(canonical: str, candidate: str) -> bool {
+    let .Some(cascade) = router.text.without_prefix(router.text.trim(canonical), "session:") else { return false }
+    let .Some(number) = router.text.without_prefix(router.text.trim(candidate), "session:") else { return false }
+    if cascade == "" || number == "" || cascade == number { return false }
+    if cascade.contains(":agent:") || number.contains(":agent:") { return false }
+    let raw = decode(cascade)
+    if number == cascade_number(raw) { return true }
+    raw.contains(":") && number == cascade_number(raw.replace(":", "-"))
+}
+
+priv struct Claude { session: str = "", parent: str = "", agent: str = "" }
+
+priv fn user_id(d: Body) -> str {
+    let user = router.text.trim(router.json.text(d.bytes, d.root.find(d.bytes, "metadata.user_id")))
+    if user != "" { return user }
+    match d.inner { .Some(o) => router.text.trim(router.json.text(d.bytes, o.find(d.bytes, "metadata.user_id"))), .None => "" }
+}
+
+/// Claude Code's identities in `metadata.user_id`: a JSON object, or the older `..._session_<uuid>`.
+priv fn claude(d: Body) -> Claude { claude_of(user_id(d), d.bytes, d.root.find(d.bytes, "metadata")) }
+
+priv fn claude_of(user: str, b: [u8], meta: router.json.Node) -> Claude {
+    if user.starts_with("{") {
+        let u = std.bytes.of_str(user)
+        let doc = router.json.parse(u)
+        return Claude {
+            session: pick(u, doc, ["session_id"])
+            parent: pick(u, doc, ["parent_session_id", "parent_agent_id", "parent_id"])
+            agent: pick(u, doc, ["agent_id", "subagent_id"])
+        }
+    }
+    let mark = "_session_"
+    let at = user.rfind(mark) catch { NotFound {} => return Claude {} }
+    let id = router.text.part(user, at + mark.len(), user.len())
+    if id == "" { return Claude {} }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || c == '-') { return Claude {} }
+    }
+    Claude { session: clean(id), parent: pick(b, meta, ["parent_agent_id", "parent_session_id", "parent_id"]), agent: pick(b, meta, ["agent_id", "subagent_id"]) }
+}
+
+priv fn pick(b: [u8], tree: router.json.Node, names: [str]) -> str {
+    for n in names {
+        let s = clean(router.json.text(b, router.json.field(b, tree, n)))
+        if s != "" { return s }
+    }
+    ""
+}
+
+/// The Claude Code session id in a body's `metadata.user_id`, if any.
+pub fn claude_session(body: [u8]) -> str { if body.is_empty() { "" } else { claude(read(body)).session } }
+
+priv fn done(move i: Info) -> Info {
+    i.id = bound(i.id)
+    if i.parent != "" { i.parent = bound(i.parent) }
+    if i.agent == "" { i.agent = "main" }
+    if i.client == "" { i.client = "generic" }
+    if i.parent == i.id { i.parent = "" }
+    i
+}
+
+priv fn either(a: str, b: str) -> str { if a != "" { a.clone() } else { b.clone() } }
+
+/// The session a request names itself as part of, or nothing when it names none.
+pub fn explicit(q: Request) -> Option<Info> {
+    let d = read(q.body)
+    let has_body = !q.body.is_empty()
+    let cascade = if has_body { d.id("labels.cascade_id") } else { "" }
+    let root = if has_body { d.id("labels.root_cascade_id") } else { "" }
+    let info = named(q, d, has_body, cascade, root)?
+    if root != "" { info.root = bound("session:${encode(root)}") }
+    if cascade == "" { return .Some(info) }
+    if info.id == "session:${encode(cascade)}" {
+        let number = cascade_number(cascade)
+        let dashed = cascade_number(cascade.replace(":", "-"))
+        for p in ["session_id", "sessionId", "sessionID"] {
+            let sid = d.id(p)
+            if sid == "" { continue }
+            if sid == number || (cascade.contains(":") && sid == dashed) { alias(mut info, "session:${encode(sid)}") }
+            break
+        }
+    } else {
+        alias(mut info, "session:${encode(cascade)}")
+        if router.text.cut(info.id, ":") is .Some((prefix, _)) && prefix != "" && prefix != "session" { alias(mut info, "$prefix:${encode(cascade)}") }
+    }
+    .Some(info)
+}
+
+priv fn alias(mut i: Info, raw: str) {
+    let a = bound(raw)
+    if a != i.id && a != i.parent { router.text.add(mut i.aliases, a) }
+}
+
+priv fn named(q: Request, d: Body, has_body: bool, cascade: str, root: str) -> Option<Info> {
+    let h = q.headers
+    let info = Info { caller_scope: router.text.trim(q.caller_scope) }
+    let cc = if has_body { claude(d) } else { Claude {} }
+    let parent = ""
+    if has_body {
+        parent = d.id_of(PARENTS)
+        if parent == "" {
+            for v in [d.id("labels.parent_cascade_id"), root.clone()] { if v != "" && v != cascade { parent = v.clone(); break } }
+        }
+        if parent == "" { parent = cc.parent.clone() }
+    }
+    let sid = header_id(h, "X-Claude-Code-Session-Id")
+    if sid != "" || cc.session != "" {
+        let from_header = sid != ""
+        if !from_header { sid = cc.session.clone() }
+        let agent = if from_header { "" } else { cc.agent.clone() }
+        if agent == "" { agent = header_id(h, "X-Claude-Code-Agent-Id") }
+        if agent == "" { agent = d.outer_first(["metadata.agent_id", "metadata.subagent_id"]) }
+        if agent == "" { agent = cc.agent.clone() }
+        let above = either(header_id(h, "X-Claude-Code-Parent-Agent-Id"), d.outer_first(["metadata.parent_agent_id", "metadata.parentAgentId"]))
+        info.client = "claude"
+        let elsewhere = if !from_header && cc.parent != "" && cc.parent != sid { cc.parent.clone() } else if parent != sid { parent.clone() } else { "" }
+        if agent != "" && agent != "main" {
+            info.agent = agent.clone()
+            info.id = "claude:$sid:agent:$agent"
+            info.parent = if above != "" && above != "main" && above != agent { "claude:$sid:agent:$above" }
+                else if elsewhere != "" { "claude:$elsewhere" } else { "claude:$sid" }
+        } else {
+            info.id = "claude:$sid"
+            info.agent = if elsewhere != "" { "subagent" } else { "main" }
+            if elsewhere != "" { info.parent = "claude:$elsewhere" }
+        }
+        return .Some(done(info))
+    }
+    if codex(h, d, parent, info.caller_scope) is .Some(i) { return .Some(i) }
+    if by_header(h, d, parent, info.caller_scope) is .Some(i) { return .Some(i) }
+    if has_body && d.root.node.exists() { if by_body(h, d, parent, info.caller_scope) is .Some(i) { return .Some(i) } }
+    let run = clean(q.execution)
+    if run != "" { return .Some(done(Info { id: "execution:$run", ..info })) }
+    .None
+}
+
+priv fn codex(h: [router.text.Header], d: Body, parent: str, scope: str) -> Option<Info> {
+    let meta_text = ""
+    for x in h { if router.text.same(x.name, "X-Codex-Turn-Metadata") { meta_text = router.text.trim(x.value); break } }
+    let m = std.bytes.of_str(meta_text)
+    let meta = router.json.parse(m)
+    let sid = header_of(h, ["Session-Id", "Session_id"])
+    let tid = header_of(h, ["Thread-Id", "Thread_id"])
+    if sid == "" { sid = pick_path(m, meta, "session_id") }
+    if tid == "" { tid = pick_path(m, meta, "thread_id") }
+    if tid == "" && sid != "" { tid = d.id_of(["thread_id", "threadId", "metadata.thread_id"]) }
+    if sid == "" && tid == "" { return .None }
+    let info = Info { client: "codex", caller_scope: scope.clone(), agent: "main" }
+    let above = either(header_id(h, "X-Codex-Parent-Thread-Id"), pick_path(m, meta, "parent_thread_id"))
+    let forked = either(pick_path(m, meta, "forked_from_thread_id"), pick_path(m, meta, "forked_from_id"))
+    if forked == "" {
+        forked = d.id_of(["forked_from_thread_id", "forked_from_id", "metadata.forked_from_thread_id", "metadata.forked_from_id",
+            "extra_body.forked_from_thread_id", "extra_body.forked_from_id"])
+    }
+    let name = router.json.text(m, router.json.get(m, meta, "agent_name"))
+    name = router.text.without_prefix(name, "/root/") ?? name
+    name = clean(router.text.trim(router.text.without_prefix(name, "/") ?? name))
+    if name == "root" || name == "main" { name = "" }
+    let sub = header_id(h, "X-Openai-Subagent")
+    let spawned = (sub != "" && !router.text.same(sub, "false") && sub != "0")
+        || router.json.text(m, router.json.get(m, meta, "subagent_kind")) == "thread_spawn"
+    if forked != "" {
+        let own = either(tid, sid)
+        if own == forked && sid != "" && sid != forked { own = sid.clone() }
+        return .Some(done(Info { id: "codex:$own", parent: "codex:$forked", fork: true, ..info }))
+    }
+    if spawned || (tid != "" && sid != "" && tid != sid) || (above != "" && above != tid && above != sid) {
+        let own = either(tid, sid)
+        let from = either(above, sid)
+        info.subagent = true
+        if name != "" && sid != "" {
+            info.id = "codex:$sid:agent:$name"
+            info.agent = name
+            if from != "" { info.parent = "codex:$from" } else if parent != "" && parent != sid { info.parent = "codex:$parent" }
+        } else {
+            info.id = "codex:$own"
+            info.agent = either(name, "subagent")
+            if from != "" && from != own { info.parent = "codex:$from" } else if parent != "" && parent != own { info.parent = "codex:$parent" }
+        }
+        return .Some(done(info))
+    }
+    let own = either(sid, tid)
+    let from = if above != "" && above != own { above } else if parent != own { parent.clone() } else { "" }
+    if from != "" { return .Some(done(Info { id: "codex:$own", parent: "codex:$from", agent: "subagent", subagent: true, ..info })) }
+    .Some(done(Info { id: "codex:$own", ..info }))
+}
+
+priv fn pick_path(b: [u8], doc: router.json.Node, name: str) -> str { clean(router.json.text(b, router.json.get(b, doc, name))) }
+
+struct Route { header: str, client: str, prefix: str, agent: str }
+
+const HEADERS: [Route; 8] = [
+    Route { header: "X-Http-Session-Id", client: "agy", prefix: "agy:", agent: "main" },
+    Route { header: "X-Session-ID", client: "generic", prefix: "header:", agent: "main" },
+    Route { header: "X-Session-Affinity", client: "opencode", prefix: "affinity:", agent: "main" },
+    Route { header: "X-Slot-Session-Id", client: "pi", prefix: "slot:", agent: "slot" },
+    Route { header: "X-Task-ID", client: "task", prefix: "task:", agent: "main" },
+    Route { header: "X-Conversation-Id", client: "conv", prefix: "conv:", agent: "main" },
+    Route { header: "X-Thread-Id", client: "openai-thread", prefix: "thread:", agent: "main" },
+    Route { header: "X-Client-Request-Id", client: "generic", prefix: "clientreq:", agent: "main" },
+]
+
+priv fn parent_header(h: [router.text.Header], prefix: str) -> str {
+    match prefix {
+        "affinity:" => header_of(h, ["X-Parent-Session-Affinity", "X-Parent-Session-ID", "X-Parent-ID"]),
+        "slot:" => header_of(h, ["X-Parent-Slot-Session-Id", "X-Parent-Session-ID", "X-Parent-ID"]),
+        "task:" => header_of(h, ["X-Parent-Task-ID", "X-Parent-Session-ID", "X-Parent-ID"]),
+        "conv:" => header_of(h, ["X-Parent-Conversation-Id", "X-Parent-ID"]),
+        "thread:" => header_of(h, ["X-Parent-Thread-Id", "X-Parent-ID"]),
+        _ => header_of(h, ["X-Parent-Session-ID", "X-Parent-ID"]),
+    }
+}
+
+priv fn by_header(h: [router.text.Header], d: Body, parent: str, scope: str) -> Option<Info> {
+    for r in HEADERS {
+        let sid = if r.prefix == "task:" { header_of(h, ["X-Task-ID", "X-Task_ID"]) } else { header_id(h, r.header) }
+        if sid == "" { continue }
+        let p = r.prefix
+        let own = encode(sid)
+        let info = Info { id: "$p$own", client: r.client.clone(), caller_scope: scope.clone(), subagent: true }
+        let agent = subagent(h, d)
+        let above = parent_header(h, p)
+        if above != "" && above != sid {
+            return .Some(done(Info { parent: "$p${encode(above)}", agent: either(agent, "subagent"), ..info }))
+        }
+        if agent != "" {
+            let (over, body_over) = parent_agent(h, d)
+            let from = if over != "" && over != agent { "$p$own:agent:${encode(over)}" }
+                else if parent != "" && parent != sid && parent != body_over { "$p${encode(parent)}" } else { "$p$own" }
+            return .Some(done(Info { id: "$p$own:agent:${encode(agent)}", parent: from, agent, ..info }))
+        }
+        if parent != "" && parent != sid { return .Some(done(Info { parent: "$p${encode(parent)}", agent: "subagent", ..info })) }
+        return .Some(done(Info { agent: r.agent.clone(), subagent: false, ..info }))
+    }
+    .None
+}
+
+priv fn other(s: str) -> bool { s != "" && s != "main" }
+
+priv fn subagent(h: [router.text.Header], d: Body) -> str {
+    for p in ["metadata.agent_id", "metadata.subagent_id"] { let s = d.outer(p); if other(s) { return s } }
+    for n in ["X-Claude-Code-Agent-Id", "X-Agent-Id"] { let s = header_id(h, n); if other(s) { return s } }
+    for p in ["metadata.agent_id", "metadata.subagent_id"] { let s = d.nested(p); if other(s) { return s } }
+    ""
+}
+
+/// The parent agent, and the one the body names, which then isn't taken for a parent session as well.
+priv fn parent_agent(h: [router.text.Header], d: Body) -> (str, str) {
+    let body = ""
+    for p in ["metadata.parent_agent_id", "metadata.parentAgentId"] {
+        let s = d.outer(p)
+        if body == "" { body = s.clone() }
+        if other(s) { return (s.clone(), s) }
+    }
+    for n in ["X-Claude-Code-Parent-Agent-Id", "X-Parent-Agent-Id"] { let s = header_id(h, n); if other(s) { return (s, body) } }
+    for p in ["metadata.parent_agent_id", "metadata.parentAgentId"] {
+        let s = d.nested(p)
+        if body == "" { body = s.clone() }
+        if other(s) { return (s.clone(), s) }
+    }
+    ("", body)
+}
+
+const SESSION_PATHS: [str; 13] = [
+    "labels.cascade_id", "session_id", "sessionId", "sessionID", "child_session_id", "childSessionId",
+    "metadata.session_id", "metadata.sessionId", "metadata.sessionID", "metadata.child_session_id",
+    "extra_body.session_id", "extra_body.sessionId", "extra_body.sessionID",
+]
+const TASK_PATHS: [str; 15] = [
+    "task_id", "taskId", "taskID", "action_id", "actionId", "actionID",
+    "metadata.task_id", "metadata.taskId", "metadata.taskID", "metadata.action_id", "metadata.actionId", "metadata.actionID",
+    "extra_body.task_id", "extra_body.taskId", "extra_body.taskID",
+]
+const THREAD_PATHS: [str; 3] = ["thread_id", "threadId", "metadata.thread_id"]
+const CONVERSATION_PATHS: [str; 6] = ["conversation_id", "conversationId", "chat_id", "chatId", "metadata.conversation_id", "extra_body.conversation_id"]
+
+priv fn conversation(d: Body) -> str {
+    let c = d.root.find(d.bytes, "conversation")
+    if !c.exists() { match d.inner { .Some(o) => { c = o.find(d.bytes, "conversation") }, .None => {} } }
+    let id = clean(router.json.text(d.bytes, router.json.get(d.bytes, c, "id")))
+    if id != "" { return id }
+    if c.is_text() { clean(router.json.text(d.bytes, c)) } else { "" }
+}
+
+/// A session with an optional parent, which is a fork's when the body says the conversation was forked.
+priv fn child(move i: Info, d: Body, prefix: str, own: str, parent: str, forks: bool) -> Info {
+    i.id = "$prefix$own"
+    i.agent = "main"
+    if parent == "" { return done(i) }
+    i.parent = "$prefix$parent"
+    if forks && d.id_of(FORKS) != "" { i.fork = true } else { i.agent = "subagent"; i.subagent = forks }
+    done(i)
+}
+
+priv fn by_body(h: [router.text.Header], d: Body, parent: str, scope: str) -> Option<Info> {
+    let info = Info { caller_scope: scope.clone() }
+    let cache = d.id_of(["cachedContent", "cached_content"])
+    if cache != "" { return .Some(child(Info { client: "gemini", ..info }, d, "geminicache:", cache, unless(parent, cache), false)) }
+    let thread = d.id_of(THREAD_PATHS)
+    if thread != "" { return .Some(child(Info { client: "openai-thread", ..info }, d, "thread:", encode(thread), encode(unless(parent, thread)), true)) }
+    let sid = d.id_of(SESSION_PATHS)
+    if sid != "" {
+        let agent = subagent(h, d)
+        let own = encode(sid)
+        if agent == "" { return .Some(child(Info { client: "generic", ..info }, d, "session:", own, encode(unless(parent, sid)), true)) }
+        let from = if parent != "" && parent != sid { encode(parent) } else { own.clone() }
+        return .Some(done(Info { id: "session:$own:agent:${encode(agent)}", parent: "session:$from", agent, client: "generic", subagent: true, ..info }))
+    }
+    let task = d.id_of(TASK_PATHS)
+    if task != "" { return .Some(child(Info { client: "task", ..info }, d, "task:", encode(task), encode(unless(parent, task)), true)) }
+    let cache_key = d.outer_first(["prompt_cache_key", "promptCacheKey"])
+    if cache_key != "" { return .Some(child(Info { client: "generic", ..info }, d, "pck:", cache_key, unless(parent, cache_key), false)) }
+    let conv = conversation(d)
+    if conv != "" { return .Some(child(Info { client: "conv", ..info }, d, "conv:", encode(conv), encode(unless(parent, conv)), false)) }
+    let user = d.id("metadata.user_id")
+    if user != "" { return .Some(done(Info { id: "user:$user", client: "generic", ..info })) }
+    let cid = d.id_of(CONVERSATION_PATHS)
+    if cid != "" { return .Some(child(Info { client: "conv", ..info }, d, "conv:", encode(cid), encode(unless(parent, cid)), false)) }
+    .None
+}
+
+priv fn unless(parent: str, own: str) -> str { if parent == own { "" } else { parent.clone() } }
+
+/// What the affinity cache is asked for: a session, the one to inherit from, and other names of the same one.
+pub struct Names { pub id: str = "", pub fallback: str = "", pub aliases: Vec<str> = [], pub fork: bool = false }
+
+pub fn names(q: Request) -> Names {
+    let .Some(i) = explicit(q) else { return Names {} }
+    let fallback = i.parent.clone()
+    if fallback == "" && i.id.starts_with("pck:") && !q.body.is_empty() {
+        let c = conversation(read(q.body))
+        if c != "" { fallback = "conv:$c" }
+    }
+    Names { id: i.id.clone(), fallback, aliases: i.aliases.clone(), fork: i.fork }
+}
+
+/// Whether `child` is a subagent of `parent`: it says so in its id, or both ids come from the same harness.
+pub fn is_child(child: str, parent: str) -> bool {
+    if child.contains(":agent:") { return true }
+    if parent == "" || child == "" || child == parent { return false }
+    let a = router.text.cut(child, ":")
+    let b = router.text.cut(parent, ":")
+    match a {
+        .Some((x, _)) => match b { .Some((y, _)) => x != "" && x == y && x != "msg", .None => false },
+        .None => b is .None,
+    }
+}
+
+/// Codex's guardian review, which inherits its parent's account across models.
+pub fn is_guardian(h: [router.text.Header]) -> bool {
+    for x in h { if router.text.same(x.name, "X-Openai-Subagent") { return router.text.same(router.text.trim(x.value), "guardian") } }
+    false
+}
+
+const EXPLICIT_HEADERS: [str; 24] = [
+    "X-Claude-Code-Session-Id", "X-Claude-Code-Agent-Id", "X-Claude-Code-Parent-Agent-Id", "Session-Id", "Session_id",
+    "X-Codex-Parent-Thread-Id", "X-Codex-Turn-Metadata", "X-Openai-Subagent", "X-Http-Session-Id", "X-Session-ID",
+    "X-Session-Affinity", "X-Parent-Session-ID", "X-Parent-Session-Affinity", "X-Parent-ID", "X-Slot-Session-Id",
+    "X-Parent-Slot-Session-Id", "X-Task-ID", "X-Parent-Task-ID", "X-Conversation-Id", "X-Parent-Conversation-Id",
+    "X-Thread-Id", "X-Parent-Thread-Id", "Thread-Id", "X-Client-Request-Id",
+]
+const EXPLICIT_PATHS: [str; 52] = [
+    "session_id", "sessionId", "sessionID", "child_session_id", "childSessionId", "task_id", "taskId", "taskID", "action_id", "actionId",
+    "cachedContent", "cached_content", "thread_id", "threadId", "conversation_id", "conversationId", "chat_id", "chatId",
+    "prompt_cache_key", "promptCacheKey", "parent_session_id", "parentSessionId", "parent_thread_id", "parentThreadId",
+    "parent_id", "parentId", "parentID", "parent_task_id", "parentTaskId", "parent_action_id", "parentActionId", "parent_session",
+    "parentSession", "parent_subagent_id", "forkSource.sessionId", "previousSessionId", "forked_from_thread_id", "forked_from_id",
+    "metadata.session_id", "metadata.sessionId", "metadata.task_id", "metadata.taskId", "metadata.thread_id", "metadata.conversation_id",
+    "metadata.parent_id", "metadata.parent_task_id", "metadata.parent_agent_id", "extra_body.session_id", "extra_body.task_id",
+    "extra_body.parent_id", "extra_body.parent_task_id", "labels.cascade_id",
+]
+
+/// Whether any field a harness uses for identity is set, even one that alone names no session. Such a
+/// request is never given a derived id.
+pub fn says_anything(q: Request) -> bool {
+    for n in EXPLICIT_HEADERS { if header_id(q.headers, n) != "" { return true } }
+    if q.body.is_empty() { return false }
+    let d = read(q.body)
+    if d.id_of(EXPLICIT_PATHS) != "" || claude(d).session != "" || clean(user_id(d)) != "" { return true }
+    conversation(d) != ""
+}
+
+/// Whether a Google request only keeps a prompt cache alive, by the labels its client puts on it.
+pub fn keeps_warm(body: [u8]) -> bool {
+    let root = router.json.parse(body)
+    if !root.is_object() { return false }
+    warm(body, router.json.field(body, router.json.field(body, root, "request"), "labels")) || warm(body, router.json.field(body, root, "labels"))
+}
+priv fn warm(b: [u8], labels: router.json.Node) -> bool {
+    if !labels.is_object() { return false }
+    router.text.key(router.json.text(b, router.json.field(b, labels, "prompt_cache_keep_alive"))) == "true" || router.json.text(b, router.json.field(b, labels, "request_id")).contains("-keepalive-")
+}
+
+/// The id to fall back on for a request that names no session: one derived from its opening, else a hash
+/// of its first messages, with the hash it had one turn earlier as the fallback.
+pub fn implied(q: Request) -> Names {
+    if !says_anything(q) && clean(q.execution) == "" {
+        let id = clean(derive(q.format, q.body, router.text.trim(q.caller_scope)))
+        if id != "" { return Names { id: "derived:$id" } }
+    }
+    if q.body.is_empty() { return Names {} }
+    let (id, fallback) = opening_hash(q.body)
+    Names { id, fallback }
+}
+
+priv fn first_100(b: Vec<u8>) -> Vec<u8> { if b.len() > 100 { b.slice(0, 100) } else { b.clone() } }
+
+priv fn joined(b: [u8], list: router.json.Node, kinds: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    let first = true
+    while router.json.next(b, list, mut at) is .Some(m) {
+        let kind = router.json.text(b, router.json.field(b, m.value, "type"))
+        if kinds.find_index({ k => k == kind }) is .None { continue }
+        let t = router.json.bytes(b, router.json.field(b, m.value, "text"))
+        if t.is_empty() { continue }
+        if !first { out.push(' ') }
+        first = false
+        for c in t { out.push(c) }
+    }
+    out
+}
+
+struct Opening { system: Vec<u8> = [], user: Vec<u8> = [], assistant: Vec<u8> = [] }
+
+priv fn keep(mut slot: Vec<u8>, text: Vec<u8>) { if slot.is_empty() { slot = first_100(text) } }
+
+priv fn thought(b: [u8], part: router.json.Node) -> bool { router.json.field(b, part, "thought").kind is .True }
+
+priv fn gemini_system(b: [u8], root: router.json.Node) -> Vec<u8> {
+    for key in ["systemInstruction", "system_instruction"] {
+        let s = router.json.field(b, root, key)
+        if s.is_text() { let t = router.json.bytes(b, s); if !t.is_empty() { return first_100(t) }; continue }
+        let at: u64 = 0
+        let parts = router.json.get(b, s, "parts")
+        if !parts.is_array() { continue }
+        while router.json.next(b, parts, mut at) is .Some(m) {
+            if thought(b, m.value) { continue }
+            let t = router.json.bytes(b, router.json.field(b, m.value, "text"))
+            if !t.is_empty() { return first_100(t) }
+        }
+    }
+    []
+}
+
+priv fn opening_hash(b: [u8]) -> (str, str) {
+    let root = router.json.parse(b)
+    let o = Opening {}
+    let messages = router.json.field(b, root, "messages")
+    let at: u64 = 0
+    if messages.is_array() { while router.json.next(b, messages, mut at) is .Some(m) {
+        let content = router.json.field(b, m.value, "content")
+        let t = if content.is_text() { router.json.bytes(b, content) } else if content.is_array() { joined(b, content, ["text"]) } else { Vec.new<u8>() }
+        if t.is_empty() { continue }
+        match router.json.text(b, router.json.field(b, m.value, "role")) {
+            "system" => keep(mut o.system, t),
+            "user" => keep(mut o.user, t),
+            "assistant" => keep(mut o.assistant, t),
+            _ => {},
+        }
+        if !o.system.is_empty() && !o.user.is_empty() && !o.assistant.is_empty() { break }
+    } }
+    if o.system.is_empty() {
+        let top = router.json.field(b, root, "system")
+        if top.is_text() { o.system = first_100(router.json.bytes(b, top)) }
+        let i: u64 = 0
+        if top.is_array() { while router.json.next(b, top, mut i) is .Some(m) {
+            let t = router.json.bytes(b, router.json.get(b, m.value, "text"))
+            if !t.is_empty() { o.system = first_100(t); break }
+        } }
+    }
+    if o.system.is_empty() && o.user.is_empty() { gemini_opening(b, root, mut o) }
+    if o.system.is_empty() && o.user.is_empty() { responses_opening(b, root, mut o) }
+    if o.user.is_empty() { return ("", "") }
+    let short = opening_id(o.system, o.user, [])
+    if o.assistant.is_empty() { (short, "") } else { (opening_id(o.system, o.user, o.assistant), short) }
+}
+
+priv fn gemini_opening(b: [u8], root: router.json.Node, mut o: Opening) {
+    let g = root
+    let wrapped = false
+    if !router.json.field(b, root, "contents").is_array() {
+        let inner = router.json.field(b, root, "request")
+        if inner.is_object() { g = inner; wrapped = true }
+    }
+    let contents = router.json.field(b, g, "contents")
+    if !contents.is_array() { return }
+    o.system = gemini_system(b, g)
+    if o.system.is_empty() && wrapped { o.system = gemini_system(b, root) }
+    let at: u64 = 0
+    while router.json.next(b, contents, mut at) is .Some(m) {
+        let role = router.text.trim(router.json.text(b, router.json.field(b, m.value, "role")))
+        let parts = router.json.field(b, m.value, "parts")
+        let i: u64 = 0
+        while router.json.next(b, parts, mut i) is .Some(p) {
+            if thought(b, p.value) { continue }
+            let t = router.json.bytes(b, router.json.field(b, p.value, "text"))
+            if t.is_empty() { continue }
+            if role == "" || role == "user" { keep(mut o.user, t) } else if role == "model" { keep(mut o.assistant, t) }
+            break
+        }
+        if !o.user.is_empty() && !o.assistant.is_empty() { return }
+    }
+}
+
+priv fn responses_opening(b: [u8], root: router.json.Node, mut o: Opening) {
+    o.system = first_100(router.json.bytes(b, router.json.field(b, root, "instructions")))
+    let input = router.json.field(b, root, "input")
+    if !input.is_array() { return }
+    let at: u64 = 0
+    while router.json.next(b, input, mut at) is .Some(m) {
+        let kind = router.json.text(b, router.json.field(b, m.value, "type"))
+        let role = router.json.text(b, router.json.field(b, m.value, "role"))
+        if (kind != "" && kind != "message") || (kind == "" && role == "") { continue }
+        let content = router.json.field(b, m.value, "content")
+        let t = if content.is_text() { router.json.bytes(b, content) } else if content.is_array() { joined(b, content, ["input_text", "output_text", "text"]) } else { Vec.new<u8>() }
+        if t.is_empty() { continue }
+        match role {
+            "developer" | "system" => keep(mut o.system, t),
+            "user" => keep(mut o.user, t),
+            "assistant" => keep(mut o.assistant, t),
+            _ => {},
+        }
+        if !o.user.is_empty() && !o.assistant.is_empty() { return }
+    }
+}
+
+priv fn opening_id(system: [u8], user: [u8], assistant: [u8]) -> str {
+    let all: Vec<u8> = []
+    if system.len() > 0 { router.json.push(mut all, "sys:"); for c in system { all.push(c) }; all.push('\n') }
+    if user.len() > 0 { router.json.push(mut all, "usr:"); for c in user { all.push(c) }; all.push('\n') }
+    if assistant.len() > 0 { router.json.push(mut all, "ast:"); for c in assistant { all.push(c) }; all.push('\n') }
+    let h = fnv(all)
+    let b: [u8; 8] = [0; 8]
+    for i in 0..8u64 { b[i] = ((h >> (56 - i * 8)) & 255).to_u8() }
+    "msg:${router.text.hex(b)}"
+}

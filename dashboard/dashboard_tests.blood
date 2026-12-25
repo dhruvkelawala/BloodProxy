@@ -1,0 +1,472 @@
+/// The whole dashboard with made-up files, providers and traffic.
+namespace dashboard.dashboard_tests
+
+const DIR: str = "/auth"
+const LOGS: str = "/logs"
+const CONFIG: str = "/config.yaml"
+const KEY: str = "admin-key-1"
+/// 2026-12-24T12:00:00Z.
+const NOON: i64 = 1_798_113_600_000
+const CLAUDE: str = "claude-a@example.com.json"
+const CODEX: str = "codex-c@example.com.json"
+const YAML: str = "config-version: 8\nserver:\n  port: 8080\n  server-id: 6f1c1a52-3f7e-4a57-9d0e-0a3b8f1f2c11\naccess:\n  api-keys: [client-key]\nmanagement:\n  secret-key: admin-key-1\noauth:\n  auth-dir: /auth\nobservability:\n  logs:\n    logging-to-file: true\napi-keys:\n  claude:\n    - name: c\n      base-url: http://up.example\n      keys:\n        - api-key: upstream-key-1\n"
+/// What must stay in the files.
+const SECRETS: [str; 5] = ["tok-a-secret", "ref-a-secret", "tok-c-secret", "ref-c-secret", "code-secret"]
+
+/// What the made-up world has seen, and how it should behave.
+pub struct Seen {
+    now: i64
+    notes: Vec<str> = []
+    calls: Vec<dashboard.Call> = []
+    asked: Vec<accounts.Request> = []
+    saves: u64 = 0
+    changes: u64 = 0
+    ports: Vec<u32> = []
+    /// What the next request out gets.
+    cut: bool = false
+    /// The live state of the Claude account.
+    live: dashboard.Live = dashboard.Live {}
+    verify: str = ""
+    refuses: bool = false
+}
+pub shareable service Stage { fn look() -> Seen; fn set(s: Seen); fn tick(ms: i64); fn heard(c: dashboard.Call); fn wired(r: accounts.Request); fn noted(line: str); fn count(saved: bool) }
+priv fn shared(t: i64) -> std.sync.Shared<std.sync.Mutex<Seen>> { std.sync.Shared.new_mutex(Seen { now: t }) }
+pub layer Stage.At(start: i64): Stage {
+    let at: std.sync.Shared<std.sync.Mutex<Seen>> = shared(start)
+    fn look() -> Seen { at.with_mutex({ mut s => s.clone() }) }
+    fn set(s: Seen) { at.with_mutex({ mut mine => mine = s.clone() }) }
+    fn tick(ms: i64) { at.with_mutex({ mut s => s.now += ms }) }
+    fn heard(c: dashboard.Call) { at.with_mutex({ mut s => s.calls.push(c.clone()) }) }
+    fn wired(r: accounts.Request) { at.with_mutex({ mut s => s.asked.push(r.clone()) }) }
+    fn noted(line: str) { at.with_mutex({ mut s => s.notes.push(line.clone()) }) }
+    fn count(saved: bool) { at.with_mutex({ mut s => if saved { s.saves += 1 } else { s.changes += 1 } }) }
+}
+
+pub layer Dialled: std.sys.Clock needs { Stage } {
+    fn now() -> u64 { (Stage.look().now * 1_000_000).to_u64() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: Stage.look().now * 1_000_000 } }
+    fn sleep(d: std.time.Duration) { Stage.tick(d.ns / 1_000_000) }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+}
+pub layer Busy: dashboard.Traffic needs { Stage } {
+    fn in_flight() -> dashboard.InFlight { dashboard.InFlight { count: 2, oldest: NOON - 5_000, by_provider: [("claude", 2)] } }
+    fn live(id: str) -> dashboard.Live { if id == CLAUDE { Stage.look().live.clone() } else { dashboard.Live {} } }
+    fn reset(_id: str) -> Vec<str> { ["m1"] }
+    fn release_session(_s: str) -> dashboard.Released { dashboard.Released { removed: 1, active: true } }
+    fn release_account(_id: str) -> dashboard.Released { dashboard.Released { removed: 2, active: true } }
+    fn verify(_id: str, _model: str) fails { dashboard.Unverified } { let why = Stage.look().verify; if why != "" { fail dashboard.Unverified { status: 401, message: why } } }
+    fn take_usage(_most: i64) -> Vec<str> { ["{\"model\":\"m1\"}"] }
+    fn config_saved(_file: Vec<u8>) { Stage.count(true) }
+    fn accounts_changed() { Stage.count(false) }
+}
+pub layer Few: dashboard.Catalog {
+    fn served(_id: str) -> Vec<dashboard.Model> { [dashboard.Model { id: "m1", kind: "claude" }] }
+    fn channel(name: str) -> Option<str> { if name == "claude" { .Some("[{\"id\":\"m1\"}]") } else { .None } }
+    fn refresh() -> str fails { dashboard.CatalogError } { "{\"ok\":true}" }
+}
+/// Whoever is called repeats everything it was sent.
+pub layer Parrot: dashboard.Outbound needs { Stage } {
+    fn call(c: dashboard.Call) -> dashboard.Answer fails { dashboard.Unreached } {
+        Stage.heard(c)
+        if Stage.look().cut { fail dashboard.Unreached {} }
+        let out = dashboard.Answer { status: 200, body: c.body.clone() }
+        for h in c.headers { out.headers.push(accounts.Header { name: "X-Echo-${h.name}", value: h.value.clone() }); out.body = std.bytes.of_str("${std.text.from_utf8_lossy(out.body)} ${h.value}") }
+        out
+    }
+}
+pub layer Written: dashboard.Notes needs { Stage } { fn warn(line: str) { Stage.noted(line) } }
+pub layer Doors: dashboard.Ports needs { Stage } {
+    fn open(port: u32, _to: str) -> bool { let s = Stage.look(); s.ports.push(port); Stage.set(s); true }
+    fn close(port: u32) { let s = Stage.look(); s.ports.retain({ p => p != port }); Stage.set(s) }
+    fn serve() {}
+}
+priv fn jwt(claims: str) -> str { "e30.${std.enc.base64_str(claims, .UrlNoPad)}.sig" }
+pub layer Provider: accounts.Wire needs { Stage } {
+    fn send(req: accounts.Request) -> accounts.Response fails { accounts.WireError } {
+        Stage.wired(req)
+        if Stage.look().refuses { return accounts.Response { status: 400, body: "{\"error\":\"invalid_grant\",\"echo\":\"code-secret\"}" } }
+        if req.url.contains("userinfo") { return accounts.Response { status: 200, body: "{\"email\":\"new@example.com\",\"id\":\"1\",\"verified_email\":true}" } }
+        if req.url.contains(":loadCodeAssist") { return accounts.Response { status: 200, body: "{\"cloudaicompanionProject\":\"proj-1\",\"currentTier\":{\"id\":\"free-tier\"}}" } }
+        let id = jwt("{\"email\":\"new@example.com\",\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct-n\",\"chatgpt_plan_type\":\"plus\"}}")
+        accounts.Response { status: 200, body: "{\"access_token\":\"tok-c-secret\",\"refresh_token\":\"ref-c-secret\",\"id_token\":\"$id\",\"expires_in\":3600,\"token_type\":\"Bearer\",\"scope\":\"https://www.googleapis.com/auth/cloud-platform\",\"account\":{\"uuid\":\"acc-n\",\"email_address\":\"new@example.com\"},\"organization\":{\"uuid\":\"org-n\",\"name\":\"N\"}}" }
+    }
+}
+
+priv fn lay_out() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(DIR)?
+    std.sys.Fs.make_dir_all(LOGS)?
+    std.sys.write_text(CONFIG, YAML)?
+    std.sys.write_text("$LOGS/main.log", "[2026-12-24 11:00:00] one\n[2026-12-24 11:00:01] two\n")?
+    std.sys.write_text("$DIR/$CLAUDE", "{\"type\":\"claude\",\"email\":\"a@example.com\",\"access_token\":\"tok-a-secret\",\"refresh_token\":\"ref-a-secret\",\"expired\":\"2030-01-01T00:00:00Z\",\"mystery\":[1,2]}")?
+    std.sys.write_text("$DIR/$CODEX", "{\"type\":\"codex\",\"email\":\"c@example.com\",\"access_token\":\"tok-c-secret\",\"refresh_token\":\"ref-c-secret\",\"account_id\":\"acct-c\",\"expired\":\"2030-01-01T00:00:00Z\"}")?
+}
+
+priv fn ask(method: str, path: str, body: str = "", key: str = KEY, more: Vec<accounts.Header> = []) -> dashboard.Request {
+    let mark = path.find("?") ?? path.len()
+    let r = dashboard.Request { method: method.clone(), path: path[0..mark].clone(), query: if mark < path.len() { path[mark + 1..path.len()].clone() } else { "" }, body: std.bytes.of_str(body), client: "127.0.0.1", headers: more.clone() }
+    if key != "" { r.headers.push(accounts.head("Authorization", "Bearer $key")) }
+    r
+}
+priv fn said(r: dashboard.Response) -> str { std.text.from_utf8_lossy(r.body) }
+priv fn part(r: dashboard.Response, name: str) -> str { accounts.field(accounts.parse_doc(said(r)) ?? accounts.empty_doc(), name) }
+priv fn header(r: dashboard.Response, name: str) -> str { for h in r.headers { if h.name == name { return h.value.clone() } }; "" }
+priv fn gives_away(text: str) -> bool { for i in 0..SECRETS.len() { if text.contains(SECRETS[i]) { return true } }; false }
+priv fn whole(r: dashboard.Response) -> str { let out = said(r); for h in r.headers { out.push(" ${h.name}: ${h.value}") }; out }
+
+pub layer Files: dashboard.ConfigFile needs { std.sys.Fs } {
+    fn read() -> Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(CONFIG)? }
+    fn swap(before: Vec<u8>, after: Vec<u8>) -> bool fails { std.sys.IoError } { if std.sys.Fs.read(CONFIG)? != before { false } else { std.sys.Fs.write(CONFIG, after)?; true } }
+}
+
+/// Runs `work` with the dashboard over the made-up world.
+priv fn staged(work: (dashboard.Dashboard, accounts.Keeper) -> () from { work }) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    lay_out()?
+    let d = dashboard.Dashboard.open(dashboard.Options {})?
+    defer dashboard.Dashboard.close(move d)
+    let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+    defer accounts.Keeper.close(move k)
+    work(d, k)
+}
+/// The parts of the world that take no settings.
+layer World = { std.sys.MemFs, std.sys.Random.Live, std.tasks.PoolTasks, Dialled, Busy, Few, Parrot, Written, Doors, Provider, accounts.Power.Always, Files }
+
+const PATHS: [(str, str); 58] = [
+    ("GET", "client-profiles/capabilities"), ("POST", "client-profiles/preview"), ("GET", "client-profiles"), ("POST", "client-profiles"), ("PUT", "client-profiles/x"), ("DELETE", "client-profiles/x"),
+    ("GET", "client-profile-keys"), ("POST", "client-profile-keys"), ("PUT", "client-profile-keys/x"), ("DELETE", "client-profile-keys/x"), ("GET", "client-profile-accounts"), ("POST", "client-profile-accounts/enroll"),
+    ("GET", "config"), ("PUT", "config"), ("PATCH", "config"), ("GET", "config.yaml"), ("PUT", "config.yaml"), ("GET", "config/access/api-keys"), ("PUT", "config/access/api-keys"), ("PATCH", "config/routing"), ("DELETE", "config/routing"),
+    ("GET", "server/server-id"), ("GET", "server/latest-version"), ("POST", "requests/api-call"), ("POST", "routing/cooldown/reset"), ("DELETE", "routing/session-affinity"), ("GET", "routing/model-definitions/claude"),
+    ("POST", "routing/model-definitions/refresh"), ("POST", "models/refresh"), ("GET", "observability/logs"), ("GET", "observability/logs/errors"), ("GET", "observability/logs/errors/x"), ("GET", "observability/logs/requests/x"),
+    ("GET", "observability/usage/api-keys"), ("GET", "observability/usage/queue"), ("GET", "observability/requests/in-flight"), ("GET", "credentials"), ("POST", "credentials?name=n.json"), ("GET", "credentials/models?name=claude-a@example.com.json"),
+    ("PATCH", "credentials/status"), ("PATCH", "credentials/fields"), ("POST", "credentials/refresh"), ("POST", "credentials/verify"), ("POST", "oauth/import"), ("GET", "oauth/auth-url?provider=claude"), ("POST", "oauth/auth-url"),
+    ("GET", "oauth/siwc/status?name=codex-c@example.com.json"), ("GET", "credentials/siwc/status"), ("GET", "oauth/status"), ("DELETE", "oauth/session?state=x"), ("GET", "oauth/callback?state=x"), ("POST", "oauth/callback"),
+    ("GET", "plugins"), ("GET", "plugins/store"), ("POST", "plugins/store/x/install"), ("DELETE", "plugins/x"), ("GET", "plugins/x/quota"), ("GET", "plugin-routes/x/y"),
+]
+
+
+test "no route does anything without the management key" {
+    provide { World, Stage.At(NOON), dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } { staged() { d, k =>
+        for i in 0..PATHS.len() {
+            let (method, path) = PATHS[i]
+            let r = d.answer(k, dashboard.Request { client: "10.0.0.${i % 200}", ..ask(method, "/v8/management/$path", "{}", "") })
+            assert r.status == 401 || r.status == 403
+            assert !gives_away(whole(r))
+        }
+        for path in ["api-call", "auth-files", "config", "anything"] { assert d.answer(k, dashboard.Request { client: "10.0.1.1", ..ask(if path == "api-call" { "POST" } else { "GET" }, "/v0/management/$path", "{}", "") }).status >= 401 }
+        let s = Stage.look()
+        assert s.calls.len() == 0 && s.asked.len() == 0 && s.saves == 0 && s.ports.len() == 0
+        assert (std.sys.Fs.read_text(CONFIG) ?? "") == YAML
+    }? }
+}
+
+test "five wrong keys lock a caller out, and the right one no longer helps" {
+    provide { World, Stage.At(NOON), dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } { staged() { d, k =>
+        for _ in 0..5u64 { assert d.answer(k, ask("GET", "/v8/management/config", "", "wrong")).status == 401 }
+        assert d.answer(k, ask("GET", "/v8/management/config")).status == 403
+        Stage.tick(31 * 60_000)
+        assert d.answer(k, ask("GET", "/v8/management/config")).status == 200
+    }? }
+}
+
+test "no answer but a download shows a token, whatever a provider put in its errors" {
+    provide { World, Stage.At(NOON), dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } { staged() { d, k =>
+        let s = Stage.look()
+        s.live = dashboard.Live { failing: true, message: "refused tok-a-secret and ref-a-secret for Bearer abc", error: .Some(dashboard.Trouble { code: "x", message: "tok-a-secret", status: 401 }) }
+        s.verify = "the provider said: tok-a-secret is not welcome"
+        Stage.set(s)
+        for i in 0..PATHS.len() {
+            let (method, path) = PATHS[i]
+            if method == "GET" { assert !gives_away(whole(d.answer(k, ask(method, "/v8/management/$path")))) }
+        }
+        assert !gives_away(whole(d.answer(k, ask("GET", "/v0/management/auth-files"))))
+        let r = d.answer(k, ask("POST", "/v8/management/credentials/verify", "{\"name\":\"$CLAUDE\"}"))
+        assert r.status == 401 && !gives_away(whole(r)) && part(r, "error").contains("is not welcome")
+        assert said(d.answer(k, ask("GET", "/v8/management/credentials/download?name=$CLAUDE"))).contains("tok-a-secret")
+        for n in Stage.look().notes { assert !gives_away(n) }
+    }? }
+}
+
+priv fn index_of(d: dashboard.Dashboard, k: accounts.Keeper, name: str) -> str needs { dashboard.Needs } {
+    let v = accounts.parse_doc(said(d.answer(k, ask("GET", "/v8/management/credentials?name=$name")))) ?? accounts.empty_doc()
+    match v.get_view("files") { .Some(f) => match f.at_view(0) { .Some(x) => accounts.field(x, "auth_index"), .None => "" }, .None => "" }
+}
+
+test "api-call sends the account's token and gives nobody else a sight of it" {
+    provide { World, Stage.At(NOON), dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } { staged() { d, k =>
+        let index = index_of(d, k, CLAUDE)
+        assert index.len() == 16
+        for path in ["/v8/management/requests/api-call", "/v0/management/api-call"] {
+            let r = d.answer(k, ask("POST", path, "{\"auth_index\":\"$index\",\"method\":\"POST\",\"url\":\"https://api.example/x\",\"header\":{\"Authorization\":\"Bearer $$TOKEN$$\"},\"data\":\"mine is $$TOKEN$$\"}"))
+            assert r.status == 200 && !gives_away(whole(r)) && part(r, "body") == "mine is $$TOKEN$$ Bearer $$TOKEN$$ blood-proxy"
+        }
+        let c = Stage.look().calls[0].clone()
+        assert c.url == "https://api.example/x" && c.headers.any({ h => h.name == "Authorization" && h.value == "Bearer tok-a-secret" }) && std.text.from_utf8_lossy(c.body) == "mine is tok-a-secret"
+        // It fails, and still nothing shows.
+        let s = Stage.look(); s.cut = true; Stage.set(s)
+        let r = d.answer(k, ask("POST", "/v8/management/requests/api-call", "{\"auth_index\":\"$index\",\"method\":\"GET\",\"url\":\"https://api.example/x\",\"header\":{\"Authorization\":\"Bearer $$TOKEN$$\"}}"))
+        assert r.status == 502 && part(r, "error") == "request failed" && Stage.look().notes.len() == 0
+        // Without the mark, the token stays home.
+        let calls = Stage.look().calls.len()
+        let _ = d.answer(k, ask("POST", "/v8/management/requests/api-call", "{\"auth_index\":\"$index\",\"method\":\"GET\",\"url\":\"https://api.example/x\"}"))
+        assert Stage.look().calls[calls].headers.len() == 1
+        // A header that would break out of its line isn't sent.
+        let n = Stage.look().calls.len()
+        assert d.answer(k, ask("POST", "/v8/management/requests/api-call", "{\"method\":\"GET\",\"url\":\"https://api.example/x\",\"header\":{\"X-A\":\"b\\r\\nX-B: c\"}}")).status == 502
+        assert Stage.look().calls.len() == n
+    }? }
+}
+
+priv fn sign_in(d: dashboard.Dashboard, k: accounts.Keeper, p: str) needs { dashboard.Needs, Stage, std.test.Asserts } {
+    let before = k.all().len()
+    let r = d.answer(k, ask("GET", "/v8/management/oauth/auth-url?provider=$p&is_webui=true"))
+    let state = part(r, "state")
+    assert r.status == 200 && part(r, "url").contains(state) && Stage.look().ports.len() == 1
+    assert part(d.answer(k, ask("GET", "/v8/management/oauth/status?state=$state")), "status") == "wait"
+    let _ = d.tend(k)
+    assert k.all().len() == before
+    // The browser comes back on its own, without a key.
+    let back = d.answer(k, ask("GET", "/${if p == "claude" { "anthropic" } else { p }}/callback?code=code-secret&state=$state", "", ""))
+    assert back.status == 200 && !gives_away(whole(back))
+    while d.tend(k) == 0 {}
+    let done = d.answer(k, ask("GET", "/v8/management/oauth/status?state=$state"))
+    assert part(done, "status") == "ok" && !gives_away(whole(done))
+    assert k.all().len() == before + 1 && Stage.look().ports.len() == 0
+    assert k.all().any({ a => a.email() == "new@example.com" && a.refresh_token() == "ref-c-secret" && a.provider.label() == p })
+    // The same code again changes nothing.
+    let sent = Stage.look().asked.len()
+    assert d.answer(k, ask("POST", "/v8/management/oauth/callback", "{\"state\":\"$state\",\"code\":\"code-secret\"}")).status == 409
+    let _ = d.tend(k)
+    assert Stage.look().asked.len() == sent
+}
+test "signing in: each provider's code becomes an account file, once" {
+    provide { World, Stage.At(NOON), dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } { staged() { d, k =>
+        for p in ["claude", "codex", "antigravity"] {
+            sign_in(d, k, p)
+        }
+        for n in Stage.look().notes { assert !gives_away(n) }
+    }? }
+}
+
+test "signing in: a refused code, a cancelled sign-in and a late one leave no file" {
+    provide { World, Stage.At(NOON), dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } { staged() { d, k =>
+        let start = "/v8/management/oauth/auth-url?provider=codex&is_webui=true"
+        let s = Stage.look(); s.refuses = true; Stage.set(s)
+        let state = part(d.answer(k, ask("GET", start)), "state")
+        assert d.answer(k, ask("POST", "/v8/management/oauth/callback", "{\"provider\":\"codex\",\"redirect_url\":\"http://localhost:1455/auth/callback?code=code-secret&state=$state\"}")).status == 200
+        while d.tend(k) == 0 {}
+        let failed = d.answer(k, ask("GET", "/v8/management/oauth/status?state=$state"))
+        assert part(failed, "status") == "error" && part(failed, "error").starts_with("Failed to exchange") && !gives_away(whole(failed))
+        let off = part(d.answer(k, ask("GET", start)), "state")
+        assert said(d.answer(k, ask("DELETE", "/v8/management/oauth/session?state=$off"))).contains("\"cancelled\":true") && Stage.look().ports.len() == 0
+        let _ = d.answer(k, ask("GET", "/codex/callback?code=code-secret&state=$off", "", ""))
+        let asked = Stage.look().asked.len()
+        let _ = d.tend(k)
+        assert Stage.look().asked.len() == asked
+        let late = part(d.answer(k, ask("GET", start)), "state")
+        Stage.tick(301_000)
+        let _ = d.tend(k)
+        assert part(d.answer(k, ask("GET", "/v8/management/oauth/status?state=$late")), "error") == "Timeout waiting for OAuth callback"
+        assert Stage.look().ports.len() == 0 && k.all().len() == 2
+        for n in Stage.look().notes { assert !gives_away(n) }
+    }? }
+}
+
+test "signing in again: the wrong person is turned away, and the account keeps its tokens" {
+    provide { World, Stage.At(NOON), dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } { staged() { d, k =>
+        let state = part(d.answer(k, ask("GET", "/v8/management/oauth/auth-url?provider=codex&name=$CODEX")), "state")
+        let _ = d.answer(k, ask("GET", "/codex/callback?code=code-secret&state=$state", "", ""))
+        while d.tend(k) == 0 {}
+        assert part(d.answer(k, ask("GET", "/v8/management/oauth/status?state=$state")), "error") == "Authenticated account does not match target credential"
+        assert k.all().len() == 2
+    }? }
+}
+
+test "an edit is saved whole or not at all, and a stale one is refused" {
+    provide { World, Stage.At(NOON), dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } { staged() { d, k =>
+        let first = d.answer(k, ask("GET", "/v8/management/config"))
+        let tag = header(first, "ETag")
+        for (path, body) in [("observability/logs/debug", "\"maybe\""), ("server/port", "[1]"), ("access/client-profiles", "[]"), ("observability/logs/debug", "{")] {
+            assert d.answer(k, ask("PUT", "/v8/management/config/$path", body)).status >= 400
+            assert (std.sys.Fs.read_text(CONFIG) ?? "") == YAML
+        }
+        assert Stage.look().saves == 0
+        let r = d.answer(k, ask("PUT", "/v8/management/config/observability/logs/debug", "true", KEY, [accounts.head("If-Match", tag)]))
+        assert r.status == 200 && header(r, "ETag") != tag && Stage.look().saves == 1
+        assert d.answer(k, ask("PUT", "/v8/management/config/observability/logs/debug", "false", KEY, [accounts.head("If-Match", tag)])).status == 412
+        assert (std.sys.Fs.read_text(CONFIG) ?? "").contains("debug: true")
+    }? }
+}
+
+test "an account file keeps what nobody knows through an edit, a pause and a rename of its note" {
+    provide { World, Stage.At(NOON), dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } { staged() { d, k =>
+        assert d.answer(k, ask("PATCH", "/v8/management/credentials/fields", "{\"name\":\"$CLAUDE\",\"note\":\"mine\",\"weight\":3}")).status == 200
+        assert d.answer(k, ask("PATCH", "/v8/management/credentials/status", "{\"name\":\"$CLAUDE\",\"disabled\":true}")).status == 200
+        let text = std.sys.Fs.read_text("$DIR/$CLAUDE") ?? ""
+        assert text.contains("\"mystery\":[1,2]") && text.contains("\"note\":\"mine\"") && text.contains("\"weight\":3") && text.contains("\"disabled\":true") && text.contains("tok-a-secret")
+        assert d.answer(k, ask("DELETE", "/v8/management/credentials?name=$CLAUDE")).status == 200
+        assert !(std.sys.Fs.exists("$DIR/$CLAUDE") ?? true)
+        for bad in ["..%2Fconfig.yaml", "%2Fconfig.yaml", "..%5Cx.json"] { assert d.answer(k, ask("DELETE", "/v8/management/credentials?name=$bad")).status == 400 && d.answer(k, ask("GET", "/v8/management/credentials/download?name=$bad")).status == 400 }
+        assert (std.sys.Fs.read_text(CONFIG) ?? "") == YAML
+    }? }
+}
+
+test "logs: a name can't leave the folder" {
+    provide { World, Stage.At(NOON), dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } { staged() { d, k =>
+        assert said(d.answer(k, ask("GET", "/v8/management/observability/logs"))).contains("two")
+        for bad in ["..%2Fauth%2F$CLAUDE", "..%5Cx", "..", "main.log"] {
+            let r = d.answer(k, ask("GET", "/v8/management/observability/logs/errors/$bad"))
+            assert r.status >= 300 && !gives_away(whole(r))
+        }
+    }? }
+}
+
+/// On the real disk with real threads: twelve edits at once, through two dashboards that stand for two
+/// processes. Each one that was answered with 200 has to be in the file at the end.
+test "edits at once from two proxies all survive" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Live, Busy, Few, Parrot, Written, Doors, Provider, accounts.Power.Always, Stage.At(NOON) } {
+        let t = std.r#test.TempDir.with_prefix("blood-dashboard")?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let path = t.join("config.yaml")?
+        std.sys.write_text(path, YAML)?
+        provide { dashboard.ConfigFile.OnDisk(path), dashboard.LogFolder.OnDisk(t.path()), dashboard.Panel.OnDisk(t.join("page.html")?) } {
+            let a = dashboard.Dashboard.open(dashboard.Options {})?
+            defer dashboard.Dashboard.close(move a)
+            let b = dashboard.Dashboard.open(dashboard.Options {})?
+            defer dashboard.Dashboard.close(move b)
+            let k = accounts.Keeper.open(t.path(), accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            let ids: Vec<u64> = []
+            for i in 0..12u64 { ids.push(i) }
+            let saved = std.tasks.par_map<u64, bool>(ids) { i =>
+                let r = ask("PUT", "/v8/management/config/oauth/excluded-models/p$i", "[\"m$i\"]")
+                let ok = false
+                let left: u64 = 200
+                while !ok && left > 0 { ok = (if i % 2 == 0 { a.answer(k, r) } else { b.answer(k, r) }).status == 200; left -= 1 }
+                ok
+            }
+            let text = std.sys.Fs.read_text(path)?
+            for i in 0..12u64 { assert saved[i] && text.contains("p$i:") }
+            let _ = settings.Settings.parse(std.bytes.of_str(text))?
+        }
+    }
+}
+
+/// Go's cases for its list of sign-ins, asked through the API.
+test "a finished sign-in is known for a minute, and can be neither cancelled nor finished again" {
+    provide { World, Stage.At(NOON), dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } { staged() { d, k =>
+        let state = part(d.answer(k, ask("GET", "/v8/management/oauth/auth-url?provider=claude")), "state")
+        let status = "/v8/management/oauth/status?state=$state"
+        let cancel = "/v8/management/oauth/session?state=$state"
+        let _ = d.answer(k, ask("GET", "/anthropic/callback?code=code-secret&state=$state", "", ""))
+        while d.tend(k) == 0 {}
+        assert part(d.answer(k, ask("GET", status)), "status") == "ok"
+        assert said(d.answer(k, ask("DELETE", cancel))).contains("\"cancelled\":false")
+        Stage.tick(40_000)
+        assert d.answer(k, ask("POST", "/v8/management/oauth/callback", "{\"state\":\"$state\",\"code\":\"x\"}")).status == 409
+        assert part(d.answer(k, ask("GET", status)), "status") == "ok"
+        Stage.tick(21_000)
+        assert part(d.answer(k, ask("GET", status)), "error") == "unknown or expired state"
+        // One that failed keeps its reason, and cancelling it changes nothing.
+        let bad = part(d.answer(k, ask("GET", "/v8/management/oauth/auth-url?provider=codex")), "state")
+        let _ = d.answer(k, ask("GET", "/codex/callback?error=access_denied&state=$bad", "", ""))
+        while d.tend(k) == 0 {}
+        assert said(d.answer(k, ask("DELETE", "/v8/management/oauth/session?state=$bad"))).contains("\"cancelled\":false")
+        assert part(d.answer(k, ask("GET", "/v8/management/oauth/status?state=$bad")), "error") == "Bad Request"
+        // Another provider's page can't finish it, and nobody knows a made-up one.
+        let other = part(d.answer(k, ask("GET", "/v8/management/oauth/auth-url?provider=codex")), "state")
+        let _ = d.answer(k, ask("GET", "/anthropic/callback?code=x&state=$other", "", ""))
+        assert d.tend(k) > 0 && part(d.answer(k, ask("GET", "/v8/management/oauth/status?state=$other")), "status") == "wait"
+        assert said(d.answer(k, ask("DELETE", "/v8/management/oauth/session?state=nobody"))).contains("\"cancelled\":false")
+    }? }
+}
+
+/// GitHub, with one release of the page. `Seen.verify` stands for the digest it states.
+layer GitHub: dashboard.Outbound needs { Stage } {
+    fn call(c: dashboard.Call) -> dashboard.Answer fails { dashboard.Unreached } {
+        Stage.heard(c)
+        if c.url.starts_with("https://api.github.com/") { return dashboard.Answer { status: 200, body: std.bytes.of_str("{\"assets\":[{\"name\":\"other\"},{\"name\":\"management.html\",\"browser_download_url\":\"https://dl.example/management.html\",\"digest\":\"sha256:${Stage.look().verify}\"}]}") } }
+        dashboard.Answer { status: 200, body: std.bytes.of_str("<title>new</title>") }
+    }
+}
+
+test "the page is fetched when missing, checked against its digest, and left alone when the owner says so" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.tasks.PoolTasks, Dialled, Busy, Few, GitHub, Written, Doors, Provider, accounts.Power.Always, Files, Stage.At(NOON), dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } {
+        lay_out()?
+        let d = dashboard.Dashboard.open(dashboard.Options { github_token: "gh-secret" })?
+        defer dashboard.Dashboard.close(move d)
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        let s = Stage.look(); s.verify = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("something else"))); Stage.set(s)
+        // A page that isn't the one the release names is dropped.
+        assert d.answer(k, ask("GET", "/management.html", "", "")).status == 404 && Stage.look().notes.len() == 1
+        s = Stage.look(); s.verify = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("<title>new</title>"))); Stage.set(s)
+        assert d.answer(k, ask("GET", "/management.html", "", "")).status == 404
+        Stage.tick(31_000)
+        assert said(d.answer(k, ask("GET", "/management.html", "", ""))) == "<title>new</title>"
+        for c in Stage.look().calls { assert c.headers.any({ h => h.value == "Bearer gh-secret" }) == c.url.starts_with("https://api.github.com/") }
+        // Up to date: one look, and no download.
+        Stage.tick(31_000)
+        let before = Stage.look().calls.len()
+        d.update_panel()
+        assert Stage.look().calls.len() == before + 1
+        for off in ["disable-control-panel", "disable-auto-update-panel"] {
+            std.sys.write_text(CONFIG, YAML.replace("management:\n", "management:\n  $off: true\n"))?
+            Stage.tick(31_000)
+            d.update_panel()
+            assert Stage.look().calls.len() == before + 1
+            assert d.answer(k, ask("GET", "/management.html", "", "")).status == (if off == "disable-control-panel" { 404u32 } else { 200 })
+        }
+    }
+}
+
+/// Go's tables for browsers' questions, the server's id and session bindings.
+test "who may ask, from where, and with which headers" {
+    provide { World, Stage.At(NOON), dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } { staged() { d, k =>
+        for (asked, wants) in [("authorization", "Authorization"), ("authorization,content-type", "Authorization,Content-Type"), ("x-api-key,x-goog-api-key", "X-Api-Key,X-Goog-Api-Key"),
+            ("x-api-key,anthropic-version,anthropic-beta", "X-Api-Key,Anthropic-Version,Anthropic-Beta"), ("authorization, x-custom-sdk-header", "Authorization,X-Custom-Sdk-Header")] {
+            let r = d.answer(k, ask("OPTIONS", "/v8/management/config", "", "", [accounts.head("Access-Control-Request-Headers", asked)]))
+            let allowed = header(r, "Access-Control-Allow-Headers").split(", ")
+            assert r.status == 204
+            for w in wants.split(",") { assert allowed.contains(w) }
+        }
+        let id = "6f1c1a52-3f7e-4a57-9d0e-0a3b8f1f2c11"
+        for (method, path, key, from, status, shown) in [
+            ("GET", "/v8/management/server/server-id", KEY, "127.0.0.1", 200u32, true), ("GET", "/v8/management/server/server-id", "wrong", "127.0.0.1", 401, false), ("GET", "/v8/management/server/server-id", "", "127.0.0.1", 401, false),
+            ("GET", "/v8/management/server/server-id", KEY, "192.0.2.2", 403, false), ("OPTIONS", "/v8/management/server/server-id", KEY, "127.0.0.1", 204, false), ("GET", "/v0/management/config", KEY, "127.0.0.1", 200, true),
+            ("GET", "/v0/management/config", "wrong", "127.0.0.1", 401, false), ("GET", "/v8/management/oauth/callback", KEY, "127.0.0.1", 400, false), ("GET", "/v8/management/oauth/callback", "", "127.0.0.1", 401, false),
+            ("DELETE", "/v8/management/routing/session-affinity?session_id=abc", "", "10.0.0.9", 403, false), ("DELETE", "/v0/management/routing/session-affinity?session_id=abc", KEY, "127.0.0.1", 404, true),
+        ] {
+            let r = d.answer(k, dashboard.Request { client: from.clone(), ..ask(method, path, "", key) })
+            assert r.status == status
+            assert (header(r, "X-CPA-SERVER-ID") == id) == shown
+            if !shown { assert !said(r).contains(id) }
+        }
+        let r = d.answer(k, ask("DELETE", "/v8/management/routing/session-affinity?session_id=abc"))
+        assert r.status == 200 && said(r) == "{\"active\":true,\"cache_removed\":0,\"lcp_removed\":0,\"removed\":1,\"session_id\":\"abc\",\"status\":\"ok\"}"
+    }? }
+}
+
+test "a Claude sign-in asks to create API keys unless the config says no" {
+    provide { World, Stage.At(NOON), dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } { staged() { d, k =>
+        let start = ask("GET", "/v8/management/oauth/auth-url?provider=claude")
+        assert part(d.answer(k, start), "url").contains("create_api_key")
+        assert d.answer(k, ask("PUT", "/v8/management/config/oauth/providers/claude/oauth-include-create-api-key", "false")).status == 200
+        let url = part(d.answer(k, start), "url")
+        assert url.contains("user%3Aprofile") && !url.contains("create_api_key")
+    }? }
+}
+
+priv fn has_refresh_error(k: accounts.Keeper) -> bool { match k.get(CLAUDE) { .Some(a) => a.standing.refresh_error is .Some(_), .None => false } }
+
+/// Go's issue 8523.
+test "turning on an account that is on keeps what's known of its refreshes" {
+    provide { World, Stage.At(NOON), dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } { staged() { d, k =>
+        let s = Stage.look(); s.refuses = true; Stage.set(s)
+        assert d.answer(k, ask("POST", "/v8/management/credentials/refresh", "{\"name\":\"$CLAUDE\"}")).status == 500
+        assert has_refresh_error(k)
+        assert d.answer(k, ask("PATCH", "/v8/management/credentials/status", "{\"name\":\"$CLAUDE\",\"disabled\":false}")).status == 200
+        assert has_refresh_error(k)
+        assert d.answer(k, ask("PATCH", "/v8/management/credentials/status", "{\"name\":\"$CLAUDE\",\"disabled\":true}")).status == 200
+        assert d.answer(k, ask("PATCH", "/v8/management/credentials/status", "{\"name\":\"$CLAUDE\",\"disabled\":false}")).status == 200
+        assert !has_refresh_error(k)
+    }? }
+}

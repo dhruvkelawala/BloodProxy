@@ -1,0 +1,856 @@
+/// Google's errors, read into what the router has to decide: whose fault it was, whether the account
+/// is out of quota or only going too fast, and when to try again. Nothing here acts on the answer.
+namespace google.errors
+
+/// What a 429 means for the account.
+@derive(Copy, Eq, Show)
+pub enum Limit {
+    /// No limit was hit, or Google didn't say which.
+    None
+    /// Too fast, with no wait given.
+    Slow
+    /// Try the same account again at once, after `retry_ns`.
+    Again
+    /// Rest this account and model for `retry_ns` and use another meanwhile.
+    Rest
+    /// The quota is used up.
+    Spent
+    /// Not a limit at all: Google refuses the account or the request.
+    Refused
+}
+
+@derive(Eq, Show)
+pub struct Appeal { pub url: str, pub text: str }
+
+/// One error, as data for the router.
+@derive(Eq, Show)
+pub struct Fault {
+    pub status: u16
+    /// Google's body, for the client to read, without any token that was in it.
+    pub body: str
+    pub limit: Limit = .None
+    /// Google's reason, such as `RATE_LIMIT_EXCEEDED` or `VALIDATION_REQUIRED`. Empty without one.
+    pub reason: str = ""
+    /// How long Google asked us to wait, in nanoseconds.
+    pub retry_ns: Option<i64> = .None
+    /// The account is what's wrong, so others may still work.
+    pub account: bool = false
+    /// The request is what's wrong, so no other account will do better.
+    pub request: bool = false
+    /// Don't send this request again anywhere.
+    pub stop: bool = false
+    /// The token is refused for good. A refresh won't help.
+    pub signed_out: bool = false
+    /// The owner has to confirm the account in a browser.
+    pub validation: bool = false
+    /// Google suspended the account under its terms of service.
+    pub terms: bool = false
+    pub appeal: Option<Appeal> = .None
+    /// The fault is Google's own and passing: the same account may try again within a second.
+    pub hiccup: bool = false
+}
+
+pub struct InBand { pub status: u16, pub body: str }
+
+fn floor_div(a: i64, b: i64) -> i64 { if a >= 0 || a % b == 0 { a / b } else { a / b - 1 } }
+
+const SECOND: i64 = 1_000_000_000
+
+/// Longer waits than this are treated as quota, not as pacing.
+const CEILING: i64 = 240_000_000_000
+
+/// HTTP status for a gRPC code or its name. A number that is already an HTTP error is kept.
+pub fn http_status(code: i64, name: str) -> u16 {
+    if code >= 400 && code <= 599 { return code.to_u16() }
+    let codes: [u16; 17] = [0, 499, 500, 400, 504, 404, 409, 403, 429, 400, 409, 400, 501, 500, 503, 500, 401]
+    if code >= 1 && code <= 16 { return codes[code.to_u64()] }
+    let up = std.text.upper(name.trim())
+    for (n, s) in [
+        ("CANCELLED", 1u64), ("UNKNOWN", 2u64), ("INVALID_ARGUMENT", 3u64), ("DEADLINE_EXCEEDED", 4u64), ("NOT_FOUND", 5u64), ("ALREADY_EXISTS", 6u64),
+        ("PERMISSION_DENIED", 7u64), ("RESOURCE_EXHAUSTED", 8u64), ("FAILED_PRECONDITION", 9u64), ("ABORTED", 10u64), ("OUT_OF_RANGE", 11u64),
+        ("UNIMPLEMENTED", 12u64), ("INTERNAL", 13u64), ("UNAVAILABLE", 14u64), ("DATA_LOSS", 15u64), ("UNAUTHENTICATED", 16u64),
+    ] { if n == up { return codes[s] } }
+    502
+}
+
+/// An error Google sent inside an answer that said 200.
+pub fn in_band(payload: google.json.J) -> Option<InBand> {
+    let p = unwrap(payload)
+    for path in ["error", "response.error"] {
+        let .Some(e) = p.get(path) else { continue }
+        if e.is_null() || (path == "response.error" && !e.is_object()) { continue }
+        return .Some(InBand { status: http_status(e.int_at("code"), e.str_at("status")), body: hushed(p.encode()) })
+    }
+    .None
+}
+
+priv fn holds_error(j: google.json.J) -> bool {
+    for path in ["error", "response.error"] {
+        let .Some(e) = j.get(path) else { continue }
+        if path == "error" && e.is_text() && e.show().trim() != "" { return true }
+        if !e.is_object() { continue }
+        for i in 0..e.items.len() {
+            let v = e.items[i]
+            if v.is_null() || (v.is_text() && v.show().trim() == "") || (v.is_list() && v.is_bare()) || (e.keys[i].name == "code" && v.is_number() && v.as_int() == 0) { continue }
+            return true
+        }
+    }
+    false
+}
+
+/// Google sometimes wraps an error in a list.
+fn unwrap(j: google.json.J) -> google.json.J {
+    if !j.is_list() { return j.clone() }
+    for x in j.items { if x.is_object() && holds_error(x) { return x.clone() } }
+    if j.items.len() > 0 && j.items[0].is_object() { j.items[0].clone() } else { j.clone() }
+}
+
+// Why.
+
+const INFO: str = "type.googleapis.com/google.rpc.ErrorInfo"
+
+priv struct Why { reason: str, domain: str, meta: google.json.J, typed: bool }
+
+priv fn whys(body: google.json.J) -> Vec<Why> {
+    let out: Vec<Why> = []
+    let all: Vec<google.json.J> = if body.is_list() { body.items.clone() } else { [body.clone()] }
+    for j in all {
+        if !j.is_object() { continue }
+        for path in ["error.details", "response.error.details", "details"] {
+            let .Some(ds) = j.get(path) else { continue }
+            if !ds.is_list() { continue }
+            for d in ds.items {
+                let reason = match d.member("reason") { .Some(r) => if r.is_text() { std.text.upper(r.show().trim()) } else { "" }, .None => "" }
+                if d.find("@type") is .None {
+                    if strict(reason) { out.push(Why { reason: move reason, domain: "", meta: google.json.object(), typed: false }) }
+                    continue
+                }
+                if d.str_at("@type") != INFO { continue }
+                let meta = d.copy_member("metadata") ?? google.json.object()
+                let suspended = meta.str_at("service_suspended_enforcement_id").trim() != "" && reason != "SERVICE_SUSPENDED"
+                let domain = d.str_at("domain")
+                out.push(Why { reason: move reason, domain: domain.clone(), meta: meta.clone(), typed: true })
+                if suspended { out.push(Why { reason: "SERVICE_SUSPENDED", domain: move domain, meta: move meta, typed: true }) }
+            }
+        }
+    }
+    out
+}
+
+priv fn one_of(s: str, list: [str]) -> bool { list.any { x => x == s } }
+
+/// Google suspended the account under its terms of service.
+pub fn breaks_terms(reason: str) -> bool { one_of(std.text.upper(reason.trim()), ["TOS_VIOLATION", "TOS_VIOLATION_CONTACT_SUPPORT", "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT"]) }
+
+/// Money or a plan's limit has run out, which waiting a minute won't mend.
+pub fn out_of_money(reason: str) -> bool {
+    one_of(std.text.upper(reason.trim()), [
+        "MONETIZATION_DENIED", "USER_SPEND_CAP_EXCEEDED", "USER_SPEND_CAP_EXHAUSTED", "PREPAID_BALANCE_EXCEEDED", "PREPAID_BALANCE_EXHAUSTED",
+        "PROJECT_SPEND_CAP_EXCEEDED", "PROJECT_SPEND_CAP_EXHAUSTED", "INSUFFICIENT_CREDITS", "INSUFFICIENT_G1_CREDITS_BALANCE",
+        "GEMINI_ENTERPRISE_USER_QUOTA_EXCEEDED", "GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED", "CREDITS_EXHAUSTED", "FREE_TIER_LIMIT_EXCEEDED",
+        "FREE_TIER_LIMIT_EXHAUSTED", "BILLING_ACCOUNT_SPEND_CAP_EXCEEDED", "BILLING_ACCOUNT_SPEND_CAP_EXHAUSTED",
+        "BILLING_ACCOUNT_SPEND_LIMIT_EXCEEDED", "BILLING_ACCOUNT_SPEND_LIMIT_EXHAUSTED",
+    ])
+}
+
+/// Reasons that condemn the account only.
+const ACCOUNT: [str; 22] = [
+    "ACCOUNT_SUSPENDED", "SERVICE_SUSPENDED", "USER_SUSPENDED", "ACCOUNT_DISABLED", "USER_DISABLED", "PROJECT_DISABLED",
+    "GEMINI_ENTERPRISE_LICENSE_NOT_VALID", "GEMINI_ENTERPRISE_LICENSE_REQUIRED", "INELIGIBLE_ACCOUNT", "INELIGIBLE_BYOM_DOWNGRADE",
+    "ACCOUNT_NOT_ELIGIBLE_FOR_FREE_TIER", "BILLING_DISABLED", "CONSUMER_INVALID", "SERVICE_DISABLED", "API_KEY_INVALID", "INVALID_API_KEY",
+    "AUTH_FAILED", "UNAUTHENTICATED", "ACCESS_TOKEN_EXPIRED", "SECURITY_POLICY_VIOLATED", "ACCOUNT_STATE_INVALID", "USER_PROJECT_DENIED",
+]
+
+/// Reasons that condemn the request, whoever sends it.
+const REQUEST: [str; 4] = ["UNSUPPORTED_CLIENT", "AI_POLICY_REQUIRED", "AI_POLICY_SOFT_BLOCK_BANNER", "AI_POLICY_SOFT_BLOCK_CLI"]
+
+/// Any reason that is a refusal and not a passing trouble.
+pub fn strict(reason: str) -> bool {
+    let r = std.text.upper(reason.trim())
+    breaks_terms(r) || out_of_money(r) || r == "VALIDATION_REQUIRED" || ACCOUNT.any({ x => x == r }) || REQUEST.any({ x => x == r })
+}
+
+/// How much a refusal matters next to others in the same error.
+priv fn weight(w: Why) -> i64 {
+    let r = w.reason
+    let base = if breaks_terms(r) { 30 }
+        else if one_of(r, ["AI_POLICY_REQUIRED", "AI_POLICY_SOFT_BLOCK_BANNER", "AI_POLICY_SOFT_BLOCK_CLI", "VALIDATION_REQUIRED", "SECURITY_POLICY_VIOLATED", "ACCOUNT_SUSPENDED", "SERVICE_SUSPENDED", "USER_SUSPENDED", "USER_DISABLED", "ACCOUNT_DISABLED"]) { 20 }
+        else if r == "PROJECT_DISABLED" { 15 }
+        else if one_of(r, ["CONSUMER_INVALID", "AUTH_FAILED", "UNAUTHENTICATED"]) { 5 }
+        else if r == "ACCESS_TOKEN_EXPIRED" { 0 }
+        else { 10i64 }
+    if w.domain == "aicode.googleapis.com" { base + 1 } else { base }
+}
+
+/// The refusal in an error: its reason, and whether it condemns the account, the request or both.
+pub struct Refusal { pub reason: str = "", pub account: bool = false, pub request: bool = false }
+
+priv fn refusal(all: Vec<Why>, status: u16) -> Refusal {
+    let out = Refusal {}
+    let top: i64 = -1
+    let top_request = false
+    for w in all {
+        if !w.typed { continue }
+        let terms = breaks_terms(w.reason)
+        let both = terms || w.reason == "VALIDATION_REQUIRED"
+        let account = both || out_of_money(w.reason) || ACCOUNT.any({ x => x == w.reason })
+        let request = both || REQUEST.any({ x => x == w.reason })
+        if !account && !request { continue }
+        if status == 401 && w.reason == "ACCESS_TOKEN_EXPIRED" { continue }
+        let n = weight(w)
+        if n > top || (n == top && request && !top_request) {
+            out.reason = w.reason.clone()
+            top = n
+            top_request = request
+        }
+        out.account = out.account || account
+        out.request = out.request || request
+    }
+    out
+}
+
+// When.
+
+/// Go's duration text, such as `1h2m3.5s` or `340ms`, in nanoseconds.
+pub fn duration(text: str) -> Option<i64> {
+    let s = std.text.lower(text.trim())
+    let neg = s.starts_with("-")
+    if neg || s.starts_with("+") { s = s[1..].clone() }
+    if s == "0" { return .Some(0) }
+    if s == "" { return .None }
+    let total: f64 = 0.0
+    let i: u64 = 0
+    while i < s.len() {
+        let from = i
+        while i < s.len() && (std.text.is_ascii_digit(s.byte(i)) || s.byte(i) == '.') { i += 1 }
+        let n = s[from..i].clone()
+        if n == "" || n == "." || n.split(".").len() > 2 { return .None }
+        let value = std.num.parse_f64(if n.starts_with(".") { "0$n" } else if n.ends_with(".") { "${n}0" } else { n }) catch { Malformed => return .None }
+        let unit_from = i
+        while i < s.len() && !(std.text.is_ascii_digit(s.byte(i)) || s.byte(i) == '.') { i += 1 }
+        let unit = s[unit_from..i].clone()
+        let scale: f64 = if unit == "h" { 3600.0e9 } else if unit == "m" { 60.0e9 } else if unit == "s" { 1.0e9 } else if unit == "ms" { 1.0e6 } else if unit == "us" || unit == "µs" || unit == "μs" { 1.0e3 } else if unit == "ns" { 1.0 } else { return .None }
+        total = total + value * scale
+    }
+    if total > 9.2e18 { return .None }
+    // Sub-nanosecond dust from the multiplication is cut the way integers would.
+    let n = (total + 0.0001).to_i64()
+    .Some(if neg { 0 - n } else { n })
+}
+
+priv fn word_char(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+
+/// Waits named in prose: "after 5s", "retry in 1m2s", "resets in 3h".
+priv fn waits_in(message: str) -> Vec<i64> {
+    let s = std.text.ascii_lower_str(message)
+    let out: Vec<i64> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if i > 0 && word_char(s.byte(i - 1)) { i += 1; continue }
+        let at: u64 = 0
+        for lead in ["after", "retry", "resets", "reset"] {
+            if at > 0 || !std.text.matches_at(s, i, lead) { continue }
+            let k = i + lead.len()
+            if lead != "after" {
+                let gap = blanks(s, k)
+                if gap == k || !(gap + 2 <= s.len() && s.byte(gap) == 'i' && s.byte(gap + 1) == 'n') { continue }
+                k = gap + 2
+            }
+            let gap = blanks(s, k)
+            if gap > k { at = gap }
+        }
+        if at == 0 { i += 1; continue }
+        let end = at
+        let parts: u64 = 0
+        while end < s.len() && std.text.is_ascii_digit(s.byte(end)) {
+            let k = end
+            while k < s.len() && std.text.is_ascii_digit(s.byte(k)) { k += 1 }
+            if k + 1 < s.len() && s.byte(k) == '.' && std.text.is_ascii_digit(s.byte(k + 1)) {
+                k += 1
+                while k < s.len() && std.text.is_ascii_digit(s.byte(k)) { k += 1 }
+            }
+            let left = s.len() - k
+            if parts == 0 && left >= 1 && s.byte(k) == 'h' { k += 1 }
+            else if left >= 2 && s.byte(k) == 'm' && s.byte(k + 1) == 's' { k += 2 }
+            else if left >= 1 && (s.byte(k) == 'm' || s.byte(k) == 's') { k += 1 }
+            else { break }
+            end = k
+            parts += 1
+        }
+        if parts > 0 && (end == s.len() || !word_char(s.byte(end))) {
+            if duration(s[at..end]) is .Some(d) { out.push(d) }
+            i = end
+        } else { i += 1 }
+    }
+    out
+}
+
+priv fn blanks(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\n' || s.byte(i) == '\r' || s.byte(i) == 12) { i += 1 }
+    i
+}
+
+priv fn detail_lists(e: google.json.J) -> Vec<google.json.J> {
+    let out: Vec<google.json.J> = []
+    for path in ["error.details", "response.error.details"] { if e.get(path) is .Some(d) && d.is_list() { out.push(d.to_owned()) } }
+    out
+}
+
+priv fn wait_field(d: google.json.J, paths: [str]) -> Option<i64> {
+    for p in paths { if duration(d.str_at(p)) is .Some(n) && n >= 0 && d.str_at(p).trim() != "" { return .Some(n) } }
+    .None
+}
+
+priv const RETRY: str = "type.googleapis.com/google.rpc.RetryInfo"
+priv const SPOKEN: str = "type.googleapis.com/google.rpc.LocalizedMessage"
+
+/// The wait Google asked for in the body: its own field first, then its prose.
+priv fn wait_in(e: google.json.J) -> Option<i64> {
+    let lists = detail_lists(e)
+    if lists.len() > 0 {
+        for d in lists[0].items { if d.str_at("@type") == RETRY && wait_field(d, ["retryDelay", "retry_delay"]) is .Some(n) { return .Some(n) } }
+        for d in lists[0].items { if d.str_at("@type") == INFO && wait_field(d, ["metadata.quotaResetDelay", "metadata.quota_reset_delay"]) is .Some(n) { return .Some(n) } }
+    }
+    for path in ["error.message", "response.error.message"] {
+        if e.get(path) is .Some(m) && m.is_text() {
+            let w = waits_in(m.show())
+            if w.len() > 0 { return .Some(w[0]) }
+        }
+    }
+    for l in lists {
+        for d in l.items {
+            if d.str_at("@type").trim() != SPOKEN { continue }
+            let w = waits_in(d.str_at("message"))
+            if w.len() > 0 { return .Some(w[0]) }
+        }
+    }
+    .None
+}
+
+priv fn header(headers: Vec<(str, str)>, name: str) -> str {
+    for h in headers { if std.text.eq_ignore_ascii_case(h.0, name) && h.1.trim() != "" { return h.1.trim().clone() } }
+    ""
+}
+
+/// `Sun, 06 Nov 1994 08:49:37 GMT` in seconds since 1970.
+priv fn http_date(s: str) -> Option<i64> {
+    let p = s.split(" ")
+    if p.len() != 6 || p[1].len() != 2 || p[3].len() != 4 || p[4].len() != 8 || p[5] != "GMT" { return .None }
+    let month: u64 = 0
+    let names: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    for i in 0..12 { if names[i] == p[2] { month = i + 1 } }
+    if month == 0 { return .None }
+    google.response.unix("${p[3]}-${if month < 10 { "0" } else { "" }}$month-${p[1]}T${p[4]}Z")
+}
+
+/// The wait in the headers. `now` is seconds since 1970, for a header that names a time.
+pub fn wait_header(headers: Vec<(str, str)>, now: i64) -> Option<i64> {
+    let ms = std.num.parse_i64(header(headers, "retry-after-ms")) catch { Malformed => -1, std.Overflow => -1 }
+    if ms >= 0 { return .Some(if ms > 9_223_372_036_854 { std.i64.MAX } else { ms * 1_000_000 }) }
+    let raw = header(headers, "retry-after")
+    if raw == "" { return .None }
+    if http_date(raw) is .Some(at) { return if at > now { .Some((at - now) * SECOND) } else { .None } }
+    let secs = std.num.parse_i64(raw) catch { Malformed => return .None, std.Overflow => return .None }
+    if secs < 0 { .None } else { .Some(if secs > 9_223_372_036 { std.i64.MAX } else { secs * SECOND }) }
+}
+
+/// The longest wait named anywhere in the error.
+priv fn longest(e: google.json.J, headers: Vec<(str, str)>, now: i64) -> Option<i64> {
+    let all: Vec<i64> = []
+    for l in detail_lists(e) {
+        for d in l.items {
+            let kind = d.str_at("@type").trim().clone()
+            if kind == RETRY && wait_field(d, ["retryDelay", "retry_delay"]) is .Some(n) { all.push(n) }
+            if kind == INFO && wait_field(d, ["metadata.quotaResetDelay", "metadata.quota_reset_delay"]) is .Some(n) { all.push(n) }
+            if kind == SPOKEN && d.member("message") is .Some(m) && m.is_text() { for w in waits_in(m.show()) { all.push(w) } }
+        }
+    }
+    for path in ["error.message", "response.error.message"] { if e.get(path) is .Some(m) && m.is_text() { for w in waits_in(m.show()) { all.push(w) } } }
+    if wait_header(headers, now) is .Some(n) { all.push(n) }
+    let top: Option<i64> = .None
+    for n in all { if n > (top ?? -1) { top = .Some(n) } }
+    top
+}
+
+/// Waits in a body that isn't whole JSON, such as one cut short: from the known fields, then prose.
+priv fn waits_in_pieces(raw: str) -> Vec<i64> {
+    let out = waits_in(raw)
+    for key in ["retryDelay", "retry_delay", "quotaResetDelay", "quota_reset_delay"] {
+        let from: u64 = 0
+        while true {
+            let at = raw.find_from("\"$key\"", from) catch { NotFound => break }
+            from = at + key.len() + 2
+            if at > 0 && raw.byte(at - 1) == '\\' { continue }
+            let i = blanks(raw, from)
+            if i >= raw.len() || raw.byte(i) != ':' { continue }
+            i = blanks(raw, i + 1)
+            if i >= raw.len() || raw.byte(i) != '"' { continue }
+            let end = raw.find_from("\"", i + 1) catch { NotFound => break }
+            if duration(raw[i + 1..end]) is .Some(d) && d >= 0 { out.push(d) }
+        }
+    }
+    out
+}
+
+/// The part of a cut-off JSON body that is whole, with its brackets closed. A list that was cut is
+/// left out, since a missing entry may be the one that matters.
+priv fn mended(raw: str) -> Option<google.json.J> {
+    let open: Vec<u8> = []
+    let best: str = ""
+    let before: u8 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        let whole = false
+        if c == '"' {
+            let k = i + 1
+            while k < raw.len() && raw.byte(k) != '"' { k += if raw.byte(k) == '\\' { 2 } else { 1 } }
+            if k >= raw.len() { break }
+            i = k
+            whole = before == ':' || (open.len() > 0 && open[open.len() - 1] == ']')
+        } else if c == '{' || c == '[' {
+            open.push(if c == '{' { '}' } else { ']' })
+            whole = true
+        } else if c == '}' || c == ']' {
+            if (open.pop() catch { NotFound => return .None }) != c { return .None }
+            whole = true
+        } else if c == ',' {
+            best = closed(raw[0..i].clone(), open)
+        }
+        if whole { best = closed(raw[0..i + 1].clone(), open) }
+        if c > ' ' { before = c }
+        i += 1
+    }
+    let out = google.json.parse_strict(best) catch { google.json.NotJson { .. } => return .None }
+    if open.contains(']') { for path in ["error.details", "response.error.details"] { let _ = out.drop(path) } }
+    .Some(unwrap(out))
+}
+
+priv fn closed(text: str, open: Vec<u8>) -> str {
+    let out = text.clone()
+    for n in 0..open.len() { out.push(if open[open.len() - 1 - n] == '}' { "}" } else { "]" }) }
+    out
+}
+
+/// A body cut off inside a field that says how long to wait. The wait is unknown, so it is taken to be long.
+priv fn cut_in_wait(raw: str) -> bool {
+    let t = raw.trim().clone()
+    for key in ["retryDelay", "retry_delay", "quotaResetDelay", "quota_reset_delay"] {
+        if t.ends_with("\"$key") || t.ends_with("\"$key\"") { return true }
+        let from: u64 = 0
+        while true {
+            let at = t.find_from("\"$key\"", from) catch { NotFound => break }
+            from = at + key.len() + 2
+            if at > 0 && t.byte(at - 1) == '\\' { continue }
+            let i = blanks(t, from)
+            if i >= t.len() || t.byte(i) != ':' { continue }
+            i = blanks(t, i + 1)
+            if i >= t.len() { return true }
+            if t.byte(i) != '"' { if !t[i..].starts_with("null") { return true } else { continue } }
+            let end = t.find_from("\"", i + 1) catch { NotFound => return true }
+            if t[i + 1..end].trim() != "" && duration(t[i + 1..end]) is .None { return true }
+        }
+    }
+    false
+}
+
+// Which limit.
+
+const HARD: [str; 14] = [
+    "per day", "billing account", "individual quota reached", "generate_content_tokens_per_model_per_user", "https://one.google.com/ai",
+    "https://aistudio.google.com/docs/billing#project-spend-caps", "https://aistudio.google.com/docs/billing#tier-spend-caps",
+    "https://aistudio.google.com/docs/billing#prepay", "https://ai.google.dev/gemini-api/docs/billing#project-spend-caps",
+    "https://ai.google.dev/gemini-api/docs/billing#tier-spend-caps", "https://ai.google.dev/gemini-api/docs/billing#prepay",
+    "https://ai.studio/spend", "https://ai.studio/billing", "https://ai.studio/projects",
+]
+
+priv fn upper(c: u8) -> bool { std.text.is_ascii_upper(c) }
+priv fn lower(c: u8) -> bool { std.text.is_ascii_lower(c) }
+priv fn digit(c: u8) -> bool { std.text.is_ascii_digit(c) }
+
+/// Takes out host names with `daily` in them, which are addresses and not limits.
+priv fn without_hosts(s: str) -> str {
+    let low = std.text.ascii_lower_str(s)
+    if !low.contains("daily") { return s.clone() }
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let end = i
+        while end < low.len() && (std.text.is_ascii_alnum(low.byte(end)) || low.byte(end) == '.' || low.byte(end) == '-') { end += 1 }
+        if end == i {
+            let next = i + 1
+            while next < s.len() && s.byte(next) >= 0x80 && s.byte(next) < 0xC0 { next += 1 }
+            out.push(s[i..next])
+            i = next
+            continue
+        }
+        let run = low[i..end].clone()
+        let first = run.find("daily") catch { NotFound => run.len() }
+        let stop: u64 = 0
+        let from = first
+        while from < run.len() {
+            let at = run.find_from(".googleapis.com", from) catch { NotFound => break }
+            stop = at + 15
+            from = at + 1
+        }
+        if stop > 0 {
+            out.push(" ")
+            i += stop
+            continue
+        }
+        let bare = run.find("daily-cloudcode-pa") catch { NotFound => run.len() }
+        let before = i > 0 && s.byte(i - 1) == '_'
+        if bare < run.len() && (bare > 0 || !before) && (bare == 0 || !std.text.is_ascii_alnum(run.byte(bare - 1))) && (bare + 18 == run.len() || !std.text.is_ascii_alnum(run.byte(bare + 18))) {
+            out.push(s[i..i + bare])
+            out.push(" ")
+            i += bare + 18
+            continue
+        }
+        out.push(s[i..end])
+        i = end
+    }
+    out
+}
+
+/// Whether `daily` stands as a word of its own in an identifier such as `RequestsDailyPerUser`.
+priv fn daily_name(s: str) -> bool {
+    let low = std.text.ascii_lower_str(s)
+    let from: u64 = 0
+    while true {
+        let i = low.find_from("daily", from) catch { NotFound => return false }
+        from = i + 1
+        let before = true
+        if i > 0 {
+            let p = s.byte(i - 1)
+            if lower(p) || upper(p) || digit(p) { before = (lower(p) && upper(s.byte(i))) || ((upper(p) || digit(p)) && upper(s.byte(i)) && lower(s.byte(i + 1))) }
+            else if p == '.' { before = false }
+        }
+        let after = true
+        let end = i + 5
+        if end < s.len() {
+            let n = s.byte(end)
+            if lower(n) || upper(n) || digit(n) { after = lower(s.byte(end - 1)) && upper(n) }
+            else if n == '.' && end + 1 < s.len() && std.text.is_ascii_alpha(s.byte(end + 1)) { after = false }
+        }
+        if before && after { return true }
+    }
+    false
+}
+
+/// Whether prose speaks of a daily limit.
+priv fn daily_prose(s: str) -> bool {
+    let low = std.text.ascii_lower_str(s)
+    let from: u64 = 0
+    while true {
+        let i = low.find_from("daily", from) catch { NotFound => return false }
+        from = i + 5
+        let end = i + 5
+        let p: u8 = if i > 0 { s.byte(i - 1) } else { ' ' }
+        let n: u8 = if end < s.len() { s.byte(end) } else { ' ' }
+        let word_before = !(std.text.is_ascii_alnum(p) || p == '_' || p == '-' || p == '.' || p == '/')
+        let word_after = !(std.text.is_ascii_alnum(n) || n == '_' || n == '-' || (n == '.' && end + 1 < s.len() && std.text.is_ascii_alpha(s.byte(end + 1))))
+        if word_before && word_after { return true }
+        let exact = s[i..end] == "Daily"
+        if exact && !std.text.is_ascii_alnum(p) && upper(n) { return true }
+        if exact && i > 0 && std.text.is_ascii_alnum(p) && !(lower(n) || digit(n)) { return true }
+        if n == '_' && !std.text.is_ascii_alnum(p) { return true }
+        if p == '_' && i > 0 && !std.text.is_ascii_alnum(n) { return true }
+    }
+    false
+}
+
+priv fn hard_name(text: str) -> bool {
+    let s = without_hosts(text)
+    daily_name(s) || HARD.any { m => std.text.lower(s).contains(m) }
+}
+
+priv fn hard_prose(text: str) -> bool {
+    let s = without_hosts(text)
+    daily_prose(s) || HARD.any { m => std.text.lower(s).contains(m) }
+}
+
+priv fn text_in(j: google.json.J, path: str) -> str { match j.get(path) { .Some(v) => if v.is_text() { v.show() } else { "" }, .None => "" } }
+
+/// Whether the error speaks of a day's or a plan's quota. A limit per minute doesn't.
+priv fn spent(e: google.json.J) -> bool {
+    for path in ["error.message", "response.error.message", "message"] { if hard_prose(text_in(e, path)) { return true } }
+    for path in ["error.details", "response.error.details", "details"] {
+        let .Some(ds) = e.get(path) else { continue }
+        if !ds.is_list() { continue }
+        for d in ds.items {
+            let kind = d.str_at("@type").trim().clone()
+            if kind == INFO {
+                for p in ["reason", "metadata.quota_metric", "metadata.quotaMetric", "metadata.quota_limit", "metadata.quotaLimit"] { if hard_name(text_in(d, p)) { return true } }
+                if hard_prose(text_in(d, "metadata.description")) { return true }
+            }
+            if kind == "type.googleapis.com/google.rpc.QuotaFailure" && d.member("violations") is .Some(vs) && vs.is_list() {
+                for v in vs.items {
+                    for p in ["quotaId", "quota_id", "quotaMetric", "quota_metric", "subject"] { if hard_name(text_in(v, p)) { return true } }
+                    if hard_prose(text_in(v, "description")) { return true }
+                }
+            }
+            if kind == "type.googleapis.com/google.rpc.Help" && d.member("links") is .Some(ls) && ls.is_list() {
+                for l in ls.items { if hard_prose(text_in(l, "url")) || hard_prose(text_in(l, "description")) { return true } }
+            }
+            if kind == SPOKEN && hard_prose(text_in(d, "message")) { return true }
+        }
+    }
+    false
+}
+
+priv struct Reading { limit: Limit, reason: str = "", retry: Option<i64> = .None }
+
+/// Reads a 429. `raw` is the body as it came, and `e` the same parsed, when it is JSON.
+priv fn read_limit(raw: str, e: Option<google.json.J>, headers: Vec<(str, str)>, now: i64, ref_all: Vec<Why>) -> Reading {
+    let out = Reading { limit: .Slow }
+    let top = match e {
+        .Some(j) => longest(j, headers, now),
+        .None => {
+            let most = wait_header(headers, now)
+            for w in waits_in_pieces(raw) { if w > (most ?? -1) { most = .Some(w) } }
+            most
+        },
+    }
+    let long = (top ?? 0) > CEILING || (e is .None && cut_in_wait(raw))
+    let part = if e is .None { mended(raw) ?? google.json.object() } else { google.json.object() }
+    out.retry = if long { if (top ?? 0) > CEILING { top } else { .Some(CEILING + SECOND) } } else {
+        let asked: Option<i64> = match e { .Some(j) => wait_in(j), .None => wait_in(part) }
+        if asked is .Some(_) { asked } else { wait_header(headers, now) }
+    }
+    if raw == "" { return out }
+    let body = e ?? part
+    let name = std.text.upper(body.str_at("error.status").trim())
+    if name == "" { name = std.text.upper(body.str_at("response.error.status").trim()) }
+    let full = name == "RESOURCE_EXHAUSTED"
+    let away = name == "UNAVAILABLE"
+    if name == "" {
+        let code = if body.has("error.code") { body.int_at("error.code") } else { body.int_at("response.error.code") }
+        if code == 8 { full = true }
+        if code == 14 { away = true }
+    }
+    let quota = full || (name == "" && !away)
+    let r = refusal(ref_all, 0)
+    if r.reason != "" {
+        out.limit = if out_of_money(r.reason) { .Spent } else { .Refused }
+        out.reason = r.reason
+        return out
+    }
+    if (match e { .Some(j) => spent(j), .None => hard_prose(raw) }) {
+        out.limit = .Spent
+        out.reason = "quota_exhausted"
+        return out
+    }
+    if !quota && !away { return out }
+    for l in detail_lists(body) {
+        for d in l.items {
+            if d.str_at("@type").trim() != INFO { continue }
+            let reason = d.str_at("reason").trim().clone()
+            out.reason = reason.clone()
+            let up = std.text.upper(reason)
+            if up == "MODEL_CAPACITY_EXHAUSTED" {
+                out.limit = if !long && out.retry is .Some(n) && n < 3 * SECOND { .Again } else { .Rest }
+                return out
+            }
+            if !quota { continue }
+            if one_of(up, ["QUOTA_EXHAUSTED", "QUOTA_ENDPOINT_EXHAUSTED", "QUOTA_PRODUCT_EXHAUSTED", "QUOTA_RECIPE_EXHAUSTED"]) {
+                out.limit = .Spent
+                return out
+            }
+            if up == "RATE_LIMIT_EXCEEDED" {
+                out.limit = match out.retry { .None => .Slow, .Some(n) => if !long && n < 3 * SECOND { .Again } else if n < 300 * SECOND { .Rest } else { .Spent } }
+                return out
+            }
+        }
+    }
+    if !quota { return out }
+    let low = std.text.lower(match e { .Some(j) => j.encode(), .None => raw })
+    for word in [
+        "quota_exhausted", "quota exhausted", "quota_endpoint_exhausted", "quota_product_exhausted", "quota_recipe_exhausted",
+        "gemini_enterprise_user_quota_exhausted", "per day", "billing account", "individual quota reached",
+    ] {
+        if low.contains(word) {
+            out.limit = .Spent
+            out.reason = "quota_exhausted"
+            return out
+        }
+    }
+    out
+}
+
+/// Troubles inside Google's machines that pass in a moment.
+const HICCUPS: [str; 15] = [
+    "prefill_queue_overloaded", "overloaded prefill queue", "prefill_queue_preempted", "overloaded local recovery queue",
+    "overloaded_too_many_retries_per_request", "overloaded_too_many_retries_per_stub", "thread is cancelled before we get prefill results",
+    "pony address resolution failed", "decode_preempted", "preempted out of decode queue", "tpu device returned error", "tpu_execute_error",
+    "throttled_task_limit", "incomplete envelope: unexpected eof", "model unreachable due to incomplete envelope: unexpected eof",
+]
+
+priv fn cut_envelope(raw: str, e: Option<google.json.J>) -> bool {
+    let .Some(j) = e else { return std.text.lower(raw).contains("incomplete envelope: unexpected eof") }
+    if !j.is_object() { return false }
+    let home = if j.object_at("error") { "error." } else if j.object_at("response.error") { "response.error." } else { "" }
+    if !std.text.lower(text_in(j, "${home}message")).contains("incomplete envelope: unexpected eof") { return false }
+    let code = std.text.upper(j.str_at("${home}code").trim())
+    let name = std.text.upper(j.str_at("${home}status").trim())
+    (code == "" || one_of(code, ["2", "3", "400", "UNKNOWN", "INVALID_ARGUMENT"])) && (name == "" || name == "UNKNOWN" || name == "INVALID_ARGUMENT")
+}
+
+priv fn needs_validation(raw: str, e: Option<google.json.J>) -> bool {
+    let .Some(j) = e else { return std.text.upper(raw).contains("VALIDATION_REQUIRED") }
+    let other = false
+    for path in ["error.details", "details", "response.error.details"] {
+        if j.get(path) is .Some(ds) {
+            for d in ds.items {
+                let r = std.text.upper(d.str_at("reason").trim())
+                if r == "VALIDATION_REQUIRED" { return true }
+                if r != "" { other = true }
+            }
+        }
+    }
+    for path in ["error.code", "error.type", "error.status", "code", "type", "status", "response.error.code", "response.error.type", "response.error.status"] { if std.text.upper(j.str_at(path).trim()) == "VALIDATION_REQUIRED" { return true } }
+    if !other { for path in ["error.message", "message", "response.error.message"] { if std.text.upper(j.str_at(path)).contains("VALIDATION_REQUIRED") { return true } } }
+    false
+}
+
+const HUSHED: str = "[REDACTED]"
+
+priv fn ends_with_any(s: str, at: u64) -> bool {
+    if at == 0 { return true }
+    for c in std.bytes.of_str(" \t\n\r\u{0C}?&\"'(=,:;[") { if s.byte(at - 1) == c { return true } }
+    at >= 6 && ["\\u0026", "\\u003f"].any { e => s.is_char_boundary(at - 6) && std.text.eq_ignore_ascii_case(s[at - 6..at], e) }
+}
+
+/// The value of `plt=`, which signs the owner in to Google's appeal form.
+priv fn without_plt(s: str) -> str {
+    let low = std.text.ascii_lower_str(s)
+    let out: str = ""
+    let from: u64 = 0
+    while true {
+        let at = low.find_from("plt=", from) catch { NotFound => break }
+        let end = at + 4
+        while end < s.len() {
+            if std.text.matches_at(low, end, "[redacted]") { end += 10; continue }
+            let stop = false
+            for c in std.bytes.of_str(" \t\n\r\u{0C}&\"'<>\\,;)}]") { if s.byte(end) == c { stop = true } }
+            if stop { break }
+            end += 1
+        }
+        if end == at + 4 || !ends_with_any(s, at) {
+            out.push(s[from..at + 4])
+            from = at + 4
+            continue
+        }
+        out.push(s[from..at])
+        out.push("plt=$HUSHED")
+        from = end
+    }
+    out.push(s[from..])
+    out
+}
+
+/// Takes out anything that looks like a Google token, an API key or a sign-in link. Google has been
+/// seen to repeat them in its errors.
+pub fn hushed(s: str) -> str {
+    let out = without_plt(s)
+    for (lead, need) in [("ya29.", 1u64), ("1//", 1), ("sk-", 16), ("AIza", 30)] { out = without(out, lead, need) }
+    out
+}
+
+/// Takes out words that start with `lead` and go on for at least `need` characters.
+priv fn without(s: str, lead: str, need: u64) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    while true {
+        let at = s.find_from(lead, from) catch { NotFound => break }
+        let end = at + lead.len()
+        while end < s.len() && (word_char(s.byte(end)) || s.byte(end) == '.' || s.byte(end) == '-') { end += 1 }
+        let hit = (at == 0 || !word_char(s.byte(at - 1))) && end - at - lead.len() >= need
+        if !hit { end = at + 1 }
+        out.push(s[from..if hit { at } else { end }])
+        if hit { out.push(HUSHED) }
+        from = end
+    }
+    out.push(s[from..])
+    out
+}
+
+/// Reads an error answer. `now` is seconds since 1970.
+pub fn read(status: u16, headers: Vec<(str, str)>, body: [u8], now: i64) -> Fault {
+    let raw = std.text.from_utf8_lossy(body)
+    let given: Option<google.json.J> = .Some(google.json.parse_strict(raw) catch { google.json.NotJson { .. } => return read_with(status, headers, raw, .None, now) })
+    read_with(status, headers, raw, given, now)
+}
+
+priv fn read_with(status: u16, headers: Vec<(str, str)>, raw: str, given: Option<google.json.J>, now: i64) -> Fault {
+    let e: Option<google.json.J> = match given { .Some(j) => .Some(unwrap(j)), .None => .None }
+    let why = match given { .Some(j) => whys(j), .None => [] }
+    let out = Fault { status, body: hushed(raw) }
+    let r = refusal(why, status)
+    if why.any({ w => !w.typed }) { out.stop = true }
+    let limit = read_limit(raw.trim(), e, headers, now, why)
+    out.reason = if r.reason != "" { r.reason.clone() } else if status == 429 || status == 503 { limit.reason.clone() } else { "" }
+    let long = (limit.retry ?? 0) > CEILING
+    if status == 429 { out.limit = limit.limit }
+    if status == 429 || status == 503 || ((status == 500 || status == 502) && long) { out.retry_ns = limit.retry }
+    if status == 401 {
+        out.account = true
+        out.signed_out = r.account && !r.request && r.reason != "ACCESS_TOKEN_EXPIRED"
+    }
+    if status == 402 { out.account = true }
+    if status == 403 {
+        let appeal = Appeal { url: "", text: "" }
+        let terms = false
+        for w in why {
+            if !w.typed || !breaks_terms(w.reason) { continue }
+            terms = true
+            if appeal.url == "" { appeal.url = w.meta.str_at("appeal_url").trim().clone() }
+            if appeal.text == "" { appeal.text = w.meta.str_at("appeal_url_link_text").trim().clone() }
+        }
+        if terms {
+            out.terms = true
+            out.account = true
+            out.stop = true
+            if appeal.url != "" { out.appeal = .Some(move appeal) }
+            return out
+        }
+        let refused = why.any { w => strict(w.reason) && w.reason != "VALIDATION_REQUIRED" }
+        if needs_validation(raw, e) && !refused {
+            out.validation = true
+            out.account = true
+        }
+        // Google refused without a reason. Trying every other account only spreads the refusal.
+        let plain = match e { .Some(j) => if j.has("error") { j.str_at("error.status") } else { j.str_at("response.error.status") }, .None => "" }
+        if plain == "PERMISSION_DENIED" && why.len() == 0 && !std.text.upper(raw).contains("ACCESS_TOKEN_SCOPE_INSUFFICIENT") { out.stop = true }
+    }
+    if r.reason != "" {
+        if r.account {
+            out.account = true
+            if r.reason != "ACCESS_TOKEN_EXPIRED" { out.stop = true }
+        }
+        if r.request {
+            out.stop = true
+            if !r.account {
+                out.request = true
+                out.account = false
+            }
+        }
+    }
+    let refused = r.account || r.request || (status == 429 && limit.limit == .Spent)
+    if !refused && !long && status != 402 {
+        let low = std.text.lower(raw)
+        let inside = HICCUPS.any { h => low.contains(h) }
+        let gateway = ["502 bad gateway", "502: bad gateway", "http 502", "status 502", "code 502)", "code: 502"].any { h => low.contains(h) }
+        out.hiccup = ((status == 429 || status == 500 || status == 502 || status == 503) && inside) || ((status == 500 || status == 502 || status == 503) && gateway) || (status == 400 && cut_envelope(raw, e)) || (status == 429 && limit.limit == .Again)
+    }
+    out
+}
+
+/// Nanoseconds before try number `attempt` after a hiccup, counting from 0: a tenth of a second,
+/// doubling, or less when Google asks for less. Three tries are the most.
+pub fn pause(attempt: u64, asked: Option<i64>) -> i64 {
+    let own: i64 = 100_000_000 * (1i64 << (if attempt > 20 { 20 } else { attempt }).to_i64())
+    match asked { .Some(n) => if n >= 0 && n < own { n } else { own }, .None => own }
+}
+
+pub const MOST_TRIES: u64 = 3

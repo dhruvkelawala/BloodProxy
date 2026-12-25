@@ -1,0 +1,209 @@
+/// Tool schemas as Claude takes them: always an object, with no `anyOf`, `oneOf` or `allOf` at the top.
+namespace upstream
+
+/// An object's members in the order they are written, each name once.
+priv struct Fields { names: Vec<str>, values: Vec<str> }
+
+priv fn no_fields() -> Fields { Fields { names: [], values: [] } }
+priv fn at_field(f: Fields, name: str) -> u64 { for i in 0..f.names.len() { if f.names[i] == name { return i } }; NOWHERE }
+priv fn has_name(f: Fields, name: str) -> bool { at_field(f, name) != NOWHERE }
+priv fn value_of(f: Fields, name: str) -> str { let i = at_field(f, name); if i == NOWHERE { "" } else { f.values[i].clone() } }
+priv fn set_field(mut f: Fields, name: str, value: str) {
+    let i = at_field(f, name)
+    if i == NOWHERE { f.names.push(name.clone()); f.values.push(value.clone()) } else { f.values[i] = value.clone() }
+}
+priv fn drop_field(mut f: Fields, name: str) { let i = at_field(f, name); if i != NOWHERE { let _ = f.names.remove(i) catch { NotFound => "" }; let _ = f.values.remove(i) catch { NotFound => "" } } }
+
+priv fn fields_of(raw: str) -> Option<Fields> {
+    if !json(raw).is_object() || !is_json(raw) { return .None }
+    let f = no_fields()
+    for m in json(raw).members() { set_field(mut f, decoded(m.key, true), text_of(m.value.raw)) }
+    .Some(f)
+}
+
+/// Raw JSON as Go writes it inside a value it marshals: no spaces, and no characters HTML minds.
+priv fn tight(raw: str) -> str {
+    let c = compact(raw)
+    if !(c.contains("<") || c.contains(">") || c.contains("&") || c.contains("\u{2028}") || c.contains("\u{2029}")) { return c }
+    c.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026").replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029")
+}
+
+/// The object with its names sorted.
+priv fn written(f: Fields) -> str {
+    let names = f.names.clone()
+    names.sort_by { a, b => a.cmp(b) }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for i in 0..names.len() {
+        if i > 0 { out.push_byte(',') }
+        push_string(mut out, names[i], true)
+        out.push_byte(':')
+        out.push_str(tight(value_of(f, names[i])))
+    }
+    out.push_byte('}')
+    text_of(out)
+}
+
+priv fn raws(raw: str) -> Vec<str> { let out: Vec<str> = []; for v in json(raw).items() { out.push(text_of(v.raw)) }; out }
+
+/// The strings of a list, or `.None` when it holds anything else.
+priv fn words_in(raw: str) -> Option<Vec<str>> {
+    let v = json(raw)
+    if v.raw.eq("null") { return .Some([]) }
+    if !v.is_array() { return .None }
+    let out: Vec<str> = []
+    for x in v.items() { if !x.is_text() && !x.is_null() { return .None }; out.push(if x.is_text() { decoded(contents(x), true) } else { "" }) }
+    .Some(out)
+}
+
+priv fn types_in(raw: str) -> Option<Vec<str>> { if raw == "" { .None } else if json(raw).is_text() { .Some([decoded(contents(json(raw)), true)]) } else if json(raw).raw.eq("null") { .Some([""]) } else { words_in(raw) } }
+
+priv fn may_be_object(f: Fields) -> bool { if !has_name(f, "type") { return true }; (types_in(value_of(f, "type")) ?? []).contains("object") }
+
+/// A number's exact value in one spelling, so that `1`, `1.0` and `10e-1` are the same.
+priv fn same_number(raw: str) -> str {
+    let mantissa = std.text.lower(raw)
+    let power: i64 = 0
+    let e = mantissa.find("e") catch { NotFound => NOWHERE }
+    if e != NOWHERE {
+        let tail = mantissa[e + 1..].clone().replace("+", "")
+        if !digits(tail, true) || tail.len() > 6 { return raw.clone() }
+        power = wrapped(tail)
+        if power > 1000 || power < -1000 { return raw.clone() }
+        mantissa = mantissa[..e].clone()
+    }
+    if raw.len() > 128 { return raw.clone() }
+    let minus = mantissa.starts_with("-")
+    if minus { mantissa = mantissa[1..].clone() }
+    let dot = mantissa.find(".") catch { NotFound => NOWHERE }
+    if dot != NOWHERE { power -= (mantissa.len() - dot - 1).to_i64(); mantissa = mantissa.replace(".", "") }
+    while mantissa.len() > 0 && mantissa.byte(0) == '0' { mantissa = mantissa[1..].clone() }
+    while mantissa.len() > 0 && mantissa.byte(mantissa.len() - 1) == '0' { mantissa = mantissa[..mantissa.len() - 1].clone(); power += 1 }
+    if mantissa == "" { return "0" }
+    "${if minus { "-" } else { "" }}${mantissa}e$power"
+}
+
+/// A spelling two values share exactly when they are equal.
+priv fn same_value(raw: str) -> str {
+    let v = json(raw)
+    if v.is_number() { return "n:${same_number(text_of(v.raw))}" }
+    if v.is_text() { return quoted(decoded(contents(v), true), true) }
+    if v.is_array() { let out: Vec<str> = []; for x in v.items() { out.push(same_value(text_of(x.raw))) }; return joined(out) }
+    if fields_of(raw) is .Some(f) {
+        let names = f.names.clone()
+        names.sort_by { a, b => a.cmp(b) }
+        let out: Vec<str> = []
+        for n in names { out.push("${quoted(n, true)}:${same_value(value_of(f, n))}") }
+        return "{${joined(out)}}"
+    }
+    trim(raw)
+}
+
+/// The values a schema allows by name, or `.None` when it doesn't list them.
+priv fn listed_values(f: Fields) -> Option<Vec<str>> {
+    let list = value_of(f, "enum")
+    let has_list = has_name(f, "enum") && (json(list).is_array() || json(list).raw.eq("null"))
+    let only = value_of(f, "const")
+    if has_list && only != "" {
+        for v in raws(list) { if same_value(v) == same_value(only) { return .Some([only]) } }
+        return .Some([])
+    }
+    if has_list { .Some(raws(list)) } else if only != "" { .Some([only]) } else { .None }
+}
+
+priv fn distinct(values: Vec<str>) -> Vec<str> {
+    let seen: Vec<str> = []
+    let out: Vec<str> = []
+    for v in values { let k = same_value(v); if !seen.contains(k) { seen.push(k); out.push(trim(v)) } }
+    out
+}
+
+/// One property as two branches of a union describe it: anything either allows.
+priv fn either(a: str, b: str) -> str {
+    let .Some(x) = fields_of(a) else { return if json(a).is_false() || json(a).raw.eq("null") { b.clone() } else { a.clone() } }
+    let .Some(y) = fields_of(b) else { return if json(b).is_true() { b.clone() } else { a.clone() } }
+    let out = no_fields()
+    for k in ["description", "title"] { if has_name(x, k) { set_field(mut out, k, value_of(x, k)) } else if has_name(y, k) { set_field(mut out, k, value_of(y, k)) } }
+    for i in 0..x.names.len() {
+        let k = x.names[i].clone()
+        if k == "type" || k == "enum" || k == "const" || k == "description" || k == "title" { continue }
+        if has_name(y, k) && same_value(x.values[i]) == same_value(value_of(y, k)) { set_field(mut out, k, x.values[i]) }
+    }
+    if types_in(value_of(x, "type")) is .Some(p) && types_in(value_of(y, "type")) is .Some(q) {
+        let all: Vec<str> = []
+        for t in p { if !all.contains(t) { all.push(t.clone()) } }
+        for t in q { if !all.contains(t) { all.push(t.clone()) } }
+        let shown: Vec<str> = []
+        for t in all { shown.push(quoted(t, true)) }
+        if shown.len() == 1 { set_field(mut out, "type", shown[0]) } else if shown.len() > 1 { set_field(mut out, "type", joined(shown)) }
+    }
+    if listed_values(x) is .Some(p) && listed_values(y) is .Some(q) {
+        for v in q { p.push(v.clone()) }
+        set_field(mut out, "enum", joined(distinct(p)))
+    }
+    written(out)
+}
+
+/// A property both the schema and every branch describe: what both allow.
+priv fn narrowed(whole: str, union: str) -> str {
+    let .Some(x) = fields_of(whole) else { return if json(whole).is_true() { union.clone() } else { whole.clone() } }
+    let .Some(y) = fields_of(union) else { return whole.clone() }
+    let changed = false
+    if !has_name(x, "type") && has_name(y, "type") { set_field(mut x, "type", value_of(y, "type")); changed = true }
+    if listed_values(y) is .Some(allowed) {
+        let kept: Vec<str> = []
+        if listed_values(x) is .Some(own) {
+            let keys: Vec<str> = []
+            for v in allowed { keys.push(same_value(v)) }
+            for v in distinct(own) { if keys.contains(same_value(v)) { kept.push(v.clone()) } }
+        } else { kept = distinct(allowed) }
+        if kept.len() > 0 { drop_field(mut x, "const"); set_field(mut x, "enum", joined(kept)); changed = true }
+    }
+    if changed { written(x) } else { whole.clone() }
+}
+
+priv fn need_also(mut root: Fields, more: str) {
+    let .Some(names) = words_in(more) else { return }
+    let all: Vec<str> = words_in(value_of(root, "required")) ?? []
+    for n in names { if !all.contains(n) { all.push(n.clone()) } }
+    if all.len() == 0 { return }
+    let shown: Vec<str> = []
+    for n in all { shown.push(quoted(n, true)) }
+    set_field(mut root, "required", joined(shown))
+}
+
+/// A tool's schema for Claude, from what the client gave, which may be nothing.
+priv fn claude_schema(raw: str) -> str {
+    let .Some(root) = fields_of(raw) else { return "{\"type\":\"object\",\"properties\":{}}" }
+    let props = fields_of(value_of(root, "properties")) ?? no_fields()
+    for union in ["anyOf", "oneOf", "allOf"] {
+        if !has_name(root, union) { continue }
+        let list = value_of(root, union)
+        drop_field(mut root, union)
+        if !json(list).is_array() { continue }
+        let found = no_fields()
+        let counts: Vec<u64> = []
+        let branches: u64 = 0
+        for b in raws(list) {
+            let f = if json(b).raw.eq("null") { no_fields() } else { fields_of(b) ?? Fields { names: ["type"], values: ["0"] } }
+            if !may_be_object(f) { continue }
+            branches += 1
+            let own = fields_of(value_of(f, "properties")) ?? no_fields()
+            for i in 0..own.names.len() {
+                let at = if union == "allOf" { at_field(props, own.names[i]) } else { at_field(found, own.names[i]) }
+                if union == "allOf" { if at == NOWHERE { set_field(mut props, own.names[i], own.values[i]) } }
+                else if at == NOWHERE { set_field(mut found, own.names[i], own.values[i]); counts.push(1) }
+                else { found.values[at] = either(found.values[at], own.values[i]); counts[at] += 1 }
+            }
+            if union == "allOf" && has_name(f, "required") { need_also(mut root, value_of(f, "required")) }
+        }
+        for i in 0..found.names.len() {
+            let at = at_field(props, found.names[i])
+            if at == NOWHERE { set_field(mut props, found.names[i], found.values[i]) }
+            else if counts[i] == branches { props.values[at] = narrowed(props.values[at], found.values[i]) }
+        }
+    }
+    set_field(mut root, "type", "\"object\"")
+    set_field(mut root, "properties", written(props))
+    written(root)
+}

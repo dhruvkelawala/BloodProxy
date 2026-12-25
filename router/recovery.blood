@@ -1,0 +1,62 @@
+/// Asking a provider whether a resting account has usage again before its limit was due to end. Checks are
+/// spaced out, more so while they keep saying no or fail.
+namespace router.recovery
+
+const MINUTE: i64 = 60_000_000_000
+const PAUSE: i64 = 15_000_000_000
+
+@derive(Eq, Hash, std.Json)
+pub struct Job { pub account: str, running: bool = false, last: i64 = 0, next: i64 = 0, poll: i64 = 0, trouble: i64 = 0, hold: i64 = 0, seen: i64 = 0 }
+
+/// Resting on a usage limit that a check could lift.
+pub fn candidate(a: router.account.Account, now: i64) -> bool {
+    !a.off() && !a.signed_out() && a.quota.exceeded && a.quota.recover > now && (match a.last { .Some(f) => f.status == 429, .None => true })
+}
+
+priv fn find(jobs: Vec<Job>, id: str) -> Option<u64> { jobs.find_index({ j => j.account == id }) }
+
+/// Whether a request that found no account may ask now. A check already under way is joined.
+pub fn may_ask(jobs: Vec<Job>, id: str, now: i64) -> bool {
+    let .Some(i) = find(jobs, id) else { return true }
+    let j = jobs[i].clone()
+    j.running || (j.hold <= now && !(j.trouble > 0 && j.next > now) && !(j.last != 0 && now - j.last < PAUSE))
+}
+
+/// Whether the once-a-minute round should ask.
+pub fn due(jobs: Vec<Job>, id: str, now: i64) -> bool {
+    match find(jobs, id) { .Some(i) => !jobs[i].running && jobs[i].next <= now, .None => true }
+}
+
+/// `seen` is when the account last changed: an answer about an account that changed since says nothing.
+pub fn started(mut jobs: Vec<Job>, id: str, seen: i64, now: i64) {
+    if find(jobs, id) is .None { jobs.push(Job { account: id.clone() }) }
+    let i = find(jobs, id) ?? return
+    if !jobs[i].running { jobs[i].running = true; jobs[i].last = now; jobs[i].seen = seen }
+}
+
+pub fn still(jobs: Vec<Job>, id: str, seen: i64) -> bool { match find(jobs, id) { .Some(i) => jobs[i].seen == seen, .None => false } }
+
+/// The owner cleared the account's limits, so what earlier checks said is void.
+pub fn forget(mut jobs: Vec<Job>, id: str) { jobs.retain({ j => j.account != id }) }
+
+/// Notes the answer. The next check is one to three minutes away, or one to fifteen after failures, and
+/// never before the provider's own `retry_after`.
+pub fn finished(mut jobs: Vec<Job>, id: str, recovered: bool, failed: bool, retry_after: Option<i64>, now: i64) {
+    let i = find(jobs, id) ?? return
+    if recovered { jobs.retain({ j => j.account != id }); return }
+    let j = jobs[i].clone()
+    j.running = false
+    j.last = now
+    let wait: i64 = 0
+    if failed {
+        j.trouble = std.num.min(std.num.max(j.trouble * 2, MINUTE), 15 * MINUTE)
+        wait = j.trouble
+    } else {
+        j.trouble = 0
+        j.poll = std.num.min(std.num.max(j.poll * 2, MINUTE), 3 * MINUTE)
+        wait = j.poll
+    }
+    if retry_after is .Some(d) { j.hold = std.num.max(j.hold, now + d); wait = std.num.max(wait, d) }
+    j.next = now + wait
+    jobs[i] = j
+}

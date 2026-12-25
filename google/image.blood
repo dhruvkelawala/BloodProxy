@@ -1,0 +1,126 @@
+/// OpenAI's image settings as Gemini's `imageConfig`.
+namespace google.image
+
+const HOME: str = "request.generationConfig.imageConfig"
+
+priv fn first(o: google.json.J, keys: [str]) -> str {
+    for k in keys { if o.member(k) is .Some(v) && v.is_text() && v.show().trim() != "" { return v.show().trim().clone() } }
+    ""
+}
+
+priv fn tier(s: str) -> bool { ["1K", "2K", "4K", "8K"].any { t => t == std.text.upper(s) } }
+
+priv fn whole(s: str) -> i64 { std.num.parse_i64(s.trim()) catch { Malformed => 0, std.Overflow => 0 } }
+
+/// `640x480` as two numbers.
+priv fn pair(s: str) -> Option<(i64, i64)> {
+    let parts = std.text.lower(s.trim()).split("x")
+    if parts.len() != 2 { return .None }
+    let w = whole(parts[0])
+    let h = whole(parts[1])
+    if w > 0 && h > 0 { .Some((w, h)) } else { .None }
+}
+
+priv fn side(v: Option<google.json.J>) -> i64 {
+    match v { .Some(x) => if x.is_number() { x.as_int() } else if x.is_text() { whole(x.show()) } else { 0 }, .None => 0 }
+}
+
+priv fn ratio(w: i64, h: i64) -> str {
+    let a = w
+    let b = h
+    while b != 0 {
+        let r = a % b
+        a = b
+        b = r
+    }
+    let said = "${w / a}:${h / a}"
+    for known in ["1:1", "3:2", "2:3", "4:3", "3:4", "16:9", "9:16", "4:5", "5:4", "21:9"] { if known == said { return said } }
+    if w == 1792 && h == 1024 { "16:9" } else if w == 1024 && h == 1792 { "9:16" } else { "" }
+}
+
+priv fn mime(raw: str) -> str {
+    let low = std.text.lower(raw.trim())
+    if low == "png" || low == "jpeg" || low == "webp" || low == "gif" { return "image/$low" }
+    if low == "jpg" { return "image/jpeg" }
+    if low.starts_with("image/") && low != "image/svg+xml" { raw.trim().clone() } else { "" }
+}
+
+priv fn camel(key: str) -> str {
+    let out: str = ""
+    let up = false
+    for i in 0..key.len() {
+        let c = key[i..i + 1].clone()
+        if c == "_" { up = out != "" } else {
+            out.push(if up { std.text.ascii_upper_str(c) } else { c })
+            up = false
+        }
+    }
+    out
+}
+
+const TAKEN: [str; 21] = [
+    "aspect_ratio", "aspectRatio", "image_size", "imageSize", "resolution", "size", "width", "height", "background", "task",
+    "image_output_options", "imageOutputOptions", "output_mime_type", "mime_type", "mimeType", "output_format", "outputFormat",
+    "output_compression", "compression_quality", "compressionQuality", "",
+]
+
+fn config(mut env: google.json.J, o: google.json.J, model: google.Model) {
+    let words = google.json.object()
+    let shape = first(o, ["aspect_ratio", "aspectRatio"])
+    if shape != "" { words.put("aspectRatio", google.json.text(shape)) }
+    let size = first(o, ["image_size", "imageSize", "resolution"])
+    let w = side(o.copy_member("width"))
+    let h = side(o.copy_member("height"))
+    let loose = first(o, ["size"])
+    if size != "" {
+        let said = if tier(size) { std.text.upper(size) } else if pair(size) is .Some(p) { "${p.0}x${p.1}" } else { move size }
+        words.put("imageSize", google.json.text(said))
+    }
+    else if w > 0 && h > 0 { words.put("imageSize", google.json.text("${w}x$h")) }
+    else if loose != "" && std.text.lower(loose) != "auto" {
+        if tier(loose) { words.put("imageSize", google.json.text(std.text.upper(loose))) }
+        else if pair(loose) is .Some(p) {
+            if std.text.ascii_lower_str(model.name()) == "gemini-nano-banana-3" { words.put("imageSize", google.json.text("${p.0}x${p.1}")) }
+            else if shape == "" && ratio(p.0, p.1) != "" { words.put("aspectRatio", google.json.text(ratio(p.0, p.1))) }
+        }
+        else { words.put("imageSize", google.json.text(loose)) }
+    }
+    let back = first(o, ["background"])
+    if back != "" {
+        let up = std.text.upper(back)
+        words.put("background", google.json.text(if up == "AUTO" || up == "OPAQUE" || up == "TRANSPARENT" { up } else { back }))
+    }
+    let task = first(o, ["task"])
+    if task != "" {
+        let low = std.text.lower(task)
+        words.put("task", google.json.text(if low == "upscale" { "UPSCALE" } else if low == "svg_layering" || low == "svg-layering" { "SVG_LAYERING" } else { task }))
+    }
+    let inner = google.json.object()
+    for key in ["image_output_options", "imageOutputOptions"] {
+        if !o.object_at(key) { continue }
+        let given = o.copy_member(key) ?? google.json.object()
+        for i in 0..given.items.len() {
+            let name = camel(given.keys[i].name.trim())
+            if name == "" { continue }
+            if name == "mimeType" && given.items[i].is_text() {
+                if mime(given.items[i].show()) != "" { inner.put(name, google.json.text(mime(given.items[i].show()))) }
+            } else { inner.put(name, given.items[i].clone()) }
+        }
+        break
+    }
+    let format = mime(first(o, ["output_mime_type", "mime_type", "mimeType", "output_format", "outputFormat"]))
+    if format != "" { inner.put("mimeType", google.json.text(format)) }
+    for key in ["output_compression", "compression_quality", "compressionQuality"] {
+        if o.copy_member(key) is .Some(v) && v.is_number() {
+            inner.put("compressionQuality", v.clone())
+            break
+        }
+    }
+    if !inner.is_bare() { words.put("imageOutputOptions", move inner) }
+    for i in 0..o.items.len() {
+        let key = o.keys[i].name.trim().clone()
+        if TAKEN.any({ t => t == key }) || camel(key) == "" { continue }
+        words.put(camel(key), o.items[i].clone())
+    }
+    for i in 0..words.items.len() { env.set("$HOME.${words.keys[i].name}", words.items[i].clone()) }
+}

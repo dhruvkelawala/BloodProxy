@@ -1,0 +1,237 @@
+/// How many tokens a prompt has, for a GPT model asked in Claude's dialect: Codex has no endpoint for
+/// that, so Go counts with OpenAI's o200k_base vocabulary and so does this.
+namespace upstream
+
+const NO_RANK: u32 = 4_294_967_295
+
+priv fn three(b: [u8], at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) }
+
+/// A word's rank in the vocabulary: the lower, the sooner two pieces merge into it.
+priv fn rank_of(word: [u8]) -> u32 {
+    let n = word.len()
+    let (from, first, count) = word_group(n)
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = from + mid * n
+        let c: i64 = 0
+        for i in 0..n {
+            let b = if n <= 7 { SHORT_WORDS[at + i] } else { LONG_WORDS[at + i] }
+            if b != word[i] { c = if b < word[i] { -1 } else { 1 }; break }
+        }
+        if c == 0 { return three(WORD_RANKS, (first + mid) * 3) }
+        if c < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    NO_RANK
+}
+
+const UPPER: u8 = 1
+const LOWER: u8 = 2
+const LETTER: u8 = 3
+const MARK: u8 = 4
+const NUMBER: u8 = 5
+const SPACE: u8 = 6
+const BREAK: u8 = 7
+/// The delete character. Go's splitter knows no piece it could stand in and steps over it.
+const LOST: u8 = 8
+
+/// What the splitter needs to know of a character. `MARK` is a combining one.
+priv fn class_of(c: u32) -> u8 {
+    if c == 10 || c == 13 { return BREAK }
+    if c == 0x7f { return LOST }
+    if (c >= 9 && c <= 12) || c == 32 || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 { return SPACE }
+    let lo: u64 = 0
+    let hi = CLASS_STARTS.len() / 4
+    while hi - lo > 1 { let mid = (lo + hi) / 2; if three(CLASS_STARTS, mid * 4) <= c { lo = mid } else { hi = mid } }
+    CLASS_STARTS[lo * 4 + 3]
+}
+
+/// The text as classes and places, one of each per character and a last place at the end.
+priv struct Runes { kind: Vec<u8>, at: Vec<u64> }
+
+priv fn heads_word(k: u8) -> bool { k == UPPER || k == LETTER || k == MARK }
+priv fn ends_word(k: u8) -> bool { k == LOWER || k == LETTER || k == MARK }
+priv fn is_sign(k: u8) -> bool { k == 0 || k == MARK }
+
+/// Where a word that starts at `i` ends: capitals, then small letters. `small` insists on one of those.
+priv fn word_end(r: Runes, i: u64, small: bool) -> u64 {
+    let n = r.kind.len()
+    let j = i
+    while j < n && heads_word(r.kind[j]) { j += 1 }
+    if small && !(j < n && ends_word(r.kind[j])) {
+        while j > i && !ends_word(r.kind[j - 1]) { j -= 1 }
+        if j == i { return NOWHERE }
+        j -= 1
+    }
+    if !small && j == i { return NOWHERE }
+    while j < n && ends_word(r.kind[j]) { j += 1 }
+    j
+}
+
+/// `'s`, `'re` and such after a word.
+priv fn tail_end(b: [u8], r: Runes, i: u64) -> u64 {
+    if i + 1 >= r.kind.len() || b[r.at[i]] != '\'' { return i }
+    let at = r.at[i + 1]
+    let c = std.text.ascii_lower(b[at])
+    if c == 's' || c == 't' || c == 'm' || c == 'd' || (c == 0xc5 && b[at + 1] == 0xbf) { return i + 2 }
+    if i + 2 >= r.kind.len() { return i }
+    let d = std.text.ascii_lower(b[r.at[i + 2]])
+    if ((c == 'r' || c == 'v') && d == 'e') || (c == 'l' && d == 'l') { i + 3 } else { i }
+}
+
+/// The end of the piece that starts at character `i`. White space ends after its first run of line
+/// breaks: the published pattern would take the last, Go's tokenizer does not.
+priv fn piece_end(b: [u8], r: Runes, i: u64) -> u64 {
+    let n = r.kind.len()
+    let k = r.kind[i]
+    for small in [true, false] {
+        if k == 0 || k == MARK || k == SPACE { let e = word_end(r, i + 1, small); if e != NOWHERE { return tail_end(b, r, e) } }
+        let e = word_end(r, i, small)
+        if e != NOWHERE { return tail_end(b, r, e) }
+    }
+    if k == NUMBER { let j = i; while j < n && j < i + 3 && r.kind[j] == NUMBER { j += 1 }; return j }
+    let j = if b[r.at[i]] == ' ' { i + 1 } else { i }
+    if j < n && is_sign(r.kind[j]) {
+        while j < n && is_sign(r.kind[j]) { j += 1 }
+        while j < n && (r.kind[j] == BREAK || b[r.at[j]] == '/') { j += 1 }
+        return j
+    }
+    j = i
+    while j < n && r.kind[j] == SPACE { j += 1 }
+    if j < n && r.kind[j] == BREAK { while j < n && r.kind[j] == BREAK { j += 1 }; return j }
+    if j < n && j > i + 1 { j - 1 } else { j }
+}
+
+/// How many words of the vocabulary a piece falls into, merging the best pair until none is left.
+priv fn count_piece(p: [u8]) -> i64 {
+    if rank_of(p) != NO_RANK { return 1 }
+    let at: Vec<u64> = []
+    let rank: Vec<u32> = []
+    for i in 0..p.len() + 1 { at.push(i); rank.push(if i + 2 <= p.len() { rank_of(p[i..i + 2]) } else { NO_RANK }) }
+    while at.len() > 1 {
+        let best = NO_RANK
+        let i: u64 = 0
+        for k in 0..at.len() - 1 { if rank[k] < best { best = rank[k]; i = k } }
+        if best == NO_RANK { break }
+        rank[i] = if i + 3 < at.len() { rank_of(p[at[i]..at[i + 3]]) } else { NO_RANK }
+        if i > 0 { rank[i - 1] = if i + 2 < at.len() { rank_of(p[at[i - 1]..at[i + 2]]) } else { NO_RANK } }
+        let _ = at.remove(i + 1) catch { NotFound => 0 }
+        let _ = rank.remove(i + 1) catch { NotFound => 0 }
+    }
+    at.len().to_i64() - 1
+}
+
+pub fn count_tokens(text: str) -> i64 {
+    let b: [u8] = text
+    let r = Runes { kind: [], at: [] }
+    let at: u64 = 0
+    for c in text.chars() { r.kind.push(class_of(c)); r.at.push(at); at += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
+    r.at.push(at)
+    let total: i64 = 0
+    let i: u64 = 0
+    while i < r.kind.len() {
+        if r.kind[i] == LOST { i += 1; continue }
+        let e = piece_end(b, r, i)
+        total += count_piece(b[r.at[i]..r.at[e]])
+        i = e
+    }
+    total
+}
+
+priv fn add_words(mut out: Vec<str>, text: str) { let t = trim(text); if t != "" { out.push(t) } }
+
+/// Raw JSON without its spaces, or the words of a string.
+priv fn add_json(mut out: Vec<str>, v: Json) { if v.is_text() { add_words(mut out, v.text()) } else if v.exists() { add_words(mut out, if is_json(v.raw) { compact(text_of(v.raw)) } else { text_of(v.raw) }) } }
+
+priv fn add_content(mut out: Vec<str>, c: Json) {
+    if c.is_text() { add_words(mut out, c.text()); return }
+    if c.is_array() { for p in c.items() { add_content(mut out, p) }; return }
+    if !c.is_object() { return }
+    let kind = c.get("type").text()
+    match kind {
+        "thinking" => add_words(mut out, c.get("thinking").text()),
+        "document" => {
+            if !c.get("source.type").is("text") { return }
+            for p in ["title", "context", "source.data", "source.content"] { add_words(mut out, c.get(p).text()) }
+        }
+        "tool_use" | "server_tool_use" | "mcp_tool_use" => { add_words(mut out, c.get("id").text()); add_words(mut out, c.get("name").text()); add_json(mut out, c.get("input")) }
+        "tool_result" | "mcp_tool_result" | "web_search_tool_result" | "web_fetch_tool_result" | "code_execution_tool_result" | "bash_code_execution_tool_result" | "text_editor_code_execution_tool_result" => {
+            add_words(mut out, c.get("tool_use_id").text())
+            add_words(mut out, c.get("tool_call_id").text())
+            add_content(mut out, c.get("content"))
+        }
+        "web_search_result" | "search_result" => {
+            if c.get("source").is_text() { add_words(mut out, c.get("source").text()) }
+            for p in ["title", "url", "page_age"] { add_words(mut out, c.get(p).text()) }
+            add_content(mut out, c.get("content"))
+        }
+        "web_fetch_result" => { for p in ["url", "retrieved_at"] { add_words(mut out, c.get(p).text()) }; add_content(mut out, c.get("content")) }
+        "code_execution_result" | "bash_code_execution_result" | "text_editor_code_execution_result" => {
+            for p in ["stdout", "stderr", "return_code"] { add_words(mut out, c.get(p).text()) }
+            for p in ["content", "output"] { add_content(mut out, c.get(p)) }
+        }
+        "tool_reference" => add_words(mut out, c.get("tool_name").text()),
+        "image" | "input_audio" | "audio" | "video" | "redacted_thinking" => {}
+        "" => add_json(mut out, c),
+        _ => add_words(mut out, c.get("text").text()),
+    }
+}
+
+priv fn count_all(words: Vec<str>) -> i64 {
+    let text: str = ""
+    for i in 0..words.len() { if i > 0 { text.push("\n") }; text.push(words[i]) }
+    count_tokens(text)
+}
+
+/// Go's estimate of what a Claude request counts, for the start of an answer from a GPT model.
+pub fn claude_tokens(body: [u8]) -> i64 {
+    if !is_json(body) { return 0 }
+    let b = json(body)
+    let out: Vec<str> = []
+    let s = b.get("system")
+    if s.is_text() { add_words(mut out, s.text()) }
+    else if s.is_array() { for p in s.items() { if p.is_text() { add_words(mut out, p.text()) } else if p.get("type").is("text") { add_words(mut out, p.get("text").text()) } } }
+    if b.get("messages").is_array() { for m in b.get("messages").items() { add_words(mut out, m.get("role").text()); add_content(mut out, m.get("content")) } }
+    if b.get("tools").is_array() {
+        for t in b.get("tools").items() { for p in ["type", "name", "description"] { add_words(mut out, t.get(p).text()) }; add_json(mut out, t.get("input_schema")) }
+    }
+    let c = b.get("tool_choice")
+    if c.is_text() { add_words(mut out, c.text()) } else { add_words(mut out, c.get("type").text()); add_words(mut out, c.get("name").text()) }
+    let f = b.get("output_config.format")
+    if f.is_object() { add_words(mut out, f.get("type").text()); add_json(mut out, f.get("schema")) }
+    count_all(out)
+}
+
+/// What a body ready for Codex counts.
+priv fn codex_tokens(b: Json) -> i64 {
+    let out: Vec<str> = []
+    add_words(mut out, b.get("instructions").text())
+    let input = b.get("input")
+    if input.is_text() { add_words(mut out, input.text()) }
+    else if input.is_array() {
+        for it in input.items() {
+            let kind = it.get("type").text()
+            let c = it.get("content")
+            if kind == "message" || (kind == "" && it.get("role").text() != "" && c.exists()) {
+                if c.is_text() { add_words(mut out, c.text()) } else if c.is_array() { for p in c.items() { add_words(mut out, p.get("text").text()) } }
+            } else if kind == "function_call" { add_words(mut out, it.get("name").text()); add_words(mut out, it.get("arguments").text()) }
+            else { add_words(mut out, it.get(if kind == "function_call_output" { "output" } else { "text" }).text()) }
+        }
+    }
+    if b.get("tools").is_array() {
+        for t in b.get("tools").items() { for p in ["name", "description"] { add_words(mut out, t.get(p).text()) }; let q = t.get("parameters"); add_words(mut out, if q.is_text() { q.text() } else { text_of(q.raw) }) }
+    }
+    let f = b.get("text.format")
+    if f.exists() { add_words(mut out, f.get("name").text()); let q = f.get("schema"); add_words(mut out, if q.is_text() { q.text() } else { text_of(q.raw) }) }
+    count_all(out)
+}
+
+/// The answer to `count_tokens` for a GPT model, which nobody upstream is asked for.
+pub fn codex_count_tokens(body: [u8], model: str) -> str fails { Refused } {
+    let base = split_model(model).0
+    let d = messages_to_codex(body, base)?
+    carry_summary(mut d, body, "claude", "codex", base)
+    apply_thinking(mut d, body, model, "claude", "codex", find_for_plan("", base))?
+    "{\"input_tokens\":${codex_tokens(d.view())}}"
+}

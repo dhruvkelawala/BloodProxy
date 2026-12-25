@@ -1,0 +1,130 @@
+/// Answers on their way back: cut anywhere, broken in the middle, or whole.
+namespace google.answer_tests
+
+const PAYLOADS: [str; 8] = [
+    "{\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\"}]}}]},\"traceId\":\"t\"}",
+    "{\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hé <b>\"}]}}],\"usageMetadata\":{\"promptTokenCount\":4,\"totalTokenCount\":4}}}",
+    "{\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hm\",\"thought\":true}]}}]}}",
+    "{\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"c1\",\"name\":\"read_file\",\"args\":{\"q\":1}},\"thoughtSignature\":\"EgoKCAECAwQFBgcI\"}]}}]}}",
+    "{\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":4,\"candidatesTokenCount\":3,\"thoughtsTokenCount\":2,\"totalTokenCount\":9},\"modelVersion\":\"gemini-4-neon\",\"responseId\":\"r\"}}",
+    "{\"error\":{\"code\":429,\"message\":\"slow\",\"status\":\"RESOURCE_EXHAUSTED\"}}",
+    "[{\"response\":{}}]",
+    "{\"response\":{\"candidates\":[{\"finishReason\":\"MALFORMED_FUNCTION_CALL\"}]}}",
+]
+
+priv fn names() -> google.names.Names { google.names.of_request(google.json.known("{\"tools\":[{\"functionDeclarations\":[{\"name\":\"read file\"}]}]}")) }
+
+/// Everything a relay sends for `body`, cut at `cuts`, and how it ended.
+priv fn relay(body: [u8], cuts: Vec<u64>, dialect: google.think.Dialect, alt: str, cleanly: bool) -> str {
+    let r = google.response.Relay.new(dialect, names(), alt, "s")
+    let out: str = ""
+    let from: u64 = 0
+    for c in cuts { if c > from && c < body.len() { took(mut out, r.push(body[from..c])); from = c } }
+    took(mut out, r.push(body[from..]))
+    took(mut out, r.finish(cleanly))
+    "$out|${r.signatures().len()}|${r.kept().len()}|${(r.spent() ?? google.response.Usage {}).total}"
+}
+
+priv fn took(mut out: str, s: google.response.Step) {
+    for x in s.send { out.push(x) }
+    if s.broken is .Some(b) { out.push("!${b.status} ${b.message} ${b.passing}") }
+}
+
+test "where the bytes are cut never changes what the client gets" {
+    verify.property(.{ name: "cuts", trials: 3000 }) { t =>
+        let body: str = ""
+        for _ in 0..t.uint_span(0, 6) {
+            let eol = if t.bool() { "\r\n" } else { "\n" }
+            let p = PAYLOADS[t.pick(8)].clone()
+            if t.pick(5) == 0 { body.push(": note$eol") }
+            if t.pick(4) == 0 { body.push("data: ${p.replace(",\"", ",${eol}data: \"")}$eol$eol") } else { body.push("data:$p$eol$eol") }
+        }
+        if t.pick(6) == 0 { body.push("data: {\"response\":") }
+        let cuts: Vec<u64> = []
+        for _ in 0..t.uint_span(0, 8) { cuts.push(t.uint_span(0, body.len() + 1)) }
+        cuts.sort()
+        let every: Vec<u64> = []
+        for i in 0..body.len() { every.push(i) }
+        let d: google.think.Dialect = if t.bool() { .OpenAi } else { .Gemini }
+        let alt = if t.pick(4) == 0 { "json" } else { "" }
+        let bytes = std.bytes.of_str(body)
+        let whole = relay(bytes, [], d, alt, true)
+        relay(bytes, cuts, d, alt, true) == whole && relay(bytes, every, d, alt, true) == whole
+    }
+}
+
+priv fn stream(all: Vec<str>) -> Vec<u8> { std.bytes.of_str(std.text.join(all.map { p => "data: $p\n\n" }, "")) }
+
+test "a Gemini client gets the inner answer under its own tool names" {
+    let out = relay(stream([PAYLOADS[1].clone(), PAYLOADS[3].clone(), PAYLOADS[4].clone()]), [], .Gemini, "", true)
+    assert out.starts_with("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hé <b>\"}]}}],\"usageMetadata\":{\"promptTokenCount\":4,\"totalTokenCount\":4}}\n\n")
+    assert out.contains("\"name\":\"read file\"") && out.ends_with("|1|1|9")
+    // The JSON form is the same objects with nothing between them.
+    assert relay(stream([PAYLOADS[1].clone()]), [], .Gemini, "json", true).starts_with("{\"candidates\"")
+}
+
+test "a chat client gets chunks, one count and an end" {
+    let out = relay(stream([PAYLOADS[1].clone(), PAYLOADS[4].clone()]), [], .OpenAi, "", true)
+    assert out.contains("\"content\":\"hé ") && out.split("\"usage\"").len() == 2 && out.contains("\"reasoning_tokens\":2") && out.contains("data: [DONE]\n\n|")
+}
+
+test "a stream that ends badly says so and invents nothing" {
+    let cases: Vec<(Vec<str>, bool, str)> = [
+        ([], true, "!502 upstream stream closed with zero output true"),
+        ([PAYLOADS[0].clone()], true, "!502 upstream stream closed with zero output true"),
+        ([PAYLOADS[7].clone()], true, "!502 upstream returned zero output with finishReason MALFORMED_FUNCTION_CALL true"),
+        ([PAYLOADS[5].clone()], true, "!429 ${PAYLOADS[5]} false"),
+        ([PAYLOADS[1].clone()], false, "!502 upstream closed the connection before the answer was complete true"),
+        (["{\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\"}]},\"finishReason\":\"CONTINUATION\"}]}}"], true, "!502 upstream returned CONTINUATION finishReason without continuationToken false"),
+    ]
+    for c in cases {
+        for d in [google.think.Dialect.Gemini, .OpenAi] {
+            let out = relay(stream(c.0), [], d, "", c.1)
+            assert out.contains(c.2) && !out.contains("[DONE]") && !out.contains("\"finishReason\":\"STOP\"")
+        }
+    }
+}
+
+test "real tool-call streams that never say they ended get their ending" {
+    let out = relay(stream([PAYLOADS[3].clone()]), [], .Gemini, "", true)
+    assert out.contains("\"finishReason\":\"STOP\"")
+}
+
+test "a paused answer hands over its token" {
+    let r = google.response.Relay.new(.Gemini, names(), "", "s")
+    let _ = r.push(stream(["{\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\"}]},\"finishReason\":\"CONTINUATION\",\"continuation_token\":\"T\"}]}}"]))
+    assert r.continuation() == "T" && r.finish(true).broken is .None
+}
+
+priv fn part(p: str, more: str) -> str { "{\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[$p]}$more}]}}" }
+
+test "a stream made whole joins words and keeps signed ones apart" {
+    let body = stream([
+        part("{\"text\":\"a\",\"thought\":true}", ""), part("{\"text\":\"b\",\"thought\":true}", ""), part("{\"text\":\"x\"}", ""),
+        part("{\"text\":\"y\",\"thoughtSignature\":\"S\"}", ""), part("{\"text\":\"z\"}", ",\"finishReason\":\"STOP\""),
+    ])
+    let w = google.response.answer(body, .Gemini, names(), "s", true) catch { google.response.Broken { .. } => { assert false; return } }
+    assert w.body.contains("\"parts\":[{\"text\":\"ab\",\"thought\":true},{\"text\":\"xy\",\"thoughtSignature\":\"S\"},{\"text\":\"z\"}]")
+}
+
+test "the public API's answers have no envelope" {
+    let r = google.response.Relay.with_key("")
+    let inner = "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\"}]},\"finishReason\":\"STOP\"}]}"
+    assert r.push(stream([inner.clone()])).send == ["data: $inner\n\n"] && r.finish(true).broken is .None
+    assert (google.response.answer_with_key(std.bytes.of_str(inner)) catch { google.response.Broken { .. } => google.response.Whole { body: "" } }).body == inner
+    let shut = "{\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}"
+    let blocked = google.response.Relay.with_key("")
+    assert (try google.response.answer_with_key(std.bytes.of_str(shut))) is .Err(_) && blocked.push(stream([shut.clone()])).broken is .Some(_)
+}
+
+test "a count is a whole number or nothing" {
+    assert google.response.token_count(std.bytes.of_str("{\"totalTokens\":12}")) == .Some("{\"totalTokens\":12,\"promptTokensDetails\":[{\"modality\":\"TEXT\",\"tokenCount\":12}]}")
+    for bad in ["", "{}", "[1]", "{\"totalTokens\":\"12\"}", "{\"totalTokens\":-1}", "{\"totalTokens\":1.5}"] { assert google.response.token_count(std.bytes.of_str(bad)) is .None }
+}
+
+test "token counts too large to add up don't bring anything down" {
+    let big = "9223372036854775807"
+    let answer = "{\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":$big,\"candidatesTokenCount\":$big,\"thoughtsTokenCount\":$big,\"toolUsePromptTokenCount\":$big}}}"
+    for d in [google.think.Dialect.OpenAi, google.think.Dialect.Gemini] { assert relay(stream([answer.clone()]), [], d, "", true).contains("STOP") || d == .OpenAi }
+    assert google.response.usage_of(google.json.known(answer)) is .Some(_)
+}

@@ -1,0 +1,265 @@
+// Go's Codex sign-in against Blood's on random input. run.sh adds it by overlay.
+package codex
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand"
+	"net/http"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	bloodcall "github.com/router-for-me/CLIProxyAPI/v8/docs"
+)
+
+//COMMON
+
+type answers func(*http.Request) (*http.Response, error)
+
+func (f answers) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func jwtOf(payload string, pad bool) string {
+	enc := base64.RawURLEncoding
+	if pad {
+		enc = base64.URLEncoding
+	}
+	return "e30." + enc.EncodeToString([]byte(payload)) + ".sig"
+}
+
+func anyValue(r *rand.Rand, texts ...string) any {
+	switch r.Intn(9) {
+	case 0:
+		return nil
+	case 1:
+		return r.Intn(2) == 0
+	case 2:
+		return []any{}
+	case 3:
+		return map[string]any{}
+	case 4:
+		return r.Intn(100000) - 1000
+	case 5:
+		return 12.5
+	default:
+		return pick(r, texts...)
+	}
+}
+
+func randomIDToken(r *rand.Rand) string {
+	auth := map[string]any{}
+	doc := map[string]any{"https://api.openai.com/auth": auth}
+	some := func(m map[string]any, k string, usual any, odd ...string) {
+		if r.Intn(2) == 0 {
+			m[k] = usual
+			if r.Intn(25) == 0 {
+				m[k] = anyValue(r, append(odd, "x")...)
+			}
+		}
+	}
+	some(doc, "email", pick(r, "a@b", "", " x ", "é@b"))
+	some(doc, "aud", []string{"x"})
+	some(doc, "exp", 1900000000)
+	some(doc, "email_verified", true)
+	some(doc, "sub", "s")
+	some(auth, "chatgpt_account_id", pick(r, "acct", "", " a "))
+	some(auth, "chatgpt_plan_type", pick(r, "plus", "", " pro ", "Team Plan"))
+	some(auth, "chatgpt_subscription_last_checked", "2026-01-02T03:04:05.678Z")
+	some(auth, "chatgpt_subscription_active_start", anyValue(r, "x"))
+	some(auth, "groups", []any{1, "x"})
+	some(auth, "organizations", []any{map[string]any{"id": "o", "is_default": true, "role": "r", "title": "t"}})
+	body, _ := json.Marshal(doc)
+	tok := jwtOf(string(body), r.Intn(6) == 0)
+	switch r.Intn(30) {
+	case 0:
+		tok += ".more"
+	case 1:
+		tok = tok[:r.Intn(len(tok))]
+	case 2:
+		tok = strings.Replace(tok, ".", ".=", 1)
+	case 3:
+		tok = jwtOf(pick(r, "null", "[]", "{", "1", `"x"`), false)
+	}
+	return tok
+}
+
+func TestBloodCompare(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	c := newTally(t)
+	defer c.report()
+	bits := []string{"a", "B", "9", "@", ".", " ", "\u00a0", "é", "/", "#", "&", "=", "+", "%", "~", "-", "_", "\"", "<", "ß", "Σ", "中", "🙂", "٣"}
+	for i := 0; i < rounds; i++ {
+		a, b, d := soup(r, 8, bits), soup(r, 6, bits), soup(r, 3, bits)
+		c.same("CredentialFileName", a+"|"+b+"|"+d, CredentialFileName(a, b, d, true), bloodcall.Text("codex.file", a, b, d))
+		c.same("refreshGrantKey", a+"|"+b, refreshGrantKey(a, b), bloodcall.Text("claim.key", a, b))
+		link, _ := (&CodexAuth{}).GenerateAuthURL(a, &PKCECodes{CodeChallenge: b})
+		c.same("GenerateAuthURL", a+"|"+b, link, bloodcall.Text("codex.url", a, b))
+
+		tok := randomIDToken(r)
+		var want, got []string
+		if claims, err := ParseJWTToken(tok); err == nil {
+			want = []string{claims.Email, claims.CodexAuthInfo.ChatgptAccountID, claims.CodexAuthInfo.ChatgptPlanType}
+		}
+		bloodcall.Into(&got, "claims", tok)
+		c.same("ParseJWTToken", tok, want, got)
+	}
+	compareRefresh(r, c)
+	compareSIWC(r, c)
+}
+
+// One whole refresh: the body that goes out and what is made of the answer.
+func compareRefresh(r *rand.Rand, c *tally) {
+	for i := 0; i < rounds; i++ {
+		doc := map[string]any{"access_token": "at", "refresh_token": "rt", "expires_in": 3600, "id_token": randomIDToken(r)}
+		for _, k := range []string{"access_token", "refresh_token", "expires_in", "id_token"} {
+			switch r.Intn(20) {
+			case 0:
+				delete(doc, k)
+			case 1:
+				doc[k] = anyValue(r, "", " ", "x", "3600")
+			}
+		}
+		body, _ := json.Marshal(doc)
+		status := 200
+		if r.Intn(3) == 0 {
+			status = []int{400, 401, 403, 429, 500, 502, 302}[r.Intn(7)]
+			body = []byte(pick(r, "", "{}", `{"error":"invalid_grant"}`, `{"error":{"code":"refresh_token_reused"}}`, "INVALID_CLIENT", "upstream said 401 Unauthorized", "request failed (401)", "token_revoked", "<html>"))
+		} else if r.Intn(30) == 0 {
+			body = body[:r.Intn(len(body))]
+		}
+		var sentBody string
+		o := &CodexAuth{httpClient: &http.Client{Transport: answers(func(req *http.Request) (*http.Response, error) {
+			raw, _ := io.ReadAll(req.Body)
+			sentBody = string(raw)
+			return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(string(body))), Request: req}, nil
+		})}}
+		token := soup(r, 5, []string{"a", "+", "/", "=", " ", "é", "&"})
+		data, err := o.refreshTokensSingleFlight(context.Background(), token)
+		now := time.Now().UnixMilli()
+		var asked struct{ Body string }
+		bloodcall.Into(&asked, "codex.refresh", token)
+		c.same("refresh body", token, sentBody, asked.Body)
+		var said struct {
+			Value    map[string]string
+			Failure  struct{ Kind, Stage string }
+			Rejected string
+		}
+		bloodcall.Into(&said, "codex.read", map[string]any{"status": status, "body": string(body)}, now)
+		want, got := "", ""
+		if err == nil {
+			want = fmt.Sprintf("%q %q %q %q %q %q", data.AccessToken, data.RefreshToken, data.IDToken, data.AccountID, data.Email, data.PlanType)
+		} else if outcome := (*RefreshOutcomeUnknownError)(nil); errors.As(err, &outcome) {
+			want = "unknown " + outcome.Stage
+		} else {
+			want = "rejected " + refreshRejectionCode(err)
+		}
+		if v := said.Value; v != nil {
+			got = fmt.Sprintf("%q %q %q %q %q %q", v["access_token"], v["refresh_token"], v["id_token"], v["account_id"], v["email"], v["plan_type"])
+			goes, _ := time.Parse(time.RFC3339, data0(data))
+			stops, _ := time.Parse(time.RFC3339, v["expired"])
+			if d := goes.Sub(stops); d > 2*time.Second || d < -2*time.Second {
+				got += " expires " + v["expired"]
+			}
+		} else if said.Rejected != "" {
+			got = "rejected " + said.Rejected
+		} else {
+			got = "unknown " + said.Failure.Stage
+		}
+		c.same("refresh answer", fmt.Sprint(status, " ", string(body)), want, got)
+	}
+}
+
+func data0(d *CodexTokenData) string {
+	if d == nil {
+		return ""
+	}
+	return d.Expire
+}
+
+func compareSIWC(r *rand.Rand, c *tally) {
+	for i := 0; i < rounds; i++ {
+		doc := map[string]any{"access_token": "at", "refresh_token": "rt", "expires_in": 3600, "scope": "openid " + SIWCDirectTokenScope}
+		for _, k := range []string{"access_token", "refresh_token", "id_token", "scope", "expires_in", "earliest_refresh_at"} {
+			switch r.Intn(8) {
+			case 0:
+				delete(doc, k)
+			case 1:
+				doc[k] = anyValue(r, "", " ", "x", "3600", " 60 ", "1e3", "-5", "1.5", "0", "9223372036", "9223372037", "inf", SIWCDirectTokenScope+"\tz")
+			}
+		}
+		body, _ := json.Marshal(doc)
+		client, device := pick(r, "issued", " c "), pick(r, "", " d ")
+		o := &CodexAuth{httpClient: &http.Client{Transport: answers(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(string(body))), Request: req}, nil
+		})}}
+		form := map[string][]string{"grant_type": {"refresh_token"}}
+		data, err := o.requestSIWCToken(context.Background(), form, client, device, false)
+		var want, got map[string]any
+		if err == nil {
+			raw, _ := json.Marshal(data.ToMap())
+			_ = json.Unmarshal(raw, &want)
+		}
+		bloodcall.Into(&got, "siwc.tokens", string(body), client, device, time.Now().UnixMilli())
+		for _, k := range []string{"expired", "expires_at", "last_refresh"} {
+			a, _ := want[k].(string)
+			b, _ := got[k].(string)
+			x, _ := time.Parse(time.RFC3339, a)
+			y, _ := time.Parse(time.RFC3339, b)
+			if d := x.Sub(y); d <= 2*time.Second && d >= -2*time.Second {
+				delete(want, k)
+				delete(got, k)
+			}
+		}
+		c.same("siwc answer", string(body), want, got)
+	}
+}
+
+// Two proxies, one folder: each has to see the other's claims, receipts and locks.
+func TestBloodSharesTheFolder(t *testing.T) {
+	dir := t.TempDir()
+	journal, claims := &FileRefreshJournal{Dir: dir}, filepath.Join(dir, ".codex-refresh")
+	ask := func(grant string) (*CodexTokenData, error) {
+		return journalRefresh(context.Background(), journal, ClientID, grant, func() (*CodexTokenData, error) {
+			t.Fatal("Go sent a token that Blood had claimed")
+			return nil, nil
+		}, decodeRefreshReceipt)
+	}
+	first, second := refreshGrantKey(ClientID, "first"), refreshGrantKey(ClientID, "second")
+	if said := bloodcall.Raw("disk.claim", claims, dir, first); said != `["done"]` {
+		t.Fatal(said)
+	}
+	if _, err := ask("first"); !IsRefreshOutcomeUnknown(err) {
+		t.Fatalf("Go doesn't respect Blood's claim: %v", err)
+	}
+	receipt := fmt.Sprintf(`{"value":{"access_token":"at","refresh_token":"next","expired":%q,"id_token":"","account_id":"a","email":"e","plan_type":"plus"}}`, time.Now().Add(time.Hour).Format(time.RFC3339))
+	if said := bloodcall.Raw("disk.note", claims, first, receipt); said != `["done"]` {
+		t.Fatal(said)
+	}
+	if got, err := ask("first"); err != nil || got.RefreshToken != "next" || got.PlanType != "plus" {
+		t.Fatalf("Go can't read Blood's receipt: %+v, %v", got, err)
+	}
+	if ok, err := journal.RefreshClaim(context.Background(), second); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if said := bloodcall.Raw("disk.claim", claims, dir, second); said != `["taken"]` {
+		t.Fatalf("Blood doesn't respect Go's claim: %s", said)
+	}
+	file := filepath.Join(dir, "codex-me.json")
+	if err := WithFileLock(file, func() error {
+		if !bloodcall.Bool("disk.held", file) {
+			t.Error("Blood doesn't see Go's lock")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if bloodcall.Bool("disk.held", file) {
+		t.Error("the lock wasn't given back")
+	}
+}

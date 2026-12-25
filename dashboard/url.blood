@@ -1,0 +1,162 @@
+/// Addresses as Go's `url.Parse` reads them.
+namespace dashboard
+
+priv struct Address { scheme: str, host: str, name: str, port: str, path: str, user: bool = false, fragment: str = "", query: str = "" }
+
+priv fn escapes_ok(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != '%' { i += 1; continue }
+        if i + 2 >= s.len() || std.enc.hex_nibble(s.byte(i + 1)) is .None || std.enc.hex_nibble(s.byte(i + 2)) is .None { return false }
+        i += 3
+    }
+    true
+}
+priv fn unescaped(s: str) -> str { let out: str = ""; std.enc.push_percent_decode_lossy(mut out, s); out }
+
+priv fn port_ok(p: str) -> bool {
+    if p == "" { return true }
+    if p.byte(0) != ':' { return false }
+    for i in 1..p.len() { if !std.text.is_ascii_digit(p.byte(i)) { return false } }
+    true
+}
+
+/// `.None` where Go reports an error. A relative address has an empty scheme or host.
+priv fn read_address(given: str) -> Option<Address> {
+    let cut = given.find("#") ?? given.len()
+    for i in 0..cut { if given.byte(i) < 32 || given.byte(i) == 127 { return .None } }
+    let fragment = if cut < given.len() { given[cut + 1..given.len()].clone() } else { "" }
+    if !escapes_ok(fragment) { return .None }
+    let rest = given[0..cut].clone()
+    let scheme: str = ""
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if std.text.is_ascii_alnum(c) && !std.text.is_ascii_digit(c) { continue }
+        if std.text.is_ascii_digit(c) || c == '+' || c == '-' || c == '.' { if i == 0 { break }; continue }
+        if c == ':' {
+            if i == 0 { return .None }
+            scheme = std.text.lower(rest[0..i])
+            rest = rest[i + 1..rest.len()].clone()
+        }
+        break
+    }
+    let q = rest.find("?") ?? rest.len()
+    let query = if q < rest.len() { rest[q + 1..rest.len()].clone() } else { "" }
+    rest = rest[0..q].clone()
+    if !rest.starts_with("/") {
+        // `mailto:x` has no host at all.
+        if scheme != "" { return .Some(Address { scheme, host: "", name: "", port: "", path: "", query, fragment }) }
+        let first = rest[0..rest.find("/") ?? rest.len()].clone()
+        if first.contains(":") { return .None }
+    }
+    let out = Address { scheme, host: "", name: "", port: "", path: rest.clone(), query, fragment }
+    if rest.starts_with("//") && !(out.scheme == "" && rest.starts_with("///")) {
+        let slash = rest.find_from("/", 2) ?? rest.len()
+        let authority = rest[2..slash].clone()
+        out.path = rest[slash..rest.len()].clone()
+        let at = authority.rfind("@") catch { NotFound { .. } => authority.len() }
+        if at < authority.len() {
+            for c in authority[0..at].clone().chars() {
+                let fine = c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || settings.yml.one_of(c.to_u8(), "-._:~!$$&'()*+,;=%@"))
+                if !fine { return .None }
+            }
+            if !escapes_ok(authority[0..at]) { return .None }
+            out.user = true
+            authority = authority[at + 1..authority.len()].clone()
+        }
+        if !read_host(mut out, authority) { return .None }
+    }
+    if !escapes_ok(out.path) { return .None }
+    out.path = unescaped(out.path)
+    .Some(out)
+}
+
+priv fn read_host(mut a: Address, host: str) -> bool {
+    a.host = unescaped(host)
+    if host.contains("[") {
+        if !host.starts_with("[") || (host.rfind("[") ?? 0) > 0 { return false }
+        let close = host.rfind("]") catch { NotFound { .. } => return false }
+        let inside = host[1..close].clone()
+        let zone = inside.find("%25") ?? inside.len()
+        if !ip6_ok(inside[0..zone]) || (zone < inside.len() && (zone + 3 == inside.len() || !escapes_ok(inside[zone..inside.len()]))) || !port_ok(host[close + 1..host.len()]) { return false }
+        a.name = unescaped(inside)
+        a.port = if close + 2 <= host.len() { host[close + 2..host.len()].clone() } else { "" }
+        return true
+    }
+    let strict = a.scheme == "http" || a.scheme == "https"
+    let colon = if strict { host.find(":") ?? host.len() } else { host.rfind(":") catch { NotFound { .. } => host.len() } }
+    if !port_ok(host[colon..host.len()]) { return false }
+    let i: u64 = 0
+    while i < host.len() {
+        let c = host.byte(i)
+        if c == '%' {
+            // Only bytes outside ASCII may be escaped in a host.
+            if i + 2 >= host.len() { return false }
+            let (h, l) = (std.enc.hex_nibble(host.byte(i + 1)) ?? return false, std.enc.hex_nibble(host.byte(i + 2)) ?? return false)
+            if h < 8 { return false }
+            let _ = l
+            i += 3
+            continue
+        }
+        if c < 128 && !std.text.is_ascii_alnum(c) && !settings.yml.one_of(c, "-_.~!$$&'()*+,;=:[]<>\"") { return false }
+        i += 1
+    }
+    a.name = unescaped(host[0..colon])
+    a.port = if colon < host.len() { host[colon + 1..host.len()].clone() } else { "" }
+    true
+}
+
+priv fn ip4_ok(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() != 4 { return false }
+    for p in parts {
+        if p.len() == 0 || p.len() > 3 || p.len() > 1 && p.byte(0) == '0' { return false }
+        let v: u64 = 0
+        for i in 0..p.len() {
+            if p.byte(i) < '0' || p.byte(i) > '9' { return false }
+            v = v * 10 + (p.byte(i) - '0').to_u64()
+        }
+        if v > 255 { return false }
+    }
+    true
+}
+
+priv fn hex_ok(c: u8) -> bool { std.enc.hex_nibble(c) is .Some(_) }
+
+/// Without a zone.
+priv fn ip6_ok(s: str) -> bool {
+    let n = s.len()
+    let at: u64 = 0
+    let bytes: u64 = 0
+    let gap = false
+    if s.starts_with("::") {
+        gap = true
+        at = 2
+        if n == 2 { return true }
+    }
+    while bytes < 16 {
+        let from = at
+        while at < n && hex_ok(s.byte(at)) { at += 1; if at - from > 4 { return false } }
+        if at == from { return false }
+        if at < n && s.byte(at) == '.' {
+            if !gap && bytes != 12 || bytes + 4 > 16 { return false }
+            if !ip4_ok(s[from..]) { return false }
+            bytes += 4
+            at = n
+            break
+        }
+        bytes += 2
+        if at == n { break }
+        if s.byte(at) != ':' || at + 1 == n { return false }
+        at += 1
+        if s.byte(at) == ':' {
+            if gap { return false }
+            gap = true
+            at += 1
+            if at == n { break }
+        }
+    }
+    if at != n { return false }
+    // A `::` must stand for at least one group.
+    if bytes < 16 { gap } else { !gap }
+}

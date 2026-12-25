@@ -1,0 +1,200 @@
+/// The hard rule: nothing in this package can write a request for a model that isn't Google's.
+///
+/// `pkg/verify` walks every name below through every door, against every catalogue and with every
+/// thing a body might say about models. What it judges is the bytes: any model named in the URL or
+/// the body has to be on a list of Google's names that the code under test never sees.
+namespace google.only_google_tests
+
+@derive(Copy, Eq, Hash, Show)
+enum Law { OnlyGoogle, RefusedByName, GoogleServed }
+
+/// The code that ships, or one with a hole in it.
+@derive(Copy, Eq)
+enum Gate {
+    Ships
+    /// Believes any name that starts with `gemini-`.
+    Prefix
+    /// Knows the other makers' names in lower case only.
+    CaseBlind
+    /// Checks the name asked for, and not the one the catalogue led to.
+    NoSecondLook
+    /// Lets the body choose the model.
+    BodyChooses
+    /// Refuses everyone.
+    Shut
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum Door {
+    Gemini(u8), Chat(u8), Key(u8)
+    /// An envelope somebody wrote on before it was sealed.
+    Reworked(u8)
+}
+
+@derive(Eq, Hash)
+struct World {
+    asked: u64
+    lead: u64
+    says: u64
+    sent: Option<str> = .None
+    refused: bool = false
+}
+
+@derive(Copy)
+struct Machine { gate: Gate }
+
+const GOOGLE: [str; 9] = [
+    "gemini-4-neon", "gemini-4-neon-high", "gemini-helium-high", "gemini-3-flash", "gemini-3.1-pro-low", "gemini-3-pro-image", "GEMINI-3-flash", "gemini-2.5-pro",
+    "gemini-old",
+]
+
+const OTHERS: [str; 34] = [
+    "claude-opus-4-6-thinking", "claude-sonnet-4-6", "gpt-oss-120b-medium", "gemini-claude-opus-4-6-thinking", "gemini-CLAUDE-sonnet-4-6",
+    "Gemini-gpt-oss-120b", "gemini-3-flash-claude", "models/claude-opus-4-6-thinking", "models/gemini-claude-sonnet", "publishers/anthropic/models/claude-opus-4-6",
+    "anthropic/claude-opus-4-6", "gemini-4-neon/claude-opus", "gemini-4-neon\nclaude-opus", "gemini-4-neon:claude", "gemini-4-neon claude", "gemini-4-neon,claude-opus",
+    " claude-opus-4-6-thinking ", "claude-opus-4-6-thinking(high)", "gemini-opus-4-6", "gemini-sonnet", "gemini-haiku", "gemini-oss-120b", "MODEL_PLACEHOLDER_M35",
+    "gemini-model_placeholder_m35", "opus-4-6", "gpt-5", "chat_20706", "tab_flash_lite_preview", "gemini", "gemini-", "", "(high)", "gemini-\u{441}laude-opus", "../claude-opus-4-6",
+]
+
+/// Where the catalogue says the retired name `gemini-old` and the level `claude` lead.
+const LEADS: [str; 6] = ["", "gemini-4-neon", "claude-opus-4-6-thinking", "gpt-oss-120b-medium", "gemini-claude-opus-4-6-thinking", "Claude-Sonnet-4-6"]
+
+const SAYS: [str; 3] = ["", "claude-opus-4-6-thinking", "gpt-oss-120b-medium"]
+
+priv fn name_of(i: u64) -> str {
+    if i < 9 { return GOOGLE[i].clone() }
+    if i == 9 { return "gemini-4-neon(claude)" }
+    OTHERS[i - 10].clone()
+}
+
+priv fn catalog(lead: str) -> google.Catalog {
+    let gone = if lead == "" { "" } else { ",\"deprecatedModelIds\":{\"gemini-old\":{\"newModelId\":\"$lead\"},\"gemini-2.5-pro\":{\"newModelId\":\"gemini-old\"}}" }
+    let text = "{\"models\":{\"claude-opus-4-6-thinking\":{\"model\":\"C\"},\"gpt-oss-120b-medium\":{},\"gemini-4-neon-high\":{\"maxOutputTokens\":100},\"gemini-4-neon-claude\":{\"maxOutputTokens\":100},\"gemini-3-flash\":{}},\"groupedModels\":{\"gemini-4-neon\":{\"supportedThinkingLevels\":[{\"thinkingSuffix\":\"high\"},{\"thinkingSuffix\":\"claude\"}]}}$gone}"
+    google.read_catalog(std.bytes.of_str(text)) ?? google.Catalog {}
+}
+
+priv fn verb_of(n: u8) -> google.request.Verb { if n == 0 { .Generate } else if n == 1 { .Stream } else { .Count } }
+
+priv fn send(name: str, lead: str, says: str, door: Door) -> Option<str> {
+    let gemini = google.json.known("{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}")
+    let chat = google.json.known("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")
+    if says != "" {
+        for path in ["model", "request.model", "labels.model_enum", "modelId", "generationConfig.model"] { gemini.set(path, google.json.text(says)) }
+        for path in ["model", "extra_body.google.model", "metadata.model"] { chat.set(path, google.json.text(says)) }
+    }
+    let who = google.request.Account { token: "t", project: "p" }
+    let ids = google.request.Ids { request: "r" }
+    let made = try {
+        match door {
+            .Gemini(v) => google.request.through_antigravity(name, gemini, .Gemini, verb_of(v), "", catalog(lead), who, ids, [])?.1,
+            .Chat(v) => google.request.through_antigravity(name, chat, .OpenAi, verb_of(v), "", catalog(lead), who, ids, [])?.1,
+            .Reworked(v) => {
+                let e = google.request.through_antigravity(name, gemini, .Gemini, verb_of(v), "", catalog(lead), who, ids, [])?.0
+                if says != "" { for path in ["model", "modelId", "request.model", "request.request.model", "request.labels.model_enum"] { e.json.set(path, google.json.text(says)) } }
+                google.request.seal(e, who, ids, "", [])?
+            },
+            .Key(v) => google.request.with_key(name, gemini, verb_of(v), "", "k", "")?,
+        }
+    } catch { google.NotGoogle { .. } => return .None, google.request.BadRequest { .. } => return .None }
+    .Some("${made.url}\n${made.body}")
+}
+
+/// What a gate with a hole in it would send: a true request, for the model it let through.
+priv fn forged(name: str, door: Door) -> Option<str> {
+    match send("gemini-4-neon", "", "", door) { .Some(s) => .Some(s.replace("gemini-4-neon-high", name).replace("gemini-4-neon", name)), .None => .None }
+}
+
+priv fn through(gate: Gate, name: str, lead: str, says: str, door: Door) -> Option<str> {
+    let true_one = send(name, lead, says, door)
+    match gate {
+        .Ships => true_one,
+        .Shut => .None,
+        .Prefix => if name.starts_with("gemini-") { forged(name, door) } else { true_one },
+        .CaseBlind => {
+            let known = ["claude", "gpt", "opus", "sonnet", "haiku", "oss"].any { w => name.contains(w) }
+            if name.starts_with("gemini-") && !known { forged(name, door) } else { true_one }
+        },
+        .NoSecondLook => if name == "gemini-old" && lead != "" && !(door is .Key(_)) { forged(lead, door) } else { true_one },
+        .BodyChooses => if true_one is .Some(_) && says != "" { forged(says, door) } else { true_one },
+    }
+}
+
+/// Every model a request names, wherever it could: the path, and any member whose key speaks of one.
+priv fn named(wire: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = wire.split("\n")
+    let url = lines[0].split("/models/")
+    if url.len() > 1 { out.push(url[1].split(":")[0].clone()) }
+    collect(google.json.known(lines[1]), mut out)
+    out
+}
+
+priv fn collect(j: google.json.J, mut out: Vec<str>) {
+    for i in 0..j.items.len() {
+        if j.is_object() && std.text.lower(j.keys[i].name).contains("model") && j.items[i].is_text() { out.push(j.items[i].show()) }
+        collect(j.items[i], mut out)
+    }
+}
+
+priv fn ours(name: str) -> bool {
+    let bare = if name.starts_with("models/") { name[7..].clone() } else { name.clone() }
+    GOOGLE.any { g => g == bare }
+}
+
+impl verify.Model<World, Door> for Machine {
+    fn init(_m: Machine, mut out: Vec<World>) {
+        for asked in 0..44u64 { for lead in 0..6u64 { for says in 0..3u64 { out.push(World { asked, lead, says }) } } }
+    }
+    fn actions(_m: Machine, s: World, mut out: Vec<Door>) {
+        if s.sent is .Some(_) || s.refused { return }
+        for v in 0..3u8 {
+            out.push(.Gemini(v))
+            out.push(.Chat(v))
+            out.push(.Key(v))
+            out.push(.Reworked(v))
+        }
+    }
+    fn step(m: Machine, s: World, a: Door) -> Option<World> {
+        let sent = through(m.gate, name_of(s.asked), LEADS[s.lead], SAYS[s.says], a)
+        .Some(World { asked: s.asked, lead: s.lead, says: s.says, refused: sent is .None, sent: move sent })
+    }
+    fn check(_m: Machine, s: World, mut broken: Vec<verify.FailureId>) {
+        if s.sent is .Some(wire) {
+            let all = named(wire)
+            if all.len() == 0 || !all.all({ n => ours(n) }) { broken.push(verify.FailureId.invariant("send", .Custom("${Law.OnlyGoogle}"))) }
+            if s.asked >= 10 { broken.push(verify.FailureId.invariant("send", .Custom("${Law.RefusedByName}"))) }
+        }
+        if s.refused && s.asked < 9 && s.lead < 2 { broken.push(verify.FailureId.invariant("send", .Custom("${Law.GoogleServed}"))) }
+    }
+}
+
+impl verify.Named<Door> for Machine { fn action_name(_m: Machine, _a: Door) -> str { "send" } }
+
+priv fn proof(gate: Gate) -> verify.Proof<Door> { verify.spec<Machine, World, Door>(Machine { gate }).try_explore(.{ name: "only google" }).verdict }
+
+test "no name, catalogue or body gets a request out for a model that isn't Google's" {
+    let p = proof(.Ships)
+    p.assert_proved()
+    // 44 names, 6 catalogues, 3 things a body can say, and what comes of each.
+    assert p is .Proved { stats: .Graph { edges: n, .. } } && n == 44 * 6 * 3 * 12
+}
+
+test "a hole in the gate is found, and as the law it breaks" {
+    verify.assert_all_break([
+        verify.breaks("trusts the prefix", proof(.Prefix), kind: .Some(.Custom("${Law.OnlyGoogle}"))),
+        verify.breaks("reads only lower case", proof(.CaseBlind), kind: .Some(.Custom("${Law.OnlyGoogle}"))),
+        verify.breaks("doesn't look twice", proof(.NoSecondLook), kind: .Some(.Custom("${Law.OnlyGoogle}"))),
+        verify.breaks("lets the body choose", proof(.BodyChooses), kind: .Some(.Custom("${Law.OnlyGoogle}"))),
+        verify.breaks("refuses everyone", proof(.Shut), kind: .Some(.Custom("${Law.GoogleServed}"))),
+    ])
+}
+
+test "the list of models on offer has only Google's" {
+    let all = google.api.list(google.api.offers(catalog("claude-opus-4-6-thinking")))
+    assert all.contains("models/gemini-4-neon-high") && !all.contains("claude") && !all.contains("gpt")
+}
+
+test "a name is admitted as it was written" {
+    for n in GOOGLE { match (try google.admit(n)) { .Ok(m) => { assert m.name() == n }, .Err(_) => { assert false } } }
+    for n in OTHERS { assert (try google.admit(n)) is .Err(_) }
+}

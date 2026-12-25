@@ -1,0 +1,228 @@
+// Puts Blood in place of the config package's own functions. run.sh renames the originals to *Go.
+//
+// Settings of providers this proxy does not serve, plugin settings and cloaking options keep Go's
+// clean-up, because Blood leaves them as they are written.
+package config
+
+import (
+	"fmt"
+	"strings"
+
+	"golang.org/x/crypto/bcrypt"
+	"gopkg.in/yaml.v3"
+)
+
+func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
+	cfg, err := bloodLoad(data, false)
+	if err != nil {
+		if optional && strings.HasPrefix(err.Error(), "parse config payload: ") {
+			return &startupConfig{cfg: standbyConfig()}, nil
+		}
+		return nil, err
+	}
+	docs, err := bloodStream(data)
+	if err != nil {
+		return nil, err
+	}
+	cfg.NormalizePluginsConfig()
+	cfg.NormalizeClaudeConfig()
+	if errDir := cfg.ResolvePluginsDir(); errDir != nil && cfg.Plugins.Enabled {
+		return nil, errDir
+	}
+	return &startupConfig{cfg: cfg, docs: docs}, nil
+}
+
+func (cfg *Config) sanitizeStartupConfig() {
+	bloodClean(cfg)
+	cfg.SanitizeInteractionsKeys()
+	cfg.SanitizeVertexCompatKeys()
+	cfg.SanitizeXAIKeys()
+	cfg.SanitizeMetaKeys()
+	cfg.SanitizeCodexHeaderDefaults()
+	cfg.SanitizeClaudeHeaderDefaults()
+	unportedClaudeKeys(cfg)
+	cfg.SanitizeAntigravity()
+	cfg.SanitizeMeta()
+	cfg.SanitizeDevin()
+	cfg.SanitizeGoogleUltra()
+	cfg.SanitizeOpenAICompatibility()
+	unportedReplace(cfg)
+}
+
+// unportedClaudeKeys cleans the cloaking options of a key.
+func unportedClaudeKeys(cfg *Config) {
+	for i := range cfg.ClaudeKey {
+		k := &cfg.ClaudeKey[i]
+		k.Cloak = NormalizeCloakConfig(k.Cloak)
+		if normalized, ok := NormalizeClaudeFingerprintProfile(k.FingerprintProfile); ok {
+			k.FingerprintProfile = normalized
+		} else {
+			k.FingerprintProfile = strings.TrimSpace(k.FingerprintProfile)
+		}
+	}
+}
+
+// unportedReplace drops patterns Go's regexp refuses; Blood leaves that to whoever runs them.
+func unportedReplace(cfg *Config) {
+	only := &Config{Payload: PayloadConfig{Replace: cfg.Payload.Replace}}
+	only.sanitizePayloadRulesGo()
+	cfg.Payload.Replace = only.Payload.Replace
+}
+
+func (cfg *Config) SanitizeGeminiKeys() {
+	if cfg == nil {
+		return
+	}
+	c := &Config{GeminiKey: cfg.GeminiKey}
+	bloodClean(c)
+	cfg.GeminiKey = c.GeminiKey
+}
+
+func (cfg *Config) SanitizeCodexKeys() {
+	if cfg == nil {
+		return
+	}
+	c := &Config{CodexKey: cfg.CodexKey}
+	bloodClean(c)
+	cfg.CodexKey = c.CodexKey
+}
+
+func (cfg *Config) SanitizeClaudeKeys() {
+	if cfg == nil {
+		return
+	}
+	c := &Config{ClaudeKey: cfg.ClaudeKey}
+	bloodClean(c)
+	unportedClaudeKeys(c)
+	cfg.ClaudeKey = c.ClaudeKey
+}
+
+func (cfg *Config) SanitizeOAuthModelAlias() {
+	if cfg == nil {
+		return
+	}
+	c := &Config{OAuthModelAlias: cfg.OAuthModelAlias}
+	bloodClean(c)
+	cfg.OAuthModelAlias = c.OAuthModelAlias
+}
+
+func (cfg *Config) SanitizeOAuthSettings() {
+	if cfg == nil {
+		return
+	}
+	c := &Config{OAuthSettings: cfg.OAuthSettings}
+	bloodClean(c)
+	cfg.OAuthSettings = c.OAuthSettings
+}
+
+func (cfg *Config) SanitizeOAuthRequestScopedErrors() {
+	if cfg == nil {
+		return
+	}
+	c := &Config{OAuthRequestScopedErrors: cfg.OAuthRequestScopedErrors}
+	bloodClean(c)
+	cfg.OAuthRequestScopedErrors = c.OAuthRequestScopedErrors
+}
+
+func (cfg *Config) SanitizePayloadRules() {
+	if cfg == nil {
+		return
+	}
+	c := &Config{Payload: cfg.Payload}
+	bloodClean(c)
+	unportedReplace(c)
+	cfg.Payload = c.Payload
+}
+
+func NormalizeOAuthExcludedModels(entries map[string][]string) map[string][]string {
+	c := &Config{OAuthExcludedModels: entries}
+	bloodClean(c)
+	return c.OAuthExcludedModels
+}
+
+func (cfg *Config) UnmarshalYAML(node *yaml.Node) error { return bloodDecode(node, cfg) }
+
+func decodeConfigStream(data []byte) ([]*yaml.Node, error) { return bloodStream(data) }
+
+func encodeConfigDocument(doc *yaml.Node, original []byte, docs []*yaml.Node) ([]byte, error) {
+	return bloodStreamWrite(doc, original, docs)
+}
+
+func flattenV8(node *yaml.Node) (*yaml.Node, error) {
+	copy := *node
+	if _, err := bloodTree(&copy, "flatten", "", "", false); err != nil {
+		return nil, err
+	}
+	return &copy, nil
+}
+
+func NormalizeConfigLayoutSilent(data []byte, migrate bool) ([]byte, bool, []ArchivedV8Section, error) {
+	return bloodLayout(data, migrate)
+}
+
+func removeConflictingConfigPaths(root *yaml.Node) bool {
+	changed, _ := bloodTree(root, "conflicts", "", "", true)
+	return changed
+}
+
+func IsV8ConfigLayout(root *yaml.Node) bool {
+	if root == nil {
+		return false
+	}
+	copy := *root
+	yes, _ := bloodTree(&copy, "is-v8", "", "", true)
+	return yes
+}
+
+func setConfigScalar(root *yaml.Node, path []string, value string) {
+	_, _ = bloodTree(root, "set", strings.Join(path, "."), value, false)
+}
+
+func ValidateV8Config(data []byte) error { return bloodCheckV8(data) }
+
+func renderStartupConfig(data []byte, _ []*yaml.Node, id, hashed string, clean bool) ([]byte, error) {
+	return bloodRewrite(data, id, hashed, clean)
+}
+
+func inspectConfigSecrets(docs []*yaml.Node) (plaintext, malformed bool) { return bloodSecrets(docs) }
+
+func NormalizeCollectionNodeStyles(node *yaml.Node) {
+	if node != nil {
+		_, _ = bloodTree(node, "style", "", "", false)
+	}
+}
+
+func NormalizeV8ConfigAliases(root *yaml.Node) error {
+	_, err := bloodTree(root, "aliases", "", "", false)
+	return err
+}
+
+func ProjectV8ConfigAliases(root *yaml.Node, path string) {
+	_, _ = bloodTree(root, "project", path, "", false)
+}
+
+func looksLikeBcrypt(s string) bool {
+	r, _ := bloodBcrypt("is", s)
+	return r.flag()
+}
+
+func hashSecret(secret string) (string, error) {
+	salt, err := newServerID()
+	if err != nil {
+		return "", err
+	}
+	r, err := bloodBcrypt("hash", secret, bcrypt.DefaultCost, strings.ReplaceAll(salt, "-", "")[:16])
+	if err != nil {
+		return "", fmt.Errorf("%w (%v)", bcrypt.ErrPasswordTooLong, err)
+	}
+	return r.text(), nil
+}
+
+func validateTrustedProxies(trustedProxies []string) error {
+	for _, p := range trustedProxies {
+		if !bloodText("proxy", p).flag() {
+			return fmt.Errorf("invalid trusted-proxies entry: expected an IP address or CIDR")
+		}
+	}
+	return nil
+}

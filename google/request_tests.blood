@@ -1,0 +1,97 @@
+/// Requests on their way out. The Go proxy's own tests and 100,000 random requests a side are in
+/// `parity/google`; these hold what is ours: what is left out, and how it is addressed.
+namespace google.request_tests
+
+priv fn who() -> google.request.Account { google.request.Account { token: "tok", project: "proj" } }
+priv fn ids() -> google.request.Ids { google.request.Ids { request: "uuid", account: "a" } }
+
+priv fn go(name: str, body: str, verb: google.request.Verb, a: google.request.Account, client: Vec<(str, str)>) -> google.request.Sent {
+    let r = google.request.through_antigravity(name, google.json.known(body), .Gemini, verb, "", google.Catalog {}, a, ids(), client) catch {
+        google.NotGoogle { .. } => return google.request.Sent { url: "not google", headers: [], body: "" },
+        google.request.BadRequest { status, message } => return google.request.Sent { url: "$status $message", headers: [], body: "" },
+    }
+    r.1.clone_sent()
+}
+
+priv fn google.request.Sent.clone_sent(s: google.request.Sent) -> google.request.Sent { google.request.Sent { url: s.url.clone(), headers: s.headers.clone(), body: s.body.clone(), gather: s.gather } }
+
+const HI: str = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}"
+
+test "the envelope, the address and the headers" {
+    let s = go("gemini-4-neon(high)", HI, .Generate, who(), [])
+    assert s.url == "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent" && !s.gather
+    assert s.headers == [("Content-Type", "application/json"), ("Authorization", "Bearer tok"), ("User-Agent", "blood-proxy")]
+    let j = google.json.known(s.body)
+    assert j.str_at("model") == "gemini-4-neon" && j.str_at("project") == "proj" && j.str_at("requestType") == "agent" && j.str_at("requestId") == "agent/uuid"
+    assert j.str_at("request.generationConfig.thinkingConfig.thinkingLevel") == "HIGH" && j.str_at("request.sessionId") != ""
+    assert go("gemini-4-neon", HI, .Stream, who(), []).url.ends_with(":streamGenerateContent?alt=sse")
+    assert go("gemini-4-neon", HI, .Count, who(), []).url.ends_with(":countTokens")
+}
+
+test "asking for the catalogue names the project and the kind of sign-in" {
+    let a = who()
+    a.unified = true
+    let s = google.request.ask_catalog(a)
+    assert s.url == "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels" && s.body == "{\"project\":\"proj\"}"
+    assert s.headers.contains(("X-Aicode-Account-Track", "consumer")) && !google.request.ask_catalog(who()).headers.any({ h => h.0 == "X-Aicode-Account-Track" })
+}
+
+test "nothing says it is Google's desktop app" {
+    let s = go("gemini-4-neon", HI, .Generate, who(), [("User-Agent", "antigravity/1.0 darwin/arm64"), ("X-Client-Name", "antigravity")])
+    assert !s.body.contains("antigravity") && !s.body.contains("userAgent") && !s.body.contains("labels") && !s.body.contains("cascade") && !s.body.contains("trajectory")
+    for h in s.headers { assert !h.1.contains("antigravity") }
+}
+
+test "models that only stream are streamed and gathered" {
+    let s = go("gemini-3-pro-image", HI, .Generate, who(), [])
+    assert s.gather && s.url.ends_with(":streamGenerateContent?alt=sse") && !go("gemini-3-pro-image", HI, .Stream, who(), []).gather
+}
+
+priv fn at(u: str) -> str { google.request.address(google.request.Account { token: "t", project: "", base_url: u.clone() }) }
+
+test "an account's own address is used, unless it speaks another protocol" {
+    assert at("https://eu.example.com/") == "https://eu.example.com" && at("") == google.request.DAILY && at("https://aicode.googleapis.com") == google.request.DAILY
+}
+
+test "what Google would refuse is refused here, with its reason" {
+    let bare = google.request.Account { token: " ", project: "p" }
+    assert go("gemini-4-neon", HI, .Generate, bare, []).url == "401 missing access token"
+    assert go("gemini-4-neon(what)", HI, .Generate, who(), []).url == "400 level \"what\" not supported, valid levels: low, medium, high, xhigh"
+    let orphan = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"q\"}]},{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"f\",\"args\":{}}}]},{\"role\":\"model\",\"parts\":[{\"text\":\"well\"}]}]}"
+    assert go("gemini-4-neon", orphan, .Generate, who(), []).url.starts_with("400 antigravity executor: invalid Gemini function call history")
+    assert !go("gemini-4-neon", orphan, .Count, who(), []).url.starts_with("400")
+}
+
+test "a signature from another account is taken out, and the first call gets the stand-in" {
+    let sig = "EgoKCAECAwQFBgcI"
+    let body = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"q\"}]},{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"c\",\"name\":\"f\",\"args\":{}},\"thoughtSignature\":\"$sig\"}]},{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"id\":\"c\",\"name\":\"f\",\"response\":{}}}]}]}"
+    let model = google.admit("gemini-4-neon") catch { google.NotGoogle { .. } => { assert false; return } }
+    let e = google.request.build(google.Choice { model: model.clone(), asked: model.clone() }, google.json.known(body), .Gemini, .None, .Generate) catch { google.request.BadRequest { .. } => { assert false; return } }
+    assert google.request.replays(e) == [sig.clone()]
+    google.request.disown(mut e, ["other"])
+    assert google.request.replays(e) == [sig.clone()]
+    google.request.disown(mut e, [sig.clone()])
+    assert google.request.replays(e).len() == 0 && e.json.encode().contains(google.signature.SKIP)
+}
+
+test "a chat client's tool call gets its signature back by its id" {
+    let answer = google.json.known("{\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"call:1\",\"name\":\"f\",\"args\":{}},\"thoughtSignature\":\"EgoKCAECAwQFBgcI\"}]}}]}}")
+    let kept = google.chat.keep(answer)
+    assert kept.len() == 1
+    let env = google.json.known("{\"request\":{\"contents\":[{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_1\",\"name\":\"f\"},\"thoughtSignature\":\"x\"},{\"functionCall\":{\"id\":\"call_2\",\"name\":\"f\"}}]}]}}")
+    google.chat.give_back(mut env, kept)
+    assert env.str_at("request.contents.0.parts.0.thoughtSignature") == "EgoKCAECAwQFBgcI" && !env.has("request.contents.0.parts.1.thoughtSignature")
+}
+
+priv fn asked(a: str) -> str { match google.api.route(a) { .Call(c) => "${c.model} ${c.verb}", .NoVerb => "none", .Unknown(v) => "?$v" } }
+
+test "paths, queries and the list of models" {
+    assert asked("/gemini-4-neon:generateContent") == "gemini-4-neon Verb.Generate" && asked("gemini-4-neon(high):streamGenerateContent") == "gemini-4-neon(high) Verb.Stream"
+    assert asked("a:b:countTokens") == "a:b Verb.Count" && asked("gemini-4-neon:embedContent") == "?embedContent"
+    for bad in ["", "gemini-4-neon", ":generateContent", "gemini-4-neon:"] { assert asked(bad) == "none" }
+    assert google.api.alt_of([("alt", "sse")]) == "" && google.api.alt_of([("$$alt", "json")]) == "json" && google.api.alt_of([("$$alt", "json"), ("alt", "sse")]) == ""
+    let model = google.admit("gemini-4-neon") catch { google.NotGoogle { .. } => { assert false; return } }
+    let one = google.api.one([google.api.Offer { model: model.clone(), reads: 10 }], "models/gemini-4-neon")
+    assert one == .Some("{\"name\":\"models/gemini-4-neon\",\"displayName\":\"gemini-4-neon\",\"description\":\"gemini-4-neon\",\"inputTokenLimit\":10,\"supportedGenerationMethods\":[\"generateContent\",\"countTokens\"]}")
+    assert google.api.error_frame(429, "slow", "") == "{\"error\":{\"code\":429,\"message\":\"slow\",\"status\":\"RESOURCE_EXHAUSTED\"}}\n\n"
+}

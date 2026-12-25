@@ -1,0 +1,41 @@
+/// Putting new facts into an account file without losing what someone else wrote there.
+namespace accounts
+
+/// Fields that belong to one sign-in and must not be carried over to the next.
+pub fn is_token_field(key: str) -> bool {
+    let k = std.text.lower(key.bare())
+    for t in ["access_token", "refresh_token", "id_token", "session_id", "expired", "last_refresh", "expires_in", "timestamp", "refresh_expires_at",
+        "token_type", "user_code", "verification_uri", "verification_uri_complete", "dpop"] { if t == k { return true } }
+    false
+}
+
+/// Carries the owner's own settings from the file a new sign-in replaces. Tokens and anything that
+/// describes the old sign-in stay behind, and a field the new one already has wins.
+pub fn keep_settings(mut fresh: std.json.Value, old: std.json.Value, p: Provider) {
+    let scope_known = fresh.get_view("aicode_scope_granted")
+    let scope_denied = match scope_known { .Some(v) => v.as_bool() == .Some(false), .None => false }
+    for k in keys_of(old) {
+        let low = std.text.lower(k.bare())
+        if is_token_field(k) || (low == "auth_kind" && !says_api_key(fresh)) { continue }
+        if p is .Antigravity {
+            if low == "scope" || low == "aicode_scope_granted" || low == "oauth_client" || low == "unified" || low == "client_id" { continue }
+            if low == "antigravity_capability_hints" && scope_denied { continue }
+        }
+        if p is .Claude && (low == "organization_type" || low == "rate_limit_tier") { continue }
+        if !has_key(fresh, k) { put(mut fresh, k, old.get(k) ?? std.json.Value.Null) }
+    }
+}
+
+/// Anthropic's plan fields. A profile's word is final, blank or not; a token answer only adds, and a new
+/// plan without a tier drops the old tier.
+pub fn put_plan(mut doc: std.json.Value, org_type: str, tier: str, from_profile: bool) {
+    let (o, t) = (org_type.bare(), tier.bare())
+    if from_profile {
+        if o == "" { drop_key(mut doc, "organization_type") } else { put_text(mut doc, "organization_type", o) }
+        if t == "" { drop_key(mut doc, "rate_limit_tier") } else { put_text(mut doc, "rate_limit_tier", t) }
+        return
+    }
+    let old = field(doc, "organization_type")
+    if o != "" { put_text(mut doc, "organization_type", o) }
+    if t != "" { put_text(mut doc, "rate_limit_tier", t) } else if o != "" && old != "" && o != old { drop_key(mut doc, "rate_limit_tier") }
+}

@@ -1,0 +1,471 @@
+/// Config files as streams of YAML documents. Only the first is used; the rest are checked and kept
+/// byte for byte. Edits here change one setting without disturbing anchors that others share.
+namespace settings
+
+/// A file that was read and checked.
+pub struct Stream { tree: settings.yml.Tree, docs: Vec<u32> }
+
+/// Files nested deeper than this, counting through aliases, are refused. Go allows 10000, on a stack
+/// that grows.
+priv const MAX_DEPTH: u64 = 1000
+priv const MAX_ALIAS_DEPTH: i64 = 1000
+priv const MAX_ALIAS_NODES: i64 = 100000
+priv const MAX_ALIAS_BYTES: i64 = 67108864
+
+pub fn read_stream(data: [u8]) -> Stream fails { Refused } {
+    let r = settings.yml.Reader.new(data)
+    r.max_depth = MAX_DEPTH
+    let s = Stream { tree: settings.yml.Tree.new(), docs: [] }
+    loop {
+        let n = s.docs.len() + 1
+        let found = r.next(mut s.tree) catch { b => { fail Refused { message: "parse config document $n: ${without_name(b.message)}" } } }
+        let .Some(doc) = found else { break }
+        check_document(mut s.tree, doc) catch { e => { fail Refused { message: "parse config document $n: ${e.message}" } } }
+        s.docs.push(doc)
+    }
+    s
+}
+
+/// A password that starts with `*` reads as an alias, so the name in this error may be a secret.
+priv fn without_name(s: str) -> str {
+    if s.starts_with("yaml: unknown anchor '") { "yaml: unknown anchor referenced" } else { s.clone() }
+}
+
+/// The first document's root node.
+priv fn root_of(s: Stream) -> u32 { s.tree.child(s.docs[0], 0) }
+
+priv fn check_document(mut t: settings.yml.Tree, doc: u32) fails { Refused } {
+    let anchors: Map<str, u32> = Map.new()
+    check_anchors(t, doc, mut anchors)?
+    check_shape(mut t, doc)?
+}
+
+/// An alias may only name an anchor of its own document, and the latest one of that name.
+priv fn check_anchors(t: settings.yml.Tree, id: u32, mut anchors: Map<str, u32>) fails { Refused } {
+    let n: view settings.yml.Node = t.nodes[id.to_u64()]
+    if n.anchor != "" { anchors.insert(n.anchor.clone(), id) }
+    if n.kind == .Alias && anchors.lookup(n.value) != .Some(n.alias) {
+        fail Refused { message: "alias on line ${n.line} has no matching anchor in this document" }
+    }
+    for c in n.content { check_anchors(t, c, mut anchors)? }
+}
+
+priv fn check_shape(mut t: settings.yml.Tree, root: u32) fails { Refused } {
+    let seen: Map<u32, Cost> = Map.new()
+    let extra = Extra {}
+    let _ = alias_cost(t, root, 1, mut seen, mut extra)?
+    let out: Val = .Null
+    if !has_encoded_key(t, root) { return decode_node(t, root, T_ANY, mut out)? }
+    // Keys written as aliases or in base64 can repeat each other without looking alike.
+    let copy = t.copy_deep(root)
+    plain_keys(mut t, copy)?
+    decode_node(t, copy, T_ANY, mut out)?
+}
+
+priv fn has_encoded_key(t: settings.yml.Tree, id: u32) -> bool {
+    let n: view settings.yml.Node = t.nodes[id.to_u64()]
+    for i in 0..n.content.len() {
+        if n.kind == .Mapping && i % 2 == 0 && is_encoded_key(t, n.content[i]) { return true }
+        if has_encoded_key(t, n.content[i]) { return true }
+    }
+    false
+}
+
+priv fn is_encoded_key(t: settings.yml.Tree, id: u32) -> bool {
+    let to = t.deref(id)
+    t.kind(to) == .Scalar && (t.kind(id) == .Alias || t.short_tag(to) == "!!binary")
+}
+
+priv fn plain_keys(mut t: settings.yml.Tree, id: u32) fails { Refused } {
+    let map = t.kind(id) == .Mapping
+    for i in 0..t.len(id) {
+        let c = t.child(id, i)
+        if map && i % 2 == 0 && is_encoded_key(t, c) {
+            let k = t.nodes[t.deref(c).to_u64()].clone()
+            k.anchor = ""
+            let fresh = t.add(move k)
+            plain_key(mut t, fresh, t.kind(c) == .Alias)?
+            t.nodes[id.to_u64()].content[i] = fresh
+        }
+        plain_keys(mut t, c)?
+    }
+}
+
+/// Turns a base64 key into text, and an aliased `<<` into an ordinary key.
+priv fn plain_key(mut t: settings.yml.Tree, id: u32, aliased: bool) fails { Refused } {
+    if t.kind(id) == .Scalar && t.short_tag(id) == "!!binary" {
+        let s = scalar_text(t, id)?
+        t.nodes[id.to_u64()].value = move s
+        t.nodes[id.to_u64()].tag = "!!str"
+        t.nodes[id.to_u64()].style = settings.yml.DOUBLE
+    } else if aliased && is_merge_key(t, id) {
+        t.nodes[id.to_u64()].tag = "!!str"
+        t.nodes[id.to_u64()].style = settings.yml.SINGLE
+    }
+}
+
+priv fn is_merge_key(t: settings.yml.Tree, id: u32) -> bool {
+    t.kind(id) == .Scalar && t.value(id) == "<<" && t.short_tag(id) == "!!merge"
+}
+
+priv fn scalar_text(t: settings.yml.Tree, id: u32) -> str fails { Refused } {
+    if t.short_tag(id) != "!!binary" { return t.text(id) }
+    binary_value(t.value(id))?
+}
+
+/// As `scalar_text`, for documents whose base64 was already checked.
+priv fn known_text(t: settings.yml.Tree, id: u32) -> str { scalar_text(t, id) ?? "" }
+
+@derive(Copy)
+priv struct Cost { nodes: i64 = 0, bytes: i64 = 0, depth: i64 = 0 }
+@derive(Copy)
+priv struct Extra { nodes: i64 = 0, bytes: i64 = 0 }
+
+/// Refuses cycles and aliases that would expand to something huge, and checks keys the decoder can miss.
+priv fn alias_cost(t: settings.yml.Tree, id: u32, depth: i64, mut seen: Map<u32, Cost>, mut extra: Extra) -> Cost fails { Refused } {
+    if depth > MAX_ALIAS_DEPTH { fail Refused { message: "config YAML exceeds maximum alias expansion depth" } }
+    let n: view settings.yml.Node = t.nodes[id.to_u64()]
+    if seen.lookup(id) is .Some(known) {
+        if known.nodes == 0 { fail Refused { message: "cyclic YAML alias at line ${n.line}" } }
+        return known
+    }
+    seen.insert(id, Cost {})
+    let c = Cost { nodes: 1, bytes: (n.value.len() + n.tag.len() + n.head.len() + n.line_comment.len() + n.foot.len()).to_i64(), depth: 1 }
+    if n.kind == .Alias {
+        if n.alias == settings.yml.NONE { fail Refused { message: "missing YAML alias target at line ${n.line}" } }
+        let to = alias_cost(t, n.alias, depth + 1, mut seen, mut extra)?
+        extra.nodes += to.nodes
+        extra.bytes += to.bytes
+        if extra.nodes > MAX_ALIAS_NODES || extra.bytes > MAX_ALIAS_BYTES { fail Refused { message: "config YAML exceeds maximum alias expansion size" } }
+        c.nodes += to.nodes
+        c.bytes += to.bytes
+        c.depth += to.depth
+    }
+    for child in n.content {
+        let k = alias_cost(t, child, depth + 1, mut seen, mut extra)?
+        c.nodes += k.nodes
+        c.bytes += k.bytes
+        c.depth = std.num.max(c.depth, k.depth + 1)
+    }
+    if depth + c.depth - 1 > MAX_ALIAS_DEPTH { fail Refused { message: "config YAML exceeds maximum alias expansion depth" } }
+    if n.kind == .Mapping { check_keys(t, id)? }
+    if n.kind == .Scalar && t.short_tag(id) == "!!binary" { let _ = scalar_text(t, id)? }
+    seen.insert(id, c)
+    c
+}
+
+priv fn check_keys(t: settings.yml.Tree, id: u32) fails { Refused } {
+    let lines: Map<str, i64> = Map.new()
+    let i: u64 = 0
+    while i + 1 < t.len(id) {
+        let k = t.child(id, i)
+        let v = t.deref(t.child(id, i + 1))
+        i += 2
+        let to = t.deref(k)
+        let line = t.nodes[k.to_u64()].line
+        let name = if t.kind(to) == .Scalar { "s${scalar_text(t, to)?}" } else { "${t.kind(k)} ${t.value(k)}" }
+        if lines.lookup(name) is .Some(before) { fail Refused { message: "mapping key on line $line already defined at line $before" } }
+        lines.insert(move name, line)
+        if !is_merge_key(t, k) { continue }
+        if t.kind(v) == .Sequence {
+            for m in t.nodes[v.to_u64()].content {
+                if t.kind(t.deref(m)) != .Mapping { fail Refused { message: "invalid YAML merge value at line ${t.nodes[m.to_u64()].line}" } }
+            }
+        } else if t.kind(v) != .Mapping {
+            fail Refused { message: "invalid YAML merge value at line ${t.nodes[v.to_u64()].line}" }
+        }
+    }
+}
+
+/// Whether `marker` stands at `i` with a separator after it.
+priv fn marker_at(b: [u8], i: u64, marker: u8) -> bool {
+    if i + 3 > b.len || b[i] != marker || b[i + 1] != marker || b[i + 2] != marker { return false }
+    i + 3 == b.len || b[i + 3] == ' ' || b[i + 3] == '\t' || break_len(b, i + 3) > 0
+}
+
+priv fn break_len(b: [u8], i: u64) -> u64 {
+    if i >= b.len { return 0 }
+    if b[i] == '\n' { return 1 }
+    if b[i] == '\r' { return if i + 1 < b.len && b[i + 1] == '\n' { 2 } else { 1 } }
+    if b[i] == 0xc2 && i + 1 < b.len && b[i + 1] == 0x85 { return 2 }
+    if b[i] == 0xe2 && i + 2 < b.len && b[i + 1] == 0x80 && (b[i + 2] == 0xa8 || b[i + 2] == 0xa9) { return 3 }
+    0
+}
+
+/// Where the first document ends: at its `...`, or at the `---` of the second.
+priv fn suffix_from(b: [u8], second_line: i64) -> u64 {
+    let line: i64 = 1
+    let i: u64 = 0
+    while i < b.len {
+        let at = if line == 1 && b.len >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { i + 3 } else { i }
+        if marker_at(b, at, '.') || second_line == line && marker_at(b, at, '-') { return i }
+        while i < b.len && break_len(b, i) == 0 { i += 1 }
+        if i == b.len { break }
+        i += break_len(b, i)
+        line += 1
+    }
+    b.len
+}
+
+/// Writes the first document again and keeps the rest of the file as it was, in its own encoding.
+priv fn write_stream(s: Stream, original: [u8]) -> Vec<u8> fails { Refused } {
+    let first = s.tree.write(s.docs[0], 2) catch { b => { fail yaml_refused(b) } }
+    let second: i64 = if s.docs.len() > 1 { s.tree.nodes[s.docs[1].to_u64()].line } else { -1 }
+    let little = original.len >= 2 && original[0] == 0xff && original[1] == 0xfe
+    let big = original.len >= 2 && original[0] == 0xfe && original[1] == 0xff
+    let out: Vec<u8> = []
+    if little || big {
+        let whole = utf16_text(original, big)
+        let from = suffix_from(whole, second)
+        out = utf16_bytes(first, big)
+        if from == whole.len() {
+            if s.docs.len() > 1 { fail Refused { message: "cannot preserve subsequent config documents" } }
+            return out
+        }
+        // The suffix is copied, not converted, so its bytes stay the same.
+        let units: u64 = 0
+        for c in whole[..from].chars() { units += if c >= 0x10000 { 2 } else { 1 } }
+        let rest = original[2 + 2 * units..].to_vec()
+        out.append_copy(rest)
+        return out
+    }
+    if original.len >= 3 && original[0] == 0xef && original[1] == 0xbb && original[2] == 0xbf { out = [0xef, 0xbb, 0xbf] }
+    out.append_copy(std.bytes.of_str(first))
+    let from = suffix_from(original, second)
+    if from == original.len {
+        if s.docs.len() > 1 { fail Refused { message: "cannot preserve subsequent config documents" } }
+        return out
+    }
+    let rest = original[from..].to_vec()
+    out.append_copy(rest)
+    out
+}
+
+priv fn utf16_text(b: [u8], big: bool) -> str {
+    let out: str = ""
+    let i: u64 = 2
+    let low: u64 = if big { 1 } else { 0 }
+    while i + 1 < b.len {
+        let c = b[i + low].to_u32() + (b[i + 1 - low].to_u32() << 8)
+        i += 2
+        if c >= 0xd800 && c < 0xdc00 && i + 1 < b.len {
+            let d = b[i + low].to_u32() + (b[i + 1 - low].to_u32() << 8)
+            i += 2
+            c = 0x10000 + ((c & 0x3ff) << 10) + (d & 0x3ff)
+        }
+        out.push_scalar(c)
+    }
+    out
+}
+
+priv fn utf16_bytes(s: str, big: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_unit(mut out, 0xfeff, big)
+    for c in s.chars() {
+        if c >= 0x10000 {
+            push_unit(mut out, 0xd800 + ((c - 0x10000) >> 10), big)
+            push_unit(mut out, 0xdc00 + ((c - 0x10000) & 0x3ff), big)
+        } else {
+            push_unit(mut out, c, big)
+        }
+    }
+    out
+}
+
+priv fn push_unit(mut out: Vec<u8>, u: u32, big: bool) {
+    let hi = (u >> 8).to_u8()
+    let lo = (u & 0xff).to_u8()
+    if big { out.push(hi); out.push(lo) } else { out.push(lo); out.push(hi) }
+}
+
+/// The index of a key written in this very mapping, not one merged into it.
+priv fn direct_key(t: settings.yml.Tree, map: u32, name: str) -> Option<u64> {
+    if map == settings.yml.NONE || t.kind(map) != .Mapping { return .None }
+    let i: u64 = 0
+    while i + 1 < t.len(map) {
+        let k = t.child(map, i)
+        let to = t.deref(k)
+        if !is_merge_key(t, k) && t.kind(to) == .Scalar && known_text(t, to) == name { return .Some(i) }
+        i += 2
+    }
+    .None
+}
+
+/// Every definition of a key, the winning one first and then those it hides.
+priv fn entries(t: settings.yml.Tree, id: u32, name: str, mut out: Vec<u32>) {
+    let map = t.deref(id)
+    if map == settings.yml.NONE || t.kind(map) != .Mapping { return }
+    if direct_key(t, map, name) is .Some(i) { out.push(t.child(map, i + 1)) }
+    let i: u64 = 0
+    while i + 1 < t.len(map) {
+        if is_merge_key(t, t.child(map, i)) {
+            let from = t.deref(t.child(map, i + 1))
+            if t.kind(from) == .Sequence { for c in t.nodes[from.to_u64()].content { entries(t, c, name, mut out) } } else { entries(t, from, name, mut out) }
+        }
+        i += 2
+    }
+}
+
+/// The value in force at a path, seen through aliases and merges, or `NONE`.
+priv fn effective(t: settings.yml.Tree, root: u32, path: str) -> u32 {
+    let at = root
+    for name in path.split(".") {
+        let found: Vec<u32> = []
+        entries(t, at, name, mut found)
+        if found.len() == 0 { return settings.yml.NONE }
+        at = t.deref(found[0])
+    }
+    at
+}
+
+/// A copy that shares nothing with an anchor.
+priv fn detached(mut t: settings.yml.Tree, id: u32) -> u32 {
+    let to = t.deref(id)
+    let n = t.nodes[to.to_u64()].clone()
+    n.anchor = ""
+    if to != id {
+        n.head = t.nodes[id.to_u64()].head.clone()
+        n.line_comment = t.nodes[id.to_u64()].line_comment.clone()
+        n.foot = t.nodes[id.to_u64()].foot.clone()
+    }
+    let map = n.kind == .Mapping
+    let fresh = t.add(move n)
+    for i in 0..t.len(to) {
+        let c = t.child(to, i)
+        let k = detached(mut t, c)
+        if map && i % 2 == 0 && t.kind(c) == .Alias && is_merge_key(t, k) {
+            t.nodes[k.to_u64()].tag = "!!str"
+            t.nodes[k.to_u64()].style = settings.yml.SINGLE
+        }
+        t.nodes[fresh.to_u64()].content[i] = k
+    }
+    fresh
+}
+
+priv fn gather(t: settings.yml.Tree, id: u32, mut out: Set<u32>) {
+    for c in t.nodes[id.to_u64()].content { out.insert(c); gather(t, c, mut out) }
+}
+
+/// Gives every alias of a node that is about to change its own copy of the old value.
+priv fn protect(mut t: settings.yml.Tree, root: u32, target: u32, subtree: bool) {
+    let targets: Set<u32> = Set.new()
+    targets.insert(target)
+    if subtree { gather(t, target, mut targets) }
+    protect_walk(mut t, root, targets)
+}
+
+priv fn protect_walk(mut t: settings.yml.Tree, id: u32, targets: Set<u32>) {
+    let map = t.kind(id) == .Mapping
+    for i in 0..t.len(id) {
+        let c = t.child(id, i)
+        if t.kind(c) == .Alias && targets.contains(t.nodes[c.to_u64()].alias) {
+            let own = detached(mut t, c)
+            if map && i % 2 == 0 && is_merge_key(t, own) {
+                t.nodes[own.to_u64()].tag = "!!str"
+                t.nodes[own.to_u64()].style = settings.yml.SINGLE
+            }
+            t.nodes[id.to_u64()].content[i] = own
+        } else {
+            protect_walk(mut t, c, targets)
+        }
+    }
+}
+
+priv fn append_pair(mut t: settings.yml.Tree, map: u32, key: str, value: u32) {
+    let k = t.scalar("!!str", key)
+    t.nodes[map.to_u64()].content.push(k)
+    t.nodes[map.to_u64()].content.push(value)
+}
+
+/// Sets a text value, creating the sections above it.
+priv fn set_scalar(mut t: settings.yml.Tree, root: u32, path: str, value: str) {
+    let parts = path.split(".")
+    let node = root
+    let last = parts.len() - 1
+    for p in 0..last {
+        let key = parts[p].clone()
+        let found = direct_key(t, node, key)
+        let .Some(i) = found else {
+            let was = effective(t, node, key)
+            let child = if was != settings.yml.NONE && t.kind(was) == .Mapping { detached(mut t, was) } else { t.mapping() }
+            append_pair(mut t, node, key, child)
+            node = child
+            continue
+        }
+        let child = t.child(node, i + 1)
+        let c = child.to_u64()
+        if t.kind(child) == .Mapping {
+            if t.nodes[c].anchor != "" { protect(mut t, root, child, false) }
+        } else {
+            let alias = t.nodes[c].alias
+            let fresh = t.mapping()
+            t.nodes[fresh.to_u64()].line_comment = t.nodes[c].line_comment.clone()
+            if t.kind(child) == .Alias && t.kind(alias) == .Mapping {
+                // Merge the shared mapping into a private one and override there.
+                let k = t.scalar("!!merge", "<<")
+                let v = t.add(settings.yml.Node { kind: .Alias, value: t.text(child), alias })
+                t.nodes[fresh.to_u64()].content = [k, v]
+            } else {
+                protect(mut t, root, child, true)
+            }
+            t.nodes[node.to_u64()].content[i + 1] = fresh
+            child = fresh
+        }
+        node = child
+    }
+    let key = parts[last].clone()
+    match direct_key(t, node, key) {
+        .Some(i) => {
+            let child = t.child(node, i + 1)
+            protect(mut t, root, child, true)
+            let c = child.to_u64()
+            t.nodes[c].kind = .Scalar
+            t.nodes[c].tag = "!!str"
+            t.nodes[c].value = value.clone()
+            t.nodes[c].alias = settings.yml.NONE
+            t.nodes[c].content = []
+            t.nodes[c].style &= settings.yml.SINGLE | settings.yml.DOUBLE | settings.yml.TAGGED
+        },
+        .None => {
+            let v = t.scalar("!!str", value)
+            append_pair(mut t, node, key, v)
+        },
+    }
+}
+
+priv fn cut_pair(mut t: settings.yml.Tree, map: u32, i: u64) {
+    let _ = try t.nodes[map.to_u64()].content.remove(i)
+    let _ = try t.nodes[map.to_u64()].content.remove(i)
+}
+
+/// Removes a key that is written at this path. One that is only merged in stays with its owner.
+priv fn remove_path(mut t: settings.yml.Tree, root: u32, path: str, only_empty: bool) -> bool {
+    let parts = path.split(".")
+    let current = root
+    let parents: Vec<u32> = []
+    for p in 0..parts.len() {
+        let .Some(i) = direct_key(t, current, parts[p]) else { return false }
+        let child = t.child(current, i + 1)
+        if p + 1 < parts.len() {
+            parents.push(current)
+            current = child
+            continue
+        }
+        if only_empty && t.short_tag(child) != "!!null" && (t.kind(child) != .Mapping || t.len(child) != 0) { return false }
+        for up in parents { if t.nodes[up.to_u64()].anchor != "" { protect(mut t, root, up, false) } }
+        if t.nodes[current.to_u64()].anchor != "" { protect(mut t, root, current, false) }
+        protect(mut t, root, t.child(current, i), true)
+        protect(mut t, root, child, true)
+        cut_pair(mut t, current, i)
+        let j = parents.len()
+        while j > 0 && t.len(current) == 0 && t.nodes[current.to_u64()].anchor == "" {
+            j -= 1
+            current = parents[j]
+            let .Some(k) = direct_key(t, current, parts[j]) else { break }
+            protect(mut t, root, t.child(current, k), true)
+            cut_pair(mut t, current, k)
+        }
+        return true
+    }
+    false
+}

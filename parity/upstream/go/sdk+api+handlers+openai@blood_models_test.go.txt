@@ -1,0 +1,140 @@
+package openai
+
+import (
+	"fmt"
+	"math/rand"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
+	"github.com/gin-gonic/gin"
+	blood "github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
+	claudemodels "github.com/router-for-me/CLIProxyAPI/v8/internal/client/claude/models"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	claudeapi "github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/claude"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+)
+
+func entryOf(m *registry.ModelInfo) []byte {
+	b, _ := json.Marshal(m)
+	return b
+}
+
+// TestBloodModels serves random sets of models through Go's registry and real handlers.
+func TestBloodModels(t *testing.T) {
+	gin.SetMode(gin.ReleaseMode)
+	d := blood.NewDiff(t)
+	r := rand.New(rand.NewSource(41))
+	reg := registry.GetGlobalRegistry()
+	families := map[string][]*registry.ModelInfo{
+		"claude":      registry.GetStaticModelDefinitionsByChannel("claude"),
+		"codex":       registry.GetCodexProModels(),
+		"antigravity": registry.GetStaticModelDefinitionsByChannel("antigravity"),
+	}
+	// What the package itself says each account serves.
+	for family, want := range map[string][]*registry.ModelInfo{"claude": families["claude"], "codex-pro": families["codex"], "codex-free": registry.GetCodexFreeModels(), "codex-plus": registry.GetCodexPlusModels(), "codex-team": registry.GetCodexTeamModels()} {
+		got := blood.Call("models.served", []byte(family))
+		d.Same("served", family, fmt.Sprint(len(want)), fmt.Sprint(len(got)))
+		for i := range got {
+			var m registry.ModelInfo
+			if err := json.Unmarshal(got[i], &m); err != nil {
+				t.Fatal(err)
+			}
+			d.Same("served.entry", family, string(entryOf(want[i])), string(entryOf(&m)))
+		}
+	}
+	// A set of models is a big input: 50 of them count as one here.
+	n := blood.N() / 50
+	for i := 0; i < n; i++ {
+		var args [][]byte
+		version := blood.Pick(r, "", "0.177.0", "0.177.0-alpha.3", "0.176.9", "0.143.0", "v0.144", "x", "1")
+		plain := r.Intn(2) == 0
+		args = append(args, []byte(version), []byte(map[bool]string{true: "1"}[plain]))
+		var clients []string
+		for name, all := range families {
+			if r.Intn(4) == 0 {
+				continue
+			}
+			var some []*registry.ModelInfo
+			keep := r.Intn(4)
+			for _, m := range all {
+				if keep == 0 || r.Intn(3) > 0 {
+					if name == "antigravity" && taken(m.ID, families) {
+						continue
+					}
+					some = append(some, m)
+				}
+			}
+			if len(some) > 0 && r.Intn(3) == 0 {
+				// The operator's own name for one of them.
+				alias := *some[r.Intn(len(some))]
+				alias.MetadataModelID, alias.ID, alias.DisplayName = alias.ID, "own-name-"+name, blood.Pick(r, "Own name", alias.DisplayName, "")
+				some = append(some, &alias)
+			}
+			reg.RegisterClient("blood-"+name, name, some)
+			clients = append(clients, "blood-"+name)
+			for _, m := range some {
+				entry := ojson.NewDoc(entryOf(m))
+				if m.MetadataModelID != "" {
+					_ = entry.Set("like", m.MetadataModelID)
+				}
+				args = append(args, entry.Bytes(), []byte(name))
+			}
+		}
+		got := blood.Call("models", args...)
+		in := fmt.Sprintf("version=%q plain=%v models=%d", version, plain, (len(args)-2)/2)
+		h := NewOpenAIAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
+		get := func(url string, f func(*gin.Context)) string {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest("GET", url, nil)
+			f(c)
+			return w.Body.String()
+		}
+		d.Same("openai", in, get("/v1/models", h.OpenAIModels), string(got[0]))
+		menu, _ := json.Marshal(claudemodels.BuildResponse(claudeapi.NewClaudeCodeAPIHandler(h.BaseAPIHandler).Models(), plain))
+		d.Same("claude", in, string(menu), string(got[1]))
+		want := get("/v1/models?client_version="+version, h.OpenAIModels)
+		if want != string(got[2]) {
+			// Show the first model that differs, not the whole list.
+			a, b := strings.Split(want, `{"additional_speed_tiers"`), strings.Split(string(got[2]), `{"additional_speed_tiers"`)
+			for k := range a {
+				if k >= len(b) || a[k] != b[k] {
+					at := 0
+					for k < len(b) && at < len(a[k]) && at < len(b[k]) && a[k][at] == b[k][at] {
+						at++
+					}
+					from := max(0, at-300)
+					d.Same("codex", in, a[k][from:min(len(a[k]), at+300)], b[min(k, len(b)-1)][min(from, len(b[min(k, len(b)-1)])):])
+					break
+				}
+			}
+		} else {
+			d.Same("codex", in, "", "")
+		}
+		for _, c := range clients {
+			reg.UnregisterClient(c)
+		}
+	}
+	for i := 0; i < blood.N(); i++ {
+		id := blood.Pick(r, "", "claude-", "claude-fable-5-dd-", "claude-fable-5-dd-", "gpt-") + blood.Pick(r, "", "abc", "é-1", "x(high)", "(", "a)", "nul-6-tpg") + blood.Pick(r, "", "(high)", "()")
+		got := blood.Call("models.menu", []byte(id))
+		d.Same("menu.id", id, claudemodels.EnsureClaudeModelIDPrefix(id), string(got[0]))
+		d.Same("menu.resolve", id, claudemodels.ResolveClaudeModelIDPrefix(id), string(got[1]))
+	}
+	d.Done()
+}
+
+func taken(id string, families map[string][]*registry.ModelInfo) bool {
+	for _, name := range []string{"claude", "codex"} {
+		for _, m := range families[name] {
+			if m.ID == id {
+				return true
+			}
+		}
+	}
+	return false
+}

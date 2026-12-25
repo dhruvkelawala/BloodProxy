@@ -1,0 +1,359 @@
+/// The model lists clients ask for: `/v1/models` for OpenAI, Claude Code and Codex.
+namespace upstream
+
+/// A model on offer.
+pub struct Served {
+    /// Its catalogue entry, in the form of Go's `models.json`.
+    pub entry: str,
+    /// Who answers for it: `claude`, `codex`, or another provider's name.
+    pub by: Vec<str>,
+    /// The catalogue's name for the model, when `entry` offers it under another one.
+    pub like: str = "",
+}
+
+/// Codex answers these too, though the catalogue doesn't list them.
+const IMAGE_MODELS: str = "1.5 2 2.5-flare 2.5-sunburst 2.5 2.6-flare 2.6-sunburst 2.6"
+
+/// The models of one kind of account: `claude`, or `codex-` and the plan.
+pub fn served(family: str) -> Vec<Served> {
+    let by: str = if family.starts_with("codex") { "codex" } else { family.clone() }
+    let out: Vec<Served> = []
+    for m in json(catalog_text(family)).items() { out.push(Served { entry: text_of(m.raw), by: [by.clone()] }) }
+    if by != "codex" { return out }
+    for v in IMAGE_MODELS.split(" ") {
+        let id: str = "gpt-image-$v"
+        out.push(Served { entry: "{\"id\":\"$id\",\"object\":\"model\",\"created\":1704067200,\"owned_by\":\"openai\",\"type\":\"openai\",\"display_name\":\"GPT Image ${v.replace("-flare", " Flare").replace("-sunburst", " Sunburst")}\",\"version\":\"$id\"}", by: ["codex"] })
+    }
+    out
+}
+
+/// The models in order of their ids, each once.
+priv fn in_order(models: Vec<Served>) -> Vec<Served> {
+    let out: Vec<Served> = []
+    let ids: Vec<str> = []
+    for m in models {
+        let id = json(m.entry).get("id").text()
+        let at = NOWHERE
+        for i in 0..ids.len() { if ids[i] == id { at = i } }
+        if at == NOWHERE { ids.push(id); out.push(Served { entry: m.entry.clone(), by: m.by.clone(), like: m.like.clone() }) }
+        else { for b in m.by { if !out[at].by.contains(b) { out[at].by.push(b.clone()) } } }
+    }
+    out.sort_by { a, b => trim(json(a.entry).get("id").text()).cmp(trim(json(b.entry).get("id").text())) }
+    out
+}
+
+/// JSON as Go writes a map: names sorted, and characters HTML minds escaped when `html`.
+priv fn push_tidy(mut out: std.bytes.Bytes, v: Json, html: bool) {
+    if v.is_text() { push_string(mut out, decoded(contents(v), true), html); return }
+    if v.is_number() { out.push_str(go_float(v.number())); return }
+    if v.is_array() {
+        let items = v.items()
+        out.push_byte('[')
+        for i in 0..items.len() { if i > 0 { out.push_byte(',') }; push_tidy(mut out, items[i], html) }
+        out.push_byte(']')
+        return
+    }
+    if !v.is_object() { out.push_bytes(v.raw); return }
+    let names: Vec<str> = []
+    for m in v.members() { let n = decoded(m.key, true); if !names.contains(n) { names.push(n) } }
+    names.sort_by { a, b => a.cmp(b) }
+    out.push_byte('{')
+    for i in 0..names.len() {
+        if i > 0 { out.push_byte(',') }
+        push_string(mut out, names[i], html)
+        out.push_byte(':')
+        push_tidy(mut out, v.last(names[i]), html)
+    }
+    out.push_byte('}')
+}
+
+priv fn tidy(raw: str, html: bool) -> std.bytes.Bytes { let out = std.bytes.Bytes.new(); push_tidy(mut out, json(raw), html); out }
+
+/// `GET /v1/models` for a client of OpenAI's API.
+pub fn openai_models(models: Vec<Served>) -> std.bytes.Bytes {
+    let list: Vec<str> = []
+    for m in in_order(models) {
+        let e = json(m.entry)
+        let d = doc(built("{\"id\":\"\",\"object\":\"model\",\"owned_by\":\"\"}", [("id", e.get("id").text()), ("owned_by", e.get("owned_by").text())]))
+        if e.get("created").int() > 0 { let _ = d.put_int("created", e.get("created").int()) }
+        list.push(d.str())
+    }
+    tidy("{\"object\":\"list\",\"data\":${joined(list)}}", true)
+}
+
+/// Seconds after 1970 as `2026-12-24T00:00:00Z`.
+priv fn date_of(at: i64) -> str {
+    let days = at / 86400
+    let rest = at % 86400
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    "$year-${two(month)}-${two(day)}T${two(rest / 3600)}:${two(rest % 3600 / 60)}:${two(rest % 60)}Z"
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+const MENU_PREFIX: str = "claude-fable-5-dd-"
+
+priv fn reversed(s: str) -> str {
+    let out: str = ""
+    let end = s.len()
+    while end > 0 {
+        let from = end - 1
+        while !s.is_char_boundary(from) { from -= 1 }
+        out.push(s[from..end])
+        end = from
+    }
+    out
+}
+
+/// The id Claude Code is shown for a model: its menu only takes ids that start with `claude-`.
+pub fn claude_menu_id(id: str) -> str { if id == "" || id.starts_with("claude-") { id.clone() } else { "$MENU_PREFIX${reversed(id)}" } }
+
+/// The model behind an id from Claude Code's menu. Any other id is itself.
+pub fn from_claude_menu(id: str) -> str {
+    let (base, suffix) = split_model(id)
+    if !base.starts_with(MENU_PREFIX) || base.len() == MENU_PREFIX.len() { return id.clone() }
+    let own = reversed(base[MENU_PREFIX.len()..])
+    if suffix is .Some(s) { "$own($s)" } else { own }
+}
+
+/// `GET /v1/models` for Claude Code. `plain_ids` is Go's `disable-cloaking-model-list`: without it
+/// other providers' models go by `claude_menu_id`.
+pub fn claude_models(models: Vec<Served>, plain_ids: bool) -> std.bytes.Bytes {
+    let list: Vec<(str, str, str)> = []
+    for m in in_order(models) {
+        let e = json(m.entry)
+        let own = e.get("id").text()
+        let id = if plain_ids { own.clone() } else { claude_menu_id(own) }
+        let name = e.get("display_name").text()
+        if name == "" { name = own }
+        let d = doc(built("{\"id\":\"\",\"object\":\"model\",\"owned_by\":\"\",\"type\":\"model\",\"display_name\":\"\"}", [("id", id.clone()), ("owned_by", e.get("owned_by").text()), ("display_name", name.clone())]))
+        if e.get("created").int() > 0 { let _ = d.put("created_at", date_of(e.get("created").int())) }
+        let input = e.get("context_length").int()
+        let output = e.get("max_completion_tokens").int()
+        let _ = d.put_int("max_input_tokens", if input > 0 { input } else { 200000 })
+        let _ = d.put_int("max_tokens", if output > 0 { output } else { 64000 })
+        list.push((name, id, d.str()))
+    }
+    list.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let data: Vec<str> = []
+    for x in list { data.push(x.2.clone()) }
+    let d = doc(built("{\"data\":[],\"has_more\":false,\"first_id\":\"\",\"last_id\":\"\"}", [("first_id", if list.len() == 0 { "" } else { list[0].1.clone() }), ("last_id", if list.len() == 0 { "" } else { list[list.len() - 1].1.clone() })]))
+    let _ = d.put_raw("data", joined(data))
+    tidy(d.str(), true)
+}
+
+/// The numbers of a version such as `0.177.0-alpha.1`, or none when it isn't one.
+priv fn version_parts(raw: str) -> Vec<i64> {
+    let v = trim(raw)
+    if v.starts_with("v") || v.starts_with("V") { v = v[1..].clone() }
+    v = before(before(v, "-"), "+")
+    let out: Vec<i64> = []
+    for p in v.split(".") {
+        let n = trim(p)
+        if n == "" { continue }
+        if !digits(n, false) || n.len() > 18 { return [] }
+        out.push(wrapped(n))
+    }
+    out
+}
+
+/// Whether a client is older than `than`. One that doesn't say, or not clearly, isn't.
+priv fn is_older(client: str, than: Vec<i64>) -> bool {
+    let v = version_parts(client)
+    if v.len() == 0 { return false }
+    for i in 0..(if v.len() > than.len() { v.len() } else { than.len() }) {
+        let a: i64 = if i < v.len() { v[i] } else { 0 }
+        let b: i64 = if i < than.len() { than[i] } else { 0 }
+        if a != b { return a < b }
+    }
+    false
+}
+
+/// A reasoning level as this client knows it, or "".
+priv fn level_for(raw: str, client: str) -> str {
+    let l = low(raw)
+    if one_of(l, ["none", "minimal", "low", "medium", "high", "xhigh"]) { return l }
+    if is_older(client, [0, 144, 0]) || (l == "persistent" && is_older(client, [0, 177, 0])) || !one_of(l, ["max", "ultra", "persistent"]) { "" } else { l }
+}
+
+priv fn level_words(l: str) -> str {
+    match l {
+        "none" => "No reasoning", "minimal" => "Fastest responses with minimal reasoning", "low" => "Fast responses with lighter reasoning",
+        "medium" => "Balances speed and reasoning depth for everyday tasks", "high" => "Greater reasoning depth for complex problems",
+        "xhigh" => "Extra high reasoning depth for complex problems", "max" => "Maximum available reasoning depth for complex problems",
+        "ultra" => "Maximum reasoning with automatic task delegation", _ => "Keep working on long-running tasks",
+    }
+}
+
+priv fn level_entry(l: str) -> str { "{\"effort\":\"$l\",\"description\":\"${level_words(l)}\"}" }
+
+priv fn is_mode(l: str) -> bool { l == "ultra" || l == "persistent" }
+
+/// Lists only the special modes the model has.
+priv fn put_modes(mut d: Doc, modes: Vec<str>) {
+    let left: Vec<str> = []
+    for m in modes { left.push(low(m)) }
+    let kept: Vec<str> = []
+    for l in d.get("supported_reasoning_levels").items() {
+        let e = low(l.get("effort").text())
+        if is_mode(e) { if !left.contains(e) { continue }; let rest: Vec<str> = []; for x in left { if x != e { rest.push(x.clone()) } }; left = rest }
+        kept.push(text_of(l.raw))
+    }
+    for m in ["ultra", "persistent"] { if left.contains(m) && kept.len() > 0 { kept.push(level_entry(m)) } }
+    let _ = Doc.put_raw(mut d, "supported_reasoning_levels", joined(kept))
+}
+
+priv fn words_of(v: Json) -> Vec<str> { let out: Vec<str> = []; if v.is_array() { for x in v.items() { out.push(x.text()) } }; out }
+
+/// The levels of a model Codex has no entry of its own for.
+priv fn put_levels(mut d: Doc, t: Json, client: str) {
+    if !t.is_object() { return put_modes(mut d, []) }
+    let modes = words_of(t.get("modes"))
+    let levels: Vec<str> = []
+    let first: str = ""
+    let usual: str = ""
+    for raw in words_of(t.get("levels")) {
+        let l = level_for(raw, client)
+        if l == "ultra" { modes.push(l); continue }
+        if l == "" || l == "persistent" { continue }
+        if first == "" { first = l.clone() }
+        if (usual == "" && l != "none") || l == "medium" { usual = l.clone() }
+        levels.push(level_entry(l))
+    }
+    let _ = Doc.put_raw(mut d, "supported_reasoning_levels", joined(levels))
+    if levels.len() == 0 { let _ = Doc.delete(mut d, "default_reasoning_level"); return }
+    let _ = Doc.put(mut d, "default_reasoning_level", if usual == "" { first } else { usual })
+    put_modes(mut d, modes)
+}
+
+/// Leaves only the levels this client can handle.
+priv fn trim_levels(mut d: Doc, client: str) {
+    let kept: Vec<str> = []
+    let known: Vec<str> = []
+    for l in d.get("supported_reasoning_levels").items() {
+        let e = level_for(l.get("effort").text(), client)
+        if e == "" { continue }
+        if e == "persistent" && (trim(d.get("model_messages.persistent_instructions").text()) == "" || d.get("model_messages.persistent_turn_budget.budget_seconds").int() <= 0) { continue }
+        kept.push(built(text_of(l.raw), [("effort", e.clone())]))
+        known.push(e)
+    }
+    let _ = Doc.put_raw(mut d, "supported_reasoning_levels", joined(kept))
+    if kept.len() == 0 { let _ = Doc.delete(mut d, "default_reasoning_level"); return }
+    let usual = level_for(d.get("default_reasoning_level").text(), client)
+    if !known.contains(usual) || is_mode(usual) { usual = known[0].clone() }
+    let _ = Doc.put(mut d, "default_reasoning_level", usual)
+}
+
+/// The kinds of input among `all` that Codex has a word for.
+priv fn inputs(v: Json, sound: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in words_of(v) { let w = low(raw); let q: str = "\"$w\""; if (w == "text" || w == "image" || (sound && w == "audio")) && !out.contains(q) { out.push(q) } }
+    out
+}
+
+/// A model Codex's own servers don't answer for loses what only they can do.
+priv fn without_extras(mut d: Doc) {
+    for p in ["prefer_websockets", "use_responses_lite", "supports_reasoning_effort_updates"] { let _ = Doc.put_bool(mut d, p, false) }
+    for p in ["apply_patch_tool_type", "upgrade", "availability_nux"] { let _ = Doc.put_raw(mut d, p, "null") }
+    let _ = Doc.put_raw(mut d, "service_tiers", "[]")
+    let _ = Doc.put(mut d, "tool_mode", "direct")
+    if d.get("supports_image_detail_original").exists() { let _ = Doc.put_bool(mut d, "supports_image_detail_original", false) }
+}
+
+const PLAIN_CODEX: str = "You are Codex, a coding agent. You and the user share one workspace."
+
+priv fn has_codex_entry(id: str) -> bool { id != "" && !id.contains(" ") && " $CODEX_CLIENT_SLUGS ".contains(" $id ") }
+
+/// The name Codex knows a model by.
+priv fn codex_name(m: Served) -> str { if m.like != "" { m.like.clone() } else { trim(json(m.entry).get("id").text()) } }
+
+priv fn codex_entry(m: Served, client: str) -> str {
+    let e = json(m.entry)
+    let id = trim(e.get("id").text())
+    let known = has_codex_entry(codex_name(m))
+    let own = m.by.len() > 0
+    for b in m.by { if low(b) != "codex" { own = false } }
+    let d = doc(codex_client_text(if known { codex_name(m) } else { "gpt-5.5" }))
+    for p in ["supports_decisions", "supports_openai_grammar_tools", "cpa_capabilities"] { let _ = d.delete(p) }
+    let _ = d.put("slug", id)
+    let base = inputs(d.get("input_modalities"), false)
+    let image = "\"image\""
+    if base.len() > 0 {
+        let _ = d.put_raw("input_modalities", joined(base))
+        if !base.contains(image) { let _ = d.delete("supports_image_detail_original") } else if !known { let _ = d.put_bool("supports_image_detail_original", false) }
+    }
+    if e.get("supportedInputModalities").is_array() && e.get("supportedInputModalities").count() > 0 {
+        let real = inputs(e.get("supportedInputModalities"), true)
+        let _ = d.put_raw("input_modalities", joined(real))
+        if !real.contains(image) { let _ = d.delete("supports_image_detail_original") }
+        else if !known { let _ = d.put_bool("supports_image_detail_original", false) }
+        else if !d.get("supports_image_detail_original").is_false() { let _ = d.put_bool("supports_image_detail_original", true) }
+    }
+    let name = trim(e.get("display_name").text())
+    let words = if known { trim(e.get("description").text()) } else { e.get("description").text() }
+    if known {
+        put_modes(mut d, words_of(e.get("thinking.modes")))
+        if name != "" { let _ = d.put("display_name", name) }
+        if words != "" { let _ = d.put("description", words) }
+        if !own { without_extras(mut d) }
+    } else {
+        let _ = d.put("visibility", "list")
+        put_levels(mut d, e.get("thinking"), client)
+        let _ = d.put("display_name", if name == "" { id.clone() } else { name })
+        let _ = d.put("description", if words == "" { id.clone() } else { words })
+        let _ = d.put("minimal_client_version", "0.124.0")
+        let _ = d.put_bool("supported_in_api", true)
+        without_extras(mut d)
+        let room = e.get("context_length").int()
+        if room > 0 { for p in ["context_window", "max_context_window"] { let _ = d.put_int(p, room) } }
+        let _ = d.put("base_instructions", PLAIN_CODEX)
+        let _ = d.put_raw("model_messages", built("{\"instructions_template\":\"\",\"instructions_variables\":null,\"approvals\":null,\"collaboration_modes\":null,\"auto_review\":null,\"permissions\":null,\"multi_agent\":null}", [("instructions_template", PLAIN_CODEX.clone())]))
+    }
+    if e.get("max_completion_tokens").int() > 0 { let _ = d.put_int("max_tokens", e.get("max_completion_tokens").int()) }
+    if d.get("supports_search_tool").is_true() && !(known && own) { let _ = d.put_bool("supports_search_tool", false) }
+    trim_levels(mut d, client)
+    let pictures = id.starts_with("gpt-image-") && " $IMAGE_MODELS ".contains(" ${id[10..]} ")
+    if pictures { let _ = d.put("visibility", "hide") }
+    let kinds = d.get("input_modalities")
+    let talks = !pictures && (inputs(kinds, false).contains("\"text\"") || (kinds.count() == 0 && !d.get("visibility").is("hide")))
+    let patch = talks && d.get("apply_patch_tool_type").is("freeform")
+    let _ = d.put_raw("apply_patch_tool_type", if patch { "\"freeform\"" } else { "null" })
+    d.str()
+}
+
+/// `GET /v1/models?client_version=...`, which Codex CLI asks for.
+pub fn codex_models(models: Vec<Served>, client_version: str) -> std.bytes.Bytes {
+    let all: Vec<(i64, str)> = []
+    let most: i64 = 0
+    for slug in CODEX_CLIENT_SLUGS.split(" ") { let p = json(codex_client_text(slug)).get("priority").int(); if p > most { most = p } }
+    let extra: Vec<(str, str, u64)> = []
+    for m in in_order(models) {
+        let id = trim(json(m.entry).get("id").text())
+        if id == "" { continue }
+        let e = codex_entry(m, client_version)
+        if !has_codex_entry(codex_name(m)) { extra.push((std.text.lower(json(e).get("display_name").text()), id, all.len())) }
+        all.push((json(e).get("priority").int(), e))
+    }
+    extra.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    for i in 0..extra.len() {
+        let at = extra[i].2
+        let rank = most + 100 * (i.to_i64() + 1)
+        let d = doc(all[at].1)
+        let _ = d.put_int("priority", rank)
+        all[at] = (rank, d.str())
+    }
+    let order: Vec<u64> = []
+    for i in 0..all.len() { order.push(i) }
+    order.sort_by { a, b => if all[a].0 == all[b].0 { a.cmp(b) } else { all[a].0.cmp(all[b].0) } }
+    let list: Vec<str> = []
+    for i in order { list.push(all[i].1.clone()) }
+    tidy("{\"models\":${joined(list)}}", false)
+}

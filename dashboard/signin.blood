@@ -1,0 +1,363 @@
+/// Signing in from the page. A request starts it and answers with the provider's page to open; the
+/// browser, or the owner by hand, brings back a code; and `Dashboard.tend` trades the code for tokens and
+/// saves the account, while the page asks how it's going.
+namespace dashboard
+
+/// How long a sign-in is remembered, how long it waits for its code, and how long a finished one is
+/// still known. Go's numbers.
+const SESSION_LIFE: i64 = 1_800_000
+const CODE_WAIT: i64 = 300_000
+const DONE_LIFE: i64 = 60_000
+
+/// An account the owner wants to sign in to again, in place.
+priv struct Target { id: str, provider: accounts.Provider, email: str, who: str, org: str, verify: bool = false, model: str = "" }
+
+/// What came of a sign-in, for the ones the page follows to the end.
+priv struct Outcome { id: str, adopt_error: str = "", verify_error: str = "" }
+
+/// It has no `Show`: `login` can finish the sign-in.
+pub struct Session {
+    login: accounts.Login
+    /// Why it failed, or empty.
+    status: str = ""
+    done: bool = false
+    /// The code has been taken for exchange.
+    working: bool = false
+    /// The account is being saved, and nothing can stop that now.
+    saving: bool = false
+    came: Option<accounts.Callback> = .None
+    target: Option<Target> = .None
+    outcome: Option<Outcome> = .None
+    since: i64
+    until: i64
+    /// The callback port that is open for it, or 0.
+    port: u32 = 0
+}
+priv fn Session.waits(s: Session) -> bool { !s.done && s.status == "" }
+
+/// What Go calls the provider in a sign-in.
+priv fn session_name(p: accounts.Provider) -> str { match p { .Claude => "anthropic", .Codex => "codex", .Antigravity => "antigravity" } }
+
+priv fn state_ok(s: str) -> bool {
+    if s == "" || s.len() > 128 || s.contains("..") { return false }
+    for i in 0..s.len() { let c = s.byte(i); if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '.' { return false } }
+    true
+}
+
+/// A provider's name as Go settles it, or `.None` for one that can't be a name.
+priv fn provider_name(raw: str) -> Option<str> {
+    let n = std.text.lower(accounts.trimmed(raw))
+    if n == "claude" || n == "anthropic" { return .Some("anthropic") }
+    if n == "openai" { return .Some("codex") }
+    if n == "anti-gravity" { return .Some("antigravity") }
+    if n == "" { return .None }
+    for i in 0..n.len() { let c = n.byte(i); if !std.text.is_ascii_alnum(c) && c != '-' { return .None } }
+    .Some(n)
+}
+
+/// Forgets sign-ins whose time is up. Whoever calls this holds the list.
+priv fn forget_old(mut all: Vec<Session>, now: i64) { all.retain({ s => now <= s.until || (s.saving && !s.done) }) }
+
+priv fn find_session(d: Dashboard, state: str, now: i64) -> Option<Session> {
+    d.logins.with_mutex({ mut all =>
+        forget_old(mut all, now)
+        match all.find_index({ s => s.login.state == state }) { .Some(i) => Option<Session>.Some(all[i].clone()), .None => Option<Session>.None }
+    })
+}
+
+priv struct Unasked { status: u32, why: str }
+
+/// What the page asked for: from the query, or from the body of a POST.
+priv struct Wish { provider: str = "", name: str = "", index: str = "", web: bool = false, verify: bool = false, model: str = "" }
+
+priv fn is_yes(s: str) -> bool { let t = std.text.lower(accounts.trimmed(s)); t == "1" || t == "true" || t == "yes" || t == "on" }
+
+priv fn read_wish(r: Request) -> Wish fails { Unasked } {
+    if r.has("proxy_url") || r.has("proxy-url") { fail Unasked { status: 400, why: "proxy_url must be provided in the request body" } }
+    let v = r.asked_bare("verify")
+    let w = Wish { provider: r.asked_bare("provider"), index: r.asked_bare("auth_index"), web: is_yes(r.asked("is_webui")), verify: v == "1" || std.text.eq_ignore_ascii_case(v, "true"), model: r.asked_bare("verify_model") }
+    for q in ["name", "target_auth_id", "auth_id"] { if w.name == "" { w.name = r.asked_bare(q) } }
+    if accounts.trimmed(std.text.from_utf8_lossy(r.body)) == "" { return w }
+    if r.method != "POST" { fail Unasked { status: 400, why: "request body requires POST" } }
+    let b = whole_value(r.body) ?? std.json.Value.Null
+    if !b.is_object() { fail Unasked { status: 400, why: "invalid request body" } }
+    let said = body_text(b, "provider")?
+    if w.provider != "" && said != "" && !std.text.eq_ignore_ascii_case(w.provider, said) { fail Unasked { status: 400, why: "conflicting provider parameter" } }
+    if w.provider == "" { w.provider = said }
+    for q in ["name", "target_auth_id", "auth_id"] { let t = body_text(b, q)?; if w.name == "" { w.name = t } }
+    let index = body_text(b, "auth_index")?
+    if w.index == "" { w.index = index }
+    let proxies: Vec<str> = []
+    for q in ["proxy_url", "proxy-url"] { let t = body_text(b, q) catch { Unasked { .. } => fail Unasked { status: 400, why: "invalid proxy_url" } }; if t != "" { proxies.push(t) } }
+    // `accounts` connects directly. Going around a proxy the owner asked for would be worse than refusing.
+    if proxies.len() > 0 { fail Unasked { status: 400, why: if proxy_address(proxies[0]) is .None || proxies[0] != proxies[proxies.len() - 1] { "invalid proxy_url" } else { "proxy_url is not supported for sign-in" } } }
+    let _ = body_text(b, "domain")?
+    if !r.has("is_webui") { w.web = body_yes(b, "is_webui")? ?? false }
+    w.verify = body_yes(b, "verify")? ?? w.verify
+    let model = body_text(b, "verify_model")?
+    if model != "" { w.model = model }
+    w
+}
+priv fn body_text(b: std.json.Value, name: str) -> str fails { Unasked } {
+    let .Some(v) = b.get_view(name) else { return "" }
+    if v.is_null() { return "" }
+    if v.as_str() is .Some(s) { return accounts.trimmed(s) }
+    fail Unasked { status: 400, why: "invalid $name" }
+}
+priv fn body_yes(b: std.json.Value, name: str) -> Option<bool> fails { Unasked } {
+    let .Some(v) = b.get_view(name) else { return .None }
+    if v.is_null() { return .None }
+    if v.as_bool() is .Some(x) { return .Some(x) }
+    if v.as_str() is .Some(s) {
+        if is_yes(s) { return .Some(true) }
+        let t = std.text.lower(accounts.trimmed(s))
+        if t == "" || t == "0" || t == "false" || t == "no" || t == "off" { return .Some(false) }
+    }
+    fail Unasked { status: 400, why: "invalid $name" }
+}
+
+/// The account's own id with its provider, under any of the names files have used.
+priv fn owner_id(doc: std.json.Value) -> str {
+    for k in ["account_id", "account_uuid", "sub", "user_id", "user_name"] { let t = accounts.field(doc, k); if t != "" { return t } }
+    ""
+}
+
+/// Whether a Claude sign-in also asks to create API keys, which it does unless the config says no.
+/// `settings` doesn't read this one.
+priv fn wants_console() -> bool needs { ConfigFile } {
+    let file = ConfigFile.read() catch { std.sys.IoError { .. } => return true }
+    let layout = settings.normalize_layout(file, true) catch { settings.Refused { .. } => return true }
+    let c = settings.read_stream(layout.text) catch { settings.Refused { .. } => return true }
+    c.docs.len() == 0 || bare_text(c.tree, lookup(c.tree, c.tree.child(c.docs[0], 0), ["oauth", "providers", "claude", "oauth-include-create-api-key"])) != "false"
+}
+
+priv fn auth_url(d: Dashboard, k: accounts.Keeper, r: Request, s: Seat) -> Response needs { ConfigFile, Ports, std.sys.Random } {
+    let w = read_wish(r) catch { Unasked { status, why } => return refusal(status, why) }
+    let target: Option<Target> = .None
+    if w.name != "" || w.index != "" {
+        let .Some(a) = find_account(k, w.name, w.index) else { return refusal(404, "auth file not found") }
+        if w.provider == "" { w.provider = a.provider.label() }
+        if !std.text.eq_ignore_ascii_case(w.provider, a.provider.label()) { return refusal(400, "provider does not match target credential") }
+        target = .Some(Target { id: a.id.clone(), provider: a.provider, email: a.email(), who: owner_id(a.doc), org: accounts.field(a.doc, "organization_uuid"), verify: w.verify, model: w.model.clone() })
+    }
+    if w.provider == "" { return refusal(400, "provider is required") }
+    let .Some(p) = accounts.Provider.from_text(w.provider) else { return refusal(404, "provider_not_found") }
+    let login = accounts.Login.begin(p, 0, p is .Claude && wants_console()) catch { std.os.Errno { .. } => return refusal(500, "failed to generate state parameter") }
+    let me = Session { login, target: target.clone(), since: s.now, until: s.now + SESSION_LIFE }
+    if w.web {
+        let port = s.settings.server.port
+        if port <= 0 { return refusal(500, "callback server unavailable") }
+        let to = "${if s.settings.server.tls.enable { "https" } else { "http" }}://127.0.0.1:$port/${session_name(p)}/callback"
+        if !Ports.open(me.login.port, to) { return refusal(500, "failed to start callback server") }
+        me.port = me.login.port
+    }
+    let out: Vec<(str, std.json.Value)> = [("status", text("ok")), ("url", text(me.login.url)), ("state", text(me.login.state))]
+    if target is .Some(t) { out.push(("target_auth_id", text(t.id))) }
+    d.logins.with_mutex({ mut all =>
+        forget_old(mut all, s.now)
+        // The port now belongs to this one.
+        if me.port != 0 { for x in mut all { if x.port == me.port { x.port = 0 } } }
+        all.push(me.clone())
+    })
+    reply(200, obj(out))
+}
+
+priv fn status_error(status: u32, why: str) -> Response { reply(status, obj([("status", text("error")), ("error", text(why))])) }
+
+priv fn sign_in_status(d: Dashboard, k: accounts.Keeper, r: Request, s: Seat) -> Response needs { Traffic } {
+    let state = r.asked_bare("state")
+    if state == "" { return ok_reply() }
+    if !state_ok(state) { return status_error(400, "invalid state") }
+    let .Some(x) = find_session(d, state, s.now) else { return status_error(200, "unknown or expired state") }
+    if x.status != "" { return status_error(200, x.status) }
+    if !x.done { return reply(200, obj([("status", text("wait"))])) }
+    let out: Vec<(str, std.json.Value)> = [("status", text("ok"))]
+    if x.outcome is .Some(o) {
+        out.push(("auth_id", text(o.id)))
+        out.push(("saved", flag(true)))
+        match k.get(o.id) {
+            .Some(a) => {
+                let live = Traffic.live(a.id)
+                let h = health(a, live, s.now)
+                let stage = recovery_stage(a, live, h, s.now)
+                out.push(("adopted", flag(true)))
+                out.push(("quota_blocked", flag(stage == "quota_blocked")))
+                out.push(("recovery_stage", text(stage)))
+                out.push(("renewal_state", text(renewal_state(a, h, s.now))))
+                out.push(("requires_sign_in", flag(a.standing.needs_sign_in)))
+                out.push(("inference_verified", flag(live.verified_at != NEVER)))
+                out.push(("renewal_verified", flag(a.standing.last_refreshed != NEVER)))
+            },
+            .None => { out.push(("adopted", flag(false))); out.push(("recovery_stage", text("credential_saved"))); if o.adopt_error != "" { out.push(("adoption_error", text(o.adopt_error))) } },
+        }
+        if o.verify_error != "" { out.push(("verification_error", text(o.verify_error))) }
+    }
+    reply(200, obj(out))
+}
+
+priv fn cancel_request(d: Dashboard, r: Request, s: Seat) -> Response needs { Ports } {
+    let state = r.asked_bare("state")
+    if state == "" { return status_error(400, "missing state") }
+    if !state_ok(state) { return status_error(400, "invalid state") }
+    let port: Option<u32> = d.logins.with_mutex({ mut all =>
+        forget_old(mut all, s.now)
+        match all.find_index({ x => x.login.state == state && x.waits() && !x.saving }) { .Some(i) => { let p = all[i].port; all.retain({ x => x.login.state != state }); Option<u32>.Some(p) }, .None => Option<u32>.None }
+    })
+    if port is .Some(p) { if p != 0 { Ports.close(p) } }
+    reply(200, obj([("status", text("ok")), ("cancelled", flag(port is .Some(_)))]))
+}
+
+/// Hands a code, or the news that there is none, to the sign-in it belongs to.
+priv fn deliver(d: Dashboard, state: str, name: str, c: accounts.Callback, now: i64) -> bool {
+    d.logins.with_mutex({ mut all =>
+        forget_old(mut all, now)
+        match all.find_index({ s => s.login.state == state && s.waits() && session_name(s.login.provider) == name }) { .Some(i) => { if !all[i].working { all[i].came = .Some(c.clone()) }; true }, .None => false }
+    })
+}
+
+/// The page, or the browser itself, brings back what the provider said.
+priv fn callback_request(d: Dashboard, r: Request, now: i64) -> Response {
+    let (provider, state, code, error, link) = ("", "", "", "", "")
+    if r.method == "GET" {
+        provider = r.asked_bare("provider"); state = r.asked_bare("state"); code = r.asked_bare("code"); error = r.asked_bare("error")
+        if error == "" { error = r.asked_bare("error_description") }
+    } else {
+        let v = body_object(r.body) catch { Unfit {} => return status_error(400, "invalid body") }
+        let said: Vec<str> = []
+        for f in ["provider", "state", "code", "error", "redirect_url", "client_id"] { said.push(accounts.trimmed(text_field(v, f) catch { Unfit {} => return status_error(400, "invalid body") } ?? "")) }
+        provider = said[0].clone(); state = said[1].clone(); code = said[2].clone(); error = said[3].clone(); link = said[4].clone()
+    }
+    if link != "" {
+        let .Some(a) = read_address(link) else { return status_error(400, "invalid redirect_url") }
+        if state == "" { state = first_of(a.query, "state") }
+        if code == "" { code = first_of(a.query, "code") }
+        if error == "" { error = first_of(a.query, "error") }
+        if error == "" { error = first_of(a.query, "error_description") }
+    }
+    if state == "" { return status_error(400, "state is required") }
+    if !state_ok(state) { return status_error(400, "invalid state") }
+    if code == "" && error == "" { return status_error(400, "code or error is required") }
+    let .Some(s) = find_session(d, state, now) else { return status_error(404, "unknown or expired state") }
+    if s.done { return status_error(409, "oauth flow is already completed") }
+    let mine = session_name(s.login.provider)
+    let .Some(name) = (if provider == "" { Option<str>.Some(mine.clone()) } else { provider_name(provider) }) else { return status_error(400, "unsupported provider") }
+    if s.status != "" { return status_error(409, s.status) }
+    if name != mine { return status_error(400, "provider does not match state") }
+    if !deliver(d, state, mine, accounts.Callback { code, state: state.clone(), error }, now) { return status_error(409, "oauth flow is not pending") }
+    ok_reply()
+}
+priv fn first_of(query: str, name: str) -> str { let all = settings.query_values(query, name); if all.len() == 0 { "" } else { accounts.trimmed(all[0]) } }
+
+const THANKS: str = "<html><head><meta charset=\"utf-8\"><title>Authentication successful</title><script>setTimeout(function(){window.close();},5000);</script></head><body><h1>Authentication successful!</h1><p>You can close this window.</p><p>This window will close automatically in 5 seconds.</p></body></html>"
+
+/// The provider a callback page is for, or empty for another path.
+priv fn callback_provider(path: str) -> str { for n in ["anthropic", "codex", "antigravity"] { if path == "/$n/callback" { return n.clone() } }; "" }
+
+/// The page a provider sends the browser to. It says the same thing whatever it was brought, so that it
+/// tells a stranger nothing.
+priv fn browser_back(d: Dashboard, name: str, r: Request, now: i64) -> Response {
+    let state = r.asked("state")
+    let error = r.asked("error")
+    if error == "" { error = r.asked("error_description") }
+    if state_ok(accounts.trimmed(state)) { let _ = deliver(d, accounts.trimmed(state), name, accounts.Callback { code: accounts.trimmed(r.asked("code")), state: accounts.trimmed(state), error: accounts.trimmed(error) }, now) }
+    Response { status: 200, headers: [accounts.head("Content-Type", "text/html; charset=utf-8")], body: std.bytes.of_str(THANKS) }
+}
+
+/// Changes a sign-in, if it's still there and still waiting.
+priv fn settle_session(d: Dashboard, state: str, now: i64, status: str, outcome: Option<Outcome>) -> u32 {
+    d.logins.with_mutex({ mut all =>
+        match all.find_index({ s => s.login.state == state && !s.done }) {
+            .Some(i) => {
+                all[i].status = status.clone()
+                all[i].saving = false
+                if status == "" { all[i].done = true; all[i].until = now + DONE_LIFE } else { all[i].until = now + SESSION_LIFE }
+                all[i].outcome = outcome.clone()
+                let p = all[i].port
+                all[i].port = 0
+                p
+            },
+            .None => 0u32,
+        }
+    })
+}
+
+/// Carries on with the sign-ins under way, and answers how many milliseconds to wait before calling it
+/// again. One thread should call it over and over for as long as the proxy runs.
+pub fn Dashboard.tend(d: Dashboard, k: accounts.Keeper) -> i64 needs { Needs } {
+    let now = accounts.now_ms()
+    let (next, late, open, any) = d.logins.with_mutex({ mut all =>
+        let before = all.clone()
+        forget_old(mut all, now)
+        let closing: Vec<(str, accounts.Provider, u32)> = []
+        for s in before { if s.port != 0 && !all.any({ x => x.login.state == s.login.state }) { closing.push(("", s.login.provider, s.port)) } }
+        let ready: Option<Session> = .None
+        for i in 0..all.len() {
+            if !all[i].waits() || all[i].working { continue }
+            if all[i].came is .Some(_) { if ready is .None { all[i].working = true; ready = .Some(all[i].clone()) } }
+            else if now - all[i].since > CODE_WAIT { closing.push((all[i].login.state.clone(), all[i].login.provider, all[i].port)) }
+        }
+        (ready, closing, all.any({ s => s.port != 0 }), all.any({ s => s.waits() }))
+    })
+    for x in late {
+        if x.0 != "" { let _ = settle_session(d, x.0, now, if x.1 is .Antigravity { "OAuth flow timed out" } else { "Timeout waiting for OAuth callback" }, .None) }
+        if x.2 != 0 { Ports.close(x.2) }
+    }
+    if open { Ports.serve() }
+    if next is .Some(s) { finish_sign_in(d, k, s); return 0 }
+    if open { 25 } else if any { 100 } else { 500 }
+}
+
+priv fn finish_sign_in(d: Dashboard, k: accounts.Keeper, s: Session) needs { Needs } {
+    let state = s.login.state.clone()
+    let came = s.came ?? accounts.Callback {}
+    // Anthropic's page shows `code#state` to copy.
+    if s.login.provider is .Claude { came.code = came.code.split("#")[0].clone() }
+    let end = exchange_and_save(d, k, s, came)
+    let port = match end { .Ok(o) => settle_session(d, state, accounts.now_ms(), "", if s.target is .None && !(s.login.provider is .Codex) { .None } else { .Some(o.clone()) }), .Err(why) => { Notes.warn("${s.login.provider.label()} sign-in: $why"); settle_session(d, state, accounts.now_ms(), why, .None) } }
+    if port != 0 { Ports.close(port) }
+}
+
+/// What the page is told when a sign-in fails. Go's words, without the provider's.
+priv fn failure_text(p: accounts.Provider, e: accounts.LoginError) -> str {
+    match p {
+        .Antigravity => match e {
+            .Denied(_) => "Authentication failed", .WrongState => "Authentication failed: state mismatch", .NoCode => "Authentication failed: code not found",
+            .NoIdentity => "Failed to verify Google account identity", .Project(_) => "Failed to verify project or account eligibility", .Ambiguous(_) => "Failed to save token to file: existing Antigravity credential could not be verified automatically; retry with targeted credential recovery (pass name or auth_index to /v8/management/oauth/auth-url)",
+            .Disk(_) => "Failed to save token to file", _ => "Failed to exchange token",
+        },
+        _ => match e {
+            .Denied(_) => if p is .Claude { "Bad request" } else { "Bad Request" }, .WrongState => "State code error", .Disk(_) | .Ambiguous(_) => "Failed to save authentication tokens",
+            .Refused { status } => if p is .Claude { "Failed to exchange authorization code for tokens" } else { "Failed to exchange authorization code for tokens: token exchange failed with status $status" },
+            _ => "Failed to exchange authorization code for tokens",
+        },
+    }
+}
+
+priv fn exchange_and_save(d: Dashboard, k: accounts.Keeper, s: Session, came: accounts.Callback) -> Result<Outcome, str> needs { Needs } {
+    let p = s.login.provider
+    let fresh = s.login.finish(came) catch { e => return .Err(failure_text(p, e)) }
+    if s.target is .Some(t) {
+        if !is_target(t, fresh) { return .Err("Authenticated account does not match target credential") }
+        fresh.id = t.id.clone()
+    }
+    // From here on it can't be cancelled; if it already was, nothing is saved.
+    let claimed = d.logins.with_mutex({ mut all => match all.find_index({ x => x.login.state == s.login.state && x.waits() }) { .Some(i) => { all[i].saving = true; true }, .None => false } })
+    if !claimed { return .Err("cancelled") }
+    let kept = d.filing.with_mutex({ mut n => n += 1; try k.folder.save_login(fresh) })
+    let saved = match kept { .Ok(x) => x.account.clone(), .Err(e) => return .Err(failure_text(p, e)) }
+    let out = Outcome { id: saved.id.clone() }
+    settle(k)
+    if k.get(saved.id) is .None { out.adopt_error = "Credential saved to storage, but was not registered in active runtime" }
+    else if s.target is .Some(t) { if t.verify { if (try Traffic.verify(saved.id, t.model)) is .Err(e) { out.verify_error = shown_about(saved, e.message) } } }
+    .Ok(out)
+}
+
+/// Whether a sign-in is for the account it was meant for.
+priv fn is_target(t: Target, a: accounts.Account) -> bool {
+    let (email, who, org) = (a.email(), owner_id(a.doc), accounts.field(a.doc, "organization_uuid"))
+    if t.org != "" && !std.text.eq_ignore_ascii_case(t.org, org) { return false }
+    if t.who != "" && !std.text.eq_ignore_ascii_case(t.who, who) { return false }
+    if t.email != "" && !std.text.eq_ignore_ascii_case(t.email, email) { return false }
+    if t.who == "" && t.email == "" { return a.id == base_name(t.id) || a.id == t.id }
+    true
+}

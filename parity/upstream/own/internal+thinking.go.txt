@@ -1,0 +1,65 @@
+// Answers for this package's own tests, given by Blood. own.py adds this file by overlay and renames
+// the functions it replaces to go<Name>.
+package thinking
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+
+	"github.com/MoeForge/moego/ojson"
+	blood "github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+)
+
+// Blood takes the calls it covers: a proper body for Claude or Codex, from one of the four dialects,
+// with the summary setting the source itself asks for. The rest stays with Go.
+func applyThinkingDocCore(ctx context.Context, doc *ojson.Doc, docValid bool, inputItems []ojson.Result, sourceBody []byte, model string, fromFormat string, toFormat string, providerKey string, resolvedModelInfo *registry.ModelInfo, modelInfoResolved bool, summaryConfig SummaryConfig, normalizedUpdatesChanged ...bool) ([]ojson.Result, bool, error) {
+	asGo := func() ([]ojson.Result, bool, error) {
+		return goApplyThinkingDocCore(ctx, doc, docValid, inputItems, sourceBody, model, fromFormat, toFormat, providerKey, resolvedModelInfo, modelInfoResolved, summaryConfig, normalizedUpdatesChanged...)
+	}
+	known := map[string]bool{"claude": true, "openai": true, "openai-response": true, "codex": true}
+	to, from := strings.ToLower(strings.TrimSpace(toFormat)), strings.ToLower(strings.TrimSpace(fromFormat))
+	if from == "" {
+		from = to
+	}
+	if doc == nil || !docValid || inputItems != nil || len(normalizedUpdatesChanged) > 0 || (to != "claude" && to != "codex") || (providerKey != "" && providerKey != to) || !known[from] {
+		return asGo()
+	}
+	source := sourceBody
+	if len(source) == 0 {
+		source = doc.Bytes()
+	}
+	if summaryConfig != ExtractSummaryConfig(source, from) {
+		return asGo()
+	}
+	info := resolvedModelInfo
+	if !modelInfoResolved {
+		info = registry.LookupModelInfo(ParseSuffix(model).ModelName, to)
+	}
+	if info != nil && info.Type != "" && info.Type != "claude" && info.Type != "openai" {
+		blood.Left("a model of another provider")
+		return asGo()
+	}
+	entry := ""
+	if IsUserDefinedModel(info) && info != nil && info.Thinking != nil {
+		return asGo()
+	}
+	if info != nil && !info.UserDefined {
+		b, _ := json.Marshal(info)
+		described := ojson.NewDoc(b)
+		_ = described.Set("support_configuration_update", info.SupportConfigurationUpdate)
+		entry = described.String()
+	}
+	own := ""
+	if modelInfoResolved {
+		own = "1"
+	}
+	got := blood.Call("thinking.known", doc.Bytes(), source, []byte(model), []byte(from), []byte(to), []byte(entry), []byte(own))
+	if why := string(got[1]); why != "" {
+		return inputItems, false, &ThinkingError{Message: why}
+	}
+	changed := string(got[0]) != doc.String()
+	*doc = *ojson.NewDoc(got[0])
+	return inputItems, changed, nil
+}

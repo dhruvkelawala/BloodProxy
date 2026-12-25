@@ -1,0 +1,423 @@
+// Calls Blood's settings package from Go's config package.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"reflect"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/bcrypt"
+	"gopkg.in/yaml.v3"
+)
+
+// bloodErr gives Blood's message the Go type that callers look for.
+func bloodErr(message string) error {
+	const prefix = "yaml: unmarshal errors:\n  "
+	if rest, ok := strings.CutPrefix(message, prefix); ok {
+		return &yaml.TypeError{Errors: strings.Split(rest, "\n  ")}
+	}
+	if rest, ok := strings.CutPrefix(message, "parse config payload: "); ok {
+		return fmt.Errorf("parse config payload: %w", bloodErr(rest))
+	}
+	if rest, ok := strings.CutSuffix(message, bcrypt.ErrPasswordTooLong.Error()); ok {
+		return fmt.Errorf("%s%w", rest, bcrypt.ErrPasswordTooLong)
+	}
+	return errors.New(message)
+}
+
+func bloodAnswer(which int, in []byte) (*wireIn, error) {
+	out := bloodCall(which, in)
+	if out[0] == 'E' {
+		return nil, bloodErr(string(out[1:]))
+	}
+	return &wireIn{b: out, at: 1}, nil
+}
+
+func (r *wireIn) rest() []byte { return r.b[r.at:] }
+
+// yamlFields lists a struct's settings in the order of schema.blood.
+func yamlFields(t reflect.Type, index []int) (out [][]int) {
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		tag := strings.Split(f.Tag.Get("yaml"), ",")[0]
+		if tag == "-" || f.PkgPath != "" {
+			continue
+		}
+		at := append(append([]int(nil), index...), i)
+		if f.Anonymous {
+			out = append(out, yamlFields(f.Type, at)...)
+		} else {
+			out = append(out, at)
+		}
+	}
+	return out
+}
+
+var pluginType = reflect.TypeOf(PluginInstanceConfig{})
+
+func writeVal(w *wireOut, v reflect.Value) {
+	put := func(c byte) { w.b = append(w.b, c) }
+	if v.Kind() == reflect.Interface || v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			put('n')
+			return
+		}
+		writeVal(w, v.Elem())
+		return
+	}
+	if t, ok := v.Interface().(time.Time); ok {
+		put('d')
+		w.text(t.Format(time.RFC3339Nano))
+		return
+	}
+	switch v.Kind() {
+	case reflect.Bool:
+		put('b')
+		w.flag(v.Bool())
+	case reflect.Int, reflect.Int64:
+		put('i')
+		w.num(v.Int())
+	case reflect.Uint16, reflect.Uint64:
+		put('u')
+		w.text(strconv.FormatUint(v.Uint(), 10))
+	case reflect.Float64:
+		put('f')
+		w.text(strconv.FormatFloat(v.Float(), 'g', -1, 64))
+	case reflect.String:
+		put('t')
+		w.text(v.String())
+	case reflect.Slice:
+		if v.IsNil() {
+			put('n')
+			return
+		}
+		put('l')
+		w.num(int64(v.Len()))
+		for i := 0; i < v.Len(); i++ {
+			writeVal(w, v.Index(i))
+		}
+	case reflect.Map:
+		// Plugin settings are opaque; the callers keep Go's own copy.
+		if v.IsNil() || v.Type().Elem() == pluginType {
+			put('n')
+			return
+		}
+		put('m')
+		keys := v.MapKeys()
+		sort.Slice(keys, func(i, j int) bool { return fmt.Sprint(keys[i]) < fmt.Sprint(keys[j]) })
+		w.num(int64(len(keys)))
+		for _, k := range keys {
+			writeVal(w, k)
+			writeVal(w, v.MapIndex(k))
+		}
+	case reflect.Struct:
+		put('s')
+		list := yamlFields(v.Type(), nil)
+		w.num(int64(len(list)))
+		for _, at := range list {
+			writeVal(w, v.FieldByIndex(at))
+		}
+	default:
+		panic("no wire form for " + v.Type().String())
+	}
+}
+
+// readVal fills v and records plugin configs, whose YAML nodes follow the values.
+func readVal(r *wireIn, v reflect.Value, raw map[*yaml.Node]int64) {
+	c := r.b[r.at]
+	if v.Kind() == reflect.Interface {
+		if x := readAny(r, raw); x != nil {
+			v.Set(reflect.ValueOf(x))
+		} else {
+			v.SetZero()
+		}
+		return
+	}
+	if v.Kind() == reflect.Pointer {
+		if c == 'n' {
+			r.at++
+			v.SetZero()
+			return
+		}
+		v.Set(reflect.New(v.Type().Elem()))
+		readVal(r, v.Elem(), raw)
+		return
+	}
+	r.at++
+	switch c {
+	case 'n':
+		v.SetZero()
+	case 'b':
+		v.SetBool(r.flag())
+	case 'i':
+		v.SetInt(r.num())
+	case 'u':
+		n, _ := strconv.ParseUint(r.text(), 10, 64)
+		v.SetUint(n)
+	case 'f':
+		f, _ := strconv.ParseFloat(r.text(), 64)
+		v.SetFloat(f)
+	case 't':
+		v.SetString(r.text())
+	case 'l':
+		n := int(r.num())
+		s := reflect.MakeSlice(v.Type(), n, n)
+		for i := 0; i < n; i++ {
+			readVal(r, s.Index(i), raw)
+		}
+		v.Set(s)
+	case 'm':
+		m := reflect.MakeMap(v.Type())
+		for n := r.num(); n > 0; n-- {
+			k := reflect.New(v.Type().Key()).Elem()
+			x := reflect.New(v.Type().Elem()).Elem()
+			readVal(r, k, raw)
+			readVal(r, x, raw)
+			m.SetMapIndex(k, x)
+		}
+		v.Set(m)
+	case 's':
+		n := int(r.num())
+		if v.Type() == pluginType && n == 3 {
+			p := v.Addr().Interface().(*PluginInstanceConfig)
+			var enabled bool
+			readVal(r, reflect.ValueOf(&enabled).Elem(), raw)
+			p.Enabled = &enabled
+			readVal(r, reflect.ValueOf(&p.Priority).Elem(), raw)
+			r.at++
+			// The node is filled in later; until then its line says which one it is.
+			p.Raw.Line = -1 - int(r.num())
+			return
+		}
+		for i, at := range yamlFields(v.Type(), nil) {
+			if i < n {
+				readVal(r, v.FieldByIndex(at), raw)
+			}
+		}
+	default:
+		panic(fmt.Sprintf("bad wire value %q for %v", c, v.Type()))
+	}
+}
+
+func readAny(r *wireIn, raw map[*yaml.Node]int64) any {
+	c := r.b[r.at]
+	r.at++
+	switch c {
+	case 'n':
+		return nil
+	case 'b':
+		return r.flag()
+	case 'i':
+		return int(r.num())
+	case 'u':
+		n, _ := strconv.ParseUint(r.text(), 10, 64)
+		return n
+	case 'f':
+		f, _ := strconv.ParseFloat(r.text(), 64)
+		if f == 0 && math.Signbit(f) {
+			return math.Copysign(0, -1)
+		}
+		return f
+	case 't':
+		return r.text()
+	case 'd':
+		t, _ := time.Parse(time.RFC3339Nano, r.text())
+		return t
+	case 'l':
+		out := make([]any, r.num())
+		for i := range out {
+			out[i] = readAny(r, raw)
+		}
+		return out
+	case 'm':
+		n := int(r.num())
+		texts, general, plain := map[string]any{}, map[any]any{}, true
+		for i := 0; i < n; i++ {
+			k := readAny(r, raw)
+			v := readAny(r, raw)
+			if s, ok := k.(string); ok {
+				texts[s] = v
+			} else {
+				plain = false
+			}
+			general[k] = v
+		}
+		if plain {
+			return texts
+		}
+		return general
+	}
+	panic("bad wire value")
+}
+
+// readConfig reads what Blood's put_loaded writes.
+func readConfig(r *wireIn, cfg *Config) {
+	cfg.ServerID = r.text()
+	cfg.OAuthOnlyFields = nil
+	for _, name := range r.texts() {
+		if cfg.OAuthOnlyFields == nil {
+			cfg.OAuthOnlyFields = map[string]bool{}
+		}
+		cfg.OAuthOnlyFields[name] = true
+	}
+	readVal(r, reflect.ValueOf((*legacyConfig)(cfg)).Elem(), nil)
+	nodes := readNodeList(r)
+	for name, p := range cfg.Plugins.Configs {
+		if p.Raw.Line < 0 {
+			p.Raw = *deepCopyNode(nodes[-1-p.Raw.Line])
+			cfg.Plugins.Configs[name] = p
+		}
+	}
+	cfg.SyncServerResponseCompression()
+}
+
+// bloodLoad is validateStartupConfig without the documents; clean adds sanitizeStartupConfig.
+func bloodLoad(data []byte, clean bool) (*Config, error) {
+	flag := byte('0')
+	if clean {
+		flag = '1'
+	}
+	r, err := bloodAnswer(bpConfigLoad, append([]byte{flag}, data...))
+	if err != nil {
+		return nil, err
+	}
+	cfg := new(Config)
+	readConfig(r, cfg)
+	return cfg, nil
+}
+
+func bloodDecode(node *yaml.Node, cfg *Config) error {
+	w := &wireOut{}
+	writeVal(w, reflect.ValueOf(legacyConfig(*cfg)))
+	writeNodes(w, node)
+	r, err := bloodAnswer(bpConfigDecode, w.b)
+	if err != nil {
+		return err
+	}
+	readConfig(r, cfg)
+	return nil
+}
+
+func bloodClean(cfg *Config) {
+	w := &wireOut{}
+	writeVal(w, reflect.ValueOf(legacyConfig(*cfg)))
+	r, _ := bloodAnswer(bpConfigClean, w.b)
+	plugins := cfg.Plugins
+	readVal(r, reflect.ValueOf((*legacyConfig)(cfg)).Elem(), nil)
+	cfg.Plugins = plugins
+}
+
+func bloodStream(data []byte) ([]*yaml.Node, error) {
+	r, err := bloodAnswer(bpStreamRead, data)
+	if err != nil {
+		return nil, err
+	}
+	return readNodes(r), nil
+}
+
+func bloodStreamWrite(doc *yaml.Node, original []byte, docs []*yaml.Node) ([]byte, error) {
+	w := &wireOut{}
+	if len(docs) > 1 {
+		w.num(int64(docs[1].Line))
+	} else {
+		w.num(-1)
+	}
+	w.text(string(original))
+	writeNodes(w, doc)
+	r, err := bloodAnswer(bpStreamWrite, w.b)
+	if err != nil {
+		return nil, err
+	}
+	return r.rest(), nil
+}
+
+// bloodTree changes a tree in place and returns the answer before the new tree.
+func bloodTree(root *yaml.Node, what, a, b string, flag bool) (bool, error) {
+	w := &wireOut{}
+	w.text(what)
+	w.text(a)
+	w.text(b)
+	writeNodes(w, root)
+	r, err := bloodAnswer(bpTreeChange, w.b)
+	if err != nil {
+		return false, err
+	}
+	yes := flag && r.flag()
+	*root = *readNodes(r)[0]
+	return yes, nil
+}
+
+func readArchived(r *wireIn) (out []ArchivedV8Section) {
+	for n := r.num(); n > 0; n-- {
+		out = append(out, ArchivedV8Section{Section: r.text(), Comment: r.text()})
+	}
+	return out
+}
+
+func bloodLayout(data []byte, migrate bool) ([]byte, bool, []ArchivedV8Section, error) {
+	flag := byte('0')
+	if migrate {
+		flag = '1'
+	}
+	r, err := bloodAnswer(bpLayout, append([]byte{flag}, data...))
+	if err != nil {
+		return nil, false, nil, err
+	}
+	changed := r.flag()
+	archived := readArchived(r)
+	return r.rest(), changed, archived, nil
+}
+
+func bloodCheckV8(data []byte) error {
+	_, err := bloodAnswer(bpCheckV8, data)
+	return err
+}
+
+func bloodRewrite(data []byte, id, hashed string, clean bool) ([]byte, error) {
+	w := &wireOut{}
+	w.text(id)
+	w.text(hashed)
+	w.flag(clean)
+	w.text(string(data))
+	r, err := bloodAnswer(bpRewrite, w.b)
+	if err != nil {
+		return nil, err
+	}
+	return r.rest(), nil
+}
+
+func bloodSecrets(docs []*yaml.Node) (plaintext, malformed bool) {
+	w := &wireOut{}
+	writeNodes(w, docs...)
+	r, _ := bloodAnswer(bpSecretState, w.b)
+	return r.flag(), r.flag()
+}
+
+func bloodText(what string, args ...string) *wireIn {
+	w := &wireOut{}
+	w.text(what)
+	for _, a := range args {
+		w.text(a)
+	}
+	r, _ := bloodAnswer(bpText, w.b)
+	return r
+}
+
+func bloodBcrypt(what string, args ...any) (*wireIn, error) {
+	w := &wireOut{}
+	w.text(what)
+	for _, a := range args {
+		switch x := a.(type) {
+		case string:
+			w.text(x)
+		case int:
+			w.num(int64(x))
+		}
+	}
+	return bloodAnswer(bpBcrypt, w.b)
+}

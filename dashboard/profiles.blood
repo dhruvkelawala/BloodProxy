@@ -1,0 +1,396 @@
+/// Client profiles: which client key may use which account. They live in the config, but `settings.edit`
+/// refuses to touch them, because each change has to raise the right revision. So they are changed here,
+/// and checked and saved like any other edit.
+namespace dashboard
+
+priv fn capabilities() -> Response {
+    private(reply(200, obj([
+        ("contract_version", num(1)), ("management", flag(true)), ("enforcement", flag(true)), ("strict_requests", text("enforced")), ("providers", texts(["claude", "codex", "antigravity"])),
+        ("modes", texts(["automatic", "only"])), ("session_behavior", text("fresh_session_required")), ("binding_requires", texts(["websocket_auth_enabled"])),
+        ("enrollment_stores", texts(["file"])), ("enrollment_storage", texts(["metadata", "native_claude", "native_codex"])),
+        ("unsupported", texts(["home_strict", "mixed_provider_strict", "bound_duplex", "bound_realtime", "search_strict", "videos_strict", "direct_transport_strict", "bound_wsrelay",
+            "unknown_provider_strict", "plugin_virtual_credentials", "unenrolled_credentials", "non_file_enrollment", "prefer", "fallback"])),
+    ])))
+}
+
+priv fn profile_refusal(status: u32, code: str, field: str) -> Response {
+    let e: Vec<(str, std.json.Value)> = [("code", text(code))]
+    if field != "" { e.push(("field", text(field))) }
+    private(reply(status, obj([("error", obj(e))])))
+}
+
+/// The accounts a profile may name, with how each stands now.
+priv struct Candidate { credential_ref: str, account_ref: str, provider: str, label: str, available: bool, state: str, supported: bool }
+
+priv fn candidates(k: accounts.Keeper, s: Seat) -> Vec<Candidate> needs { Traffic } {
+    let out: Vec<Candidate> = []
+    for a in k.all() {
+        let live = Traffic.live(a.id)
+        let h = health(a, live, s.now)
+        let (blocked, _) = block(h.unavailable, false, h.next_retry, h.quota.recover_at, s.now)
+        let named = accounts.field_raw(a.doc, "account_ref")
+        let email = accounts.field_raw(a.doc, "email")
+        out.push(candidate(a.id, named, a.provider.label(), if accounts.trimmed(email) != "" { email } else { a.provider.label() }, !h.disabled && !blocked, true))
+    }
+    for u in up_keys(s.settings) {
+        let live = Traffic.live(u.id)
+        let (blocked, _) = block(live.unavailable, false, live.next_retry, live.quota.recover_at, s.now)
+        out.push(candidate(u.id, "", u.provider, "${u.provider}-apikey", !blocked, false))
+    }
+    let known = as_accounts(out)
+    for c in mut out {
+        if c.account_ref == "" { continue }
+        let state = settings.resolve_policy(c.provider, settings.Policy { mode: "only", account_ref: c.account_ref.clone() }, known)
+        if state != "available" { c.state = state; c.available = false }
+    }
+    out
+}
+priv fn candidate(id: str, named: str, provider: str, label: str, available: bool, supported: bool) -> Candidate {
+    Candidate { credential_ref: settings.credential_ref(id), account_ref: named.clone(), provider: provider.clone(), label: label.clone(), available, supported, state: if !available { "unavailable" } else if named == "" { "not_enrolled" } else { "available" } }
+}
+priv fn as_accounts(all: Vec<Candidate>) -> Vec<settings.Account> {
+    let out: Vec<settings.Account> = []
+    for c in all { out.push(settings.Account { account_ref: c.account_ref.clone(), provider: c.provider.clone(), available: c.available, target_supported: c.supported }) }
+    out
+}
+priv fn candidates_json(all: Vec<Candidate>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for c in all {
+        let f: Vec<(str, std.json.Value)> = [("credential_ref", text(c.credential_ref)), ("provider", text(c.provider)), ("label", text(c.label)), ("available", flag(c.available)), ("state", text(c.state)),
+            ("enrollment_supported", flag(c.supported)), ("target_supported", flag(c.supported))]
+        if c.account_ref != "" { f.push(("account_ref", text(c.account_ref))) }
+        out.push(obj(f))
+    }
+    list(out)
+}
+priv fn profile_accounts(k: accounts.Keeper, s: Seat) -> std.json.Value needs { Traffic } { candidates_json(candidates(k, s)) }
+
+priv fn policies_json(p: Map<str, settings.Policy>) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = []
+    p.for_each { name, policy =>
+        let f: Vec<(str, std.json.Value)> = [("mode", text(policy.mode))]
+        if policy.account_ref != "" { f.push(("account_ref", text(policy.account_ref))) }
+        out.push((name.clone(), obj(f)))
+    }
+    obj(out)
+}
+priv fn profile_json(p: settings.Profile) -> std.json.Value {
+    obj([("profile_ref", text(p.profile_ref)), ("label", text(p.label)), ("revision", std.json.Value.from_u64(p.revision)), ("policies", policies_json(p.policies))])
+}
+/// A key as shown: never the key, nor its fingerprint.
+priv fn key_json(k: settings.ProfileKey) -> std.json.Value {
+    obj([("key_ref", text(k.key_ref)), ("label", text(k.label)), ("profile_ref", text(k.profile_ref)), ("revision", std.json.Value.from_u64(k.revision))])
+}
+/// A file that never had a key gives `null`, and one with an empty list `[]`, as Go does.
+priv fn keys_json(e: Edition) -> std.json.Value {
+    let keys = e.now.profile_keys
+    if keys.len() == 0 && !names_keys(e.file) { return .Null }
+    let out: Vec<std.json.Value> = []
+    for k in keys { out.push(key_json(k)) }
+    list(out)
+}
+priv fn states_json(p: Map<str, settings.Policy>, known: Vec<settings.Account>) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = []
+    p.for_each { name, policy => out.push((name.clone(), text(settings.resolve_policy(name, policy, known)))) }
+    obj(out)
+}
+
+/// The config file with the revision clients must quote to change it.
+priv struct Edition { file: Vec<u8>, revision: str, now: settings.Settings }
+
+priv fn names_keys(file: Vec<u8>) -> bool {
+    let layout = settings.normalize_layout(file, false) catch { settings.Refused { .. } => return false }
+    let s = settings.read_stream(layout.text) catch { settings.Refused { .. } => return false }
+    if s.docs.len() == 0 { return false }
+    has_value(s.tree, lookup(s.tree, s.tree.child(s.docs[0], 0), ["access", "client-profile-keys"]))
+}
+
+priv fn edition_of(file: Vec<u8>) -> str { "\"${settings.fingerprint(std.text.from_utf8_lossy(file))}\"" }
+
+priv fn read_edition(r: Request, change: bool) -> Result<Edition, Response> needs { ConfigFile } {
+    let file = ConfigFile.read() catch { std.sys.IoError { .. } => return .Err(profile_refusal(500, "persistence_failed", "")) }
+    let .Some(now) = read_settings(file) else { return .Err(profile_refusal(503, "invalid_persisted_config", "config")) }
+    let e = Edition { revision: edition_of(file), file, now }
+    if change {
+        let quoted = r.header("If-Match")
+        if quoted == "" { return .Err(profile_refusal(428, "revision_required", "If-Match").with("ETag", e.revision)) }
+        if quoted != e.revision { return .Err(profile_refusal(412, "stale_revision", "If-Match").with("ETag", e.revision)) }
+    }
+    .Ok(e)
+}
+
+/// A strict body: one JSON object of at most a mebibyte, with no fields but these.
+priv fn strict_body(r: Request, fields: [str]) -> std.json.Value fails { Unfit } {
+    if r.body.len() > 1_048_576 { fail Unfit {} }
+    let .Some(v) = whole_value(r.body) else { fail Unfit {} }
+    if v.is_null() { return obj([]) }
+    let .Object { keys, .. } = v else { fail Unfit {} }
+    for i in 0..keys.len() {
+        let known = false
+        for j in 0..fields.len { if std.text.eq_ignore_ascii_case(keys.get(i), fields[j]) { known = true } }
+        if !known { fail Unfit {} }
+    }
+    v
+}
+priv fn policies_in(v: std.json.Value) -> Map<str, settings.Policy> fails { Unfit } {
+    let out: Map<str, settings.Policy> = Map.new()
+    let .Some(p) = pick(v, "policies") else { return out }
+    let .Object { keys, values } = p else { fail Unfit {} }
+    for i in 0..keys.len() {
+        let one = values.get(i)
+        if one.is_null() { out.insert(keys.get(i).clone(), settings.Policy {}); continue }
+        let .Object { keys: names, .. } = one else { fail Unfit {} }
+        for j in 0..names.len() { if !std.text.eq_ignore_ascii_case(names.get(j), "mode") && !std.text.eq_ignore_ascii_case(names.get(j), "account_ref") { fail Unfit {} } }
+        out.insert(keys.get(i).clone(), settings.Policy { mode: text_field(one, "mode")? ?? "", account_ref: text_field(one, "account_ref")? ?? "" })
+    }
+    out
+}
+
+priv struct ProfileBody { label: str, policies: Map<str, settings.Policy> }
+priv fn profile_body(r: Request) -> ProfileBody fails { Unfit } {
+    let v = strict_body(r, ["label", "policies"])?
+    ProfileBody { label: text_field(v, "label")? ?? "", policies: policies_in(v)? }
+}
+priv fn bad_body() -> Response { profile_refusal(400, "invalid_body", "") }
+
+priv fn preview_request(d: Dashboard, k: accounts.Keeper, r: Request, s: Seat) -> Response needs { ConfigFile, Traffic, std.sys.Random } {
+    let e = match read_edition(r, false) { .Ok(e) => e.clone(), .Err(no) => return no.clone() }
+    let v = strict_body(r, ["profile_ref", "policies"]) catch { Unfit {} => return bad_body().with("ETag", e.revision) }
+    let given = policies_in(v) catch { Unfit {} => return bad_body().with("ETag", e.revision) }
+    let named = text_field(v, "profile_ref") catch { Unfit {} => return bad_body().with("ETag", e.revision) } ?? ""
+    let .Some(id) = new_uuid() else { return no_randomness() }
+    let p = settings.Profile { profile_ref: id, label: "preview", policies: settings.with_default_policies(given) }
+    if named != "" {
+        let .Some(i) = e.now.profiles.find_index({ x => x.profile_ref == named }) else { return profile_refusal(404, "profile_not_found", named).with("ETag", e.revision) }
+        p = e.now.profiles[i].clone()
+    }
+    settings.check_profiles([p.clone()], [], []) catch { settings.ProfileError { code, field } => return profile_refusal(422, code, field).with("ETag", e.revision) }
+    private(reply(200, obj([
+        ("revision", text(e.revision)), ("policies", policies_json(p.policies)), ("target_states", states_json(p.policies, as_accounts(candidates(k, s)))), ("enforcement", flag(true)),
+        ("strict_requests", text("enforced")), ("session_behavior", text("fresh_session_required")),
+    ]))).with("ETag", e.revision)
+}
+
+priv fn profiles_request(d: Dashboard, k: accounts.Keeper, r: Request, which: str, s: Seat) -> Response needs { ConfigFile, Traffic, std.sys.Random } {
+    if r.method != "GET" { return d.editing.with_mutex({ mut n => n += 1; change_profile(d, k, r, which, s) }) }
+    let e = match read_edition(r, false) { .Ok(e) => e.clone(), .Err(no) => return no.clone() }
+    let all = candidates(k, s)
+    let known = as_accounts(all)
+    let profiles: Vec<std.json.Value> = []
+    let states: Vec<(str, std.json.Value)> = []
+    for p in e.now.profiles { profiles.push(profile_json(p)); states.push((p.profile_ref.clone(), states_json(p.policies, known))) }
+    private(reply(200, obj([("revision", text(e.revision)), ("profiles", list(profiles)), ("keys", keys_json(e)), ("accounts", candidates_json(all)), ("target_states", obj(states))]))).with("ETag", e.revision)
+}
+
+priv fn change_profile(d: Dashboard, k: accounts.Keeper, r: Request, which: str, s: Seat) -> Response needs { ConfigFile, Traffic, std.sys.Random } {
+    let e = match read_edition(r, true) { .Ok(e) => e.clone(), .Err(no) => return no.clone() }
+    let next = e.now.clone()
+    let result: std.json.Value = .Null
+    if r.method == "POST" {
+        let b = profile_body(r) catch { Unfit {} => return bad_body().with("ETag", e.revision) }
+        let .Some(id) = new_uuid() else { return no_randomness() }
+        let p = settings.Profile { profile_ref: id, label: b.label.clone(), revision: 1, policies: settings.with_default_policies(b.policies) }
+        settings.check_targets(p, as_accounts(candidates(k, s))) catch { settings.ProfileError { code, field } => return profile_refusal(422, code, field).with("ETag", e.revision) }
+        result = profile_json(p)
+        next.profiles.push(p)
+    } else {
+        let .Some(i) = next.profiles.find_index({ p => p.profile_ref == which }) else { return profile_refusal(404, "profile_not_found", which).with("ETag", e.revision) }
+        if r.method == "DELETE" {
+            if next.profile_keys.any({ x => x.profile_ref == which }) { return profile_refusal(409, "profile_in_use", which).with("ETag", e.revision) }
+            next.profiles.retain({ p => p.profile_ref != which })
+            result = obj([("deleted", text(which))])
+        } else {
+            let b = profile_body(r) catch { Unfit {} => return bad_body().with("ETag", e.revision) }
+            let saved = next.profiles[i].clone()
+            let p = settings.Profile { profile_ref: which.clone(), label: b.label.clone(), policies: settings.with_saved_policies(b.policies, saved.policies), revision: saved.revision + 1 }
+            settings.check_targets(p, as_accounts(candidates(k, s))) catch { settings.ProfileError { code, field } => return profile_refusal(422, code, field).with("ETag", e.revision) }
+            result = profile_json(p)
+            next.profiles[i] = p
+        }
+    }
+    save_profiles(d, e, next, result)
+}
+
+priv fn plain_keys(keys: Vec<settings.Secret>) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in keys { out.push(k.value.clone()) }
+    out
+}
+
+priv fn keys_request(d: Dashboard, r: Request, which: str) -> Response needs { ConfigFile, Traffic, std.sys.Random } {
+    if r.method != "GET" { return d.editing.with_mutex({ mut n => n += 1; change_key(d, r, which) }) }
+    let e = match read_edition(r, false) { .Ok(e) => e.clone(), .Err(no) => return no.clone() }
+    private(reply(200, obj([("keys", keys_json(e))]))).with("ETag", e.revision)
+}
+
+priv struct KeyBody { label: str, profile_ref: str, api_key: str }
+priv fn key_body(r: Request) -> KeyBody fails { Unfit } {
+    let v = strict_body(r, ["label", "profile_ref", "api_key"])?
+    KeyBody { label: text_field(v, "label")? ?? "", profile_ref: text_field(v, "profile_ref")? ?? "", api_key: text_field(v, "api_key")? ?? "" }
+}
+
+priv fn change_key(d: Dashboard, r: Request, which: str) -> Response needs { ConfigFile, Traffic, std.sys.Random } {
+    let e = match read_edition(r, true) { .Ok(e) => e.clone(), .Err(no) => return no.clone() }
+    let next = e.now.clone()
+    let result: std.json.Value = .Null
+    if r.method == "POST" {
+        let b = key_body(r) catch { Unfit {} => return bad_body().with("ETag", e.revision) }
+        let .Some(id) = new_uuid() else { return no_randomness() }
+        let k = settings.ProfileKey { key_ref: id, label: b.label.clone(), profile_ref: b.profile_ref.clone(), fingerprint: settings.fingerprint(b.api_key), revision: 1 }
+        next.revoked_keys.retain({ x => x != k.fingerprint })
+        result = key_json(k)
+        next.profile_keys.push(k)
+        return save_profiles(d, e, next, result)
+    }
+    let .Some(i) = next.profile_keys.find_index({ k => k.key_ref == which }) else { return profile_refusal(404, "key_not_found", which).with("ETag", e.revision) }
+    let k = next.profile_keys[i].clone()
+    if r.method == "DELETE" {
+        next.profile_keys.retain({ x => x.key_ref != which })
+        next.api_keys.retain({ x => settings.fingerprint(x.value) != k.fingerprint })
+        // Without a single key the proxy would serve anyone.
+        if next.api_keys.len() == 0 { return profile_refusal(409, "last_client_key", k.key_ref).with("ETag", e.revision) }
+        next.revoked_keys.push(k.fingerprint.clone())
+        return save_profiles(d, e, next, obj([("deleted", text(k.key_ref))]))
+    }
+    let b = key_body(r) catch { Unfit {} => return bad_body().with("ETag", e.revision) }
+    if accounts.trimmed(b.api_key) != "" {
+        let print = settings.fingerprint(b.api_key)
+        if next.api_keys.any({ x => settings.fingerprint(x.value) == print }) { return profile_refusal(409, "key_already_exists", k.key_ref).with("ETag", e.revision) }
+        for j in 0..next.api_keys.len() { if settings.fingerprint(next.api_keys[j].value) == k.fingerprint { next.api_keys[j] = settings.Secret { value: accounts.trimmed(b.api_key) } } }
+        next.revoked_keys.push(k.fingerprint.clone())
+        next.revoked_keys.retain({ x => x != print })
+        k.fingerprint = print
+    }
+    if b.label != "" { k.label = b.label.clone() }
+    if b.profile_ref != "" { k.profile_ref = b.profile_ref.clone() }
+    k.revision += 1
+    result = key_json(k)
+    next.profile_keys[i] = k
+    save_profiles(d, e, next, result)
+}
+
+/// Checks the profiles, writes them into the file and swaps it in. Whoever calls this holds `editing`.
+priv fn save_profiles(d: Dashboard, e: Edition, next: settings.Settings, result: std.json.Value) -> Response needs { ConfigFile, Traffic } {
+    settings.check_profiles(next.profiles, next.profile_keys, plain_keys(next.api_keys)) catch { settings.ProfileError { code, field } => return profile_refusal(422, code, field).with("ETag", e.revision) }
+    settings.check_revocations(next.profile_keys, next.revoked_keys) catch { settings.ProfileError { code, field } => return profile_refusal(422, code, field).with("ETag", e.revision) }
+    let file = with_profiles(e.file, next) catch { settings.Refused { .. } => return profile_refusal(500, "persistence_failed", "") }
+    match save_config(d, e.file, file) {
+        .Saved => {},
+        .Overtaken => return profile_refusal(412, "stale_revision", "config"),
+        .Failed => return profile_refusal(500, "persistence_failed", ""),
+    }
+    let revision = edition_of(file)
+    private(reply(200, obj([("revision", text(revision)), ("result", result.clone()), ("session_behavior", text("fresh_session_required"))]))).with("ETag", revision)
+}
+
+/// The file with new profiles, checked to load and to say what was meant.
+priv fn with_profiles(file: Vec<u8>, next: settings.Settings) -> Vec<u8> fails { settings.Refused } {
+    let layout = settings.normalize_layout(file, true)?
+    let s = settings.read_stream(layout.text)?
+    if s.docs.len() == 0 { fail settings.Refused { message: "empty config" } }
+    let root = s.tree.child(s.docs[0], 0)
+    let keys = key_nodes(mut s.tree, next.profile_keys)
+    let profiles = profile_nodes(mut s.tree, next.profiles)
+    let api_keys = text_nodes(mut s.tree, plain_keys(next.api_keys))
+    let revoked = text_nodes(mut s.tree, next.revoked_keys)
+    put_node(mut s.tree, root, ["access", "client-profiles"], profiles)
+    put_node(mut s.tree, root, ["access", "client-profile-keys"], keys)
+    put_node(mut s.tree, root, ["access", "api-keys"], api_keys)
+    put_node(mut s.tree, root, ["access", "revoked-client-profile-keys"], revoked)
+    let out: Vec<u8> = std.bytes.of_str(s.tree.write(s.docs[0], 4) catch { settings.yml.Bad { message } => fail settings.Refused { message } })
+    settings.check_v8(out)?
+    let again = settings.Settings.parse(out)?
+    if again.profiles.len() != next.profiles.len() || again.profile_keys.len() != next.profile_keys.len() || plain_keys(again.api_keys) != plain_keys(next.api_keys) || again.revoked_keys != next.revoked_keys {
+        fail settings.Refused { message: "the profiles didn't survive being written" }
+    }
+    out
+}
+
+priv fn put_pair(mut t: settings.yml.Tree, map: u32, key: str, value: u32) {
+    let k = t.scalar("!!str", key)
+    t.nodes[map.to_u64()].content.push(k)
+    t.nodes[map.to_u64()].content.push(value)
+}
+priv fn put_words(mut t: settings.yml.Tree, map: u32, key: str, value: str) { let v = t.scalar("!!str", value); put_pair(mut t, map, key, v) }
+/// An empty list is written as `[]`.
+priv fn list_node(mut t: settings.yml.Tree, items: Vec<u32>) -> u32 {
+    let l = t.sequence()
+    if items.len() == 0 { t.nodes[l.to_u64()].style = settings.yml.FLOW }
+    t.nodes[l.to_u64()].content = items.clone()
+    l
+}
+priv fn text_nodes(mut t: settings.yml.Tree, items: Vec<str>) -> u32 {
+    let out: Vec<u32> = []
+    for i in items { out.push(t.scalar("!!str", i)) }
+    list_node(mut t, out)
+}
+priv fn profile_nodes(mut t: settings.yml.Tree, profiles: Vec<settings.Profile>) -> u32 {
+    let out: Vec<u32> = []
+    for p in profiles {
+        let m = t.mapping()
+        put_words(mut t, m, "profile_ref", p.profile_ref)
+        put_words(mut t, m, "label", p.label)
+        let revision = t.scalar("!!int", "${p.revision}")
+        put_pair(mut t, m, "revision", revision)
+        let policies = t.mapping()
+        let names = p.policies.keys()
+        names.sort_by({ (a: str, b: str) -> Ordering => std.text.cmp(a, b) })
+        for n in names {
+            let policy = p.policies.lookup(n) ?? settings.Policy {}
+            let one = t.mapping()
+            put_words(mut t, one, "mode", policy.mode)
+            if policy.account_ref != "" { put_words(mut t, one, "account_ref", policy.account_ref) }
+            put_pair(mut t, policies, n, one)
+        }
+        put_pair(mut t, m, "policies", policies)
+        out.push(m)
+    }
+    list_node(mut t, out)
+}
+priv fn key_nodes(mut t: settings.yml.Tree, keys: Vec<settings.ProfileKey>) -> u32 {
+    let out: Vec<u32> = []
+    for k in keys {
+        let m = t.mapping()
+        put_words(mut t, m, "key_ref", k.key_ref)
+        put_words(mut t, m, "label", k.label)
+        put_words(mut t, m, "profile_ref", k.profile_ref)
+        put_words(mut t, m, "fingerprint", k.fingerprint)
+        let revision = t.scalar("!!int", "${k.revision}")
+        put_pair(mut t, m, "revision", revision)
+        out.push(m)
+    }
+    list_node(mut t, out)
+}
+
+/// Gives an account a lasting name of its own, so that a profile can point at it.
+priv fn enroll_request(d: Dashboard, k: accounts.Keeper, r: Request, s: Seat) -> Response needs { Traffic, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let v = strict_body(r, ["credential_ref"]) catch { Unfit {} => return bad_body() }
+    let wanted = text_field(v, "credential_ref") catch { Unfit {} => return bad_body() } ?? ""
+    let all = k.all()
+    let .Some(i) = all.find_index({ a => settings.credential_ref(a.id) == wanted }) else {
+        return if up_keys(s.settings).any({ u => settings.credential_ref(u.id) == wanted }) { profile_refusal(409, "enrollment_unsupported", "credential") } else { profile_refusal(404, "credential_not_found", wanted) }
+    }
+    let .Some(fresh) = new_uuid() else { return no_randomness() }
+    let id = all[i].id.clone()
+    let done = d.filing.with_mutex({ mut n => n += 1; enroll_file(k, id, fresh) })
+    match done {
+        .Fine => private(reply(200, obj([("credential_ref", text(wanted)), ("account_ref", text(fresh))]))),
+        .Already => profile_refusal(409, "already_enrolled", "credential"),
+        .Gone => profile_refusal(404, "credential_removed", ""),
+        .Unwritten => profile_refusal(500, "persistence_failed", ""),
+    }
+}
+
+@derive(Copy)
+priv enum Enrolled { Fine, Already, Gone, Unwritten }
+
+priv fn enroll_file(k: accounts.Keeper, id: str, fresh: str) -> Enrolled needs { Traffic, std.sys.Fs, std.sys.Clock } {
+    let .Text(.Some(raw)) = accounts.read_whole(k.folder.path(id)) else { return .Gone }
+    let .Some(doc) = accounts.parse_doc(raw) else { return .Unwritten }
+    if accounts.has_key(doc, "account_ref") { return .Already }
+    let off = doc.get_view("disabled") is .Some(v) && v.as_bool() == .Some(true)
+    if k.folder.edit(id, [("account_ref", .Some(text(fresh))), ("disabled", .Some(flag(off)))]) is .Err(_) { return .Unwritten }
+    k.reload() catch { std.sys.IoError { .. } => return .Unwritten }
+    Traffic.accounts_changed()
+    .Fine
+}

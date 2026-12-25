@@ -1,0 +1,249 @@
+/// Go's notion of a time in an account file: many spellings, read leniently.
+///
+/// Times are milliseconds since 1970. `NEVER` stands for Go's zero time, which is before all others.
+namespace accounts
+
+pub const NEVER: i64 = -9223372036854775808
+pub const SECOND: i64 = 1000
+pub const MINUTE: i64 = 60 * SECOND
+pub const HOUR: i64 = 60 * MINUTE
+
+/// `t` moved by `d` milliseconds, stopping at the ends of the range. `NEVER` stays put.
+pub fn later(t: i64, d: i64) -> i64 {
+    if t == NEVER { return NEVER }
+    if d >= 0 { if t > std.i64.MAX - d { std.i64.MAX } else { t + d } }
+    else if t < NEVER + 1 - d { NEVER + 1 } else { t + d }
+}
+
+/// Unix seconds, or milliseconds when the number is too big to be seconds.
+pub fn from_unix(n: i64) -> i64 {
+    if n <= 0 { return NEVER }
+    if n > 1_000_000_000_000 { n } else { n * SECOND }
+}
+
+/// RFC 3339 in UTC, to the second.
+pub fn stamp(ms: i64) -> str {
+    if ms == NEVER { return "0001-01-01T00:00:00Z" }
+    let secs = ms.div_floor(SECOND)
+    let days = secs.div_floor(86_400)
+    let rest = (secs - days * 86_400).to_u64()
+    let d = std.time.civil_from_days(days)
+    let out: str = ""
+    pad(mut out, d.year.to_u64(), 4); out.push("-"); pad(mut out, d.month.to_u64(), 2); out.push("-"); pad(mut out, d.day.to_u64(), 2)
+    out.push("T"); pad(mut out, rest / 3600, 2); out.push(":"); pad(mut out, rest / 60 % 60, 2); out.push(":"); pad(mut out, rest % 60, 2)
+    out.push("Z")
+    out
+}
+
+priv fn pad(mut out: str, n: u64, width: u64) {
+    let s = "$n"
+    for _i in s.len()..std.num.max(width, s.len()) { out.push("0") }
+    out.push(s)
+}
+
+/// Reads digits: exactly two when `fixed`, else one or two.
+priv fn two(s: str, mut at: u64, fixed: bool) -> Option<i64> {
+    if at >= s.len() || !std.text.is_ascii_digit(s.byte(at)) { return .None }
+    let a = (s.byte(at) - '0').to_i64()
+    if at + 1 >= s.len() || !std.text.is_ascii_digit(s.byte(at + 1)) {
+        if fixed { return .None }
+        at += 1
+        return .Some(a)
+    }
+    let b = (s.byte(at + 1) - '0').to_i64()
+    at += 2
+    .Some(a * 10 + b)
+}
+
+priv fn lit(s: str, mut at: u64, c: u8) -> bool {
+    if at < s.len() && s.byte(at) == c { at += 1; true } else { false }
+}
+
+/// A fraction of a second, which Go accepts after any seconds. Milliseconds are kept.
+priv fn fraction(s: str, mut at: u64) -> Option<i64> {
+    if at + 1 >= s.len() || !(s.byte(at) == '.' || s.byte(at) == ',') || !std.text.is_ascii_digit(s.byte(at + 1)) { return .Some(0) }
+    at += 1
+    let ms: i64 = 0; let unit: i64 = 100
+    while at < s.len() && std.text.is_ascii_digit(s.byte(at)) { ms += (s.byte(at) - '0').to_i64() * unit; unit /= 10; at += 1 }
+    .Some(ms)
+}
+
+/// `2026-11-06T22:05:00Z`, `...+01:00`, `2026-11-06 22:05:00` or `2026-11-06 22:05`, the last two
+/// in UTC.
+pub fn parse_stamp(s: str) -> Option<i64> {
+    if s.len() < 10 { return .None }
+    let year: i64 = 0
+    for i in 0..4u64 { if !std.text.is_ascii_digit(s.byte(i)) { return .None }; year = year * 10 + (s.byte(i) - '0').to_i64() }
+    let at: u64 = 4
+    if !lit(s, mut at, '-') { return .None }
+    let .Some(month) = two(s, mut at, true) else { return .None }
+    if month < 1 || month > 12 || !lit(s, mut at, '-') { return .None }
+    let .Some(day) = two(s, mut at, true) else { return .None }
+    let zoned = at < s.len() && s.byte(at) == 'T'
+    if !zoned && !(at < s.len() && s.byte(at) == ' ') { return .None }
+    at += 1
+    // Go takes a blank in the pattern as any run of blanks, and the zoned form allows none.
+    if !zoned { while at < s.len() && s.byte(at) == ' ' { at += 1 } }
+    let .Some(hour) = two(s, mut at, false) else { return .None }
+    if hour > 23 || !lit(s, mut at, ':') { return .None }
+    let .Some(minute) = two(s, mut at, true) else { return .None }
+    if minute > 59 { return .None }
+    let second: i64 = 0; let ms: i64 = 0
+    if zoned || at < s.len() {
+        if !lit(s, mut at, ':') { return .None }
+        let .Some(x) = two(s, mut at, true) else { return .None }
+        if x > 59 { return .None }
+        second = x
+        let .Some(f) = fraction(s, mut at) else { return .None }
+        ms = f
+    }
+    let shift: i64 = 0
+    if zoned {
+        if at >= s.len() { return .None }
+        let c = s.byte(at)
+        at += 1
+        if c == '+' || c == '-' {
+            let .Some(h) = two(s, mut at, true) else { return .None }
+            if !lit(s, mut at, ':') { return .None }
+            let .Some(m) = two(s, mut at, true) else { return .None }
+            if h > 24 || m > 60 { return .None }
+            shift = (h * 60 + m) * 60
+            if c == '-' { shift = 0 - shift }
+        } else if c != 'Z' { return .None }
+    }
+    if at != s.len() { return .None }
+    if day < 1 || day > std.time.days_in_month(year.to_i32(), std.time.Month(month.to_u8())).to_i64() { return .None }
+    let days = std.time.days_from_civil(std.time.Date { year: year.to_i32(), month: std.time.Month(month.to_u8()), day: std.time.Day(day.to_u8()) })
+    let t = (days * 86_400 + hour * 3600 + minute * 60 + second - shift) * SECOND + ms
+    // Go's zero time, however it's spelled.
+    if t == ZERO_MS { .Some(NEVER) } else { .Some(t) }
+}
+
+/// 0001-01-01T00:00:00Z.
+const ZERO_MS: i64 = -62_135_596_800_000
+
+/// A decimal integer with an optional sign and nothing else, as `strconv.ParseInt` reads it.
+pub fn parse_int(s: str) -> Option<i64> {
+    if s.len() == 0 { return .None }
+    let neg = s.byte(0) == '-'
+    let i: u64 = if neg || s.byte(0) == '+' { 1 } else { 0 }
+    if i == s.len() { return .None }
+    // Counting down holds the lowest number, which has no positive twin.
+    let n: i64 = 0
+    while i < s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return .None }
+        let d = (s.byte(i) - '0').to_i64()
+        if n < (NEVER + d) / 10 { return .None }
+        n = n * 10 - d
+        i += 1
+    }
+    if neg { .Some(n) } else if n == NEVER { .None } else { .Some(0 - n) }
+}
+
+/// Any value that can stand for a time: RFC 3339, a date and time, or Unix seconds or milliseconds
+/// as a number or text.
+pub fn time_of(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Str { value } => {
+            let s = trimmed(value)
+            if s == "" { return .None }
+            if parse_stamp(s) is .Some(t) { return .Some(t) }
+            match parse_int(s) { .Some(n) => .Some(from_unix(n)), .None => .None }
+        },
+        .Number { .. } => match v.as_f64() { .Some(f) => .Some(from_unix(f.to_i64())), .None => .None },
+        _ => .None,
+    }
+}
+
+/// The first of `keys` that holds a time.
+pub fn time_field(doc: std.json.Value, keys: [str]) -> Option<i64> {
+    for k in keys { if doc.get_view(k) is .Some(v) { if time_of(v) is .Some(t) { return .Some(t) } } }
+    .None
+}
+
+/// How long `s` is in nanoseconds, read as `time.ParseDuration` does (`1h30m`, `1.5s`), or `.None`.
+pub fn parse_span(s: str) -> Option<i64> {
+    let at: u64 = 0
+    let neg = false
+    if at < s.len() && (s.byte(at) == '-' || s.byte(at) == '+') { neg = s.byte(at) == '-'; at += 1 }
+    if s[at..s.len()] == "0" { return .Some(0) }
+    if at == s.len() { return .None }
+    let total: f64 = 0.0
+    let sum: u64 = 0
+    let limit: u64 = 1 << 63
+    while at < s.len() {
+        let whole: u64 = 0; let digits = false
+        while at < s.len() && std.text.is_ascii_digit(s.byte(at)) {
+            if whole > limit / 10 { return .None }
+            whole = whole * 10 + (s.byte(at) - '0').to_u64()
+            if whole > limit { return .None }
+            digits = true; at += 1
+        }
+        let frac: u64 = 0; let scale: f64 = 1.0; let full = false
+        if at < s.len() && s.byte(at) == '.' {
+            at += 1
+            while at < s.len() && std.text.is_ascii_digit(s.byte(at)) {
+                digits = true
+                if !full {
+                    if frac > (limit - 1) / 10 { full = true }
+                    else {
+                        let next = frac * 10 + (s.byte(at) - '0').to_u64()
+                        if next > limit { full = true } else { frac = next; scale *= 10.0 }
+                    }
+                }
+                at += 1
+            }
+        }
+        if !digits { return .None }
+        let from = at
+        while at < s.len() && s.byte(at) != '.' && !std.text.is_ascii_digit(s.byte(at)) { at += 1 }
+        let unit: u64 = match s[from..at].clone() {
+            "ns" => 1, "us" | "\u{b5}s" | "\u{3bc}s" => 1_000, "ms" => 1_000_000, "s" => 1_000_000_000
+            "m" => 60_000_000_000, "h" => 3_600_000_000_000, _ => return .None,
+        }
+        if whole > limit / unit { return .None }
+        whole *= unit
+        if frac > 0 { whole += (frac.to_f64() * (unit.to_f64() / scale)).to_u64(); if whole > limit { return .None } }
+        sum += whole
+        if sum > limit { return .None }
+    }
+    let _ = total
+    if neg { if sum == limit { return .Some(NEVER) }; return .Some(0 - sum.to_i64()) }
+    if sum > limit - 1 { .None } else { .Some(sum.to_i64()) }
+}
+
+/// A setting that says how long: a number of seconds, or text such as `90s` or `90`. Nanoseconds;
+/// `0` when it's missing or not positive.
+pub fn span_of(v: std.json.Value) -> i64 {
+    match v {
+        .Number { .. } => { let n = v.as_f64() ?? 0.0; if n > 0.0 { (n * 1_000_000_000.0).to_i64() } else { 0 } },
+        .Str { value } => {
+            let s = trimmed(value)
+            if s == "" { return 0 }
+            if parse_span(s) is .Some(d) { if d > 0 { return d } }
+            let n = std.num.parse_f64(s) ?? 0.0
+            // Digits that say more than a number can hold are a slip, not forever.
+            if n > 1.0e308 && std.text.find_byte_from(s, 0, { c => std.text.is_ascii_digit(c) }) is .Some(_) && s.contains("e") { return 0 }
+            if n > 0.0 { (n * 1_000_000_000.0).to_i64() } else { 0 }
+        },
+        _ => 0,
+    }
+}
+
+const HTTP_MONTHS: str = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+/// An HTTP date: `Sun, 06 Nov 1994 08:49:37 GMT`, the only form servers send today.
+pub fn parse_http_date(s: str) -> Option<i64> {
+    if s.len() != 29 || s[25..29] != " GMT" || s[3..5] != ", " { return .None }
+    let at: u64 = 5
+    let .Some(day) = two(s, mut at, true) else { return .None }
+    if !lit(s, mut at, ' ') { return .None }
+    let m: u64 = 0
+    while m < 12 && !std.text.eq_ignore_ascii_case(HTTP_MONTHS[m * 3..m * 3 + 3].clone(), s[at..at + 3].clone()) { m += 1 }
+    if m == 12 { return .None }
+    let y = s[12..16].clone(); let clock = s[17..25].clone()
+    let mm = m + 1
+    let iso: str = "$y-"
+    pad(mut iso, mm, 2); iso.push("-"); pad(mut iso, day.to_u64(), 2); iso.push("T$clock"); iso.push("Z")
+    parse_stamp(iso)
+}

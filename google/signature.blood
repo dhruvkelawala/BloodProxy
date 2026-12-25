@@ -1,0 +1,299 @@
+/// Thought signatures: opaque text Gemini hands out with a tool call and wants back unchanged on the
+/// next turn. Only the outer shape can be checked here; the inside is Google's.
+namespace google.signature
+
+/// Google's documented stand-in for a tool call Gemini didn't make itself.
+pub const SKIP: str = "skip_thought_signature_validator"
+const OTHER_SKIP: str = "context_engineering_is_the_way_to_go"
+
+const MAX_LEN: u64 = 33_554_432
+
+pub fn is_stand_in(sig: str) -> bool { sig.trim() == SKIP || sig.trim() == OTHER_SKIP }
+
+/// A varint at `at`, which moves past it.
+@overflow(wrap)
+priv fn varint(b: [u8], mut at: u64) -> Option<u64> {
+    let n: u64 = 0
+    for i in 0..10 {
+        if at >= b.len() { return .None }
+        let c = b[at]
+        at += 1
+        if i == 9 && c > 1 { return .None }
+        n = n | ((c & 0x7F).to_u64() << (7 * i))
+        if c < 0x80 { return .Some(n) }
+    }
+    .None
+}
+
+/// Field number and wire type.
+priv fn tag(b: [u8], mut at: u64) -> Option<(u64, u64)> {
+    let .Some(v) = varint(b, mut at) else { return .None }
+    let field = v >> 3
+    if field < 1 || field > 536_870_911 { .None } else { .Some((field, v & 7)) }
+}
+
+/// The span of a length-delimited value at `at`, which moves past it.
+priv fn span(b: [u8], mut at: u64) -> Option<(u64, u64)> {
+    let .Some(n) = varint(b, mut at) else { return .None }
+    if n > b.len() - at { return .None }
+    let from = at
+    at += n
+    .Some((from, at))
+}
+
+/// The whole of `b` as one length-delimited field numbered `want`.
+priv fn only_field(b: [u8], want: u64) -> Option<(u64, u64)> {
+    let at: u64 = 0
+    let .Some(t) = tag(b, mut at) else { return .None }
+    if t.0 != want || t.1 != 2 { return .None }
+    let .Some(s) = span(b, mut at) else { return .None }
+    if at == b.len() { .Some(s) } else { .None }
+}
+
+priv fn is_uuid(b: [u8]) -> bool {
+    if b.len() != 36 { return false }
+    for i in 0..36 {
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash && b[i] != '-' { return false }
+        if !dash && !std.text.is_ascii_hexdigit(b[i]) { return false }
+    }
+    true
+}
+
+/// A protobuf message with a sealed payload in one of its fields: the state of a tool Google ran.
+priv fn holds_sealed(b: [u8]) -> bool {
+    let at: u64 = 0
+    let found = false
+    while at < b.len() {
+        let .Some(t) = tag(b, mut at) else { return false }
+        if t.1 == 0 { if varint(b, mut at) is .None { return false } }
+        else if t.1 == 2 {
+            let .Some(s) = span(b, mut at) else { return false }
+            if s.1 > s.0 && b[s.0] == 1 { found = true }
+        }
+        else if t.1 == 5 { at += 4 }
+        else if t.1 == 1 { at += 8 }
+        else { return false }
+        if at > b.len() { return false }
+    }
+    found
+}
+
+priv fn decode(sig: str) -> Option<Vec<u8>> {
+    if sig.len() > MAX_LEN { return .None }
+    let s = sig.replace("\n", "").replace("\r", "")
+    let pads: u64 = 0
+    while pads < s.len() && s.byte(s.len() - 1 - pads) == '=' { pads += 1 }
+    if pads > 2 || (pads > 0 && s.len() % 4 != 0) || s.len() % 4 == 1 { return .None }
+    let out = std.enc.base64_decode_vec_with(s, if pads > 0 { .Standard } else { .StandardNoPad }, .Lenient) catch { std.Malformed { .. } => return .None }
+    if out.len() == 0 { .None } else { .Some(move out) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Shape {
+    Unknown
+    /// What Gemini sends everywhere but Vertex.
+    Gemini
+    /// Vertex's bare form, which only Vertex takes back.
+    Vertex
+}
+
+pub fn shape(sig: str) -> Shape {
+    let .Some(b) = decode(sig.trim()) else { return .Unknown }
+    if is_uuid(b) { return .Unknown }
+    if only_field(b, 2) is .Some(outer) {
+        let inside = b.view_of()[outer.0..outer.1]
+        if only_field(inside, 1) is .Some(inner) && inner.1 > inner.0 {
+            let v = inside[inner.0..inner.1]
+            if v[0] == 1 || is_uuid(v) || holds_sealed(v) { return .Gemini }
+        }
+    }
+    if b.len() >= 21 && b[0] == 1 && b[1] == 0x8F && b[2] == 0x3D && b[3] == 0x6B && b[4] == 0x5F { return .Vertex }
+    .Unknown
+}
+
+/// The signature to replay, without the `gemini#` this proxy's ancestor puts in front. Nothing when
+/// it isn't one Gemini will take.
+pub fn replayable(sig: str, vertex: bool) -> Option<str> {
+    let s = sig.trim().clone()
+    if s.contains("#") {
+        let at = s.find("#") catch { NotFound => 0 }
+        let owner = std.text.lower(s[0..at].trim())
+        if owner != "gemini" && owner != "google" { return .None }
+        let rest = s[at + 1..].trim().clone()
+        if rest.contains("#") { return .None }
+        s = move rest
+    }
+    if is_stand_in(s) { return .Some(move s) }
+    match shape(s) { .Gemini => .Some(move s), .Vertex => if vertex { .Some(move s) } else { .None }, .Unknown => .None }
+}
+
+const NESTED: [str; 4] = ["functionCall", "function_call", "functionResponse", "function_response"]
+
+priv fn deep_values(part: google.json.J, mut visit: Vec<str>) {
+    // A client may send a list for a part, and a list has no names.
+    for i in 0..part.keys.len() {
+        if part.keys[i].name != "extra_content" && part.keys[i].name != "extraContent" { continue }
+        let extra = part.items[i]
+        if !extra.is_object() { continue }
+        for k in 0..extra.items.len() {
+            if extra.keys[k].name != "google" || !extra.items[k].is_object() { continue }
+            let g = extra.items[k]
+            for n in 0..g.items.len() {
+                if g.keys[n].name == "thought_signature" || g.keys[n].name == "thoughtSignature" { visit.push(g.items[n].show()) }
+            }
+        }
+    }
+}
+
+/// Every place a part can carry a signature, in the order Go looks. Empty strings count as present.
+priv fn all_of(part: google.json.J) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in ["thoughtSignature", "thought_signature"] { if part.member(key) is .Some(v) { out.push(v.show()) } }
+    for home in NESTED {
+        for key in ["thoughtSignature", "thought_signature"] { if part.get("$home.$key") is .Some(v) { out.push(v.show()) } }
+    }
+    deep_values(part, mut out)
+    out
+}
+
+/// Whether the part carries exactly `sig`, in the one place Google documents.
+priv fn settled(part: google.json.J, sig: str) -> bool {
+    if !part.is_object() || part.keys.count({ k => k.name == "thoughtSignature" }) != 1 { return false }
+    if part.member("thoughtSignature") is .Some(v) { if !v.is_text() || v.show() != sig { return false } }
+    all_of(part).len() == 1
+}
+
+/// Takes every signature out of a part, and the empty wrappers that leaves.
+pub fn strip(mut part: google.json.J) {
+    let _ = part.drop_all("thoughtSignature")
+    let _ = part.drop_all("thought_signature")
+    for home in NESTED {
+        if part.find(home) is .Some(i) {
+            let _ = part.items[i].drop_all("thoughtSignature")
+            let _ = part.items[i].drop_all("thought_signature")
+        }
+    }
+    let i: u64 = 0
+    while i < part.keys.len() {
+        let extra = part.keys[i].name == "extra_content" || part.keys[i].name == "extraContent"
+        if !extra || !part.items[i].is_object() {
+            i += 1
+            continue
+        }
+        let k: u64 = 0
+        while k < part.items[i].items.len() {
+            if part.items[i].keys[k].name == "google" && part.items[i].items[k].is_object() {
+                let _ = part.items[i].items[k].drop_all("thought_signature")
+                let _ = part.items[i].items[k].drop_all("thoughtSignature")
+                if part.items[i].items[k].is_bare() {
+                    part.items[i].remove(k)
+                    continue
+                }
+            }
+            k += 1
+        }
+        if part.items[i].is_bare() { part.remove(i) } else { i += 1 }
+    }
+}
+
+pub fn has_call(part: google.json.J) -> bool { part.object_at("functionCall") || part.object_at("function_call") }
+pub fn has_result(part: google.json.J) -> bool { part.object_at("functionResponse") || part.object_at("function_response") }
+
+priv fn ran_by_google(part: google.json.J) -> bool {
+    part.object_at("toolCall") || part.object_at("tool_call") || part.object_at("toolResponse") || part.object_at("tool_response")
+}
+
+/// Drops `{}` parts from the system instruction, and the instruction when nothing else is in it.
+pub fn clean_instruction(mut root: google.json.J) {
+    for key in ["systemInstruction", "system_instruction"] {
+        let .Some(i) = root.find(key) else { continue }
+        let .Some(p) = root.items[i].find("parts") else { continue }
+        if !root.items[i].items[p].is_list() { continue }
+        let before = root.items[i].items[p].items.len()
+        root.items[i].items[p].items.retain { x => !(x.is_object() && x.is_bare()) }
+        if before > 0 && root.items[i].items[p].items.len() == 0 { root.remove(i) }
+    }
+}
+
+/// Makes the signatures in a request's history ones Gemini accepts.
+///
+/// In each run of tool calls by the model the first needs a signature: a real one is kept and
+/// anything else becomes the stand-in. The rest, and text, keep a real one or go unsigned. Tool
+/// results never carry one.
+pub fn clean_history(mut root: google.json.J, vertex: bool) {
+    clean_instruction(mut root)
+    let .Some(c) = root.find("contents") else { return }
+    if !root.items[c].is_list() { return }
+    for t in 0..root.items[c].items.len() {
+        let model = std.text.lower(root.items[c].items[t].str_at("role").trim()) == "model"
+        let .Some(p) = root.items[c].items[t].find("parts") else { continue }
+        if !root.items[c].items[t].items[p].is_list() { continue }
+        let in_run = false
+        for n in 0..root.items[c].items[t].items[p].items.len() {
+            let found = all_of(root.items[c].items[t].items[p].items[n])
+            let result = has_result(root.items[c].items[t].items[p].items[n])
+            if result {
+                if found.len() > 0 { strip(mut root.items[c].items[t].items[p].items[n]) }
+                continue
+            }
+            if !model || ran_by_google(root.items[c].items[t].items[p].items[n]) { continue }
+            let call = has_call(root.items[c].items[t].items[p].items[n])
+            let first = call && !in_run
+            if call || !root.items[c].items[t].items[p].items[n].true_at("thought") { in_run = call }
+            if !call && found.len() == 0 { continue }
+            let sig: str = ""
+            for f in found { if sig == "" && f.trim() != "" { sig = f.clone() } }
+            let good = replayable(sig, vertex)
+            let want: str = ""
+            if first { want = good ?? SKIP.clone() }
+            else if good is .Some(g) && !is_stand_in(g) { want = g.clone() }
+            if want == "" {
+                if found.len() > 0 { strip(mut root.items[c].items[t].items[p].items[n]) }
+            } else if !settled(root.items[c].items[t].items[p].items[n], want) {
+                strip(mut root.items[c].items[t].items[p].items[n])
+                root.items[c].items[t].items[p].items[n].put("thoughtSignature", google.json.text(want))
+            }
+        }
+    }
+}
+
+/// The signatures in one answer from Google, for the router to remember which account they came from.
+pub fn given_out(answer: google.json.J) -> Vec<str> {
+    let out: Vec<str> = []
+    for path in ["response.candidates", "candidates"] {
+        let .Some(list) = answer.get(path) else { continue }
+        for cand in list.items {
+            let .Some(parts) = cand.get("content.parts") else { continue }
+            for part in parts.items { for s in all_of(part) { if s.trim() != "" && !is_stand_in(s) && !out.contains(s) { out.push(s.clone()) } } }
+        }
+    }
+    out
+}
+
+/// The real signatures a request replays. The router asks whether the account it picked gave them
+/// out, and calls [[forget]] when it didn't.
+pub fn replayed(root: google.json.J) -> Vec<str> {
+    let out: Vec<str> = []
+    if root.member("contents") is .Some(contents) {
+        for turn in contents.items {
+            let .Some(parts) = turn.member("parts") else { continue }
+            for part in parts.items { for s in all_of(part) { if s.trim() != "" && !is_stand_in(s) && !out.contains(s) { out.push(s.clone()) } } }
+        }
+    }
+    out
+}
+
+/// Removes the signatures another account gave out, then settles the history again.
+pub fn forget(mut root: google.json.J, foreign: Vec<str>) {
+    if foreign.len() == 0 { return }
+    let .Some(c) = root.find("contents") else { return }
+    for t in 0..root.items[c].items.len() {
+        let .Some(p) = root.items[c].items[t].find("parts") else { continue }
+        for n in 0..root.items[c].items[t].items[p].items.len() {
+            let mine = all_of(root.items[c].items[t].items[p].items[n])
+            if mine.any({ s => foreign.contains(s) }) { strip(mut root.items[c].items[t].items[p].items[n]) }
+        }
+    }
+    clean_history(mut root, false)
+}

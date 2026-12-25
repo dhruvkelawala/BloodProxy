@@ -1,0 +1,148 @@
+package signature
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/rand"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/MoeForge/moego/ojson"
+	blood "github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitycatalog"
+	log "github.com/sirupsen/logrus"
+)
+
+func bloodRounds() int {
+	if n, err := strconv.Atoi(os.Getenv("BLOOD_ROUNDS")); err == nil {
+		return n
+	}
+	return 100000
+}
+
+func bloodSorted(s string) string {
+	d := json.NewDecoder(strings.NewReader(s))
+	d.UseNumber()
+	var v any
+	if d.Decode(&v) != nil {
+		return s
+	}
+	out, _ := json.Marshal(v)
+	return string(out)
+}
+
+type sigs struct{ *rand.Rand }
+
+func (r sigs) pick(s ...string) string { return s[r.Intn(len(s))] }
+
+// bytes that look like one of the shapes a signature has, or nearly.
+func (r sigs) signature() string {
+	b := make([]byte, 4+r.Intn(40))
+	r.Read(b)
+	switch r.Intn(9) {
+	case 0:
+		b = append([]byte{0x12, byte(len(b) + 2), 0x0a, byte(len(b))}, b...)
+	case 1:
+		b = append([]byte{0x0a, byte(len(b))}, b...)
+	case 2:
+		b[0] = 0x01
+	case 3:
+		b = append([]byte{0x12, byte(len(b))}, b...)
+	case 4:
+		b = append([]byte{0x01, 0x0c}, b...)
+	case 5:
+		b = []byte("3f2504e0-4f89-11d3-9a0c-0305e82c3301")
+	case 6:
+		b = append([]byte{0x0a, byte(len(b)), 0x12, 0x02}, b...)
+	}
+	s := base64.StdEncoding.EncodeToString(b)
+	switch r.Intn(14) {
+	case 0:
+		return ""
+	case 1:
+		return "skip_thought_signature_validator"
+	case 2:
+		return "context_engineering_is_the_way_to_go"
+	case 3:
+		return "gemini#" + s
+	case 4:
+		return "claude#" + s
+	case 5:
+		return " " + s + " "
+	case 6:
+		return s[:len(s)-1]
+	case 7:
+		return base64.RawURLEncoding.EncodeToString(b)
+	case 8:
+		return "E" + s
+	}
+	return s
+}
+
+func (r sigs) signed() string {
+	q := strconv.Quote(r.signature())
+	return r.pick("", "", `,"thoughtSignature":`+q, `,"thoughtSignature":`+q, `,"thought_signature":`+q, `,"extra_content":{"google":{"thought_signature":`+q+`}}`, `,"extra_content":{"google":{"thought_signature":`+q+`,"x":1},"y":2}`, `,"thoughtSignature":null`)
+}
+
+func (r sigs) history() string {
+	name := func() string { return r.pick("a", "b", "c") }
+	id := func() string { return r.pick("", "", `"id":"1",`, `"id":"2",`, `"id":"3",`) }
+	var turns []string
+	for n := r.Intn(6); n > 0; n-- {
+		var parts []string
+		for k := r.Intn(4); k > 0; k-- {
+			switch r.Intn(7) {
+			case 0, 1:
+				parts = append(parts, `{"`+r.pick("functionCall", "functionCall", "function_call")+`":{`+id()+`"name":"`+name()+`","args":{}`+r.pick("", "", `,"thoughtSignature":`+strconv.Quote(r.signature()))+`}`+r.signed()+`}`)
+			case 2, 3:
+				parts = append(parts, `{"`+r.pick("functionResponse", "functionResponse", "function_response")+`":{`+id()+`"name":"`+r.pick("a", "b", "c", "")+`","response":{}}`+r.signed()+`}`)
+			case 4:
+				parts = append(parts, `{"text":"t"`+r.signed()+`}`)
+			case 5:
+				parts = append(parts, `{"thought":true,"text":"h"`+r.signed()+`}`)
+			default:
+				parts = append(parts, r.pick(`{}`, `{"toolCall":{"id":"x"}`+r.signed()+`}`, `{"inlineData":{"mimeType":"image/png","data":"x"}`+r.signed()+`}`))
+			}
+		}
+		turns = append(turns, `{`+r.pick(`"role":"model",`, `"role":"model",`, `"role":"user",`, `"role":"user",`, `"role":"function",`, ``)+`"parts":[`+strings.Join(parts, ",")+`]}`)
+	}
+	return `{"contents":[` + strings.Join(turns, ",") + `]` + r.pick("", "", `,"systemInstruction":{"parts":[{},{"text":"s"}]}`, `,"system_instruction":{"parts":[{}]}`) + `}`
+}
+
+func TestBloodCompareSignatures(t *testing.T) {
+	log.SetOutput(io.Discard)
+	r, bad, valid, rounds := sigs{rand.New(rand.NewSource(31))}, map[string]int{}, 0, bloodRounds()
+	note := func(kind, in, a, b string) {
+		if bad[kind]++; bad[kind] <= 3 {
+			t.Errorf("signature %s\n  in    %s\n  go    %s\n  blood %s", kind, in, a, b)
+		}
+	}
+	for i := 0; i < rounds; i++ {
+		in, bare := r.history(), r.Intn(2) == 0
+		doc := ojson.NewDocString(in)
+		gorefsanitizeGeminiRequestThoughtSignaturesDoc(context.Background(), doc, "contents", geminiSanitizeOptions{rejectBareTink: bare})
+		out, ok := blood.BloodCall(10, blood.BloodFlag(!bare), in)
+		if a, b := bloodSorted(string(doc.Bytes())), bloodSorted(out); !ok || a != b {
+			note("history", in, a, b)
+		}
+		contents := ojson.Get(in, "contents").Raw
+		why, fine := blood.BloodCall(12, contents)
+		err := gorefValidateGeminiFunctionCallPairing([]byte(in))
+		if err == nil {
+			valid++
+		}
+		if fine != (err == nil) || err != nil && strings.ReplaceAll(why, "request.contents[", "contents[") != err.Error() {
+			note("pairing", in, fmt.Sprint(err), why)
+		}
+		one := r.signature()
+		a := GeminiReplaySignatureOrBypass(one, SignatureBlockKindGeminiFunctionCall)
+		if b, ok := blood.BloodCall(13, one, "1"); ok && b != a || !ok && a != "" && !IsGeminiThoughtSignatureBypass(a) {
+			note("one", one, a, b)
+		}
+	}
+	t.Logf("signatures: %d inputs, %d with paired calls, differences: %v", rounds, valid, bad)
+}

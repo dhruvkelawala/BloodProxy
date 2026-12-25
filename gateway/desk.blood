@@ -1,0 +1,412 @@
+/// What all the workers share. Every function takes its lock, does something quick and lets go, so
+/// nobody holds one while a file is read or a provider answers.
+namespace gateway
+
+/// An account or an upstream key that requests can go out on. It has no `Show`: `key` is a secret.
+pub struct Seat {
+    pub id: str
+    /// `claude`, `codex` or `antigravity`; `gemini` for a key of Google's public API.
+    pub provider: str
+    /// What the dashboard and the trace header call it.
+    pub index: str
+    /// The upstream key, or empty for an account whose token `accounts` keeps.
+    pub key: str = ""
+    pub base_url: str = ""
+    /// Its own proxy, or empty to use the config's.
+    pub proxy: str = ""
+    pub headers: Vec<(str, str)> = []
+    pub plan: str = ""
+    pub account_id: str = ""
+    pub project: str = ""
+    pub unified: bool = false
+    pub offered: Vec<upstream.Served> = []
+    /// A digest of the token last told to the router, and of the last failure to renew it.
+    pub mark: str = ""
+    pub trouble: str = ""
+}
+
+/// Requests an account has served, which the router doesn't count.
+pub struct Tally { pub success: i64 = 0, pub failed: i64 = 0, pub recent: Vec<dashboard.Bucket> = [], pub verified_at: i64 = -9223372036854775808 }
+priv const SLOT_MS: i64 = 600_000
+
+pub fn Tally.count(mut t: Tally, ok: bool, now_ms: i64) {
+    let slot = now_ms.div_floor(SLOT_MS)
+    if ok { t.success += 1; t.verified_at = now_ms } else { t.failed += 1 }
+    if t.recent.len() == 0 || t.recent[t.recent.len() - 1].slot != slot { t.recent.push(dashboard.Bucket { slot }) }
+    let last = t.recent.len() - 1
+    if ok { t.recent[last].success += 1 } else { t.recent[last].failed += 1 }
+    t.recent.retain({ b => b.slot > slot - 20 })
+}
+
+/// The part of the config a request needs.
+pub struct Plan {
+    pub server_id: str = ""
+    /// The CA bundle `SSL_CERT_FILE` named at the start, as Go honours it.
+    pub ca: str = ""
+    pub proxy: str = ""
+    pub cooldown_status: u32 = 0
+    pub keepalive_s: i64 = 0
+    pub nonstream_keepalive_s: i64 = 0
+    pub before_first: bool = false
+    pub passthrough: bool = false
+    pub compress: bool = true
+    pub compress_min: u64 = 1024
+    pub max_body: u64 = 0
+    pub trusted: Vec<str> = []
+    pub drain_s: i64 = 0
+    pub has_payload: bool = false
+    /// The keys are still the ones from the example config, so nobody may call.
+    pub example_keys: bool = false
+    pub debug: bool = false
+    pub switch_project: bool = false
+}
+
+pub struct Usage { pub input: i64 = 0, pub output: i64 = 0, pub cached: i64 = 0, pub reasoning: i64 = 0 }
+
+/// A signature Google gave out and the account it belongs to, or a tool call and its signature.
+priv struct Known { key: str, value: str }
+
+priv struct Site { plan: Plan, settings: settings.Settings, access: settings.Access }
+priv struct Ring { list: Vec<Known>, at: u64 = 0 }
+priv struct Flying { id: str, provider: str, since_ms: i64 }
+/// `at_ms` is when Google said so, 0 for a catalogue kept from an earlier run.
+priv struct Catalogue { id: str, catalog: Option<google.Catalog>, at_ms: i64, tried_ms: i64 }
+
+priv struct Book { router: router.Router, seats: Vec<Seat>, tallies: Map<str, Tally>, affinity: str }
+priv struct Rest {
+    flying: Vec<Flying> = []
+    usage: Vec<(i64, str)> = []
+    signatures: Ring = Ring { list: [] }
+    calls: Ring = Ring { list: [] }
+    catalogues: Vec<Catalogue> = []
+    questions: Vec<Question> = []
+    used: Vec<str> = []
+    accounts_changed: bool = false
+    config_changed: bool = false
+}
+
+/// What a provider said about an account's usage: whether there is some again, or that it couldn't be
+/// asked and how long it wants to be left alone.
+@derive(Copy, Eq, Hash)
+pub struct Told { pub recovered: bool = false, pub failed: bool = false, pub wait: Option<i64> = .None }
+
+/// The latest question about an account's usage. `number` goes up with each one.
+@derive(Eq, Hash)
+pub struct Question { id: str, number: u64 = 0, open: bool = false, answer: Option<Told> = .None }
+
+pub fn first_to_ask(mut all: Vec<Question>, id: str) -> u64 {
+    let i = match all.find_index({ q => q.id == id }) { .Some(i) => i, .None => { all.push(Question { id: id.clone() }); all.len() - 1 } }
+    if all[i].open { return all[i].number }
+    all[i].number += 1
+    all[i].open = true
+    all[i].answer = .None
+    0
+}
+pub fn answered(mut all: Vec<Question>, id: str, answer: Told) { if all.find_index({ q => q.id == id }) is .Some(i) { all[i].open = false; all[i].answer = .Some(answer) } }
+/// The answer to a question, or to a later one that has been answered since.
+pub fn answer_to(all: Vec<Question>, id: str, ticket: u64) -> Option<Told> {
+    match all.find_index({ q => q.id == id }) { .Some(i) => if all[i].number >= ticket && !all[i].open { all[i].answer } else { .None }, .None => .None }
+}
+
+const REMEMBERED: u64 = 4096
+/// Remembers the latest few thousand.
+priv fn Ring.put(mut r: Ring, key: str, value: str) {
+    for i in 0..r.list.len() { if r.list[i].key == key { r.list[i].value = value.clone(); return } }
+    if r.list.len() < REMEMBERED { r.list.push(Known { key: key.clone(), value: value.clone() }); return }
+    r.list[r.at] = Known { key: key.clone(), value: value.clone() }
+    r.at = (r.at + 1) % REMEMBERED
+}
+priv fn Ring.get(r: Ring, key: str) -> Option<str> { for k in r.list { if k.key == key { return .Some(k.value.clone()) } }; .None }
+
+pub shareable service Desk {
+    fn plan() -> Plan
+    fn settings() -> settings.Settings
+    /// Who is calling, `.None` when no keys are configured.
+    fn admit(c: settings.Credentials) -> Result<Option<settings.Client>, settings.Denied>
+    /// Whether a client's profile has changed since it was let in.
+    fn stale(b: settings.Binding) -> bool
+    fn use_settings(s: settings.Settings, now: i64)
+
+    fn seat(id: str) -> Option<Seat>
+    fn seats() -> Vec<Seat>
+    /// Takes the accounts as they are now. What is known of the ones that stay is kept.
+    fn seat_all(all: Vec<Seat>, states: Vec<router.account.Account>, now: i64)
+    /// Tells the router of a token, once, however many saw it change.
+    fn token(id: str, mark: str, t: router.account.Renewal, now: i64)
+    fn no_token(id: str, trouble: str, why: router.failure.Failure, now: i64)
+    /// Every model on offer, from every account that is on.
+    fn offered() -> Vec<upstream.Served>
+
+    /// The providers that offer a model, best first.
+    fn providers(model: str) -> Vec<str>
+    fn begin(ask: router.Ask, now: i64) -> (router.Run, router.Step)
+    fn report(mut run: router.Run, r: router.Report, now: i64) -> router.Step
+    fn refreshed(mut run: router.Run, id: str, mark: str, t: router.Token, now: i64) -> router.Step
+    fn checked(mut run: router.Run, answers: Vec<router.Checked>, now: i64) -> router.Step
+    fn resume(mut run: router.Run, now: i64) -> router.Step
+    fn due_checks(now: i64) -> Vec<str>
+    fn checked_one(c: router.Checked, now: i64)
+    fn own_thread(scope: str, message: str, id: str, now: i64)
+    fn own_continuation(scope: str, token: str, id: str, now: i64)
+    fn count(id: str, ok: bool, now: i64)
+    fn live(id: str) -> dashboard.Live
+    fn reset(id: str, now: i64) -> Vec<str>
+    fn release_session(session: str, now: i64) -> dashboard.Released
+    fn release_account(id: str, now: i64) -> dashboard.Released
+    fn saved(now: i64) -> str
+    fn restore(text: str, now: i64) -> bool
+
+    fn enter(id: str, provider: str, now_ms: i64)
+    fn leave(id: str)
+    fn in_flight() -> dashboard.InFlight
+    fn put_usage(record: str, now_s: i64)
+    fn take_usage(most: i64) -> Vec<str>
+
+    fn catalog(id: str) -> Option<google.Catalog>
+    fn set_catalog(id: str, c: Option<google.Catalog>, now_ms: i64)
+    fn catalog_due(id: str, now_ms: i64) -> bool
+    fn remember(id: str, signatures: Vec<str>, calls: Vec<(str, str)>)
+    /// Which of these signatures another account gave out.
+    fn foreign(id: str, signatures: Vec<str>) -> Vec<str>
+    fn signature_of(call: str) -> Option<str>
+
+    /// 0 for whoever should ask about an account's usage, who then calls `asked`. Anyone else gets the
+    /// number of the question under way, to look for its answer with `told`.
+    fn ask_first(id: str) -> u64
+    fn asked(id: str, answer: Told)
+    fn told(id: str, ticket: u64) -> Option<Told>
+
+    /// True the first time it's called for an account.
+    fn first_use(id: str) -> bool
+    fn note_accounts()
+    fn note_config()
+    /// What was noted since the last look: accounts, config.
+    fn noted() -> (bool, bool)
+}
+
+priv fn plan_of(s: settings.Settings) -> Plan {
+    let example = false
+    for k in s.api_keys { let t = k.value.trim(); if t == "your-api-key-1" || t == "your-api-key-2" || t == "your-api-key-3" { example = true } }
+    let p = s.requests.payload
+    Plan {
+        server_id: s.server.id.clone(), proxy: s.requests.proxy_url.value.clone(), cooldown_status: s.routing.cooldown_status.to_u32(),
+        keepalive_s: s.requests.stream_keepalive_seconds, nonstream_keepalive_s: s.requests.nonstream_keepalive_seconds, before_first: s.requests.keepalive_before_first_token,
+        passthrough: s.requests.passthrough_headers, compress: s.server.compress_responses, compress_min: s.server.compress_min_bytes.to_u64(),
+        max_body: if s.server.max_request_body_bytes > 0 { s.server.max_request_body_bytes.to_u64() } else { 0 }, trusted: s.server.trusted_proxies.clone(), drain_s: s.server.shutdown_timeout_seconds,
+        has_payload: p.defaults.len() + p.default_raw.len() + p.overrides.len() + p.override_raw.len() + p.filters.len() + p.replacements.len() > 0, example_keys: example, debug: s.observability.debug, switch_project: s.routing.switch_project,
+    }
+}
+
+pub fn router_config(s: settings.Settings) -> router.Config {
+    let rules: Vec<router.Rules> = []
+    for p in s.oauth.error_rules.keys() { if s.oauth.error_rules.lookup(p) is .Some(list) { rules.push(router.Rules { provider: p.clone(), rules: gateway.seam.rules(list) }) } }
+    router.Config {
+        rounds: s.routing.request_retry, most_accounts: std.num.max(s.routing.max_retry_credentials, 0).to_u64(), longest_wait: gateway.seam.ns_of_seconds(s.routing.max_retry_interval_seconds),
+        never_cools: s.routing.disable_cooling, passing_seconds: s.routing.transient_cooldown_seconds, cooldown_status: s.routing.cooldown_status.to_u32(), sticky: s.routing.session_affinity, rules,
+    }
+}
+
+/// Stickiness as text, to see whether a new config changes it. Its details count only while it's on.
+priv fn affinity_of(s: settings.Settings) -> str {
+    let r = s.routing
+    if r.session_affinity { "${r.strategy} ${r.session_ttl_ns} ${r.rebind_on} ${std.text.join(r.never_rebind_models, ",")} ${r.session_subagents}" } else { "${r.strategy}" }
+}
+pub fn new_router(s: settings.Settings) -> router.Router {
+    let r = s.routing
+    if !r.session_affinity { return router.new(router_config(s), gateway.seam.strategy(r.strategy), 3_600_000_000_000, "any", [], true) }
+    router.new(router_config(s), gateway.seam.strategy(r.strategy), r.session_ttl_ns, gateway.seam.rebind(r.rebind_on), r.never_rebind_models, r.session_subagents)
+}
+
+priv fn Book.at(b: Book, id: str) -> Option<u64> { b.seats.find_index({ s => s.id == id }) }
+
+priv fn seat_them(mut b: Book, all: Vec<Seat>, states: Vec<router.account.Account>, now: i64) {
+    let next: Vec<Seat> = []
+    for s in all {
+        let n = s.clone()
+        if b.at(s.id) is .Some(i) { n.mark = b.seats[i].mark.clone(); n.trouble = b.seats[i].trouble.clone() }
+        next.push(n)
+    }
+    let gone: Vec<str> = []
+    for s in b.seats { let id = s.id.clone(); if next.find_index({ x => x.id == id }) is .None { gone.push(id) } }
+    for id in gone { b.router.remove(id, now); let _ = b.tallies.remove(id) }
+    b.seats = next
+    for a in states { b.router.put(a, now) }
+}
+
+priv fn tell_token(mut b: Book, id: str, mark: str, t: router.account.Renewal, now: i64) {
+    let .Some(i) = b.at(id) else { return }
+    let first = b.seats[i].mark == ""
+    if b.seats[i].mark == mark { return }
+    b.seats[i].mark = mark.clone()
+    b.seats[i].trouble = ""
+    // An account that was just added came with its token already.
+    if !first { b.router.token(id, t, now) }
+}
+
+priv fn tell_trouble(mut b: Book, id: str, trouble: str, why: router.failure.Failure, now: i64) {
+    let .Some(i) = b.at(id) else { return }
+    if b.seats[i].trouble == trouble { return }
+    b.seats[i].trouble = trouble.clone()
+    b.router.no_token(id, why, now)
+}
+
+priv fn step_refreshed(mut b: Book, mut run: router.Run, id: str, mark: str, t: router.Token, now: i64) -> router.Step {
+    if mark != "" { if b.at(id) is .Some(i) { b.seats[i].mark = mark.clone(); b.seats[i].trouble = "" } }
+    b.router.refreshed(mut run, t, now)
+}
+
+priv fn offered_by(b: Book) -> Vec<upstream.Served> {
+    let out: Vec<upstream.Served> = []
+    for s in b.seats {
+        let id = s.id.clone()
+        let on = match b.router.accounts.find_index({ a => a.id == id }) { .Some(i) => !b.router.accounts[i].disabled, .None => false }
+        if on { for m in s.offered { out.push(m.clone()) } }
+    }
+    out
+}
+
+priv fn live_of(b: Book, id: str) -> dashboard.Live {
+    match b.router.accounts.find_index({ a => a.id == id }) { .Some(i) => gateway.seam.live(b.router.accounts[i], b.tallies.lookup(id) ?? Tally {}), .None => dashboard.Live {} }
+}
+priv fn count_in(mut b: Book, id: str, ok: bool, now: i64) { let t = b.tallies.lookup(id) ?? Tally {}; t.count(ok, now / 1_000_000); b.tallies.insert(id.clone(), t) }
+
+priv fn reset_in(mut b: Book, id: str, now: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    if b.router.accounts.find_index({ a => a.id == id }) is .Some(i) { for m in b.router.accounts[i].models { if m.resting(now) { out.push(m.name.clone()) } } }
+    b.router.reset_quota(id, now)
+    out
+}
+priv fn let_go(mut b: Book, session: str, id: str, now: i64) -> dashboard.Released {
+    if !b.router.config.sticky { return dashboard.Released {} }
+    let n = if session != "" { b.router.affinity.release_session(session, now) } else { b.router.affinity.release_account(id, true, now) }
+    dashboard.Released { removed: n.to_i64(), cached: n.to_i64(), active: true }
+}
+priv fn use_config(mut b: Book, s: settings.Settings, now: i64) {
+    let how = affinity_of(s)
+    if b.affinity != how {
+        let fresh = new_router(s)
+        b.router.affinity = fresh.affinity.clone()
+        b.affinity = how
+    }
+    b.router.configure(router_config(s), now)
+}
+
+priv fn flying(r: Rest) -> dashboard.InFlight {
+    let out = dashboard.InFlight { count: r.flying.len().to_i64() }
+    for f in r.flying {
+        if out.oldest == gateway.seam.NEVER || f.since_ms < out.oldest { out.oldest = f.since_ms }
+        let p = f.provider.clone()
+        match out.by_provider.find_index({ x => x.0 == p }) { .Some(i) => out.by_provider[i] = (p, out.by_provider[i].1 + 1), .None => out.by_provider.push((p, 1)) }
+    }
+    out
+}
+/// Usage records nobody asks for are dropped after a minute, as Go's are.
+priv const USAGE_SECONDS: i64 = 60
+priv fn put_use(mut r: Rest, record: str, now_s: i64) {
+    r.usage.retain({ u => u.0 > now_s - USAGE_SECONDS })
+    if r.usage.len() < 10_000 { r.usage.push((now_s, record.clone())) }
+}
+priv fn take_use(mut r: Rest, most: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest: Vec<(i64, str)> = []
+    for u in r.usage { if out.len().to_i64() < most { out.push(u.1.clone()) } else { rest.push((u.0, u.1.clone())) } }
+    r.usage = rest
+    out
+}
+
+const CATALOG_MS: i64 = 1_800_000
+const CATALOG_RETRY_MS: i64 = 60_000
+priv fn catalog_in(r: Rest, id: str) -> Option<google.Catalog> { match r.catalogues.find_index({ c => c.id == id }) { .Some(i) => r.catalogues[i].catalog.clone(), .None => .None } }
+priv fn put_catalog(mut r: Rest, id: str, c: Option<google.Catalog>, now: i64) {
+    let i = match r.catalogues.find_index({ x => x.id == id }) { .Some(i) => i, .None => { r.catalogues.push(Catalogue { id: id.clone(), catalog: .None, at_ms: 0, tried_ms: 0 }); r.catalogues.len() - 1 } }
+    r.catalogues[i].tried_ms = now
+    if c is .Some(x) { r.catalogues[i].catalog = .Some(x.clone()); r.catalogues[i].at_ms = now }
+}
+priv fn due_catalog(r: Rest, id: str, now: i64) -> bool {
+    match r.catalogues.find_index({ c => c.id == id }) { .Some(i) => now - r.catalogues[i].at_ms > CATALOG_MS && now - r.catalogues[i].tried_ms > CATALOG_RETRY_MS, .None => true }
+}
+priv fn remember_in(mut r: Rest, id: str, signatures: Vec<str>, calls: Vec<(str, str)>) {
+    for s in signatures { r.signatures.put(accounts.hash_hex(s), id) }
+    for c in calls { r.calls.put(c.0, c.1) }
+}
+priv fn foreign_in(r: Rest, id: str, signatures: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in signatures { if r.signatures.get(accounts.hash_hex(s)) is .Some(owner) { if owner != id { out.push(s.clone()) } } }
+    out
+}
+priv fn take_notes(mut r: Rest) -> (bool, bool) { let out = (r.accounts_changed, r.config_changed); r.accounts_changed = false; r.config_changed = false; out }
+
+priv fn new_site(s: settings.Settings, ca: str) -> Site { let plan = plan_of(s); plan.ca = ca.clone(); Site { plan, settings: s.clone(), access: s.access() } }
+
+priv fn shared_site(s: settings.Settings, ca: str) -> std.sync.Shared<std.sync.Mutex<Site>> { std.sync.Shared.new_mutex<Site>(new_site(s, ca)) }
+priv fn shared_book(s: settings.Settings) -> std.sync.Shared<std.sync.Mutex<Book>> { std.sync.Shared.new_mutex<Book>(Book { router: new_router(s), seats: [], tallies: Map.new(), affinity: affinity_of(s) }) }
+priv fn shared_rest() -> std.sync.Shared<std.sync.Mutex<Rest>> { std.sync.Shared.new_mutex<Rest>(Rest {}) }
+
+pub layer Desk.Live(first: settings.Settings, ca: str): Desk {
+    let site: std.sync.Shared<std.sync.Mutex<Site>> = shared_site(first, ca)
+    let book: std.sync.Shared<std.sync.Mutex<Book>> = shared_book(first)
+    let rest: std.sync.Shared<std.sync.Mutex<Rest>> = shared_rest()
+
+    fn plan() -> Plan { site.with_mutex({ mut s => s.plan.clone() }) }
+    fn settings() -> settings.Settings { site.with_mutex({ mut s => s.settings.clone() }) }
+    fn admit(c: settings.Credentials) -> Result<Option<settings.Client>, settings.Denied> { site.with_mutex({ mut s => try s.access.authenticate(c) }) }
+    fn stale(b: settings.Binding) -> bool { site.with_mutex({ mut s => changed_since(s.settings, b) }) }
+    fn use_settings(s: settings.Settings, now: i64) {
+        let next = new_site(s, ca)
+        site.with_mutex({ mut x => x = next.clone() })
+        book.with_mutex({ mut b => use_config(mut b, s, now) })
+    }
+
+    fn seat(id: str) -> Option<Seat> { book.with_mutex({ mut b => match b.at(id) { .Some(i) => Option<Seat>.Some(b.seats[i].clone()), .None => Option<Seat>.None } }) }
+    fn seats() -> Vec<Seat> { book.with_mutex({ mut b => b.seats.clone() }) }
+    fn seat_all(all: Vec<Seat>, states: Vec<router.account.Account>, now: i64) { book.with_mutex({ mut b => seat_them(mut b, all, states, now) }) }
+    fn token(id: str, mark: str, t: router.account.Renewal, now: i64) { book.with_mutex({ mut b => tell_token(mut b, id, mark, t, now) }) }
+    fn no_token(id: str, trouble: str, why: router.failure.Failure, now: i64) { book.with_mutex({ mut b => tell_trouble(mut b, id, trouble, why, now) }) }
+    fn offered() -> Vec<upstream.Served> { book.with_mutex({ mut b => offered_by(b) }) }
+
+    fn providers(model: str) -> Vec<str> { book.with_mutex({ mut b => b.router.providers(model) }) }
+    fn begin(ask: router.Ask, now: i64) -> (router.Run, router.Step) { let mine = ask.clone(); book.with_mutex({ mut b => b.router.begin(mine.clone(), now) }) }
+    fn report(mut run: router.Run, r: router.Report, now: i64) -> router.Step { book.with_mutex({ mut b => b.router.report(mut run, r, now) }) }
+    fn refreshed(mut run: router.Run, id: str, mark: str, t: router.Token, now: i64) -> router.Step { book.with_mutex({ mut b => step_refreshed(mut b, mut run, id, mark, t, now) }) }
+    fn checked(mut run: router.Run, answers: Vec<router.Checked>, now: i64) -> router.Step { book.with_mutex({ mut b => b.router.checked(mut run, answers, now) }) }
+    fn resume(mut run: router.Run, now: i64) -> router.Step { book.with_mutex({ mut b => b.router.resume(mut run, now) }) }
+    fn due_checks(now: i64) -> Vec<str> { book.with_mutex({ mut b => b.router.due_checks(now) }) }
+    fn checked_one(c: router.Checked, now: i64) { book.with_mutex({ mut b => let _ = b.router.checked_one(c, now) }) }
+    fn own_thread(scope: str, message: str, id: str, now: i64) { book.with_mutex({ mut b => b.router.own_thread(scope, message, id, now) }) }
+    fn own_continuation(scope: str, token: str, id: str, now: i64) { book.with_mutex({ mut b => b.router.own_continuation(scope, token, id, now) }) }
+    fn count(id: str, ok: bool, now: i64) { book.with_mutex({ mut b => count_in(mut b, id, ok, now) }) }
+    fn live(id: str) -> dashboard.Live { book.with_mutex({ mut b => live_of(b, id) }) }
+    fn reset(id: str, now: i64) -> Vec<str> { book.with_mutex({ mut b => reset_in(mut b, id, now) }) }
+    fn release_session(session: str, now: i64) -> dashboard.Released { book.with_mutex({ mut b => let_go(mut b, session, "", now) }) }
+    fn release_account(id: str, now: i64) -> dashboard.Released { book.with_mutex({ mut b => let_go(mut b, "", id, now) }) }
+    fn saved(now: i64) -> str { book.with_mutex({ mut b => b.router.saved(now) }) }
+    fn restore(text: str, now: i64) -> bool { book.with_mutex({ mut b => b.router.restore(text, now) }) }
+
+    fn enter(id: str, provider: str, now_ms: i64) { rest.with_mutex({ mut r => r.flying.push(Flying { id: id.clone(), provider: provider.clone(), since_ms: now_ms }) }) }
+    fn leave(id: str) { rest.with_mutex({ mut r => r.flying.retain({ f => f.id != id }) }) }
+    fn in_flight() -> dashboard.InFlight { rest.with_mutex({ mut r => flying(r) }) }
+    fn put_usage(record: str, now_s: i64) { rest.with_mutex({ mut r => put_use(mut r, record, now_s) }) }
+    fn take_usage(most: i64) -> Vec<str> { rest.with_mutex({ mut r => take_use(mut r, most) }) }
+
+    fn catalog(id: str) -> Option<google.Catalog> { rest.with_mutex({ mut r => catalog_in(r, id) }) }
+    fn set_catalog(id: str, c: Option<google.Catalog>, now_ms: i64) { rest.with_mutex({ mut r => put_catalog(mut r, id, c, now_ms) }) }
+    fn catalog_due(id: str, now_ms: i64) -> bool { rest.with_mutex({ mut r => due_catalog(r, id, now_ms) }) }
+    fn remember(id: str, signatures: Vec<str>, calls: Vec<(str, str)>) { rest.with_mutex({ mut r => remember_in(mut r, id, signatures, calls) }) }
+    fn foreign(id: str, signatures: Vec<str>) -> Vec<str> { rest.with_mutex({ mut r => foreign_in(r, id, signatures) }) }
+    fn signature_of(call: str) -> Option<str> { rest.with_mutex({ mut r => r.calls.get(call) }) }
+
+    fn ask_first(id: str) -> u64 { rest.with_mutex({ mut r => first_to_ask(mut r.questions, id) }) }
+    fn asked(id: str, answer: Told) { rest.with_mutex({ mut r => answered(mut r.questions, id, answer) }) }
+    fn told(id: str, ticket: u64) -> Option<Told> { rest.with_mutex({ mut r => answer_to(r.questions, id, ticket) }) }
+
+    fn first_use(id: str) -> bool { rest.with_mutex({ mut r => if r.used.contains(id) { false } else { r.used.push(id.clone()); true } }) }
+    fn note_accounts() { rest.with_mutex({ mut r => r.accounts_changed = true }) }
+    fn note_config() { rest.with_mutex({ mut r => r.config_changed = true }) }
+    fn noted() -> (bool, bool) { rest.with_mutex({ mut r => take_notes(mut r) }) }
+}
+
+priv fn changed_since(s: settings.Settings, b: settings.Binding) -> bool {
+    let keys: Vec<str> = []
+    for k in s.api_keys { keys.push(k.value.clone()) }
+    (try settings.check_binding(b, s.profiles, s.profile_keys, keys)) is .Err(_)
+}

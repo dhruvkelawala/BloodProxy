@@ -1,0 +1,247 @@
+/// What an unquoted scalar means. These are `yaml.v3`'s rules, which mix YAML 1.1 and 1.2.
+namespace settings.yml
+
+pub enum Scalar {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    /// Only for numbers above `i64`'s range.
+    Uint { value: u64 }
+    Float { value: f64 }
+    /// A date or time, written as RFC 3339.
+    Time { text: str }
+    Merge
+    Text
+}
+
+pub fn Scalar.tag(s: Scalar) -> str {
+    match s {
+        .Null => "!!null",
+        .Bool { .. } => "!!bool",
+        .Int { .. } | .Uint { .. } => "!!int",
+        .Float { .. } => "!!float",
+        .Time { .. } => "!!timestamp",
+        .Merge => "!!merge",
+        .Text => "!!str",
+    }
+}
+
+pub fn implicit_tag(s: str) -> str { guess(s, true).tag() }
+
+/// Reads a scalar as its tag asks, or by its looks when the tag is empty.
+pub fn resolve(tag: str, s: str) -> Scalar fails { Bad } {
+    let want = short_tag(tag)
+    if !(want == "" || want == "!!str" || want == "!!bool" || want == "!!int" || want == "!!float" || want == "!!null" || want == "!!timestamp") {
+        return if want == "!!merge" { Scalar.Merge } else { Scalar.Text }
+    }
+    if want == "!!str" { return .Text }
+    let found = guess(s, want == "" || want == "!!timestamp")
+    let got = found.tag()
+    if want == "" || got == want { return found }
+    if want == "!!float" {
+        match found {
+            .Int { value } => return .Float { value: value.to_f64() },
+            _ => (),
+        }
+    }
+    fail Bad { message: "yaml: cannot decode $got `$s` as a $want" }
+}
+
+priv fn guess(s: str, times: bool) -> Scalar {
+    if s == "" { return .Null }
+    let c = s.byte(0)
+    if one_of(c, "yYnNtTfFoO~") {
+        if s == "true" || s == "True" || s == "TRUE" { return .Bool { value: true } }
+        if s == "false" || s == "False" || s == "FALSE" { return .Bool { value: false } }
+        if s == "~" || s == "null" || s == "Null" || s == "NULL" { return .Null }
+        return .Text
+    }
+    if s == "<<" { return .Text }
+    if c == '.' {
+        if s == ".nan" || s == ".NaN" || s == ".NAN" { return .Float { value: 0.0 / 0.0 } }
+        if s == ".inf" || s == ".Inf" || s == ".INF" { return .Float { value: 1.0 / 0.0 } }
+        let bare = s.replace("_", "")
+        return if splits_digits(s) && float_shape(bare, false) { float(bare) } else { Scalar.Text }
+    }
+    if !(c == '+' || c == '-' || is_digit(c)) { return .Text }
+    let rest: view str = s[1..]
+    if (c == '+' || c == '-') && (rest == ".inf" || rest == ".Inf" || rest == ".INF") {
+        return .Float { value: if c == '-' { -1.0 / 0.0 } else { 1.0 / 0.0 } }
+    }
+    if times { if timestamp(s) is .Some(text) { return .Time { text: text.clone() } } }
+    let plain = s.replace("_", "")
+    if go_int(plain, 0) is .Some(n) { return .Int { value: n } }
+    if go_uint(plain, 0) is .Some(n) { return .Uint { value: n } }
+    if float_shape(plain, true) {
+        let f = float(plain)
+        if f is .Float { .. } { return f }
+    }
+    // Go also accepts a sign after the prefix, as in `0b-1`.
+    let base: u64 = if plain.starts_with("0b") { 2 } else if plain.starts_with("0o") { 8 } else { 0 }
+    if base != 0 {
+        if go_int(plain[2..], base) is .Some(n) { return .Int { value: n } }
+        if go_uint(plain[2..], base) is .Some(n) { return .Uint { value: n } }
+    }
+    .Text
+}
+
+/// Whether every underscore stands between two digits.
+priv fn splits_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == '_' && (i == 0 || i + 1 == s.len() || !is_digit(s.byte(i - 1)) || !is_digit(s.byte(i + 1))) { return false }
+    }
+    true
+}
+
+priv fn float(s: str) -> Scalar {
+    let v = std.num.parse_f64(s) catch { std.Malformed { .. } => return .Text }
+    // Too large a number is text to Go, not infinity.
+    if v == 1.0 / 0.0 || v == -1.0 / 0.0 { return .Text }
+    .Float { value: v }
+}
+
+/// `[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?`
+priv fn float_shape(s: str, signed: bool) -> bool {
+    let i: u64 = 0
+    let n = s.len()
+    if signed && n > 0 && (s.byte(0) == '+' || s.byte(0) == '-') { i = 1 }
+    let whole = i
+    while i < n && is_digit(s.byte(i)) { i += 1 }
+    let digits = i - whole
+    if i < n && s.byte(i) == '.' {
+        i += 1
+        let from = i
+        while i < n && is_digit(s.byte(i)) { i += 1 }
+        if digits == 0 && i == from { return false }
+    } else if digits == 0 {
+        return false
+    }
+    if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < n && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+        let from = i
+        while i < n && is_digit(s.byte(i)) { i += 1 }
+        if i == from { return false }
+    }
+    i == n
+}
+
+/// `strconv.ParseUint`. Base 0 reads the prefix, and a leading zero means octal.
+pub fn go_uint(s: str, base: u64) -> Option<u64> {
+    let i: u64 = 0
+    let b = base
+    let n = s.len()
+    if n == 0 { return .None }
+    if b == 0 {
+        b = 10
+        if s.byte(0) == '0' {
+            let p: u8 = if n >= 3 { s.byte(1) | 32 } else { 0 }
+            if p == 'x' { b = 16; i = 2 } else if p == 'b' { b = 2; i = 2 } else if p == 'o' { b = 8; i = 2 } else { b = 8; i = 1 }
+        }
+    }
+    let v: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        let d: u64 = if is_digit(c) { (c - '0').to_u64() } else if c >= 'a' && c <= 'z' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'Z' { (c - 'A').to_u64() + 10 } else { 99 }
+        if d >= b { return .None }
+        if v > (std.u64.MAX - d) / b { return .None }
+        v = v * b + d
+        i += 1
+    }
+    .Some(v)
+}
+
+/// `strconv.ParseInt`.
+pub fn go_int(s: str, base: u64) -> Option<i64> {
+    if s == "" { return .None }
+    let minus = s.byte(0) == '-'
+    let from: u64 = if minus || s.byte(0) == '+' { 1 } else { 0 }
+    let .Some(v) = go_uint(s[from..], base) else { return .None }
+    let limit: u64 = 0x8000000000000000
+    if minus {
+        if v > limit { return .None }
+        if v == limit { return .Some(std.i64.MIN) }
+        return .Some(-(v.to_i64()))
+    }
+    if v >= limit { .None } else { .Some(v.to_i64()) }
+}
+
+/// One or two digits at `at`.
+priv fn small(s: str, mut at: u64) -> Option<u64> {
+    if at >= s.len() || !is_digit(s.byte(at)) { return .None }
+    let v = (s.byte(at) - '0').to_u64()
+    at += 1
+    if at < s.len() && is_digit(s.byte(at)) {
+        v = v * 10 + (s.byte(at) - '0').to_u64()
+        at += 1
+    }
+    .Some(v)
+}
+
+priv fn expect(s: str, mut at: u64, c: u8) -> bool {
+    if at < s.len() && s.byte(at) == c { at += 1; true } else { false }
+}
+
+priv fn pad(mut out: str, v: u64) { std.text.push_u64_pad_start(mut out, v, 2, std.text.Char(48)) }
+
+/// Accepts what `yaml.v3` takes for a timestamp and writes it as RFC 3339.
+priv fn timestamp(s: str) -> Option<str> {
+    let at: u64 = 0
+    while at < s.len() && is_digit(s.byte(at)) { at += 1 }
+    if at != 4 || at == s.len() || s.byte(4) != '-' { return .None }
+    let year = go_uint(s[0..4], 10)?
+    at = 5
+    let month = small(s, mut at)?
+    if month < 1 || month > 12 || !expect(s, mut at, '-') { return .None }
+    let day = small(s, mut at)?
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let days: u64 = if month == 2 { if leap { 29 } else { 28 } } else if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+    if day < 1 || day > days { return .None }
+    let out: str = s[0..4].clone()
+    out.push("-")
+    pad(mut out, month)
+    out.push("-")
+    pad(mut out, day)
+    if at == s.len() { out.push("T00:00:00Z"); return .Some(out) }
+    let zoned = s.byte(at) != ' '
+    if zoned { if s.byte(at) | 32 != 't' { return .None }; at += 1 }
+    while !zoned && at < s.len() && s.byte(at) == ' ' { at += 1 }
+    let hour = small(s, mut at)?
+    if hour > 23 || !expect(s, mut at, ':') { return .None }
+    let minute = small(s, mut at)?
+    if minute > 59 || !expect(s, mut at, ':') { return .None }
+    let second = small(s, mut at)?
+    if second > 59 { return .None }
+    out.push("T")
+    pad(mut out, hour)
+    out.push(":")
+    pad(mut out, minute)
+    out.push(":")
+    pad(mut out, second)
+    if at + 1 < s.len() && (s.byte(at) == '.' || s.byte(at) == ',') && is_digit(s.byte(at + 1)) {
+        let from = at + 1
+        at = from
+        while at < s.len() && is_digit(s.byte(at)) { at += 1 }
+        let to = std.num.min(at, from + 9)
+        while to > from && s.byte(to - 1) == '0' { to -= 1 }
+        if to > from { out.push("."); out.push(s[from..to]) }
+    }
+    if !zoned { out.push("Z"); return if at == s.len() { .Some(out) } else { .None } }
+    if at < s.len() && s.byte(at) == 'Z' {
+        out.push("Z")
+        return if at + 1 == s.len() { .Some(out) } else { .None }
+    }
+    if at + 6 != s.len() || !(s.byte(at) == '+' || s.byte(at) == '-') || s.byte(at + 3) != ':' { return .None }
+    for i in [1u64, 2, 4, 5] { if !is_digit(s.byte(at + i)) { return .None } }
+    let zone_hour = go_uint(s[at + 1..at + 3], 10)?
+    let zone_minute = go_uint(s[at + 4..], 10)?
+    if zone_hour > 24 || zone_minute > 60 { return .None }
+    if zone_hour == 0 && zone_minute == 0 { out.push("Z") } else {
+        let total = zone_hour * 60 + zone_minute
+        out.push(s[at..at + 1])
+        pad(mut out, total / 60)
+        out.push(":")
+        pad(mut out, total % 60)
+    }
+    .Some(out)
+}

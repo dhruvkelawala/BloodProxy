@@ -1,0 +1,83 @@
+namespace settings
+
+const REF_A: str = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"
+const REF_B: str = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb"
+
+priv fn profile(mode: str) -> Profile {
+    let p = Profile { profile_ref: REF_A, label: "app", revision: 1 }
+    p.policies.insert("claude", Policy { mode: mode.clone(), account_ref: if mode == "only" { REF_B } else { "" } })
+    p.policies.insert("codex", Policy { mode: "automatic" })
+    p
+}
+
+priv fn tied(key: str) -> ProfileKey { ProfileKey { key_ref: REF_B, label: "k", profile_ref: REF_A, fingerprint: fingerprint(key), revision: 1 } }
+
+priv fn ask(a: Access, c: Credentials) -> str {
+    let r = a.authenticate(c) catch { d => return "${d.status} ${d.code}" }
+    match r { .Some(x) => "${x.key} from ${x.source}${if x.binding.bound { " bound" } else { "" }}", .None => "open" }
+}
+
+test "a key is taken from five places in order" {
+    let a = Access.new(["k1", " k2 "], [], [], [])
+    assert ask(a, Credentials {}) == "401 no_credentials"
+    assert ask(a, Credentials { authorization: ["Bearer k1"], api_key: ["k2"] }) == "k1 from authorization"
+    assert ask(a, Credentials { authorization: ["bearer  k1 "] }) == "k1 from authorization"
+    assert ask(a, Credentials { authorization: ["k1"] }) == "k1 from authorization"
+    assert ask(a, Credentials { authorization: ["Basic k1"] }) == "401 invalid_credential"
+    assert ask(a, Credentials { authorization: ["Bearer no"], goog_api_key: ["k2"] }) == "k2 from x-goog-api-key"
+    assert ask(a, Credentials { api_key: ["k2"], query: "key=k1" }) == "k2 from x-api-key"
+    assert ask(a, Credentials { query: "a=1&key=k%31" }) == "k1 from query-key"
+    assert ask(a, Credentials { query: "auth_token=k2" }) == "k2 from query-auth-token"
+    assert ask(a, Credentials { api_key: ["k"] }) == "401 invalid_credential"
+}
+
+test "with no keys configured anyone may call" {
+    assert ask(Access.new([], [], [], []), Credentials { api_key: ["x"] }) == "open"
+}
+
+test "a key tied to a profile must come alone" {
+    let a = Access.new(["k1", "k2"], [profile("only")], [tied("k1")], [])
+    assert ask(a, Credentials { api_key: ["k1"] }) == "k1 from x-api-key bound"
+    assert ask(a, Credentials { api_key: ["k1"], query: "key=k1" }) == "k1 from x-api-key bound"
+    assert ask(a, Credentials { api_key: ["k2"], query: "key=k1" }) == "401 invalid_credential"
+    assert ask(a, Credentials { api_key: ["k2"] }) == "k2 from x-api-key"
+}
+
+test "a broken profile refuses its key instead of ignoring the profile" {
+    assert ask(Access.new(["k1"], [], [tied("k1")], []), Credentials { api_key: ["k1"] }) == "503 client_profile_invalid"
+}
+
+test "a revoked key is refused wherever it appears" {
+    let a = Access.new(["k1", "k2"], [], [], [fingerprint("k2")])
+    assert ask(a, Credentials { api_key: ["k1"] }) == "k1 from x-api-key"
+    assert ask(a, Credentials { api_key: ["k1"], query: "auth_token=k2" }) == "401 invalid_credential"
+}
+
+test "a binding goes stale when its key or profile changes" {
+    let b = bind_key([profile("only")], [tied("k1")], "k1").binding
+    assert b.bound && b.is_strict()
+    check_binding(b, [profile("only")], [tied("k1")], ["k1"])?
+    let newer = profile("only")
+    newer.revision = 2
+    for case in [0u64, 1, 2] {
+        let stale = false
+        let profiles: Vec<Profile> = if case == 0 { [newer.clone()] } else if case == 1 { [profile("automatic")] } else { [profile("only")] }
+        let keys: Vec<str> = if case == 2 { [] } else { ["k1"] }
+        check_binding(b, profiles, [tied("k1")], keys) catch { e => { stale = e.code == "client_profile_stale" } }
+        assert stale
+    }
+}
+
+/// No mix of headers lets in a caller who does not hold a configured key.
+test "only a configured key gets in" {
+    let pool: Vec<str> = ["k1", "K1", "k2", "", " ", "Bearer", "k", "k11"]
+    verify.property(.{ name: "only-configured", seed: 5, trials: 3_000 }) { mut t =>
+        let a = Access.new(["k1"], [], [], [])
+        let c = Credentials {}
+        for i in 0..t.pick(3) { let _ = i; c.authorization.push("${if t.pick(2) == 0 { "Bearer " } else { "" }}${pool[t.pick(8)]}") }
+        for i in 0..t.pick(3) { let _ = i; c.api_key.push(pool[t.pick(8)].clone()) }
+        if t.pick(2) == 0 { c.query = "key=${pool[t.pick(8)].replace(" ", "+")}" }
+        let holds = c.query == "key=k1" || c.authorization.len() > 0 && bearer(c.authorization[0]) == "k1" || c.api_key.len() > 0 && c.api_key[0] == "k1"
+        ask(a, c).starts_with("k1 from") == holds
+    }
+}

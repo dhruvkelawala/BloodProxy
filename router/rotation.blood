@@ -1,0 +1,123 @@
+/// Whose turn it is among accounts that could all serve a request.
+namespace router.rotation
+
+@derive(Copy, Eq, Hash, std.Json)
+pub enum Strategy { RoundRobin, Weighted, FillFirst }
+
+/// An account as a choice. Lists of seats are kept in order of id.
+@derive(Eq, Hash, std.Json)
+pub struct Seat { pub id: str, pub provider: str, pub priority: i64 = 0, pub weight: u64 = 1 }
+
+@derive(Eq, Hash, std.Json)
+pub struct Last { key: str, id: str }
+@derive(Eq, Hash, std.Json)
+pub struct Member { id: str, weight: i64, pub credit: i64 = 0 }
+/// Accounts that took turns with each other: every different set of them keeps its own count.
+@derive(Eq, Hash, std.Json)
+pub struct Pool { key: str, pub members: Vec<Member> }
+
+@derive(Eq, Hash, std.Json)
+pub struct Rotation { pub strategy: Strategy = .RoundRobin, pub last: Vec<Last> = [], pub pools: Vec<Pool> = [] }
+
+const MOST_KEYS: u64 = 4096
+/// Credit is kept within this many rounds of the pool's weight, so a conversation that stays on one account
+/// can't starve or flood it later.
+const ROUNDS: i64 = 32
+
+pub fn add(a: i64, b: i64) -> i64 {
+    if b > 0 && a > std.i64.MAX - b { std.i64.MAX } else if b < 0 && a < std.i64.MIN - b { std.i64.MIN } else { a + b }
+}
+
+/// Only the seats with the highest priority present.
+pub fn best(seats: Vec<Seat>) -> Vec<Seat> {
+    let top = std.i64.MIN
+    for s in seats { top = std.num.max(top, s.priority) }
+    let out = seats.clone()
+    out.retain({ s => s.priority == top })
+    out
+}
+
+pub fn weighted(seats: Vec<Seat>) -> Vec<Seat> { let out = seats.clone(); out.retain({ s => s.weight > 0 }); out }
+
+/// Takes the next seat for `key`. Every seat given is a candidate; an empty list gives none.
+pub fn Rotation.next(mut r: Rotation, key: str, seats: Vec<Seat>) -> Option<str> {
+    if seats.is_empty() { return .None }
+    match r.strategy {
+        .FillFirst => .Some(seats[0].id.clone()),
+        .Weighted => r.charge(key, seats, ""),
+        .RoundRobin => {
+            let i = r.last.find_index({ l => l.key == key })
+            if i is .None && r.last.len() >= MOST_KEYS { r.last.clear() }
+            let after = match i { .Some(k) => r.last[k].id.clone(), .None => "" }
+            let pick = seats.find_index({ s => after != "" && s.id > after }) ?? 0
+            let id = seats[pick].id.clone()
+            if i is .Some(k) { r.last[k].id = id.clone() } else { r.last.push(Last { key: key.clone(), id: id.clone() }) }
+            .Some(id)
+        },
+    }
+}
+
+/// Counts a turn for the seat `bound`, or for the one whose turn it is when `bound` is `""`. A bound turn
+/// that would push credit out of bounds isn't counted.
+pub fn Rotation.charge(mut r: Rotation, key: str, seats: Vec<Seat>, bound: str) -> Option<str> {
+    let members: Vec<Member> = []
+    for s in seats { if s.weight > 0 && members.find_index({ m => m.id == s.id }) is .None { members.push(Member { id: s.id.clone(), weight: if s.weight > std.i64.MAX.to_u64() { std.i64.MAX } else { s.weight.to_i64() } }) } }
+    if members.is_empty() { return .None }
+    members.sort_by({ a, b => a.id.cmp(b.id) })
+    let at = r.pools.find_index({ p => p.key == key && alike(p.members, members) })
+    if at is .None {
+        if r.pools.len() >= MOST_KEYS { r.pools.clear() }
+        r.pools.push(Pool { key: key.clone(), members: members.clone() })
+        at = .Some(r.pools.len() - 1)
+    }
+    let p = at ?? 0
+    if r.pools[p].members.find_index({ m => members.find_index({ x => x.id == m.id && x.weight != m.weight }) is .Some(_) }) is .Some(_) { r.pools[p].members = members.clone() }
+    let total: i64 = 0
+    let pick: Option<u64> = .None
+    let top: i64 = 0
+    for s in seats {
+        let i = r.pools[p].members.find_index({ m => m.id == s.id }) ?? continue
+        let m = r.pools[p].members[i].clone()
+        total = add(total, m.weight)
+        if bound != "" && s.id != bound { continue }
+        let credit = add(m.credit, m.weight)
+        if pick is .None || credit > top { pick = .Some(i); top = credit }
+    }
+    let i = pick?
+    let id = r.pools[p].members[i].id.clone()
+    let most = if total <= std.i64.MAX / ROUNDS { total * ROUNDS } else { std.i64.MAX }
+    if bound != "" {
+        for k in 0..r.pools[p].members.len() {
+            let m = r.pools[p].members[k].clone()
+            let next = add(m.credit, if k == i { add(m.weight, -total) } else { m.weight })
+            if next < -most || next > most { return .Some(id) }
+        }
+    }
+    for m in mut r.pools[p].members { m.credit = add(m.credit, m.weight) }
+    r.pools[p].members[i].credit = add(r.pools[p].members[i].credit, -total)
+    level(mut r.pools[p].members, most)
+    .Some(id)
+}
+
+priv fn alike(a: Vec<Member>, b: Vec<Member>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].id != b[i].id { return false } }
+    true
+}
+
+/// Shifts all credit together when some of it is out of bounds, which keeps the order of turns.
+priv fn level(mut members: Vec<Member>, most: i64) {
+    let least = std.i64.MAX
+    let greatest = std.i64.MIN
+    for m in members { least = std.num.min(least, m.credit); greatest = std.num.max(greatest, m.credit) }
+    let low = add(greatest, -most)
+    let high = add(least, most)
+    let by = if low > 0 || low > high { low } else if high < 0 { high } else { 0 }
+    for m in mut members { m.credit = std.num.max(-most, add(m.credit, -by)) }
+}
+
+/// Forgets whose turn it was.
+pub fn Rotation.restart(mut r: Rotation, key: str) { r.last.retain({ l => l.key != key }) }
+
+/// Drops an account that is gone from every count.
+pub fn Rotation.forget(mut r: Rotation, id: str) { r.pools.retain({ p => p.members.find_index({ m => m.id == id }) is .None }) }

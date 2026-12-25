@@ -1,0 +1,68 @@
+/// The real callback ports. Each listens on this machine only and answers every visitor with the proxy's
+/// own callback page, so the code goes through one place.
+namespace dashboard
+
+/// An open port and where it sends its visitors.
+priv linear struct Listening { port: u32, to: str, socket: std.os.Fd }
+priv linear struct Doors { open: Vec<Listening> }
+
+priv fn no_doors() -> std.sync.Shared<std.sync.Mutex<Doors>> { std.sync.Shared.new_mutex<Doors>(Doors { open: Vec.new_linear<Listening>() }) }
+
+pub layer Ports.Live: Ports needs { std.sys.Net, std.sys.Clock } {
+    let doors: std.sync.Shared<std.sync.Mutex<Doors>> = no_doors()
+    defer shut_all(move doors)
+    fn open(port: u32, to: str) -> bool { doors.with_mutex({ mut d => open_door(mut d, port, to) }) }
+    fn close(port: u32) { doors.with_mutex({ mut d => close_door(mut d, port) }) }
+    fn serve() { doors.with_mutex({ mut d => for i in 0..d.open.len() { serve_door(d.open[i]) } }) }
+}
+
+priv fn shut_all(move doors: std.sync.Shared<std.sync.Mutex<Doors>>) needs { std.sys.Net } {
+    std.sync.Shared.release_mutex_with<Doors>(move doors, { move d: Doors =>
+        let Doors { open } = move d
+        Vec.drain_with(move open, { move l: Listening => shut(move l) })
+    })
+}
+priv fn shut(move l: Listening) needs { std.sys.Net } { let Listening { socket, .. } = move l; std.sys.Net.close_quiet(move socket) }
+
+priv fn close_door(mut d: Doors, port: u32) needs { std.sys.Net } {
+    let all = std.mem.replace(mut d.open, Vec.new_linear<Listening>())
+    Vec.drain_with(move all, { move l: Listening => if l.port == port { shut(move l) } else { d.open.push_linear(move l) } })
+}
+
+/// A sign-in that starts over takes the port from the one before.
+priv fn open_door(mut d: Doors, port: u32, to: str) -> bool needs { std.sys.Net } {
+    close_door(mut d, port)
+    let socket = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions {}) catch { std.sys.IoError { .. } => return false }
+    std.sys.Net.set_nonblocking(socket, true) catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move socket); return false } }
+    d.open.push_linear(Listening { port, to: to.clone(), socket })
+    true
+}
+
+priv fn serve_door(l: Listening) needs { std.sys.Net, std.sys.Clock } {
+    for _i in 0..8u64 {
+        let c = std.sys.Net.accept_nonblocking(l.socket) catch { std.sys.IoError { .. } => return }
+        defer std.sys.Net.close_quiet(move c)
+        let words = first_line(c).split(" ")
+        if words.len() < 3 { continue }
+        let mark = words[1].find("?") ?? words[1].len()
+        let answer = redirect("${l.to}${words[1][mark..words[1].len()]}")
+        // The browser may have gone. It will be asked again.
+        try { std.sys.Net.set_nonblocking(c, false)?; std.sys.Net.send(c, answer)?; std.sys.Net.shutdown_write(c)? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+priv fn redirect(to: str) -> str {
+    let body = "<a href=\"${escape_html(to)}\">Found</a>.\n\n"
+    "HTTP/1.1 302 Found\r\nLocation: $to\r\nCache-Control: no-store\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+/// The first line of a request, or blank. A visitor who says nothing for half a second is let go.
+priv fn first_line(c: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
+    let b = std.bytes.Bytes.new()
+    let until = accounts.now_ms() + 500
+    while b.len() < 65_536 && accounts.now_ms() < until {
+        let n = std.sys.Net.recv_upto(c, mut b, 8192) catch { std.sys.IoError { kind, .. } => { if !(kind is .WouldBlock) { return "" }; std.sys.Clock.sleep(std.time.millis(5)); continue } }
+        let text = b.to_str() catch { std.Malformed { .. } => return "" }
+        if text.contains("\r\n\r\n") || n == 0 { return text[0..text.find("\r\n") catch { NotFound { .. } => 0 }].clone() }
+    }
+    ""
+}

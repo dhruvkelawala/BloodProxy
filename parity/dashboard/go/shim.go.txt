@@ -1,0 +1,275 @@
+// What the shims in shims.txt share: Go's records as Blood takes them.
+package management
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	bloodcall "github.com/router-for-me/CLIProxyAPI/v8/docs"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	log "github.com/sirupsen/logrus"
+)
+
+type bm = bloodcall.M
+
+func bloodError(e *coreauth.Error) any {
+	if e == nil {
+		return nil
+	}
+	return bm{"code": e.Code, "message": e.Message, "status": e.HTTPStatus}
+}
+
+func bloodQuota(q coreauth.QuotaState) bm {
+	return bm{"exceeded": q.Exceeded, "reason": q.Reason, "recover_at": bloodcall.Ms(q.NextRecoverAt), "backoff": q.BackoffLevel, "observed_at": bloodcall.Ms(q.ObservedAt), "signals": q.Signals}
+}
+
+func bloodLive(a *coreauth.Auth, now time.Time) bm {
+	models := []bm{}
+	for name, m := range a.ModelStates {
+		if m != nil {
+			models = append(models, bm{"model": name, "failing": m.Status == coreauth.StatusError, "disabled": m.Status == coreauth.StatusDisabled, "unavailable": m.Unavailable, "message": m.StatusMessage,
+				"next_retry": bloodcall.Ms(m.NextRetryAfter), "error": bloodError(m.LastError), "quota": bloodQuota(m.Quota)})
+		}
+	}
+	slot, recent := now.UnixMilli()/600_000, []bm{}
+	all := a.RecentRequestsSnapshot(now)
+	for i, b := range all {
+		recent = append(recent, bm{"slot": slot - int64(len(all)-1-i), "success": b.Success, "failed": b.Failed})
+	}
+	verified := a.LastInferenceVerifiedAt
+	if !a.InferenceVerified {
+		verified = time.Time{}
+	}
+	return bm{"success": a.Success, "failed": a.Failed, "failing": a.Status == coreauth.StatusError, "unavailable": a.Unavailable, "message": a.StatusMessage, "next_retry": bloodcall.Ms(a.NextRetryAfter),
+		"error": bloodError(a.LastError), "quota": bloodQuota(a.Quota), "models": models, "recent": recent, "verified_at": bloodcall.Ms(verified)}
+}
+
+func bloodAccount(a *coreauth.Auth) bm {
+	doc := bm{}
+	for k, v := range a.Metadata {
+		doc[k] = v
+	}
+	if _, ok := doc["type"]; !ok {
+		doc["type"] = a.Provider
+	}
+	id := a.FileName
+	if strings.TrimSpace(id) == "" {
+		id = a.ID
+	}
+	for _, k := range []string{"websockets", "priority", "note", "weight"} {
+		if v := a.Attributes[k]; v != "" && doc[k] == nil {
+			doc[k] = v
+		}
+	}
+	// Blood takes the last refresh for proof of renewal; Go keeps the two apart until it restarts.
+	renewed := a.LastRenewalVerifiedAt
+	if !a.RenewalVerified {
+		renewed = time.Time{}
+	}
+	return bm{"id": id, "provider": strings.ToLower(strings.TrimSpace(a.Provider)), "doc": doc, "standing": bm{"disabled": a.Disabled || a.Status == coreauth.StatusDisabled, "refresh_error": bloodError(a.RefreshError),
+		"last_refreshed": bloodcall.Ms(renewed), "next_refresh": bloodcall.Ms(a.NextRefreshAfter), "needs_sign_in": a.RequiresSignIn, "sign_in_since": bloodcall.Ms(a.RenewalEventAt)}}
+}
+
+// bloodKnows says whether an account is one Blood keeps: a login file of one of its three providers.
+func bloodKnows(a *coreauth.Auth) bool {
+	if a == nil || a.Metadata == nil || a.Storage != nil || isRuntimeOnlyAuth(a) || coreauth.IsPluginVirtualAuth(a) {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(a.Provider)) {
+	case "claude", "codex", "antigravity":
+	default:
+		return false
+	}
+	return authAttribute(a, "path") != "" && a.AuthSourceKind() != coreauth.AuthSourceConfig
+}
+
+func (h *Handler) bloodLogs(c *gin.Context, op, rest string) bool {
+	if h == nil || h.cfg == nil || strings.TrimSpace(h.logDirectory()) == "" {
+		return false
+	}
+	var r bloodcall.Response
+	bloodcall.Into(&r, op, bm{"request": bloodcall.Request(c.Request), "dir": h.logDirectory(), "to_file": h.cfg.LoggingToFile, "request_log": h.cfg.RequestLog, "rest": rest})
+	r.Write(c.Writer)
+	return true
+}
+
+// bloodConfig has Blood read or change the config file, and then takes the new file up as Go's handler does.
+func (h *Handler) bloodConfig(c *gin.Context, op string, args bm) bool {
+	if args["request"] = bloodcall.Request(c.Request); args["request"].(bm) == nil {
+		return false
+	}
+	h.mu.Lock()
+	if args["auth_dir"] == nil {
+		args["auth_dir"] = filepath.Dir(h.configFilePath)
+	}
+	args["server_id"] = h.cfg.ServerID
+	before, _ := os.ReadFile(h.configFilePath)
+	args["config"], args["now"] = h.configFilePath, time.Now().UnixMilli()
+	var r bloodcall.Response
+	bloodcall.Into(&r, op, args)
+	for _, line := range r.Notes {
+		log.Warn(line)
+	}
+	after, _ := os.ReadFile(h.configFilePath)
+	var snapshot configReloadSnapshot
+	changed := !bytes.Equal(before, after)
+	if changed {
+		if next, err := config.ParseConfigBytes(after); err == nil {
+			next.AuthDir = h.cfg.AuthDir
+			if h.cfg != nil {
+				next.Home = h.cfg.Home
+				if h.cfg.RemoteManagement.SecretKey != next.RemoteManagement.SecretKey {
+					h.authCache.invalidate()
+				}
+			}
+			if snap, errSnap := config.ReadConfigFileSnapshot(h.configFilePath); errSnap == nil {
+				next.SourceHash = snap.SourceHash()
+			}
+			h.cfg = next
+			if op != "config" && h.clientProfilePublisher != nil {
+				h.clientProfilePublisher(next)
+			}
+			snapshot = h.reloadSnapshotConfigLocked()
+		}
+	}
+	h.mu.Unlock()
+	if changed && snapshot.cfg != nil {
+		if op == "config" {
+			h.reloadConfigAfterManagementSaveAsync(c.Request.Context(), snapshot)
+		} else {
+			h.reloadConfigAfterManagementSave(c.Request.Context(), snapshot)
+		}
+	}
+	r.Write(c.Writer)
+	return true
+}
+
+// bloodProfiles lends Blood the accounts as files in a folder of their own.
+func (h *Handler) bloodProfiles(c *gin.Context, op, rest string) bool {
+	if h.cfg == nil || h.authManager == nil {
+		return false
+	}
+	raw, err := os.ReadFile(h.configFilePath)
+	if err != nil {
+		return false
+	}
+	persisted, err := config.ParseConfigBytes(raw)
+	if err != nil {
+		return false
+	}
+	// Blood reads the file each time, so these states of Go's memory don't exist there.
+	if !sameProfileSlice(persisted.ClientProfiles, h.cfg.ClientProfiles) || !sameProfileSlice(persisted.ClientProfileKeys, h.cfg.ClientProfileKeys) || !sameProfileSlice(persisted.APIKeys, h.cfg.APIKeys) || !sameProfileSlice(persisted.RevokedClientProfileKeys, h.cfg.RevokedClientProfileKeys) || h.clientProfilePublisher == nil {
+		return false
+	}
+	dir, err := os.MkdirTemp("", "blood-accounts")
+	if err != nil {
+		return false
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	live, now := bm{}, time.Now()
+	for _, a := range h.authManager.List() {
+		p := strings.ToLower(strings.TrimSpace(a.Provider))
+		if a.Metadata == nil || filepath.Base(a.ID) != a.ID || !strings.HasSuffix(a.ID, ".json") || p != "claude" && p != "codex" && p != "antigravity" {
+			return false
+		}
+		doc := bloodAccount(a)["doc"].(bm)
+		if a.Disabled {
+			doc["disabled"] = true
+		}
+		b, _ := json.Marshal(doc)
+		if os.WriteFile(filepath.Join(dir, a.ID), b, 0o600) != nil {
+			return false
+		}
+		live[a.ID] = bloodLive(a, now)
+	}
+	return h.bloodConfig(c, op, bm{"rest": rest, "auth_dir": dir, "live": live})
+}
+
+// bloodAPICall lets Blood decide what to send, sends it, and lets Blood word the answer.
+func (h *Handler) bloodAPICall(c *gin.Context) bool {
+	req := bloodcall.Request(c.Request)
+	if req == nil {
+		return false
+	}
+	body := bloodcall.Bytes(req["body"].(string))
+	index := bloodcall.Text("ask", bm{"body": bloodcall.B64(body)})
+	args := bm{"request": req, "v8": c.GetBool(ConfigV8ContextKey), "now": time.Now().UnixMilli(), "auth_dir": filepath.Join(os.TempDir(), "blood-none")}
+	if h.cfg != nil {
+		args["global"] = h.cfg.ProxyURL
+	}
+	if a := h.authByIndex(index); a != nil {
+		switch strings.ToLower(strings.TrimSpace(a.Provider)) {
+		case "xai", "meta", "copilot", "devin":
+			return false
+		}
+		if a.Storage != nil {
+			return false
+		}
+		if a.Attributes["api_key"] != "" && len(a.Metadata) == 0 {
+			args["key"], args["key_proxy"] = a.Attributes["api_key"], a.ProxyURL
+			if h.cfg != nil && a.ProxyURL == "" {
+				args["key_proxy"] = proxyURLFromAPIKeyConfig(h.cfg, a)
+			}
+		} else {
+			acc := bloodAccount(a)
+			if a.ProxyURL != "" {
+				acc["doc"].(bm)["proxy_url"] = a.ProxyURL
+			}
+			args["account"] = acc
+		}
+	}
+	_ = os.MkdirAll(args["auth_dir"].(string), 0o700)
+	var r bloodcall.Response
+	bloodcall.Into(&r, "api", args)
+	if r.Call != nil {
+		args["answer"] = bloodSend(c.Request.Context(), r.Call)
+		r = bloodcall.Response{}
+		bloodcall.Into(&r, "api", args)
+	}
+	r.Write(c.Writer)
+	return true
+}
+
+func bloodSend(ctx context.Context, call *bloodcall.Call) bm {
+	var body io.Reader
+	if call.Body != "" {
+		body = bytes.NewReader(bloodcall.Bytes(call.Body))
+	}
+	req, err := http.NewRequestWithContext(ctx, call.Method, call.URL, body)
+	if err != nil {
+		return bm{"failed": true}
+	}
+	for _, h := range call.Headers {
+		req.Header.Set(h[0], h[1])
+	}
+	req.Host = call.Host
+	client := &http.Client{Timeout: defaultAPICallTimeout, Transport: directAPICallTransport()}
+	if call.Proxy != "" {
+		client.Transport = buildProxyTransport(call.Proxy)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return bm{"failed": true}
+	}
+	defer func() { _ = resp.Body.Close() }()
+	got, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return bm{"failed": true, "partial": true}
+	}
+	heads := [][2]string{}
+	for k, vs := range resp.Header {
+		for _, v := range vs {
+			heads = append(heads, [2]string{k, v})
+		}
+	}
+	return bm{"status": resp.StatusCode, "headers": heads, "body": bloodcall.B64(got)}
+}

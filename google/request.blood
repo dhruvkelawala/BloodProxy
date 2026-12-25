@@ -1,0 +1,640 @@
+/// Requests to Google: through Antigravity's `v1internal` service with an account's OAuth token, or
+/// straight to the Gemini API with a key.
+///
+/// Nothing here pretends to be Google's desktop app. [[google.request.LEFT_OUT]] lists what the Go
+/// proxy sends only to look like it.
+namespace google.request
+
+pub const DAILY: str = "https://daily-cloudcode-pa.googleapis.com"
+pub const PUBLIC_API: str = "https://generativelanguage.googleapis.com"
+pub const AGENT: str = "blood-proxy"
+
+/// Fields the Go proxy adds to pass as the desktop app. A live trial has to say whether the service
+/// insists on any of them.
+pub const LEFT_OUT: [str; 15] = [
+    "header User-Agent: antigravity/<version> <os>/<arch>",
+    "body userAgent: \"antigravity\"",
+    "body request.labels.cascade_id",
+    "body request.labels.root_cascade_id",
+    "body request.labels.parent_cascade_id",
+    "body request.labels.trajectory_id",
+    "body request.labels.request_id",
+    "body request.labels.last_step_index",
+    "body request.labels.model_enum",
+    "body request.labels.used_claude, used_claude_conservative, used_non_gemini_model",
+    "body request.labels.prompt_id",
+    "body requestId as agent/<cascade>/<ms>/<trajectory>/<step>",
+    "body request.sessionId hashed from an invented cascade id",
+    "body member order copied from the desktop app",
+    "HTTP/1.1 only, without a Connection header",
+]
+
+pub struct BadRequest {
+    pub status: u16 = 400
+    pub message: str
+}
+
+priv fn bad(message: str) -> BadRequest { BadRequest { message: message.clone() } }
+
+/// What a request needs from the account it goes out on. It has no `Show`, because of the token.
+pub struct Account {
+    pub token: str
+    /// The Google Cloud project Antigravity gave the account.
+    pub project: str
+    /// Overrides the service address, for accounts of an organisation.
+    pub base_url: str = ""
+    /// The token came from the newer sign-in, which has to say which kind of account it is.
+    pub unified: bool = false
+}
+
+/// Values this package can't make up itself: it has no clock and no dice.
+pub struct Ids {
+    /// A fresh UUID.
+    pub request: str
+    /// Keeps a conversation on Google's prompt cache. Empty to derive it from the first question.
+    pub session: str = ""
+    /// Tells accounts apart when the session is derived.
+    pub account: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Verb { Generate, Stream, Count }
+
+/// Ready for the wire. It has no `Show`, because the headers hold the token.
+pub struct Sent {
+    pub url: str
+    pub headers: Vec<(str, str)>
+    pub body: str
+    /// The answer comes as a stream even though a whole one was asked for, because the service only
+    /// streams this model. [[google.response.gather]] makes it whole.
+    pub gather: bool = false
+}
+
+/// A request in the service's envelope, before it is tied to an account.
+pub struct Envelope {
+    pub model: google.Model
+    pub verb: Verb
+    pub json: google.json.J
+    /// Tool names as the client wrote them, to put back into the answer.
+    pub names: google.names.Names
+}
+
+// Translation.
+
+priv fn clean_tools(mut root: google.json.J, names: google.names.Names) {
+    let .Some(t) = root.find("tools") else { return }
+    if !root.items[t].is_list() { return }
+    let seen: Vec<str> = []
+    let tools: Vec<google.json.J> = []
+    for tool in root.items[t].items {
+        let own = tool.clone()
+        for key in ["functionDeclarations", "function_declarations"] {
+            let .Some(d) = own.find(key) else { continue }
+            if !own.items[d].is_list() { continue }
+            let kept: Vec<google.json.J> = []
+            for given in own.items[d].items {
+                let dec = given.clone()
+                let old = dec.str_at("name")
+                let name = names.send(old)
+                if name != "" {
+                    if seen.contains(name) { continue }
+                    seen.push(name.clone())
+                }
+                let typed = match dec.member("name") { .Some(v) => v.is_text(), .None => false }
+                if !typed || name != old { if dec.is_object() { dec.put("name", google.json.text(name)) } }
+                if dec.copy_member("parameters") is .Some(p) {
+                    google.schema.plain_numbers(mut p)
+                    dec.put("parametersJsonSchema", move p)
+                    let _ = dec.drop("parameters")
+                } else if dec.find("parametersJsonSchema") is .Some(i) { google.schema.plain_numbers(mut dec.items[i]) }
+                else if dec.find("parameters_json_schema") is .Some(i) { google.schema.plain_numbers(mut dec.items[i]) }
+                kept.push(move dec)
+            }
+            own.items[d].items = move kept
+        }
+        for key in ["functionDeclarations", "function_declarations"] {
+            if own.find(key) is .Some(d) && own.items[d].is_list() && own.items[d].items.len() == 0 { own.remove(d) }
+        }
+        if !(own.is_object() && own.is_bare()) { tools.push(move own) }
+    }
+    if tools.len() == 0 { root.remove(t) } else { root.items[t].items = move tools }
+}
+
+priv fn rename_allowed(mut root: google.json.J, names: google.names.Names) {
+    for path in ["toolConfig.functionCallingConfig.allowedFunctionNames", "tool_config.function_calling_config.allowed_function_names"] {
+        let .Some(list) = root.copy_at(path) else { continue }
+        if !list.is_list() {
+            if !list.is_text() || names.send(list.show()) != list.show() { root.set(path, google.json.text(names.send(list.show()))) }
+            continue
+        }
+        if list.items.all({ n => n.is_text() && names.send(n.show()) == n.show() }) { continue }
+        root.set(path, google.json.texts(list.items.map { n => names.send(n.show()) }))
+    }
+}
+
+/// Joins the parts of a text-only system instruction into one, as the service wants it.
+fn one_instruction(mut root: google.json.J) {
+    let .Some(i) = root.find("systemInstruction") else { return }
+    if root.items[i].is_null() {
+        root.remove(i)
+        return
+    }
+    if !root.items[i].is_object() { return }
+    root.items[i].put("role", google.json.text("user"))
+    let .Some(p) = root.items[i].find("parts") else { return }
+    let parts: Vec<google.json.J> = if root.items[i].items[p].is_list() { root.items[i].items[p].items.clone() } else if root.items[i].items[p].is_null() { [] } else { [root.items[i].items[p].clone()] }
+    if parts.len() == 0 { return }
+    let texts: Vec<str> = []
+    for part in parts {
+        let .Some(t) = part.member("text") else { return }
+        if !t.is_text() { return }
+        if t.show() != "" { texts.push(t.show()) }
+    }
+    if texts.len() == 0 {
+        root.remove(i)
+        return
+    }
+    let one = google.json.object()
+    one.put("text", google.json.text(std.text.join(texts, "\n\n")))
+    root.items[i].items[p] = google.json.list([move one])
+}
+
+/// The answer's schema moves to the one name the service reads.
+priv fn one_schema_key(mut root: google.json.J) {
+    for home in ["generationConfig", "generation_config"] {
+        let .Some(g) = root.find(home) else { continue }
+        for key in ["responseJsonSchema", "response_json_schema"] {
+            let .Some(s) = root.items[g].copy_member(key) else { continue }
+            if root.items[g].find("responseSchema") is .None && root.items[g].find("response_schema") is .None { root.items[g].put("responseSchema", move s) }
+            let _ = root.items[g].drop(key)
+        }
+    }
+}
+
+/// A Gemini body as the service's `request`. Vertex's own signatures are kept when `vertex` is set.
+pub fn from_gemini(body: google.json.J, vertex: bool) -> google.json.J fails { BadRequest } {
+    let root = body.clone()
+    if !root.is_object() { fail bad("request body must be a JSON object") }
+    let names = google.names.of_request(root)
+    if google.turns.bad_media(root) is .Some(why) { fail bad("unsupported content part: $why") }
+    let _ = root.drop_all("model")
+    let .Some(c) = root.find("contents") else { fail bad("contents not found in input") }
+    if !root.items[c].is_list() { fail bad("contents must be a list") }
+    google.turns.group(mut root.items[c])
+    if root.copy_member("system_instruction") is .Some(s) {
+        root.put("systemInstruction", move s)
+        let _ = root.drop("system_instruction")
+    }
+    google.signature.clean_instruction(mut root)
+    one_schema_key(mut root)
+    if root.find("contents") is .Some(i) { google.turns.roles(mut root.items[i]) }
+    clean_tools(mut root, names)
+    if root.find("contents") is .Some(i) { google.turns.rename(mut root.items[i], names) }
+    rename_allowed(mut root, names)
+    google.signature.clean_history(mut root, vertex)
+    if root.find("contents") is .Some(i) {
+        for t in 0..root.items[i].items.len() { if root.items[i].items[t].find("parts") is .Some(p) { google.turns.camel_media(mut root.items[i].items[t].items[p]) } }
+    }
+    if root.find("systemInstruction") is .Some(i) && root.items[i].find("parts") is .Some(p) { google.turns.camel_media(mut root.items[i].items[p]) }
+    one_instruction(mut root)
+    if root.find("contents") is .Some(i) { google.turns.results_to_output(mut root.items[i]) }
+    root
+}
+
+/// The safety settings the Go proxy adds when a client sends none, and takes out again on the way to
+/// Antigravity. The Gemini API gets them.
+pub fn lenient_settings() -> google.json.J {
+    let out: Vec<google.json.J> = []
+    for (what, limit) in [("HARASSMENT", "OFF"), ("HATE_SPEECH", "OFF"), ("SEXUALLY_EXPLICIT", "OFF"), ("DANGEROUS_CONTENT", "OFF"), ("CIVIC_INTEGRITY", "BLOCK_NONE")] {
+        let one = google.json.object()
+        one.put("category", google.json.text("HARM_CATEGORY_$what"))
+        one.put("threshold", google.json.text(limit))
+        out.push(move one)
+    }
+    google.json.list(move out)
+}
+
+// The envelope.
+
+priv fn wrap(root: google.json.J, model: google.Model) -> google.json.J {
+    let out = google.json.object()
+    out.put("project", google.json.text(""))
+    out.put("request", root.clone())
+    out.put("model", google.json.text(model.name()))
+    out
+}
+
+/// Cleans one declaration's schemas, after moving its parameters under the one name the service reads.
+fn clean_declaration(mut dec: google.json.J, placeholder: bool) {
+    if !dec.is_object() { return }
+    if dec.copy_member("parametersJsonSchema") is .Some(s) {
+        let had = dec.copy_member("parameters")
+        let keep = match had { .Some(p) => p.is_object() || s.is_null() || (!p.is_null() && !s.is_object()), .None => s.is_null() }
+        if !keep { dec.put("parameters", move s) }
+        let _ = dec.drop_all("parametersJsonSchema")
+    }
+    for key in ["parameters", "parameters_json_schema", "response", "responseJsonSchema", "response_json_schema"] {
+        if dec.find(key) is .Some(i) && dec.items[i].is_object() { dec.items[i] = google.schema.for_declaration(dec.items[i], placeholder) }
+    }
+}
+
+/// Every schema in the envelope, cleaned: tools' and the answer's.
+pub fn clean_schemas(mut env: google.json.J, model: google.Model) {
+    let id = std.text.ascii_lower_str(model.name())
+    let placeholder = id.contains("gemini-3-pro") || id.contains("gemini-3.1-pro")
+    let .Some(r) = env.find("request") else { return }
+    if env.items[r].find("tools") is .Some(t) && env.items[r].items[t].is_list() {
+        for n in 0..env.items[r].items[t].items.len() {
+            for key in ["functionDeclarations", "function_declarations"] {
+                let .Some(d) = env.items[r].items[t].items[n].find(key) else { continue }
+                if !env.items[r].items[t].items[n].items[d].is_list() { continue }
+                for k in 0..env.items[r].items[t].items[n].items[d].items.len() { clean_declaration(mut env.items[r].items[t].items[n].items[d].items[k], placeholder) }
+            }
+        }
+    }
+    for home in ["generationConfig", "generation_config"] {
+        let .Some(g) = env.items[r].find(home) else { continue }
+        for key in ["responseSchema", "responseJsonSchema", "response_schema", "response_json_schema"] {
+            if env.items[r].items[g].find(key) is .Some(i) && env.items[r].items[g].items[i].is_object() {
+                env.items[r].items[g].items[i] = google.schema.for_answer(env.items[r].items[g].items[i])
+            }
+        }
+    }
+}
+
+const CAPS: [str; 4] = [
+    "request.generationConfig.maxOutputTokens", "request.generationConfig.max_output_tokens",
+    "request.generation_config.maxOutputTokens", "request.generation_config.max_output_tokens",
+]
+
+/// Holds the answer to what the chosen variant may write. The service refuses a limit on any other
+/// model, so there it is taken out.
+priv fn limit_output(mut env: google.json.J, cap: u64, known: i64) {
+    if cap == 0 {
+        if known > 0 && CAPS.any({ p => match env.get(p) { .Some(v) => v.is_number() && v.as_int() > known, .None => false } }) {
+            one_config(mut env)
+            if !env.has("request.generationConfig") { env.set("request.generationConfig", google.json.object()) }
+        }
+        for p in CAPS {
+            let gone = env.drop(p)
+            if gone && p.starts_with("request.generation_config") && env.get("request.generation_config") is .Some(g) && g.is_object() && g.is_bare() { let _ = env.drop("request.generation_config") }
+        }
+        if env.has("request.generation_config") && env.has("request.generationConfig") { one_config(mut env) }
+        return
+    }
+    let least = cap.to_i64()
+    for p in CAPS { if env.get(p) is .Some(v) && v.is_number() && v.as_int() > 0 && v.as_int() < least { least = v.as_int() } }
+    one_config(mut env)
+    let _ = env.drop("request.generationConfig.max_output_tokens")
+    env.set("request.generationConfig.maxOutputTokens", google.json.int(least))
+}
+
+/// Folds `generation_config` into `generationConfig`, which wins where both speak.
+priv fn one_config(mut env: google.json.J) {
+    let .Some(snake) = env.copy_at("request.generation_config") else { return }
+    if snake.is_object() {
+        let home = env.copy_at("request.generationConfig") ?? google.json.object()
+        if !home.is_object() { home = google.json.object() }
+        let seen: Vec<str> = ["maxoutputtokens"]
+        for k in home.keys { seen.push(google.think.plain_key(k.name)) }
+        for i in 0..snake.items.len() {
+            let key = google.think.plain_key(snake.keys[i].name)
+            if seen.contains(key) { continue }
+            home.put(snake.keys[i].name, snake.items[i].clone())
+            seen.push(move key)
+        }
+        if !(home.is_bare() && !env.has("request.generationConfig")) { env.set("request.generationConfig", move home) }
+    }
+    let _ = env.drop("request.generation_config")
+}
+
+/// Google's level names are upper case, and a level given as digits in a string is a number.
+priv fn plain_level(mut env: google.json.J) {
+    for home in ["generationConfig", "generation_config"] {
+        for cfg in ["thinkingConfig", "thinking_config"] {
+            for key in ["thinkingLevel", "thinking_level"] {
+                let path = "request.$home.$cfg.$key"
+                let .Some(v) = env.copy_at(path) else { continue }
+                if !v.is_text() || v.show().trim() == "" { continue }
+                let t = v.show().trim().clone()
+                let digits = std.num.parse_i64(t) catch { Malformed => -1, std.Overflow => -1 }
+                if digits >= 0 { env.set(path, google.json.int(digits)) }
+                else if v.show() != std.text.upper(t) { env.set(path, google.json.text(std.text.upper(t))) }
+            }
+        }
+    }
+}
+
+/// Turns a body in either dialect into an envelope for the chosen model. Everything is decided here
+/// except the account: thinking, limits, schemas, signatures and the order of turns.
+///
+/// `suffix` is the text in the brackets after the model's name.
+pub fn build(choice: google.Choice, body: google.json.J, dialect: google.think.Dialect, suffix: Option<str>, verb: Verb) -> Envelope fails { BadRequest } {
+    let model = choice.model.clone()
+    let env = if dialect == .Gemini { wrap(from_gemini(body, true)?, model) } else { google.chat.to_envelope(body, model, choice.search)? }
+    let variant = google.variant_of(model.name())
+    let support = google.think.known_support(choice.asked)
+    let picked: str = ""
+    if choice.max_output > 0 && choice.level != "" { picked = choice.level.clone() }
+    else if choice.resolved && choice.level != "" {
+        if variant != "tiered" { picked = variant.clone() }
+        else if choice.own_level != "" { picked = choice.own_level.clone() }
+        else if google.think.known_support(model) is .Some(own) {
+            // The two highest levels stand in for each other here, and `high` for both.
+            let tries: Vec<str> = if choice.level == "max" { ["max", "xhigh", "high"] } else if choice.level == "xhigh" { ["xhigh", "max", "high"] } else { [] }
+            for t in tries { if picked == "" && own.can(t) { picked = t.clone() } }
+            support = .Some(own.clone())
+        }
+        else { picked = google.level_name(choice.level) }
+    }
+    google.think.apply(mut env, body, dialect, suffix, support, picked) catch { google.think.Unsupported { message } => fail BadRequest { message } }
+    let .Some(r) = env.find("request") else { fail bad("request is missing") }
+    one_instruction(mut env.items[r])
+    google.signature.clean_history(mut env.items[r], false)
+    if env.items[r].find("contents") is .Some(c) {
+        google.turns.results_to_output(mut env.items[r].items[c])
+        google.turns.settle_results(mut env.items[r].items[c])
+        if verb != .Count && google.turns.mismatch(env.items[r].items[c]) is .Some(why) { fail bad("antigravity executor: invalid Gemini function call history: $why") }
+        if verb != .Count { google.turns.drop_thoughts(mut env.items[r].items[c]) }
+        google.turns.start_with_user(mut env.items[r].items[c])
+        if verb != .Count { google.turns.end_with_user(mut env.items[r].items[c]) }
+    }
+    for key in ["stream", "service_account", "serviceAccount", "session_id"] { let _ = env.items[r].drop_all(key) }
+    unname(mut env.items[r])
+    clean_labels(mut env.items[r])?
+    let own_safety = dialect == .Gemini && body.has("safetySettings")
+    if verb == .Count {
+        for key in ["safetySettings", "safety_settings", "toolConfig", "tool_config", "labels", "sessionId"] { let _ = env.items[r].drop_all(key) }
+        env.items[r].put("model", google.json.text("models/${model.name()}"))
+        if choice.max_output > 0 { limit_output(mut env, choice.max_output, 0) }
+    } else {
+        if !own_safety { for key in ["safetySettings", "safety_settings"] { let _ = env.items[r].drop_all(key) } }
+        limit_output(mut env, choice.max_output, google.think.known_output(model))
+    }
+    clean_schemas(mut env, model)
+    plain_level(mut env)
+    Envelope { model, verb, json: move env, names: google.names.of_request(body) }
+}
+
+/// The signatures an envelope replays, for the router to look up which account gave them out.
+pub fn replays(e: Envelope) -> Vec<str> { match e.json.get("request") { .Some(r) => google.signature.replayed(r), .None => [] } }
+
+/// Takes out signatures that another account gave out. Google refuses a request that replays them.
+pub fn disown(mut e: Envelope, foreign: Vec<str>) { if e.json.find("request") is .Some(r) { google.signature.forget(mut e.json.items[r], foreign) } }
+
+/// Takes out everything a body says about which model to use, at every place a service might look. The
+/// name on the request is the only one that counts. A tool's arguments are left alone.
+priv fn unname(mut root: google.json.J) {
+    let _ = root.drop_all("request")
+    drop_models(mut root)
+    for key in ["generationConfig", "generation_config", "labels"] { if root.find(key) is .Some(i) { drop_models(mut root.items[i]) } }
+}
+
+priv fn drop_models(mut j: google.json.J) {
+    if !j.is_object() { return }
+    let i: u64 = 0
+    while i < j.items.len() { if google.think.plain_key(j.keys[i].name).starts_with("model") { j.remove(i) } else { i += 1 } }
+}
+
+/// A client's own labels go through when they are plain text. The ones that name a model or the
+/// desktop app's remote control don't.
+priv fn clean_labels(mut root: google.json.J) fails { BadRequest } {
+    let .Some(l) = root.find("labels") else { return }
+    if root.items[l].is_null() { return }
+    if !root.items[l].is_object() { fail bad("antigravity request.labels must be an object of string values") }
+    for key in ["via_remote_control", "remote_control_transport", "remote_control_user_agent", "client_event_time_ms", "model_enum"] { let _ = root.items[l].drop_all(key) }
+    if !root.items[l].items.all({ v => v.is_text() }) { fail bad("antigravity request.labels values must be strings") }
+}
+
+/// FNV-1a as a signed number, which is the form the service uses for a session.
+pub fn session_hash(input: str) -> str { "${std.hash.fnv1a(input).to_i64()}" }
+
+/// A session for a conversation nobody named: the same first question on the same account gives the
+/// same one. Empty when there is no question yet.
+pub fn session_of(contents: google.json.J, account: str) -> str {
+    for turn in contents.items {
+        if turn.str_at("role") != "user" { continue }
+        if turn.member("parts") is .Some(parts) && parts.is_list() {
+            for part in parts.items {
+                let t = part.str_at("text")
+                if t != "" { return session_hash(if account.trim() == "" { t } else { "$t\0${account.trim()}\0cli-proxy-api:antigravity:content-session" }) }
+            }
+        }
+    }
+    ""
+}
+
+// The wire.
+
+priv fn escape_query(s: str) -> str {
+    let hex: str = "0123456789ABCDEF"
+    let out: str = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' || c == '~' { out.push_byte(c & 127) }
+        else if c == ' ' { out.push("+") }
+        else {
+            out.push("%")
+            out.push_byte(hex.byte((c >> 4).to_u64()) & 127)
+            out.push_byte(hex.byte((c & 15).to_u64()) & 127)
+        }
+    }
+    out
+}
+
+priv fn trim_slashes(s: str) -> str {
+    let out = s.trim().clone()
+    while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+/// The host in a URL, lower case, without a port or a final dot.
+priv fn host_of(url: str) -> str {
+    let at = url.find("://") catch { NotFound => return "" }
+    let rest = std.text.lower(url[at + 3..])
+    let end = rest.len()
+    for mark in ["/", "?", "#"] {
+        let m = rest.find(mark) catch { NotFound => end }
+        if m < end { end = m }
+    }
+    let host = rest[0..end].clone()
+    let user = host.find("@") catch { NotFound => host.len() }
+    if user < host.len() { host = host[user + 1..].clone() }
+    let port = host.find(":") catch { NotFound => host.len() }
+    host = host[0..port].clone()
+    if host.ends_with(".") { host[0..host.len() - 1].clone() } else { host }
+}
+
+/// Where an account's requests go. There is one address and no second one to fall back to: the Go
+/// proxy stopped hopping between Google's, because a hop looks like abuse. The newer AI Code hosts
+/// speak another protocol, so an override naming one is ignored.
+pub fn address(a: Account) -> str {
+    let own = trim_slashes(a.base_url)
+    let host = host_of(own)
+    if own == "" || host == "" || host.ends_with("aicode.googleapis.com") || host.ends_with("aicode.sandbox.googleapis.com") { DAILY.clone() } else { move own }
+}
+
+priv fn header(from: Vec<(str, str)>, name: str) -> str {
+    for h in from { if std.text.eq_ignore_ascii_case(h.0, name) && h.1.trim() != "" { return h.1.trim().clone() } }
+    ""
+}
+
+/// Ties an envelope to an account and an attempt. `alt` is the client's query parameter, and
+/// `client` its headers, of which the service understands two.
+pub fn seal(e: Envelope, a: Account, ids: Ids, alt: str, client: Vec<(str, str)>) -> Sent fails { BadRequest } {
+    if a.token.trim() == "" { fail BadRequest { status: 401, message: "missing access token" } }
+    let env = e.json.clone()
+    let name = e.model.name()
+    let low = std.text.ascii_lower_str(name)
+    // Anyone may have written to the envelope since it was built, so the model is named again here.
+    if env.find("request") is .Some(i) {
+        unname(mut env.items[i])
+        if e.verb == .Count { env.items[i].put("model", google.json.text("models/$name")) }
+    }
+    if e.verb == .Count {
+        let _ = env.drop_all("project")
+        drop_models(mut env)
+    } else {
+        drop_models(mut env)
+        env.put("model", google.json.text(name))
+        if a.project.trim() == "" { let _ = env.drop_all("project") } else { env.put("project", google.json.text(a.project.trim())) }
+        let kind = env.str_at("requestType")
+        if kind == "" { kind = if low.contains("image") { "image_gen" } else { "agent" } }
+        env.put("requestType", google.json.text(kind))
+        env.put("requestId", google.json.text("$kind/${ids.request}"))
+        let session = if ids.session.trim() != "" { ids.session.trim().clone() } else { match env.get("request.contents") { .Some(c) => session_of(c, ids.account), .None => "" } }
+        if session != "" { env.set("request.sessionId", google.json.text(session)) }
+    }
+    let gather = e.verb == .Generate && (low.contains("gemini-3-pro") || low.contains("gemini-3.1-flash-image"))
+    let streams = e.verb == .Stream || gather
+    let path = if e.verb == .Count { "countTokens" } else if streams { "streamGenerateContent" } else { "generateContent" }
+    let query = if alt != "" { "?$$alt=${escape_query(alt)}" } else if streams { "?alt=sse" } else { "" }
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json"), ("Authorization", "Bearer ${a.token.trim()}"), ("User-Agent", AGENT.clone())]
+    if a.unified { headers.push(("X-Aicode-Account-Track", "consumer")) }
+    for h in ["X-Goog-Request-Reason", "X-Vertex-AI-LLM-Shared-Request-Type"] {
+        let v = header(client, h)
+        if v != "" && !v.contains("\r") && !v.contains("\n") { headers.push((h.clone(), move v)) }
+    }
+    Sent { url: "${address(a)}/v1internal:$path$query", headers: move headers, body: env.encode(), gather }
+}
+
+/// Asks Antigravity what an account may use. [[google.read_catalog]] reads the answer.
+pub fn ask_catalog(a: Account) -> Sent {
+    let body = google.json.object()
+    if a.project.trim() != "" { body.put("project", google.json.text(a.project.trim())) }
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json"), ("Authorization", "Bearer ${a.token.trim()}"), ("User-Agent", AGENT.clone())]
+    if a.unified { headers.push(("X-Aicode-Account-Track", "consumer")) }
+    Sent { url: "${address(a)}/v1internal:fetchAvailableModels", headers: move headers, body: body.encode() }
+}
+
+/// The whole way from a client's request to the wire, for an account with this catalogue.
+pub fn through_antigravity(
+    name: str, body: google.json.J, dialect: google.think.Dialect, verb: Verb, alt: str,
+    catalog: google.Catalog, a: Account, ids: Ids, client: Vec<(str, str)>,
+) -> (Envelope, Sent) fails { google.NotGoogle, BadRequest } {
+    let suffix = google.split_suffix(name).suffix
+    let choice = google.choose(catalog, name, google.think.level_asked(body, dialect, suffix))?
+    let e = build(choice, body, dialect, suffix, verb)?
+    let sent = seal(e, a, ids, alt, client)?
+    (move e, move sent)
+}
+
+// The Gemini API, with a key.
+
+/// The most any model on the list may write there.
+const KEY_OUTPUT: i64 = 65536
+
+/// Gives empty result names the name of the call they answer, in order.
+priv fn name_results(mut contents: google.json.J) {
+    let calls: Vec<str> = []
+    for t in 0..contents.items.len() {
+        let turn = contents.items[t].clone()
+        let parts = match turn.member("parts") { .Some(p) => if p.is_list() { p.items.clone() } else { [] }, .None => [] }
+        if std.text.lower(turn.str_at("role").trim()) == "model" {
+            calls.clear()
+            for p in parts { if google.turns.call_in(p) is .Some(c) { calls.push(c.str_at("name")) } }
+            continue
+        }
+        let at: u64 = 0
+        for n in 0..parts.len() {
+            if google.turns.result_in(parts[n]) is .None { continue }
+            let key = if parts[n].object_at("functionResponse") { "functionResponse" } else { "function_response" }
+            if parts[n].str_at("$key.name").trim() == "" && at < calls.len() { contents.items[t].set("parts.$n.$key.name", google.json.text(calls[at])) }
+            at += 1
+        }
+        calls.clear()
+    }
+}
+
+/// A Gemini body for the public Gemini API. Only Gemini clients are served this way.
+pub fn with_key(name: str, body: google.json.J, verb: Verb, alt: str, key: str, base_url: str) -> Sent fails { google.NotGoogle, BadRequest } {
+    let model = google.admit(name)?
+    if !body.is_object() { fail bad("request body must be a JSON object") }
+    let suffix = google.split_suffix(name).suffix
+    let root = body.clone()
+    if root.find("tools") is .Some(t) && root.items[t].is_list() {
+        for n in 0..root.items[t].items.len() {
+            if root.items[t].items[n].copy_member("functionDeclarations") is .Some(d) {
+                root.items[t].items[n].put("function_declarations", move d)
+                let _ = root.items[t].items[n].drop("functionDeclarations")
+            }
+            let .Some(d) = root.items[t].items[n].find("function_declarations") else { continue }
+            for k in 0..root.items[t].items[n].items[d].items.len() {
+                if root.items[t].items[n].items[d].items[k].copy_member("parameters") is .Some(p) {
+                    root.items[t].items[n].items[d].items[k].put("parametersJsonSchema", move p)
+                    let _ = root.items[t].items[n].items[d].items[k].drop("parameters")
+                }
+                for schema_key in ["parametersJsonSchema", "parameters_json_schema"] {
+                    if root.items[t].items[n].items[d].items[k].find(schema_key) is .Some(i) { google.schema.plain_numbers(mut root.items[t].items[n].items[d].items[k].items[i]) }
+                }
+            }
+        }
+    }
+    if root.find("contents") is .Some(c) && root.items[c].is_list() {
+        google.turns.plain_roles(mut root.items[c])
+        google.turns.gather_results(mut root.items[c])
+    }
+    google.signature.clean_history(mut root, false)
+    for (home, target, others) in [("generationConfig", "responseJsonSchema", ["responseSchema", "response_schema"]), ("generation_config", "response_json_schema", ["response_schema", "responseSchema"])] {
+        let .Some(g) = root.find(home) else { continue }
+        let moved = false
+        for k in others {
+            if !moved && root.items[g].copy_member(k) is .Some(s) && s.is_object() {
+                google.schema.plain_numbers(mut s)
+                root.items[g].put(target, move s)
+                moved = true
+            }
+        }
+        for k in others { let _ = root.items[g].drop(k) }
+        if moved { continue }
+        for k in ["responseJsonSchema", "response_json_schema"] { if root.items[g].find(k) is .Some(i) && root.items[g].items[i].is_object() { google.schema.plain_numbers(mut root.items[g].items[i]) } }
+    }
+    if root.find("contents") is .Some(c) { name_results(mut root.items[c]) }
+    // The thinking rules are written for an envelope, so the body borrows one.
+    let env = google.json.object()
+    env.put("request", move root)
+    google.think.apply(mut env, body, .Gemini, suffix, google.think.key_support(model), "") catch { google.think.Unsupported { message } => fail BadRequest { message } }
+    let out = env.copy_at("request") ?? google.json.object()
+    // This API is given lower-case levels. One is left as it came only when a suffix that means nothing hid it.
+    let unread = match suffix { .Some(x) => !google.think.from_suffix(x).asked() && google.think.known_support(model) is .None, .None => false }
+    if !unread && out.get("generationConfig.thinkingConfig.thinkingLevel") is .Some(l) && l.is_text() { out.set("generationConfig.thinkingConfig.thinkingLevel", google.json.text(std.text.lower(l.show()))) }
+    if out.get("generationConfig.maxOutputTokens") is .Some(n) && n.is_number() && n.as_int() > KEY_OUTPUT && google.think.known_support(model) is .Some(_) { out.set("generationConfig.maxOutputTokens", google.json.int(KEY_OUTPUT)) }
+    unname(mut out)
+    let _ = out.drop_all("session_id")
+    if verb == .Count { for k in ["tools", "generationConfig", "safetySettings"] { let _ = out.drop_all(k) } }
+    else if !out.has("safetySettings") { out.put("safetySettings", lenient_settings()) }
+    out.put("model", google.json.text(model.name()))
+    if out.find("contents") is .Some(c) {
+        google.turns.start_with_user(mut out.items[c])
+        if verb != .Count {
+            google.turns.end_with_user(mut out.items[c])
+            if google.turns.mismatch(out.items[c]) is .Some(why) { fail bad("antigravity executor: invalid Gemini function call history: $why") }
+        }
+    }
+    let base = trim_slashes(base_url)
+    if base == "" { base = PUBLIC_API.clone() }
+    let path = if verb == .Count { "countTokens" } else if verb == .Stream { "streamGenerateContent" } else { "generateContent" }
+    let query = if verb == .Count { "" } else if alt != "" { "?$$alt=${escape_query(alt)}" } else if verb == .Stream { "?alt=sse" } else { "" }
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json"), ("x-goog-api-key", key.clone()), ("User-Agent", AGENT.clone())]
+    Sent { url: "$base/v1beta/models/${model.name()}:$path$query", headers: move headers, body: out.encode() }
+}

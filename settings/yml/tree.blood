@@ -1,0 +1,151 @@
+/// A YAML document as Go's `yaml.v3` holds it: every node keeps its comments, quoting style, tag,
+/// anchor and position, so that writing a document back changes only what was edited. Blood's own
+/// `yaml` package drops comments, which is why this port exists.
+namespace settings.yml
+
+/// Why a document was refused. The message is the one `yaml.v3` gives.
+@derive(Eq, Show)
+pub struct Bad { message: str }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Zero, Document, Sequence, Mapping, Scalar, Alias }
+
+pub const TAGGED: u32 = 1
+pub const DOUBLE: u32 = 2
+pub const SINGLE: u32 = 4
+pub const LITERAL: u32 = 8
+pub const FOLDED: u32 = 16
+pub const FLOW: u32 = 32
+priv const QUOTED: u32 = 30
+
+/// No node.
+pub const NONE: u32 = 0xffffffff
+
+pub struct Node {
+    kind: Kind = .Zero
+    style: u32 = 0
+    tag: str = ""
+    value: str = ""
+    anchor: str = ""
+    /// The node an alias stands for, or `NONE`.
+    alias: u32 = 0xffffffff
+    /// Children by id. A mapping alternates keys and values.
+    content: Vec<u32> = []
+    head: str = ""
+    line_comment: str = ""
+    foot: str = ""
+    line: i64 = 0
+    column: i64 = 0
+}
+
+/// Nodes by id. Ids stay valid; a node that is no longer reachable just stays behind.
+pub struct Tree { nodes: Vec<Node> = [] }
+
+pub fn Tree.new() -> Tree { Tree {} }
+
+pub fn Tree.add(mut t: Tree, move n: Node) -> u32 {
+    let id = t.nodes.len().to_u32()
+    t.nodes.push(move n)
+    id
+}
+
+pub fn Tree.kind(t: Tree, id: u32) -> Kind { t.nodes[id.to_u64()].kind }
+pub fn Tree.value(t: Tree, id: u32) -> view str { t.nodes[id.to_u64()].value }
+/// A copy of a node's value.
+pub fn Tree.text(t: Tree, id: u32) -> str { t.nodes[id.to_u64()].value.clone() }
+pub fn Tree.tag(t: Tree, id: u32) -> view str { t.nodes[id.to_u64()].tag }
+pub fn Tree.len(t: Tree, id: u32) -> u64 { t.nodes[id.to_u64()].content.len() }
+pub fn Tree.child(t: Tree, id: u32, i: u64) -> u32 { t.nodes[id.to_u64()].content[i] }
+
+/// Follows aliases to the node they stand for.
+pub fn Tree.deref(t: Tree, id: u32) -> u32 {
+    let at = id
+    while at != NONE && t.kind(at) == .Alias { at = t.nodes[at.to_u64()].alias }
+    at
+}
+
+pub fn Tree.scalar(mut t: Tree, tag: str, value: str) -> u32 {
+    t.add(Node { kind: .Scalar, tag: tag.clone(), value: value.clone() })
+}
+
+/// Bytes that are not text are kept as `!!binary`, in lines of 70 characters like the original's.
+pub fn binary_text(bytes: [u8]) -> str {
+    let whole = std.enc.base64_str(bytes, .Standard)
+    if whole.len() < 70 { return whole }
+    let out: str = ""
+    let i: u64 = 0
+    while i < whole.len() {
+        out.push(whole[i..std.num.min(i + 70, whole.len())])
+        out.push("\n")
+        i += 70
+    }
+    out
+}
+
+pub fn Tree.mapping(mut t: Tree) -> u32 { t.add(Node { kind: .Mapping, tag: "!!map" }) }
+pub fn Tree.sequence(mut t: Tree) -> u32 { t.add(Node { kind: .Sequence, tag: "!!seq" }) }
+
+/// The index of `key` in a mapping's children, or `None`. The value is the next child.
+pub fn Tree.find(t: Tree, id: u32, key: str) -> Option<u64> {
+    if id == NONE || t.kind(id) != .Mapping { return .None }
+    let n = t.len(id)
+    let i: u64 = 0
+    while i + 1 < n {
+        if t.nodes[t.child(id, i).to_u64()].value == key { return .Some(i) }
+        i += 2
+    }
+    .None
+}
+
+/// Copies a node and everything under it, keeping aliases that point inside the copy inside it.
+pub fn Tree.copy_deep(mut t: Tree, id: u32) -> u32 {
+    let seen: Map<u32, u32> = Map.new()
+    copy_seen(mut t, id, mut seen)
+}
+
+priv fn copy_seen(mut t: Tree, id: u32, mut seen: Map<u32, u32>) -> u32 {
+    if id == NONE { return NONE }
+    if seen.lookup(id) is .Some(known) { return known }
+    let fresh = t.add(t.nodes[id.to_u64()].clone())
+    seen.insert(id, fresh)
+    let alias = t.nodes[id.to_u64()].alias
+    if alias != NONE {
+        let to = copy_seen(mut t, alias, mut seen)
+        t.nodes[fresh.to_u64()].alias = to
+    }
+    for i in 0..t.len(id) {
+        let to = copy_seen(mut t, t.child(id, i), mut seen)
+        t.nodes[fresh.to_u64()].content[i] = to
+    }
+    fresh
+}
+
+priv const LONG: str = "tag:yaml.org,2002:"
+
+pub fn short_tag(tag: str) -> str {
+    if tag.starts_with(LONG) { "!!${tag[LONG.len()..]}" } else { tag.clone() }
+}
+
+pub fn long_tag(tag: str) -> str {
+    if tag.starts_with("!!") { "$LONG${tag[2..]}" } else { tag.clone() }
+}
+
+/// Whether the node is text no matter what it looks like.
+pub fn Tree.is_text(t: Tree, id: u32) -> bool {
+    let n: view Node = t.nodes[id.to_u64()]
+    n.kind == .Scalar && (short_tag(n.tag) == "!!str" || (n.tag == "" || n.tag == "!") && n.style & QUOTED != 0)
+}
+
+pub fn Tree.short_tag(t: Tree, id: u32) -> str {
+    if t.is_text(id) { return "!!str" }
+    let n: view Node = t.nodes[id.to_u64()]
+    if n.tag != "" && n.tag != "!" { return short_tag(n.tag) }
+    match n.kind {
+        .Mapping => "!!map",
+        .Sequence => "!!seq",
+        .Alias => if n.alias == NONE { "" } else { t.short_tag(n.alias) },
+        .Scalar => implicit_tag(n.value),
+        .Zero => "!!null",
+        .Document => "",
+    }
+}

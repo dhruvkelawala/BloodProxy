@@ -1,0 +1,158 @@
+/// Requests, failures and lists.
+namespace upstream
+
+const SECRET: str = "sk-ant-oat01-SECRET"
+
+priv fn plain_client() -> Vec<(str, str)> {
+    [("User-Agent", "claude-cli/2.1.354 (external, cli)"), ("X-App", "cli"), ("Anthropic-Beta", "claude-code-20250219,interleaved-thinking-2025-05-14"), ("Anthropic-Version", "2023-06-01"), ("Authorization", "Bearer client-key"), ("Cookie", "a=b")]
+}
+
+test "a login's token goes into one header and nowhere else" {
+    let body = "{\"model\":\"claude-opus-5-6\",\"max_tokens\":10,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+    let s = try { claude_native(plain_client(), body, "claude-opus-5-6", account(SECRET, ""), Shape { stream: true, agent: "p/1" })? } catch { Refused { .. } => { assert false; return } }
+    let seen: u64 = 0
+    for h in s.headers {
+        if h.1.contains(SECRET) { seen += 1; assert h.0 == "Authorization" && h.1 == "Bearer $SECRET" }
+        assert !h.1.contains("client-key") && std.text.lower(h.0) != "cookie"
+    }
+    assert seen == 1 && !s.url.contains(SECRET) && !text_of(s.body).contains(SECRET)
+    assert s.url == "https://api.anthropic.com/v1/messages?beta=true"
+}
+
+test "Codex gets the account's id, not the client's" {
+    let client: Vec<(str, str)> = [("User-Agent", "codex_cli_rs/0.177.0"), ("Chatgpt-Account-Id", "theirs"), ("Authorization", "Bearer client-key")]
+    let s = try { codex_native(client, "{\"model\":\"gpt-6-luna\",\"input\":\"hi\"}", "gpt-6-luna", codex_account(SECRET, "ours", "pro"), CodexShape { stream: true, agent: "p/1" })? } catch { Refused { .. } => { assert false; return } }
+    assert s.url == "https://chatgpt.com/backend-api/codex/responses"
+    let ids: u64 = 0
+    for h in s.headers { if std.text.eq_ignore_ascii_case(h.0, "chatgpt-account-id") { ids += 1; assert h.1 == "ours" }; assert !h.1.contains("client-key") }
+    assert ids == 1
+    let b = json(s.body)
+    assert b.get("stream").is_true() && b.get("store").is_false() && b.get("instructions").is("") && b.get("include.0").is("reasoning.encrypted_content")
+}
+
+test "a refusal never holds the token" {
+    let bad = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"video_url\",\"video_url\":{\"url\":\"x\"}}]}]}"
+    let said: str = ""
+    try { let _ = codex_chat([], bad, "gpt-6-luna", codex_account(SECRET, "a", "pro"), CodexShape {})? } catch { Refused { message, .. } => { said = message } }
+    assert said == "unsupported content part: video_url"
+}
+
+priv fn drawn_text(mut t: std.Tape) -> str {
+    let s: str = ""
+    for _ in 0..t.pick(12) { s.push(["a", "\"", "\\", "\n", "é", "🙂", "\t", "<", "\0", "/", " "][t.pick(11)]) }
+    s
+}
+
+test "a value put into a document comes back, and nothing else moves" {
+    verify.property(name: "put", seed: 5u64, trials: 1000u64) { mut t =>
+        let a = drawn_text(mut t)
+        let b = drawn_text(mut t)
+        let d = doc("{\"k\":1, \"x\" : {\"y\":[1,2]},\"z\":null}")
+        let _ = d.put("x.y.1", a)
+        let _ = d.put("new.${path_key("a.b")}", b)
+        let there = d.get("x.y.1").text() == a && d.get("new.${path_key("a.b")}").text() == b && d.get("x.y.0").int() == 1 && d.get("k").int() == 1
+        let _ = d.delete("new")
+        let _ = d.put_raw("x.y.1", "2")
+        there && is_json(d.bytes()) && d.str() == "{\"k\":1, \"x\" : {\"y\":[1,2]},\"z\":null}"
+    }
+}
+
+test "every request that is sent is JSON, whatever the client wrote" {
+    verify.property(name: "bodies", seed: 6u64, trials: 1000u64) { mut t =>
+        let role = ["user", "assistant", "system", "tool", "developer"]
+        let parts: str = ""
+        for i in 0..t.pick(5) {
+            if i > 0 { parts.push(",") }
+            let said = quoted(drawn_text(mut t), false)
+            parts.push("{\"role\":\"${role[t.pick(5)]}\",\"tool_call_id\":\"c\",\"content\":${if t.pick(2) == 0 { said } else { "[{\"type\":\"text\",\"text\":$said}]" }}}")
+        }
+        let body = "{\"model\":\"m\",\"messages\":[$parts],\"input\":[$parts],\"reasoning_effort\":\"high\"}"
+        let who = account(SECRET, "")
+        let gpt = codex_account(SECRET, "a", "pro")
+        let good = true
+        for which in 0..6 {
+            try {
+                let s = match which {
+                    0 => claude_native([], body, "claude-opus-5-6", who, Shape {})?,
+                    1 => claude_chat([], body, "claude-opus-5-6", who, Shape {})?,
+                    2 => claude_responses([], body, "claude-opus-5-6", who, Shape {})?,
+                    3 => codex_native([], body, "gpt-6-luna", gpt, CodexShape {})?,
+                    4 => codex_chat([], body, "gpt-6-luna", gpt, CodexShape {})?,
+                    _ => codex_messages([], body, "gpt-6-luna", gpt, CodexShape {})?,
+                }
+                if !is_json(s.body) || text_of(s.body).contains(SECRET) { good = false }
+            } catch { Refused { message, .. } => { if message.contains(SECRET) { good = false } } }
+        }
+        good
+    }
+}
+
+test "limits are blamed on the right party" {
+    let week: Vec<(str, str)> = [("Anthropic-Ratelimit-Unified-Status", "rejected"), ("Anthropic-Ratelimit-Unified-7d-Status", "rejected"), ("Anthropic-Ratelimit-Unified-7d-Reset", "1790003600")]
+    let f = claude_failure(429, week, "{}", 1790000000)
+    assert f.blame == .Account && (f.retry_at ?? 0) == 1790003600 && f.limits.len() == 3
+    assert claude_failure(429, [], "{}", 1790000000).blame == .Model
+    assert claude_failure(400, [], "{}", 1790000000).blame == .Request
+    assert claude_failure(529, [], "{}", 1790000000).blame == .Upstream
+    assert claude_failure(403, [], "error code: 1010", 1790000000).blame == .Request
+    let used = codex_failure(429, [], "{\"error\":{\"type\":\"usage_limit_reached\",\"message\":\"m\",\"resets_in_seconds\":3600}}", 1790000000)
+    assert used.blame == .Account && (used.retry_at ?? 0) == 1790003600
+}
+
+test "a deadline is never in the past" {
+    verify.property(name: "deadline", seed: 7u64, trials: 1000u64) { mut t =>
+        let now: i64 = 1790000000
+        let words = ["", "0", "-5", "30", "soon", "1789999999", "1790000001", "2026-09-21T14:13:20Z", "Mon, 21 Sep 2026 14:13:21 GMT", "9999999999", "1e400", "0.5"]
+        let h: Vec<(str, str)> = []
+        for n in ["Retry-After", "Anthropic-Ratelimit-Unified-Reset", "Anthropic-Ratelimit-Unified-5h-Reset", "Anthropic-Ratelimit-Unified-7d-Reset"] { if t.pick(2) == 0 { h.push((n.clone(), words[t.pick(words.len())].clone())) } }
+        for n in ["Anthropic-Ratelimit-Unified-Status", "Anthropic-Ratelimit-Unified-5h-Status", "Anthropic-Ratelimit-Unified-7d-Status"] { if t.pick(2) == 0 { h.push((n.clone(), "rejected")) } }
+        (claude_failure(429, h, "{}", now).retry_at ?? now + 1) > now && (codex_failure(429, h, "{}", now).retry_at ?? now) >= now
+    }
+}
+
+test "a disguised menu name leads back to the model" {
+    verify.property(name: "menu", seed: 8u64, trials: 500u64) { mut t =>
+        let id: str = ""
+        for _ in 0..1 + t.pick(12) { id.push(["g", "p", "t", "-", "6", ".", "é"][t.pick(7)]) }
+        from_claude_menu(claude_menu_id(id)) == id && from_claude_menu("${claude_menu_id(id)}(high)") == "$id(high)"
+    }
+}
+
+test "lists name every model once" {
+    let all = served("claude")
+    for m in served("codex-pro") { all.push(Served { entry: m.entry.clone(), by: m.by.clone() }) }
+    for m in served("codex-pro") { all.push(Served { entry: m.entry.clone(), by: m.by.clone() }) }
+    let n = served("claude").len() + served("codex-pro").len()
+    assert json(openai_models(all)).get("data").count() == n
+    assert json(claude_models(all, true)).get("data").count() == n
+    assert json(codex_models(all, "0.177.0")).get("models").count() == n
+}
+
+test "tokens are counted as OpenAI does" {
+    assert count_tokens("") == 0 && count_tokens("hello world") == 2 && count_tokens("你好，世界！这是一个用于测试分词器的中文句子。") == 16
+    assert codex_native_count() == "{\"input_tokens\":2}"
+}
+
+priv fn codex_native_count() -> str { codex_count_tokens("{\"messages\":[{\"role\":\"user\",\"content\":\"hello world\"}]}", "gpt-6-luna") catch { Refused { message, .. } => message } }
+
+test "a login's token goes out as one even when it doesn't look like Claude's" {
+    let body = "{\"model\":\"claude-opus-5-6\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":10}"
+    let who = upstream.account("some-token", "")
+    assert upstream.header((upstream.claude_native([], body, "claude-opus-5-6", who, upstream.Shape {})?).headers, "x-api-key") == "some-token"
+    who.login = true
+    let s = upstream.claude_native([], body, "claude-opus-5-6", who, upstream.Shape {})?
+    assert upstream.header(s.headers, "authorization") == "Bearer some-token" && upstream.header(s.headers, "x-api-key") == ""
+}
+
+test "a reset further off than time goes is the end of time" {
+    let f = codex_failure(429, [], "{\"error\":{\"type\":\"usage_limit_reached\",\"message\":\"m\",\"resets_in_seconds\":9223372036854775807}}", 1790000000)
+    assert f.retry_at == .Some(std.i64.MAX)
+}
+test "token counts too large to add up don't bring anything down" {
+    let big = "9223372036854775807"
+    let message = "{\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"m\",\"usage\":{\"input_tokens\":$big,\"output_tokens\":$big,\"cache_creation_input_tokens\":$big,\"cache_read_input_tokens\":$big}}}"
+    let words = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+    let sent = std.bytes.of_str("data: $message\n\n${words}data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":$big}}\n\ndata: {\"type\":\"message_stop\"}\n\n")
+    assert (try claude_chat_whole(sent, [], "m", 1790000000)) is .Ok(_)
+    assert (try claude_responses_whole(sent, [], "m", 1790000000)) is .Ok(_)
+}

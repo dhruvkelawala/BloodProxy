@@ -1,0 +1,206 @@
+/// How an account stands: what `accounts` knows of its sign-in and what `Traffic` knows of its requests,
+/// put together the way Go's dashboard shows them.
+namespace dashboard
+
+const NEVER: i64 = -9223372036854775808
+
+/// Both sides of an account's state. Go keeps them in one record.
+priv struct Health {
+    provider: accounts.Provider
+    disabled: bool
+    failing: bool
+    unavailable: bool
+    message: str
+    next_retry: i64
+    error: Option<Trouble>
+    quota: Quota
+    models: Vec<ModelLive>
+    /// The token has run out, or the provider refused it and no refresh is planned.
+    spent: bool
+    /// The provider refused it, as part of `spent`.
+    refused: bool
+    has_token: bool
+    needs_sign_in: bool
+}
+
+priv fn trouble_of(f: Option<accounts.Fault>) -> Option<Trouble> {
+    match f { .Some(x) => .Some(Trouble { code: x.code.clone(), message: x.message.clone(), status: x.status }), .None => .None }
+}
+
+priv fn health(a: accounts.Account, live: Live, now: i64) -> Health {
+    let s = a.standing
+    let off = a.is_disabled()
+    let error: Option<Trouble> = match live.error { .Some(e) => .Some(e.clone()), .None => trouble_of(s.last_error) }
+    let failing = s.status is .Error || live.failing
+    let unavailable = s.unavailable || live.unavailable
+    let retry = std.num.max(s.next_retry, live.next_retry)
+    let refused = match error { .Some(e) => e.status == 401 || std.text.eq_ignore_ascii_case(e.code, "unauthorized"), .None => false }
+    let shut = refused && unavailable && failing && s.next_refresh == NEVER && retry == NEVER
+    let expired = match a.token_expiry() { .Some(t) => t != NEVER && t <= now && a.access_token() != "", .None => false }
+    let message = if s.status_message != "" { s.status_message.clone() } else { live.message.clone() }
+    Health {
+        provider: a.provider, disabled: off, failing, unavailable, next_retry: retry, error, quota: live.quota.clone(), models: live.models.clone(),
+        refused: shut, has_token: a.access_token() != "", spent: shut || expired || std.text.eq_ignore_ascii_case(accounts.trimmed(message), "token expired"),
+        needs_sign_in: s.needs_sign_in, message,
+    }
+}
+
+/// What the dashboard says of an account's availability.
+priv struct Shown { unavailable: bool, status: str, message: str, next_retry: i64 = -9223372036854775808 }
+
+priv fn model_blocked(m: ModelLive, now: i64) -> bool {
+    if m.disabled { return true }
+    if !m.unavailable && !m.quota.exceeded { return false }
+    if m.next_retry > now || (m.quota.exceeded && m.quota.recover_at > now) { return true }
+    m.next_retry == NEVER && !(m.quota.exceeded && m.quota.recover_at != NEVER)
+}
+
+/// Go keeps an account marked as failing after its cooldown is over, until the next request. The
+/// dashboard shows it as it would be treated now.
+priv fn shown(h: Health, now: i64) -> Shown {
+    let status: str = if h.disabled { "disabled" } else if h.failing { "error" } else { "active" }
+    if h.disabled { return Shown { unavailable: h.unavailable, status, message: h.message.clone(), next_retry: h.next_retry } }
+    let ahead = if h.next_retry > now { h.next_retry } else { NEVER }
+    if h.spent {
+        return Shown { unavailable: true, status: "error", next_retry: ahead, message: if h.message == "" && h.needs_sign_in { "unauthorized (refresh token invalid)" } else { h.message.clone() } }
+    }
+    let cooling = false
+    if h.unavailable || h.quota.exceeded {
+        if h.next_retry > now { cooling = true }
+        if h.quota.exceeded && h.quota.reason == "credential_quota" && h.quota.recover_at > now { cooling = true; ahead = std.num.max(ahead, h.quota.recover_at) }
+    }
+    let (any, all_blocked, model_cooling, had) = (false, true, false, h.next_retry != NEVER || (h.quota.exceeded && h.quota.recover_at != NEVER))
+    for m in h.models {
+        if m.disabled { continue }
+        any = true
+        let timed = m.quota.exceeded && m.quota.recover_at != NEVER
+        if m.next_retry != NEVER || timed { had = true }
+        if m.next_retry > now || (timed && m.quota.recover_at > now) { model_cooling = true }
+        if !model_blocked(m, now) { all_blocked = false }
+    }
+    if cooling || (any && all_blocked && h.unavailable) { return Shown { unavailable: true, status: "error", message: h.message.clone(), next_retry: ahead } }
+    if !h.unavailable {
+        return if h.failing && any && !all_blocked { Shown { unavailable: false, status: "active", message: "" } } else { Shown { unavailable: false, status, message: h.message.clone() } }
+    }
+    if had && !model_cooling { return Shown { unavailable: false, status: "active", message: "" } }
+    if had && any && !all_blocked { return if h.failing { Shown { unavailable: false, status: "active", message: "" } } else { Shown { unavailable: false, status, message: h.message.clone() } } }
+    if !model_cooling && is_orphaned(h, now) { return Shown { unavailable: false, status: "active", message: "" } }
+    Shown { unavailable: h.unavailable, status, message: h.message.clone(), next_retry: ahead }
+}
+
+/// Marked unavailable with nothing to show for it.
+priv fn is_orphaned(h: Health, now: i64) -> bool {
+    if !h.unavailable || h.disabled || h.failing || accounts.trimmed(h.message) != "" || h.error is .Some(_) { return false }
+    if h.quota.exceeded || h.quota.recover_at != NEVER || h.next_retry != NEVER || h.spent || (h.needs_sign_in && !h.has_token) { return false }
+    for m in h.models { if m.error is .Some(_) || (m.failing && m.unavailable && (m.next_retry == NEVER || m.next_retry > now)) { return false } }
+    true
+}
+
+priv fn quota_blocked(h: Health, now: i64) -> bool {
+    let cooling = is_cooling(h.unavailable, h.next_retry, h.error, h.quota, now)
+    for m in h.models { if is_cooling(m.unavailable, m.next_retry, m.error, m.quota, now) { cooling = true } }
+    cooling
+}
+priv fn is_cooling(unavailable: bool, next_retry: i64, error: Option<Trouble>, quota: Quota, now: i64) -> bool {
+    let limited = match error { .Some(e) => e.status == 429, .None => false }
+    (quota.exceeded && quota.recover_at > now) || (unavailable && next_retry > now && limited)
+}
+
+/// Whether something is blocked, and until when.
+priv fn block(unavailable: bool, exceeded: bool, next_retry: i64, recover_at: i64, now: i64) -> (bool, i64) {
+    if !unavailable && !exceeded { return (false, NEVER) }
+    let next = std.num.max(next_retry, recover_at)
+    if next > now { return (true, next) }
+    (next == NEVER, NEVER)
+}
+
+/// The cooldowns running now, the whole account's first and then each model's by name.
+priv fn cooldowns(h: Health, now: i64) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    if h.quota.exceeded && h.quota.reason == "credential_quota" && h.quota.recover_at > now { out.push(cooldown("credential", "", h.quota.recover_at, now, h.quota, h.message, h.error)) }
+    else if h.models.len() == 0 {
+        let (blocked, next) = block(h.unavailable, h.quota.exceeded, h.next_retry, h.quota.recover_at, now)
+        if blocked && next > now { out.push(cooldown("credential", "", next, now, h.quota, h.message, h.error)) }
+    }
+    let models = h.models.clone()
+    models.sort_by({ (a: ModelLive, b: ModelLive) -> Ordering => std.text.cmp(a.model, b.model) })
+    // Names that differ in case or in a `(suffix)` are one model; the longest cooldown is the one shown.
+    let kept: Vec<(str, str, i64, ModelLive)> = []
+    for m in models {
+        let name = model_key(m.model)
+        if name == "" { continue }
+        let (blocked, next) = block(m.unavailable, m.quota.exceeded, m.next_retry, m.quota.recover_at, now)
+        if !blocked || next <= now { continue }
+        let key = std.text.lower(name)
+        match kept.find_index({ k => k.0 == key }) {
+            .Some(i) => if next > kept[i].2 || (next == kept[i].2 && m.quota.exceeded && !kept[i].3.quota.exceeded) { kept[i] = (key, kept[i].1.clone(), next, m.clone()) },
+            .None => kept.push((key, name, next, m.clone())),
+        }
+    }
+    kept.sort_by({ (a: (str, str, i64, ModelLive), b: (str, str, i64, ModelLive)) -> Ordering => std.text.cmp(a.1, b.1) })
+    for k in kept { out.push(cooldown("model", k.1, k.2, now, k.3.quota, k.3.message, k.3.error)) }
+    list(out)
+}
+
+/// A model's name without its thinking suffix, `name(high)`.
+priv fn model_key(model: str) -> str {
+    let m = accounts.trimmed(model)
+    if !m.ends_with(")") { return m }
+    let at = m.rfind("(") ?? return m
+    let name = accounts.trimmed(m[0..at])
+    if name == "" { m } else { name }
+}
+
+priv fn cooldown(scope: str, model: str, next: i64, now: i64, quota: Quota, message: str, error: Option<Trouble>) -> std.json.Value {
+    let reason: str = "unknown"
+    if quota.exceeded && (quota.recover_at == NEVER || quota.recover_at >= next) {
+        if quota.reason == "credential_quota" || quota.reason == "quota" { reason = quota.reason.clone() } else if quota.reason == "cloudflare challenge" { reason = "cloudflare_challenge" }
+    }
+    let out: Vec<(str, std.json.Value)> = [("scope", text(scope)), ("retry_at", text(ms_text(next))), ("remaining_seconds", num((next - now + 999) / 1000))]
+    if model != "" { out.push(("model_key", text(model))) }
+    if reason != "credential_quota" {
+        if reason != "unknown" && quota.backoff >= 0 { out.push(("backoff_level", num(quota.backoff))) }
+        let said = error_reason(error)
+        if reason == "unknown" { reason = said.clone() }
+        if reason == "unknown" { reason = status_reason(message) }
+        if error is .Some(e) { if e.status >= 400 && e.status <= 599 && said == reason && !(quota.exceeded && quota.reason == "credential_quota") { out.push(("http_status", num(e.status.to_i64()))) } }
+    }
+    out.push(("reason", text(reason)))
+    obj(out)
+}
+
+priv fn is_missing_model(e: Trouble) -> bool {
+    let (code, said) = (std.text.lower(accounts.trimmed(e.code)).replace("-", "_"), std.text.lower(e.message))
+    if code == "model_not_found" || code == "unknown_model" || said.contains("model_not_found") || said.contains("unknown_model") { return true }
+    if e.status != 400 && e.status != 404 && e.status != 422 { return false }
+    for w in ["model_not_supported", "requested model is not supported", "requested model is unsupported", "requested model is unavailable", "model is not supported", "model not supported", "unsupported model", "model unavailable", "not available for your plan", "not available for your account"] { if said.contains(w) { return true } }
+    false
+}
+priv fn is_challenge(said: str) -> bool { said.contains("challenge-platform") || said.contains("cf-mitigated") || said.contains("cloudflare challenge") || (said.contains("just a moment") && said.contains("cloudflare")) }
+
+/// Only these words are ever shown for an error.
+priv fn error_reason(error: Option<Trouble>) -> str {
+    let .Some(e) = error else { return "unknown" }
+    let said = std.text.lower("${e.code} ${e.message}")
+    if is_missing_model(e) { return "model_not_supported" }
+    if e.status < 500 && is_challenge(std.text.lower(e.message)) { return "cloudflare_challenge" }
+    if said.contains("invalid_grant") && (e.status == 0 || e.status == 400 || e.status == 401) { return "invalid_grant" }
+    if e.status == 400 && std.text.lower(e.message).contains("credit balance is too low") { return "payment_required" }
+    if e.code == "transient_rate_limit" { return "transient_rate_limit" }
+    match e.status {
+        401 => "unauthorized",
+        402 | 403 => "payment_required",
+        404 => "not_found",
+        429 => "quota",
+        408 | 500 | 502 | 503 | 504 | 520 | 521 | 522 | 523 | 524 | 525 | 526 => "transient_error",
+        _ => status_reason(e.code),
+    }
+}
+priv fn status_reason(message: str) -> str {
+    let m = accounts.trimmed(message)
+    if m == "quota" || m == "quota exhausted" { return "quota" }
+    if m == "cloudflare challenge" { return "cloudflare_challenge" }
+    if m == "transient upstream error" { return "transient_error" }
+    for w in ["invalid_grant", "unauthorized", "payment_required", "not_found", "model_not_supported", "transient_rate_limit"] { if m == w { return m } }
+    "unknown"
+}

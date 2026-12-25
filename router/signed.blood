@@ -1,0 +1,155 @@
+/// Whether an Antigravity request carries things only the account that made them will accept: signatures
+/// on earlier thoughts, or a token that continues an earlier answer.
+///
+/// `signed` signatures sit where they can be stripped, so another Google account may still serve the
+/// request. Anything else makes it `bound` to one account.
+namespace router.signed
+
+@derive(Copy, Eq, Hash)
+pub struct Marks { pub bound: bool = false, pub signed: bool = false }
+
+const TOKENS: [str; 2] = ["continuationToken", "continuation_token"]
+const THOUGHT: [str; 2] = ["thoughtSignature", "thought_signature"]
+const OTHER: [str; 2] = ["signature", "encrypted_content"]
+const CALLS: [str; 8] = ["functionCall", "function_call", "functionResponse", "function_response", "toolCall", "tool_call", "toolResponse", "tool_response"]
+const EXTRA: [str; 2] = ["extraContent", "extra_content"]
+const DEEP: [str; 23] = ["request", "aicode", "contents", "parts", "systemInstruction", "system_instruction", "messages", "content", "input", "reasoning", "reasoning_details", "tool_calls", "toolCall", "tool_call", "toolResponse", "tool_response", "functionCall", "function_call", "functionResponse", "function_response", "extraContent", "extra_content", "google"]
+
+priv fn one(k: str, list: [str]) -> bool { list.any({ x => x == k }) }
+
+/// A signature that is really one, not one of the two words clients send to skip the check.
+priv fn real(b: [u8], v: router.json.Node) -> bool {
+    if !v.is_text() { return false }
+    let s = router.text.trim(router.json.text(b, v))
+    if router.text.cut(s, "#") is .Some((who, rest)) {
+        let p = router.text.key(who)
+        if ["claude", "anthropic", "cais", "claude-cais", "claude_cais", "ccmax", "claude-code-max", "claude_code_max", "gemini", "google", "openai", "gpt", "codex", "swe", "sealed"].any({ x => x == p }) { if s == "" { return false }; s = router.text.trim(rest) }
+    } else if s == "" { return false }
+    s != "skip_thought_signature_validator" && s != "context_engineering_is_the_way_to_go"
+}
+priv fn token(b: [u8], v: router.json.Node) -> bool { v.is_text() && router.text.trim(router.json.text(b, v)) != "" }
+
+/// Notes a token, or a signature: of a thought when `loose` says those can be stripped here. True when the
+/// member was either.
+priv fn note(b: [u8], k: str, v: router.json.Node, loose: bool, mut m: Marks) -> bool {
+    if one(k, TOKENS) { if token(b, v) { m.bound = true }; return true }
+    if one(k, THOUGHT) { if real(b, v) { if loose { m.signed = true } else { m.bound = true } }; return true }
+    if one(k, OTHER) { if real(b, v) { m.bound = true }; return true }
+    false
+}
+
+priv fn anywhere(b: [u8], n: router.json.Node, mut m: Marks) {
+    let at: u64 = 0
+    while !m.bound && n.is_tree() {
+        let .Some(x) = router.json.next(b, n, mut at) else { return }
+        if n.is_array() { anywhere(b, x.value, mut m); continue }
+        let k = router.json.text(b, x.key)
+        if !note(b, k, x.value, false, mut m) && one(k, DEEP) { anywhere(b, x.value, mut m) }
+    }
+}
+
+/// The messages of a client that doesn't speak Google's format; they are translated, which drops their
+/// signatures.
+priv fn translated(b: [u8], n: router.json.Node, inside: bool, mut m: Marks) {
+    let at: u64 = 0
+    while !(m.bound && m.signed) && n.is_tree() {
+        let .Some(x) = router.json.next(b, n, mut at) else { return }
+        if n.is_array() { translated(b, x.value, inside, mut m); continue }
+        let k = router.json.text(b, x.key)
+        if one(k, TOKENS) { if token(b, x.value) { m.bound = true } }
+        else if one(k, THOUGHT) || one(k, OTHER) { if real(b, x.value) { m.signed = true } }
+        else if k == "content" { if inside { anywhere(b, x.value, mut m) } else { translated(b, x.value, true, mut m) } }
+        else if one(k, ["reasoning", "reasoning_details", "tool_calls", "extraContent", "extra_content", "google"]) { translated(b, x.value, inside, mut m) }
+        else if one(k, DEEP) { anywhere(b, x.value, mut m) }
+    }
+}
+
+priv fn part(b: [u8], n: router.json.Node, depth: u64, mut m: Marks) {
+    if !n.is_object() { return }
+    if depth > 8 { anywhere(b, n, mut m); return }
+    let at: u64 = 0
+    while !(m.bound && m.signed) {
+        let .Some(x) = router.json.next(b, n, mut at) else { return }
+        let k = router.json.text(b, x.key)
+        if note(b, k, x.value, true, mut m) { continue }
+        if one(k, CALLS) { if x.value.is_object() { call(b, x.value, k == "functionResponse" || k == "function_response", depth, mut m) } }
+        else if one(k, EXTRA) { if x.value.is_object() { extra(b, x.value, mut m) } }
+        else if one(k, DEEP) { anywhere(b, x.value, mut m) }
+    }
+}
+priv fn call(b: [u8], n: router.json.Node, answer: bool, depth: u64, mut m: Marks) {
+    let at: u64 = 0
+    while !(m.bound && m.signed) {
+        let .Some(x) = router.json.next(b, n, mut at) else { return }
+        let k = router.json.text(b, x.key)
+        if note(b, k, x.value, true, mut m) { continue }
+        if k == "parts" && answer && x.value.is_array() {
+            let i: u64 = 0
+            while !(m.bound && m.signed) { let .Some(p) = router.json.next(b, x.value, mut i) else { break }; part(b, p.value, depth + 1, mut m) }
+        } else if one(k, DEEP) { anywhere(b, x.value, mut m) }
+    }
+}
+priv fn extra(b: [u8], n: router.json.Node, mut m: Marks) {
+    let at: u64 = 0
+    while !(m.bound && m.signed) {
+        let .Some(x) = router.json.next(b, n, mut at) else { return }
+        let k = router.json.text(b, x.key)
+        if k == "google" {
+            let i: u64 = 0
+            while x.value.is_object() && !(m.bound && m.signed) {
+                let .Some(g) = router.json.next(b, x.value, mut i) else { break }
+                let kg = router.json.text(b, g.key)
+                if !note(b, kg, g.value, true, mut m) && one(kg, DEEP) { anywhere(b, g.value, mut m) }
+            }
+        } else if !note(b, k, x.value, false, mut m) && one(k, DEEP) { anywhere(b, x.value, mut m) }
+    }
+}
+
+/// One turn, or the system instruction.
+priv fn content(b: [u8], n: router.json.Node, mut m: Marks) {
+    let at: u64 = 0
+    while n.is_object() && !(m.bound && m.signed) {
+        let .Some(x) = router.json.next(b, n, mut at) else { return }
+        let k = router.json.text(b, x.key)
+        if note(b, k, x.value, false, mut m) { continue }
+        if k == "parts" && x.value.is_array() {
+            let i: u64 = 0
+            while !(m.bound && m.signed) { let .Some(p) = router.json.next(b, x.value, mut i) else { break }; part(b, p.value, 0, mut m) }
+        } else if one(k, DEEP) { anywhere(b, x.value, mut m) }
+    }
+}
+
+priv fn holder(b: [u8], n: router.json.Node, outer: bool, foreign: bool, mut m: Marks) {
+    let at: u64 = 0
+    while !(m.bound && m.signed) {
+        let .Some(x) = router.json.next(b, n, mut at) else { return }
+        let k = router.json.text(b, x.key)
+        if note(b, k, x.value, false, mut m) { continue }
+        if k == "contents" && x.value.is_array() {
+            let i: u64 = 0
+            while !(m.bound && m.signed) { let .Some(c) = router.json.next(b, x.value, mut i) else { break }; content(b, c.value, mut m) }
+        } else if k == "systemInstruction" || k == "system_instruction" { content(b, x.value, mut m) }
+        else if outer && foreign && (k == "messages" || k == "input") { translated(b, x.value, false, mut m) }
+        else if outer && k == "request" && x.value.is_object() { holder(b, x.value, false, false, mut m) }
+        else if one(k, DEEP) { anywhere(b, x.value, mut m) }
+    }
+}
+
+pub fn marks(format: str, body: [u8]) -> Marks {
+    let m = Marks { bound: router.session.keeps_warm(body) }
+    let root = router.json.parse(body)
+    if root.is_object() { holder(body, root, true, one(format, ["openai", "openai-response", "claude", "interactions"]), mut m) } else if root.is_array() { anywhere(body, root, mut m) }
+    m
+}
+
+/// The token of the earlier answer a request continues.
+pub fn continuation(body: [u8]) -> str {
+    let root = router.json.parse(body)
+    if !root.is_object() { return "" }
+    let inner = router.json.field(body, root, "request")
+    for n in [inner, root] { for k in TOKENS {
+        let v = router.json.field(body, n, k)
+        if v.is_text() { let t = router.text.trim(router.json.text(body, v)); if t != "" { return t } }
+    } }
+    ""
+}

@@ -1,0 +1,129 @@
+// Writes settings/schema.blood from Go's config types. run.sh fails when the checked-in copy is stale.
+package config
+
+import (
+	"fmt"
+	"os"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+func TestWriteSchema(t *testing.T) {
+	var b strings.Builder
+	type typeRow struct {
+		name, kind     string
+		elem, from, to int
+	}
+	var types []typeRow
+	var fields []string
+	ids := map[reflect.Type]int{}
+	unmarshaler := reflect.TypeOf((*yaml.Unmarshaler)(nil)).Elem()
+	var visit func(reflect.Type) int
+	visit = func(rt reflect.Type) int {
+		if id, ok := ids[rt]; ok {
+			return id
+		}
+		id := len(types)
+		ids[rt] = id
+		types = append(types, typeRow{name: rt.String()})
+		row := typeRow{name: rt.String()}
+		switch {
+		case rt == reflect.TypeOf(time.Duration(0)):
+			row.kind = "Duration"
+		case rt.Kind() == reflect.Struct:
+			row.kind = "Struct"
+			type f struct {
+				name string
+				t    reflect.Type
+			}
+			var list []f
+			var gather func(reflect.Type)
+			gather = func(st reflect.Type) {
+				for i := 0; i < st.NumField(); i++ {
+					sf := st.Field(i)
+					tag := strings.Split(sf.Tag.Get("yaml"), ",")[0]
+					if tag == "-" || sf.PkgPath != "" {
+						continue
+					}
+					if sf.Anonymous {
+						gather(sf.Type)
+						continue
+					}
+					list = append(list, f{tag, sf.Type})
+				}
+			}
+			gather(rt)
+			var kids []int
+			for _, x := range list {
+				kids = append(kids, visit(x.t))
+			}
+			row.from = len(fields)
+			for i, x := range list {
+				fields = append(fields, fmt.Sprintf("    Field { name: %q, ty: %d },", x.name, kids[i]))
+			}
+			row.to = len(fields)
+		case rt.Kind() == reflect.Slice:
+			row.kind, row.elem = "List", visit(rt.Elem())
+		case rt.Kind() == reflect.Map:
+			row.kind, row.elem = "Dict", visit(rt.Elem())
+		case rt.Kind() == reflect.Ptr:
+			row.kind, row.elem = "Pointer", visit(rt.Elem())
+		case rt.Kind() == reflect.Interface:
+			row.kind = "Any"
+		case rt.Kind() == reflect.Bool:
+			row.kind = "Bool"
+		case rt.Kind() == reflect.String:
+			row.kind = "Text"
+		case rt.Kind() == reflect.Float64:
+			row.kind = "Float"
+		case rt.Kind() == reflect.Uint16 || rt.Kind() == reflect.Uint64:
+			row.kind, row.elem = "Uint", rt.Bits()
+		case rt.Kind() == reflect.Int || rt.Kind() == reflect.Int64:
+			row.kind = "Int"
+		default:
+			t.Fatalf("no schema kind for %v", rt)
+		}
+		if rt.Kind() != reflect.Ptr && reflect.PointerTo(rt).Implements(unmarshaler) && rt.Name() != "legacyConfig" {
+			row.kind = "Special"
+		}
+		types[id] = row
+		return id
+	}
+	if visit(reflect.TypeOf(legacyConfig{})) != 0 {
+		t.Fatal("the root must come first")
+	}
+	b.WriteString("/// Go's config types and the paths its v8 layout moves. Written by parity/settings/run.sh from the Go\n/// source; do not edit.\nnamespace settings\n\n")
+	fmt.Fprintf(&b, "priv const TYPES: [Type; %d] = [\n", len(types))
+	for i, r := range types {
+		fmt.Fprintf(&b, "    Type { name: %q, kind: .%s, elem: %d, from: %d, to: %d }, // %d\n", r.name, r.kind, r.elem, r.from, r.to, i)
+	}
+	fmt.Fprintf(&b, "]\n\npriv const FIELDS: [Field; %d] = [\n%s\n]\n", len(fields), strings.Join(fields, "\n"))
+	for _, c := range []struct {
+		name string
+		t    reflect.Type
+	}{{"T_TEXT", reflect.TypeOf("")}, {"T_BOOL", reflect.TypeOf(true)}, {"T_INT", reflect.TypeOf(0)}, {"T_INT64", reflect.TypeOf(int64(0))},
+		{"T_ANY", reflect.TypeOf((*any)(nil)).Elem()}, {"T_IN_FLIGHT", reflect.TypeOf(CredentialInFlightConfig{})}, {"T_CONCURRENCY", reflect.TypeOf(CredentialConcurrencyConfig{})}} {
+		fmt.Fprintf(&b, "priv const %s: u32 = %d\n", c.name, ids[c.t])
+	}
+	paths := func(name, doc string, list []configPath) {
+		fmt.Fprintf(&b, "\n/// %s\npriv const %s: [Move; %d] = [\n", doc, name, len(list))
+		for _, p := range list {
+			fmt.Fprintf(&b, "    Move { old: %q, current: %q },\n", p.old, p.current)
+		}
+		b.WriteString("]\n")
+	}
+	paths("V8_PATHS", "Settings and where v8 keeps them.", v8Paths)
+	paths("V8_STRUCTS", "Whole sections and where v8 keeps them.", v8StructPaths)
+	paths("V8_ALIASES", "Earlier v8 spellings of a setting.", v8Aliases)
+	paths("V8_SHARED", "Earlier v8 spellings of a section.", v8SharedStructPaths)
+	paths("KEY_FAMILIES", "Upstream key lists and their group names.", v8KeyFamilies)
+	if out := os.Getenv("BP_SCHEMA"); out != "" {
+		if err := os.WriteFile(out, []byte(b.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

@@ -1,0 +1,179 @@
+package PKG
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
+)
+
+// An executor's error: the marks one can carry, as `statusErr` has them.
+type bThrown struct {
+	Status   int    `json:"status"`
+	Text     string `json:"text"`
+	Code     string `json:"code"`
+	Whole    bool   `json:"whole"`
+	Request  bool   `json:"request"`
+	Busy     bool   `json:"busy"`
+	CutShort bool   `json:"cut_short"`
+	Stop     bool   `json:"stop"`
+}
+type bThrownError struct{ t bThrown }
+
+func (e bThrownError) Error() string {
+	if e.t.Text != "" {
+		return e.t.Text
+	}
+	if e.t.Status != 0 {
+		return fmt.Sprintf("status %d", e.t.Status)
+	}
+	return e.t.Code
+}
+func (e bThrownError) StatusCode() int            { return e.t.Status }
+func (e bThrownError) ErrorCode() string          { return e.t.Code }
+func (e bThrownError) IsCredentialScoped() bool   { return e.t.Whole }
+func (e bThrownError) IsRequestScoped() bool      { return e.t.Request }
+func (e bThrownError) IsTransientRateLimit() bool { return e.t.Busy }
+func (e bThrownError) IsTerminalUnauthorized() bool { return e.t.Code == ErrorCodeTerminalUnauthorized }
+func (e bThrownError) IsRequestStop() bool        { return e.t.Stop }
+func (e bThrownError) IsStreamTruncated() bool    { return e.t.CutShort }
+
+var bWords = []string{"invalid_grant", "Your credit balance is too low", "model_not_found", "model not found", "The model `gpt-x` does not exist", "The model 'm1' does not exist or you do not have access to it", "unknown model: m1", "no such model", "requested model is not supported",
+	"cf-mitigated", "Just a moment", "cloudflare", "context canceled", "unexpected EOF", "EOF", "connection reset by peer", "tls: TLS handshake timeout", "http2: client conn is closed", "websocket: close 1006", "i/o timeout", "status 401", "401 Unauthorized", "(401)",
+	"item with id 'x' not found. Items are not persisted when `store` is set to false", "This request was blocked by Gemini's filters. see https://policies.google.com/terms/generative-ai/use-policy", "claude refusal (cyber)", "claude refusal", "triggered restrictions on violative cyber content Anthropic's usage policy",
+	"This content was flagged for possible cybersecurity risk.", "Invalid prompt: we've limited access to this content for safety reasons.", "error code: 1010", "permission_denied: blocked by our content policy", "No capacity available", "resource_exhausted", "tos_violation", "VALIDATION_REQUIRED",
+	"thread state for previous_message_id is gone", "Model: m1", "the requested model m1", "in request body", "<html><title>x</title>", "responses stream terminated after 3s: ", "previous_response_not_found", "overloaded", "The usage limit has been reached", "ünïcode ✓", " ", ".", "!", ""}
+var bCodes = []string{"", "", "", "model_not_found", "https://x.y/errors#model_not_found", "urn:model-not-found", "request_scoped", "connection_lifecycle", "transient_transport", "force_cooldown", "stream_truncated", "transient_rate_limit", "credential_quota", "image_generation_disabled", "alternate_token_unauthorized", "unclassified_unauthorized",
+	"terminal_unauthorized", "tos_violation", " TOS_Violation ", "antigravity_terminal_oauth_grant", "unauthorized", "invalid_grant", "validation_required", "model_capacity_exhausted", "session_auth_retry", "antigravity_tos_pool_paused"}
+var bJSONCodes = []string{"model_not_found", "invalid_request_error", "not_found_error", "authentication_error", "rate_limit_error", "context_length_exceeded", "cyber_policy", "RESOURCE_EXHAUSTED", "usage_limit_reached", "not-found", "error", "response.failed", "UNAVAILABLE", "invalid_prompt", "bad_request_error", "overloaded_error", ""}
+
+func bWord(r *rand.Rand) string {
+	out := bPick(r, bWords...)
+	for r.Intn(3) == 0 {
+		out += bPick(r, " ", ": ", "\n", "") + bPick(r, bWords...)
+	}
+	if r.Intn(8) == 0 {
+		out = strings.ToUpper(out)
+	}
+	return out
+}
+
+func bBody(r *rand.Rand, depth int) string {
+	if depth > 3 || r.Intn(4) == 0 {
+		b, _ := json.Marshal(bWord(r))
+		return string(b)
+	}
+	if r.Intn(8) == 0 {
+		return "[" + bBody(r, depth+1) + bPick(r, "", ","+bBody(r, depth+1)) + "]"
+	}
+	var parts []string
+	for range 1 + r.Intn(4) {
+		key := bPick(r, "error", "error", "message", "message", "code", "type", "type", "status", "detail", "title", "Code", "details", "reason", "response", "body", "delta", "stop_details", "stop_reason", "category")
+		val := bBody(r, depth+1)
+		if key == "code" || key == "type" || key == "status" || key == "reason" || key == "Code" || key == "category" || key == "stop_reason" {
+			b, _ := json.Marshal(bPick(r, append(bJSONCodes, "refusal", "cyber", "MODEL_CAPACITY_EXHAUSTED")...))
+			val = string(b)
+			if r.Intn(6) == 0 {
+				val = strconv.Itoa(400 + r.Intn(100))
+			}
+		}
+		parts = append(parts, `"`+key+`":`+val)
+	}
+	return "{" + strings.Join(parts, bPick(r, ",", ", ")) + "}"
+}
+
+func bMessage(r *rand.Rand) string {
+	switch r.Intn(8) {
+	case 6, 7:
+		b, _ := json.Marshal(bWord(r))
+		return bPick(r, bPick(r, bFaults...).Message, `{"error":{"type":"`+bPick(r, bJSONCodes...)+`","message":`+string(b)+`}}`, `{"message":`+string(b)+`,"code":"`+bPick(r, bJSONCodes...)+`"}`)
+	case 0, 1:
+		return bWord(r)
+	case 2:
+		return bPick(r, "[", " ", "Responses stream terminated after 2s: ") + bBody(r, 0) + bPick(r, "]", " ", "x")
+	}
+	return bBody(r, 0)
+}
+
+func TestBloodFault(t *testing.T) {
+	seed, _ := strconv.ParseInt(os.Getenv("BP_SEED"), 10, 64)
+	r := rand.New(rand.NewSource(seed + 2))
+	names := []string{"harmless", "no_model", "challenge", "grant", "no_credit", "request_invalid", "request_scoped", "moves", "refreshable", "quota", "full_model", "missing_model", "closed", "transport", "terms", "request_fault"}
+	hits := make([]int, len(names))
+	acts, bad := 0, 0
+	for range bloodTrials() {
+		status := bPick(r, 0, 0, 400, 400, 401, 402, 403, 404, 404, 405, 408, 409, 413, 418, 422, 429, 429, 500, 502, 503, 503, 504, 522, 529)
+		e := &Error{Code: bPick(r, bCodes...), Message: bMessage(r), HTTPStatus: status}
+		th := bThrown{Status: status, Text: bMessage(r), Code: bPick(r, bCodes...), Whole: r.Intn(8) == 0, Request: r.Intn(8) == 0, Busy: r.Intn(8) == 0, CutShort: r.Intn(12) == 0}
+		if r.Intn(20) == 0 {
+			th.Text = ""
+		}
+		model := bPick(r, "m1", "gpt-x", "", "GPT-X")
+		rules := []internalconfig.RequestScopedErrorRule{}
+		type rule struct {
+			Status int      `json:"status"`
+			Has    []string `json:"has"`
+			Like   []string `json:"like"`
+			Action string   `json:"action"`
+		}
+		sent := []rule{}
+		for range r.Intn(3) {
+			x := rule{bPick(r, status, status, 400), []string{}, []string{}, bPick(r, "stop", "Stop-and-cooldown", "continue", " continue-and-cooldown", "what")}
+			if r.Intn(2) == 0 {
+				x.Has = append(x.Has, bPick(r, "", "model", "limit", "VALIDATION_REQUIRED", "error"))
+			}
+			if r.Intn(2) == 0 {
+				x.Like = append(x.Like, bPick(r, "", "(?i)MODEL.*exist", `^\{"error"`, "[", `\bcode\b.{0,20}not`, "limit$|refusal"))
+			}
+			sent = append(sent, x)
+			rules = append(rules, internalconfig.RequestScopedErrorRule{Status: x.Status, Match: x.Has, MatchRegexr: x.Like, Action: x.Action})
+		}
+		want := []bool{shouldSkipCredentialCooldown(e), isModelSupportResultError(e), isCloudflareChallengeResultError(e), isInvalidGrantResultError(e), isCreditBalanceTooLowResultError(e), isRequestInvalidError(e), isRequestScopedResultError(e), shouldRebindSessionAffinityOnError(e), isRefreshClearableCredentialError(e),
+			isQuotaCooldownResultError(e), isNonForcedAntigravityCapacity503ResultError(e), isExplicitModelNotFoundError(e, model), isConnectionLifecycleResultError(e), isTransientTransportResultError(e), isTOSViolationResultError(e), clienterror.IsRequestFault(status, errors.New(e.Message))}
+		action, _ := MatchRequestScopedErrorRules(rules, e)
+		kept := resultErrorFromError(bThrownError{th})
+		var got struct {
+			Bits    []bool `json:"bits"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
+			Status  int    `json:"status"`
+			Act     string `json:"act"`
+		}
+		bloodJSON("fault", map[string]any{"fault": bError(e), "thrown": th, "model": model, "rules": sent}, nil, &got)
+		var diff []string
+		for i, w := range want {
+			if w {
+				hits[i]++
+			}
+			if w != got.Bits[i] {
+				diff = append(diff, fmt.Sprintf("%s: go %v", names[i], w))
+			}
+		}
+		if action != "" {
+			acts++
+		}
+		if action != got.Act {
+			diff = append(diff, fmt.Sprintf("rule: go %q, blood %q for %+v", action, got.Act, sent))
+		}
+		if kept.Code != got.Code || kept.Message != got.Message || kept.HTTPStatus != got.Status {
+			diff = append(diff, fmt.Sprintf("thrown: go %q %d, blood %q %d, same text %v: %+v", kept.Code, kept.HTTPStatus, got.Code, got.Status, kept.Message == got.Message, th))
+		}
+		if diff != nil {
+			t.Errorf("%d %q %q (%s): %s", status, e.Code, e.Message, model, strings.Join(diff, "; "))
+			if bad++; bad > 5 {
+				break
+			}
+		}
+	}
+	for i, n := range hits {
+		t.Logf("%s true %d times", names[i], n)
+	}
+	t.Logf("rules matched %d times", acts)
+}

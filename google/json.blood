@@ -1,0 +1,605 @@
+/// JSON as a tree that keeps what the sender wrote: member order, the exact digits of a number and the
+/// exact escapes of a string. Edits follow the rules of the Go proxy's `ojson`, so a body that passes
+/// through both proxies comes out the same. Whitespace between tokens is dropped.
+namespace google.json
+
+pub struct Key {
+    pub name: str
+    /// The key as it was written, quotes and escapes included.
+    pub raw: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Null, False, True, Number, Text, List, Object }
+
+@derive(Copy, Eq)
+priv enum Shape { Lit, List, Object }
+
+pub struct J {
+    priv shape: Shape
+    /// A string, number, `true`, `false` or `null`, as written.
+    priv lit: str = ""
+    /// One per item of an object, none for a list.
+    pub keys: Vec<Key> = []
+    pub items: Vec<J> = []
+}
+
+/// A string, number, `true`, `false` or `null` given as JSON.
+pub fn raw(move token: str) -> J { J { shape: .Lit, lit: move token } }
+pub fn list(move items: Vec<J>) -> J { J { shape: .List, items: move items } }
+pub fn object() -> J { J { shape: .Object } }
+
+@derive(Copy, Eq, Show)
+pub struct NotJson { pub at: u64 }
+
+/// Deeper nesting than this is refused, so a hostile body can't exhaust the stack.
+pub const MAX_DEPTH: u64 = 400
+
+priv fn space(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r' || s.byte(i) == '\n') { i += 1 }
+    i
+}
+
+priv fn hex(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u32() + 10) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u32() + 10) }
+    .None
+}
+
+/// The end of the string token that opens at `from`.
+priv fn string_end(s: str, from: u64, loose: bool) -> u64 fails { NotJson } {
+    let i = from + 1
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '"' { return i + 1 }
+        if c < 32 && !loose { fail NotJson { at: i } }
+        if c == '\\' {
+            i += 1
+            if i >= s.len() { fail NotJson { at: i } }
+            let e = s.byte(i)
+            if e == 'u' {
+                for k in 1..5 {
+                    if i + k >= s.len() || hex(s.byte(i + k)) is .None { fail NotJson { at: i } }
+                }
+                i += 4
+            } else if !(e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't') { fail NotJson { at: i } }
+        }
+        i += 1
+    }
+    fail NotJson { at: i }
+}
+
+priv fn digits(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    i
+}
+
+priv fn number_end(s: str, from: u64) -> u64 fails { NotJson } {
+    let i = from
+    if s.byte(i) == '-' { i += 1 }
+    let whole = digits(s, i)
+    if whole == i || (s.byte(i) == '0' && whole > i + 1) { fail NotJson { at: i } }
+    i = whole
+    if i < s.len() && s.byte(i) == '.' {
+        let end = digits(s, i + 1)
+        if end == i + 1 { fail NotJson { at: i } }
+        i = end
+    }
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+        let end = digits(s, i)
+        if end == i { fail NotJson { at: i } }
+        i = end
+    }
+    i
+}
+
+priv fn word_at(s: str, from: u64, word: str) -> bool {
+    if from + word.len() > s.len() { return false }
+    for k in 0..word.len() { if s.byte(from + k) != word.byte(k) { return false } }
+    true
+}
+
+priv fn value(s: str, mut at: u64, depth: u64, loose: bool) -> J fails { NotJson } {
+    at = space(s, at)
+    if at >= s.len() || depth > MAX_DEPTH { fail NotJson { at } }
+    let start = at
+    let c = s.byte(at)
+    if c == '{' || c == '[' {
+        let close: u8 = if c == '{' { '}' } else { ']' }
+        let made = J { shape: if c == '{' { .Object } else { .List } }
+        at = space(s, at + 1)
+        if at < s.len() && s.byte(at) == close {
+            at += 1
+            return move made
+        }
+        while true {
+            if c == '{' {
+                at = space(s, at)
+                if at >= s.len() || s.byte(at) != '"' { fail NotJson { at } }
+                let end = string_end(s, at, loose)?
+                let token = s[at..end].clone()
+                made.keys.push(Key { name: unquote(token), raw: move token })
+                at = space(s, end)
+                if at >= s.len() || s.byte(at) != ':' { fail NotJson { at } }
+                at += 1
+            }
+            made.items.push(value(s, mut at, depth + 1, loose)?)
+            at = space(s, at)
+            if at >= s.len() { fail NotJson { at } }
+            let sep = s.byte(at)
+            at += 1
+            if sep == close { break }
+            if sep != ',' { fail NotJson { at } }
+        }
+        return move made
+    }
+    if c == '"' { at = string_end(s, at, loose)? }
+    else if c == '-' || (c >= '0' && c <= '9') { at = number_end(s, at)? }
+    else if word_at(s, at, "true") || word_at(s, at, "null") { at += 4 }
+    else if word_at(s, at, "false") { at += 5 }
+    else { fail NotJson { at } }
+    raw(s[start..at].clone())
+}
+
+priv fn whole_value(s: str, loose: bool) -> J fails { NotJson } {
+    let at: u64 = 0
+    let v = value(s, mut at, 0, loose)?
+    if space(s, at) != s.len() { fail NotJson { at } }
+    v
+}
+
+/// Reads a client's JSON. A raw tab or newline inside a string is let through as it came, because the
+/// Go proxy lets it through.
+pub fn parse(s: str) -> J fails { NotJson } { whole_value(s, true)? }
+
+/// Reads JSON by the letter of the standard.
+pub fn parse_strict(s: str) -> J fails { NotJson } { whole_value(s, false)? }
+
+pub fn parse_bytes(b: [u8]) -> J fails { NotJson } {
+    let s = std.text.from_utf8_slice(b) catch { std.Malformed { .. } => fail NotJson { at: 0 } }
+    parse(s)?
+}
+
+/// For text this package wrote itself.
+pub fn known(s: str) -> J { parse(s) catch { NotJson { .. } => raw("null") } }
+
+pub fn is_json(s: str) -> bool { (try parse_strict(s)).is_ok() }
+
+priv fn push_rune(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 { out.push_byte(c.to_u8()) }
+    else if c < 0x800 {
+        out.push_byte((0xC0 | (c >> 6)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    } else if c < 0x10000 {
+        out.push_byte((0xE0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (c >> 18)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    }
+}
+
+priv fn hex4(s: str, at: u64) -> u32 {
+    let n: u32 = 0
+    for k in 0..4 { n = n * 16 + (hex(s.byte(at + k)) ?? 0) }
+    n
+}
+
+/// The text a string token stands for. Half a surrogate pair becomes U+FFFD.
+pub fn unquote(raw: str) -> str {
+    if !raw.contains("\\") { return raw[1..raw.len() - 1].clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 1
+    let end = raw.len() - 1
+    while i < end {
+        let c = raw.byte(i)
+        if c != '\\' {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let e = raw.byte(i + 1)
+        i += 2
+        if e == 'n' { out.push_byte('\n') }
+        else if e == 't' { out.push_byte('\t') }
+        else if e == 'r' { out.push_byte('\r') }
+        else if e == 'b' { out.push_byte(8) }
+        else if e == 'f' { out.push_byte(12) }
+        else if e == 'u' {
+            let u = hex4(raw, i)
+            i += 4
+            if u >= 0xD800 && u < 0xDC00 && i + 6 <= end && raw.byte(i) == '\\' && raw.byte(i + 1) == 'u' {
+                let low = hex4(raw, i + 2)
+                if low >= 0xDC00 && low < 0xE000 {
+                    u = 0x10000 + ((u - 0xD800) << 10) + (low - 0xDC00)
+                    i += 6
+                }
+            }
+            push_rune(mut out, if u >= 0xD800 && u < 0xE000 { 0xFFFD } else { u })
+        }
+        else { out.push_byte(e) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn escaped(s: str, html: bool) -> str {
+    let digit: str = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c == '\t' { out.push_str("\\t") }
+        else if c == 8 { out.push_str("\\b") }
+        else if c == 12 { out.push_str("\\f") }
+        else if c < 32 || (html && (c == '<' || c == '>' || c == '&')) {
+            out.push_str("\\u00")
+            out.push_byte(digit.byte((c / 16).to_u64()))
+            out.push_byte(digit.byte((c % 16).to_u64()))
+        }
+        else if c == 0xE2 && i + 2 < s.len() && s.byte(i + 1) == 0x80 && (s.byte(i + 2) == 0xA8 || s.byte(i + 2) == 0xA9) {
+            out.push_str(if s.byte(i + 2) == 0xA8 { "\\u2028" } else { "\\u2029" })
+            i += 2
+        }
+        else { out.push_byte(c) }
+        i += 1
+    }
+    out.push_byte('"')
+    std.text.from_utf8_lossy(out)
+}
+
+/// A string token the way `encoding/json` writes one: `<`, `>` and `&` are always escaped.
+pub fn quote_html(s: str) -> str { escaped(s, true) }
+
+/// As [[quote_html]] with `<`, `>` and `&` left alone.
+pub fn quote_plain(s: str) -> str { escaped(s, false) }
+
+/// A string token the way `ojson` writes one. Plain printable ASCII is copied, `<` included; one byte
+/// outside that sends the whole string through [[quote_html]].
+pub fn quote(s: str) -> str {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32 || c >= 128 || c == '"' || c == '\\' { return escaped(s, true) }
+    }
+    "\"$s\""
+}
+
+pub fn text(s: str) -> J { raw(quote(s)) }
+pub fn int(n: i64) -> J { raw("$n") }
+pub fn boolean(b: bool) -> J { raw(if b { "true" } else { "false" }) }
+/// A list of strings, escaped as `encoding/json` does.
+pub fn texts(names: Vec<str>) -> J {
+    let items: Vec<J> = []
+    for n in names { items.push(raw(quote_html(n))) }
+    list(move items)
+}
+
+pub fn J.write(j: J, mut out: std.bytes.Bytes) {
+    if j.shape == .Lit {
+        out.push_str(j.lit)
+        return
+    }
+    let object = j.shape == .Object
+    out.push_byte(if object { '{' } else { '[' })
+    for i in 0..j.items.len() {
+        if i > 0 { out.push_byte(',') }
+        if object {
+            out.push_str(j.keys[i].raw)
+            out.push_byte(':')
+        }
+        j.items[i].write(mut out)
+    }
+    out.push_byte(if object { '}' } else { ']' })
+}
+
+/// The value as compact JSON.
+pub fn J.encode(j: J) -> str {
+    if j.shape == .Lit { return j.lit.clone() }
+    let out = std.bytes.Bytes.new()
+    j.write(mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn J.kind(j: J) -> Kind {
+    if j.shape == .List { return .List }
+    if j.shape == .Object { return .Object }
+    let c = j.lit.byte(0)
+    if c == '"' { .Text } else if c == 't' { .True } else if c == 'f' { .False } else if c == 'n' { .Null } else { .Number }
+}
+
+pub fn J.is_object(j: J) -> bool { j.shape == .Object }
+pub fn J.is_list(j: J) -> bool { j.shape == .List }
+pub fn J.is_text(j: J) -> bool { j.kind() == .Text }
+pub fn J.is_number(j: J) -> bool { j.kind() == .Number }
+pub fn J.is_null(j: J) -> bool { j.kind() == .Null }
+
+/// The integer a run of digits stands for, wrapping past 64 bits as Go's reader does.
+@overflow(wrap)
+priv fn wrap_int(s: str) -> i64 {
+    let neg = s.starts_with("-")
+    let n: i64 = 0
+    let from: u64 = if neg { 1 } else { 0 }
+    for i in from..s.len() { n = n * 10 + (s.byte(i) - '0').to_i64() }
+    if neg { 0 - n } else { n }
+}
+
+priv fn whole(s: str) -> bool {
+    let from: u64 = if s.starts_with("-") { 1 } else { 0 }
+    s.len() > from && digits(s, from) == s.len()
+}
+
+pub fn number(raw: str) -> f64 { std.num.parse_f64(raw) catch { Malformed => 0.0 } }
+
+/// A number without an exponent, in the fewest digits that read back the same.
+pub fn plain_number(raw: str) -> str {
+    let shown = "${number(raw)}"
+    let mark = shown.find("e") catch { NotFound => { return if shown.ends_with(".0") { shown[0..shown.len() - 2].clone() } else { move shown } } }
+    let power = std.num.parse_i64(shown[mark + 1..].clone().replace("+", "")) catch { Malformed => 0, std.Overflow => 0 }
+    let neg = shown.starts_with("-")
+    let from: u64 = if neg { 1 } else { 0 }
+    let digits_text = shown[from..mark].clone()
+    let dot = digits_text.find(".") catch { NotFound => digits_text.len() }
+    let all = digits_text.replace(".", "")
+    let point = dot.to_i64() + power
+    let out: str = if neg { "-" } else { "" }
+    if point <= 0 {
+        out.push("0.")
+        for _ in 0..(0 - point).to_u64() { out.push("0") }
+        out.push(all)
+    } else {
+        let p = point.to_u64()
+        if p >= all.len() {
+            out.push(all)
+            for _ in 0..p - all.len() { out.push("0") }
+        } else {
+            out.push(all[0..p])
+            out.push(".")
+            out.push(all[p..])
+        }
+    }
+    if out.contains(".") {
+        while out.ends_with("0") { out = out[0..out.len() - 1].clone() }
+        if out.ends_with(".") { out = out[0..out.len() - 1].clone() }
+    }
+    out
+}
+
+/// The value as text: a string's contents, a number, `true`, or the JSON of anything larger. Null is
+/// empty.
+pub fn J.show(j: J) -> str {
+    match j.kind() {
+        .Text => unquote(j.encode()),
+        .Null => "",
+        .Number => {
+            let raw = j.encode()
+            if whole(raw) { move raw } else { plain_number(raw) }
+        },
+        _ => j.encode(),
+    }
+}
+
+pub fn J.truthy(j: J) -> bool {
+    match j.kind() {
+        .True => true,
+        .Number => number(j.encode()) != 0.0,
+        .Text => {
+            let s = std.text.ascii_lower_str(j.show())
+            s == "1" || s == "t" || s == "true"
+        },
+        _ => false,
+    }
+}
+
+pub fn J.as_int(j: J) -> i64 {
+    match j.kind() {
+        .True => 1,
+        .Text => {
+            let s = j.show()
+            if whole(s) { wrap_int(s) } else { 0 }
+        },
+        .Number => {
+            let raw = j.encode()
+            if whole(raw) { wrap_int(raw) } else { number(raw).to_i64() }
+        },
+        _ => 0,
+    }
+}
+
+/// Where the first member called `key` is. Later members with the same name are ignored everywhere.
+pub fn J.find(j: J, key: str) -> Option<u64> {
+    if j.shape != .Object { return .None }
+    for i in 0..j.keys.len() { if j.keys[i].name == key { return .Some(i) } }
+    .None
+}
+
+/// Where one step of a path leads: a member's name, or a position in a list.
+priv fn step(j: J, seg: str) -> Option<u64> {
+    if j.shape == .Object { return j.find(seg) }
+    if j.shape == .Lit { return .None }
+    let n = std.num.parse_u64(seg) catch { Malformed => return .None, std.Overflow => return .None }
+    if n < j.items.len() { .Some(n) } else { .None }
+}
+
+priv fn cut(path: str) -> u64 { path.find(".") catch { NotFound => path.len() } }
+
+/// The first member called `key`, whatever characters are in it.
+pub fn J.member(j: J, key: str) -> Option<view J> from { j } {
+    match j.find(key) { .Some(i) => .Some(j.items[i]), .None => .None }
+}
+
+/// The value at a dotted path.
+pub fn J.get(j: J, path: str) -> Option<view J> from { j } {
+    let dot = cut(path)
+    let .Some(i) = step(j, path[0..dot]) else { return .None }
+    if dot == path.len() { .Some(j.items[i]) } else { j.items[i].get(path[dot + 1..]) }
+}
+
+/// The member under either of two spellings, the first one winning.
+pub fn J.either(j: J, a: str, b: str) -> Option<view J> from { j } {
+    match j.find(a) { .Some(i) => .Some(j.items[i]), .None => j.member(b) }
+}
+
+pub fn J.has(j: J, path: str) -> bool { j.get(path) is .Some(_) }
+
+/// The text at `path`, empty when nothing is there.
+pub fn J.str_at(j: J, path: str) -> str { match j.get(path) { .Some(v) => v.show(), .None => "" } }
+pub fn J.int_at(j: J, path: str) -> i64 { match j.get(path) { .Some(v) => v.as_int(), .None => 0 } }
+pub fn J.true_at(j: J, path: str) -> bool { match j.get(path) { .Some(v) => v.truthy(), .None => false } }
+pub fn J.object_at(j: J, path: str) -> bool { match j.get(path) { .Some(v) => v.is_object(), .None => false } }
+pub fn J.list_at(j: J, path: str) -> bool { match j.get(path) { .Some(v) => v.is_list(), .None => false } }
+/// The first member called `key`, copied.
+pub fn J.copy_member(j: J, key: str) -> Option<J> { match j.find(key) { .Some(i) => .Some(j.items[i].clone()), .None => .None } }
+pub fn J.copy_at(j: J, path: str) -> Option<J> { match j.get(path) { .Some(v) => .Some(v.to_owned()), .None => .None } }
+
+/// Sets the first member called `key`, or adds one at the end.
+pub fn J.put(mut j: J, key: str, move val: J) {
+    if j.shape != .Object { return }
+    if j.find(key) is .Some(i) {
+        j.items[i] = move val
+        return
+    }
+    j.keys.push(Key { name: key.clone(), raw: quote(key) })
+    j.items.push(move val)
+}
+
+/// Sets the value at a dotted path, making the objects on the way. A plain value in the way is
+/// replaced by an object.
+pub fn J.set(mut j: J, path: str, move val: J) {
+    let dot = cut(path)
+    let head = path[0..dot].clone()
+    if step(j, head) is .Some(i) {
+        if dot == path.len() {
+            j.items[i] = move val
+            return
+        }
+        if j.items[i].shape == .Lit { j.items[i] = object() }
+        j.items[i].set(path[dot + 1..], move val)
+        return
+    }
+    if j.shape != .Object { return }
+    if dot == path.len() {
+        j.put(head, move val)
+        return
+    }
+    let made = object()
+    made.set(path[dot + 1..], move val)
+    j.put(head, move made)
+}
+
+/// Removes the item at `i`, and its key.
+pub fn J.remove(mut j: J, i: u64) {
+    if j.shape == .Object { let _ = j.keys.try_remove(i) }
+    let _ = j.items.try_remove(i)
+}
+
+/// Removes the first value at a dotted path and says whether there was one.
+pub fn J.drop(mut j: J, path: str) -> bool {
+    let dot = cut(path)
+    let .Some(i) = step(j, path[0..dot]) else { return false }
+    if dot < path.len() { return j.items[i].drop(path[dot + 1..]) }
+    j.remove(i)
+    true
+}
+
+/// Removes every member called `key`.
+pub fn J.drop_all(mut j: J, key: str) -> bool {
+    let any = false
+    while j.find(key) is .Some(i) {
+        j.remove(i)
+        any = true
+    }
+    any
+}
+
+pub fn J.is_bare(j: J) -> bool { j.shape != .Lit && j.items.len() == 0 }
+
+// Paths as lists of steps, for schemas, where a step can hold any character.
+
+pub fn J.at(j: J, path: [str]) -> Option<view J> from { j } {
+    if path.len() == 0 { return .Some(j) }
+    let .Some(i) = step(j, path[0]) else { return .None }
+    if path.len() == 1 { .Some(j.items[i]) } else { j.items[i].at(path[1..]) }
+}
+
+/// Sets the value at a path. Missing objects on the way are made.
+pub fn J.set_at(mut j: J, path: [str], move val: J) {
+    if path.len() == 0 {
+        j = move val
+        return
+    }
+    let last = path.len() == 1
+    if step(j, path[0]) is .Some(i) {
+        if last {
+            j.items[i] = move val
+            return
+        }
+        if j.items[i].shape == .Lit { j.items[i] = object() }
+        j.items[i].set_at(path[1..], move val)
+        return
+    }
+    if j.shape != .Object { return }
+    if last {
+        j.put(path[0], move val)
+        return
+    }
+    let made = object()
+    made.set_at(path[1..], move val)
+    j.put(path[0], move made)
+}
+
+pub fn J.drop_at(mut j: J, path: [str]) -> bool {
+    if path.len() == 0 { return false }
+    let .Some(i) = step(j, path[0]) else { return false }
+    if path.len() > 1 { return j.items[i].drop_at(path[1..]) }
+    j.remove(i)
+    true
+}
+
+/// The value as Go's `encoding/json` rewrites it after decoding: keys sorted, the last of two equal
+/// keys kept, escapes made uniform.
+pub fn J.sorted(j: J, html: bool) -> J {
+    if j.shape == .Lit {
+        return if j.lit.byte(0) == '"' { raw(escaped(unquote(j.lit), html)) } else { raw(j.lit.clone()) }
+    }
+    if j.shape == .List { return list(j.items.map { x => x.sorted(html) }) }
+    let names: Vec<str> = []
+    for k in j.keys { if !names.contains(k.name) { names.push(k.name.clone()) } }
+    names.sort()
+    let out = object()
+    for n in names {
+        let i = j.keys.len()
+        while i > 0 && j.keys[i - 1].name != n { i -= 1 }
+        out.keys.push(Key { name: n.clone(), raw: escaped(n, html) })
+        out.items.push(j.items[i - 1].sorted(html))
+    }
+    out
+}
+
+priv fn html_token(t: str) -> str {
+    if !(t.contains("<") || t.contains(">") || t.contains("&") || t.contains("\u{2028}") || t.contains("\u{2029}")) { return t.clone() }
+    t.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026").replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029")
+}
+
+/// The value as `encoding/json` copies one it was handed as text: untouched but for `<`, `>`, `&` and
+/// the two line separators.
+pub fn J.safe(j: J) -> J {
+    if j.shape == .Lit { return raw(html_token(j.lit)) }
+    let out = J { shape: j.shape }
+    for k in j.keys { out.keys.push(Key { name: k.name.clone(), raw: html_token(k.raw) }) }
+    for x in j.items { out.items.push(x.safe()) }
+    out
+}

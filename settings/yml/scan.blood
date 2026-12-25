@@ -1,0 +1,1060 @@
+/// `yaml.v3`'s reader and scanner. It follows the original step by step, because the rules for which
+/// node a comment belongs to live in the order in which characters are looked at.
+namespace settings.yml
+
+@derive(Copy)
+priv struct Mark { index: i64 = 0, line: i64 = 0, column: i64 = 0 }
+
+@derive(Copy, Eq)
+priv enum Tok {
+    StreamStart, StreamEnd, VersionDirective, TagDirective, DocStart, DocEnd, BlockSeqStart, BlockMapStart, BlockEnd,
+    FlowSeqStart, FlowSeqEnd, FlowMapStart, FlowMapEnd, BlockEntry, FlowEntry, Key, Value, Alias, Anchor, Tag, Scalar,
+}
+
+priv struct Token {
+    typ: Tok
+    start: Mark
+    end: Mark
+    value: Vec<u8> = []
+    suffix: Vec<u8> = []
+    prefix: Vec<u8> = []
+    style: u32 = 0
+    major: i64 = 0
+    minor: i64 = 0
+}
+
+priv struct Comment {
+    scan: Mark = Mark {}
+    token: Mark = Mark {}
+    start: Mark = Mark {}
+    end: Mark = Mark {}
+    head: Vec<u8> = []
+    line: Vec<u8> = []
+    foot: Vec<u8> = []
+}
+
+@derive(Copy)
+priv struct SimpleKey { possible: bool = false, required: bool = false, number: i64 = 0, mark: Mark = Mark {} }
+
+priv struct TagDirective { handle: Vec<u8>, prefix: Vec<u8> }
+
+priv struct Parser {
+    src: Vec<u8>
+    raw_pos: u64 = 0
+    raw_end: u64 = 0
+    eof: bool = false
+    /// 0 unknown, 8 UTF-8, 1 UTF-16LE, 2 UTF-16BE.
+    encoding: u32 = 0
+    buf: Vec<u8> = []
+    /// Where the original's buffer would begin; it looks for a byte order mark there and nowhere else.
+    start: u64 = 0
+    pos: u64 = 0
+    unread: i64 = 0
+    newlines: i64 = 0
+    mark: Mark = Mark {}
+    started: bool = false
+    ended: bool = false
+    flow: i64 = 0
+    tokens: Vec<Token> = []
+    head: u64 = 0
+    parsed: i64 = 0
+    ready: bool = false
+    indent: i64 = 0
+    indents: Vec<i64> = []
+    key_allowed: bool = false
+    keys: Vec<SimpleKey> = []
+    keys_by_token: Map<i64, u64> = Map.new()
+    comments: Vec<Comment> = []
+    comments_head: u64 = 0
+    head_comment: Vec<u8> = []
+    line_comment: Vec<u8> = []
+    foot_comment: Vec<u8> = []
+    stem_comment: Vec<u8> = []
+    state: State = .StreamStart
+    states: Vec<State> = []
+    marks: Vec<Mark> = []
+    tags: Vec<TagDirective> = []
+    pending: Option<Bad> = .None
+}
+
+priv const RAW: u64 = 512
+
+priv fn reader_bad(problem: str) -> Bad { Bad { message: "yaml: $problem" } }
+
+/// The original counts scanner errors from one line earlier than parser errors.
+priv fn scan_bad(p: Parser, context: Mark, problem: str) -> Bad {
+    let line = if context.line != 0 { context.line + 1 } else if p.mark.line != 0 { p.mark.line + 1 } else { 0 }
+    if line != 0 { Bad { message: "yaml: line $line: $problem" } } else { Bad { message: "yaml: $problem" } }
+}
+
+priv fn raw_fill(mut p: Parser) {
+    if p.eof { return }
+    let room = RAW - (p.raw_end - p.raw_pos)
+    let left = p.src.len() - p.raw_end
+    if left == 0 { p.eof = true } else { p.raw_end += std.num.min(room, left) }
+}
+
+priv fn find_encoding(mut p: Parser) {
+    while !p.eof && p.raw_end - p.raw_pos < 3 { raw_fill(mut p) }
+    let have = p.raw_end - p.raw_pos
+    let s: view Vec<u8> = p.src
+    if have >= 2 && s[0] == 0xff && s[1] == 0xfe { p.encoding = 1; p.raw_pos += 2 }
+    else if have >= 2 && s[0] == 0xfe && s[1] == 0xff { p.encoding = 2; p.raw_pos += 2 }
+    else if have >= 3 && s[0] == 0xef && s[1] == 0xbb && s[2] == 0xbf { p.encoding = 8; p.raw_pos += 3 }
+    else { p.encoding = 8 }
+}
+
+priv fn width(b: u8) -> u64 {
+    if b & 0x80 == 0 { 1 } else if b & 0xe0 == 0xc0 { 2 } else if b & 0xf0 == 0xe0 { 3 } else if b & 0xf8 == 0xf0 { 4 } else { 0 }
+}
+
+priv fn push_char(mut out: Vec<u8>, c: u32) {
+    if c <= 0x7f { out.push(c.to_u8()) }
+    else if c <= 0x7ff { out.push((0xc0 + (c >> 6)).to_u8()); out.push((0x80 + (c & 0x3f)).to_u8()) }
+    else if c <= 0xffff {
+        out.push((0xe0 + (c >> 12)).to_u8())
+        out.push((0x80 + ((c >> 6) & 0x3f)).to_u8())
+        out.push((0x80 + (c & 0x3f)).to_u8())
+    } else {
+        out.push((0xf0 + (c >> 18)).to_u8())
+        out.push((0x80 + ((c >> 12) & 0x3f)).to_u8())
+        out.push((0x80 + ((c >> 6) & 0x3f)).to_u8())
+        out.push((0x80 + (c & 0x3f)).to_u8())
+    }
+}
+
+/// Decodes one loaded chunk. Stops early at a character that is not complete yet.
+priv fn decode_chunk(mut p: Parser) fails { Bad } {
+    while p.raw_pos != p.raw_end {
+        let have = p.raw_end - p.raw_pos
+        let at = p.raw_pos
+        let c: u32 = 0
+        let w: u64 = 0
+        if p.encoding == 8 {
+            let first = p.src[at]
+            w = width(first)
+            if w == 0 { fail reader_bad("invalid leading UTF-8 octet") }
+            if w > have {
+                if p.eof { fail reader_bad("incomplete UTF-8 octet sequence") }
+                return
+            }
+            c = if w == 1 { (first & 0x7f).to_u32() } else if w == 2 { (first & 0x1f).to_u32() } else if w == 3 { (first & 0x0f).to_u32() } else { (first & 0x07).to_u32() }
+            for k in 1..w {
+                let next = p.src[at + k]
+                if next & 0xc0 != 0x80 { fail reader_bad("invalid trailing UTF-8 octet") }
+                c = (c << 6) + (next & 0x3f).to_u32()
+            }
+            if w == 2 && c < 0x80 || w == 3 && c < 0x800 || w == 4 && c < 0x10000 { fail reader_bad("invalid length of a UTF-8 sequence") }
+            if c >= 0xd800 && c <= 0xdfff || c > 0x10ffff { fail reader_bad("invalid Unicode character") }
+        } else {
+            if have < 2 {
+                if p.eof { fail reader_bad("incomplete UTF-16 character") }
+                return
+            }
+            let low: u64 = if p.encoding == 1 { 0 } else { 1 }
+            c = p.src[at + low].to_u32() + (p.src[at + 1 - low].to_u32() << 8)
+            if c & 0xfc00 == 0xdc00 { fail reader_bad("unexpected low surrogate area") }
+            w = 2
+            if c & 0xfc00 == 0xd800 {
+                w = 4
+                if have < 4 {
+                    if p.eof { fail reader_bad("incomplete UTF-16 surrogate pair") }
+                    return
+                }
+                let d = p.src[at + low + 2].to_u32() + (p.src[at + 3 - low].to_u32() << 8)
+                if d & 0xfc00 != 0xdc00 { fail reader_bad("expected low surrogate area") }
+                c = 0x10000 + ((c & 0x3ff) << 10) + (d & 0x3ff)
+            }
+        }
+        let fine = c == 9 || c == 10 || c == 13 || c >= 0x20 && c <= 0x7e || c == 0x85 || c >= 0xa0 && c <= 0xd7ff || c >= 0xe000 && c <= 0xfffd || c >= 0x10000 && c <= 0x10ffff
+        if !fine { fail reader_bad("control characters are not allowed") }
+        p.raw_pos += w
+        push_char(mut p.buf, c)
+        p.unread += 1
+    }
+}
+
+/// Makes at least `length` characters readable, padding with zeros after the end.
+priv fn need(mut p: Parser, length: i64) fails { Bad } {
+    if p.unread >= length { return }
+    if p.encoding == 0 { find_encoding(mut p) }
+    if p.pos > p.start && p.pos <= p.buf.len() || p.pos == p.buf.len() { p.start = p.pos }
+    let first = true
+    while p.unread < length {
+        if !first || p.raw_pos == p.raw_end { raw_fill(mut p) }
+        first = false
+        decode_chunk(mut p)?
+        if p.eof {
+            p.buf.push(0)
+            p.unread += 1
+            break
+        }
+    }
+    while p.buf.len() - p.start < length.to_u64() { p.buf.push(0) }
+}
+
+priv fn get(b: Vec<u8>, i: u64) -> u8 { if i < b.len() { b[i] } else { 0 } }
+priv fn is_alpha(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '_' || c == '-' }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_hex(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'A' && c <= 'F' || c >= 'a' && c <= 'f' }
+pub fn as_hex(c: u8) -> u32 {
+    if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_u32() } else { (c - '0').to_u32() }
+}
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+pub fn one_of(c: u8, set: str) -> bool {
+    for i in 0..set.len() { if set.byte(i) == c { return true } }
+    false
+}
+
+/// Whether a line break starts at `i`, counting the Unicode ones.
+priv fn is_break(b: Vec<u8>, i: u64) -> bool {
+    let c = get(b, i)
+    if c == '\r' || c == '\n' { return true }
+    if c == 0xc2 { return get(b, i + 1) == 0x85 }
+    c == 0xe2 && get(b, i + 1) == 0x80 && (get(b, i + 2) == 0xa8 || get(b, i + 2) == 0xa9)
+}
+priv fn is_breakz(b: Vec<u8>, i: u64) -> bool { get(b, i) == 0 || is_break(b, i) }
+priv fn is_blankz(b: Vec<u8>, i: u64) -> bool { is_blank(get(b, i)) || is_breakz(b, i) }
+
+priv fn cur(p: Parser) -> u8 { get(p.buf, p.pos) }
+priv fn ahead(p: Parser, n: u64) -> u8 { get(p.buf, p.pos + n) }
+
+priv fn skip(mut p: Parser) {
+    if !is_blank(cur(p)) { p.newlines = 0 }
+    p.mark.index += 1
+    p.mark.column += 1
+    p.unread -= 1
+    p.pos += width(cur(p))
+}
+
+priv fn skip_line(mut p: Parser) {
+    if cur(p) == '\r' && ahead(p, 1) == '\n' {
+        p.mark.index += 2
+        p.mark.column = 0
+        p.mark.line += 1
+        p.unread -= 2
+        p.pos += 2
+        p.newlines += 1
+    } else if is_break(p.buf, p.pos) {
+        p.mark.index += 1
+        p.mark.column = 0
+        p.mark.line += 1
+        p.unread -= 1
+        p.pos += width(cur(p))
+        p.newlines += 1
+    }
+}
+
+priv fn read(mut p: Parser, mut s: Vec<u8>) {
+    if !is_blank(cur(p)) { p.newlines = 0 }
+    let w = width(cur(p))
+    for k in 0..w { s.push(get(p.buf, p.pos + k)) }
+    p.pos += w
+    p.mark.index += 1
+    p.mark.column += 1
+    p.unread -= 1
+}
+
+priv fn read_line(mut p: Parser, mut s: Vec<u8>) {
+    let c = cur(p)
+    if c == '\r' && ahead(p, 1) == '\n' {
+        s.push('\n')
+        p.pos += 2
+        p.mark.index += 1
+        p.unread -= 1
+    } else if c == '\r' || c == '\n' {
+        s.push('\n')
+        p.pos += 1
+    } else if c == 0xc2 && ahead(p, 1) == 0x85 {
+        s.push('\n')
+        p.pos += 2
+    } else if is_break(p.buf, p.pos) {
+        s.push(c)
+        s.push(ahead(p, 1))
+        s.push(ahead(p, 2))
+        p.pos += 3
+    } else {
+        return
+    }
+    p.mark.index += 1
+    p.mark.column = 0
+    p.mark.line += 1
+    p.unread -= 1
+    p.newlines += 1
+}
+
+priv fn insert_token(mut p: Parser, pos: i64, move token: Token) {
+    if pos < 0 { p.tokens.push(move token) } else { let _ = try p.tokens.insert(p.head + pos.to_u64(), move token) }
+}
+
+priv fn plain_token(mut p: Parser, typ: Tok, start: Mark) {
+    insert_token(mut p, -1, Token { typ, start, end: p.mark })
+}
+
+/// Comments need two tokens of lookahead before the one handed out.
+priv fn fetch_more(mut p: Parser) fails { Bad } {
+    loop {
+        if p.head + 2 < p.tokens.len() {
+            match p.keys_by_token.lookup(p.parsed) {
+                .None => break,
+                .Some(i) => if !key_valid(mut p, i)? { break },
+            }
+        }
+        fetch_next(mut p)?
+    }
+    p.ready = true
+}
+
+priv fn key_valid(mut p: Parser, i: u64) -> bool fails { Bad } {
+    let k = p.keys[i]
+    if !k.possible { return false }
+    if k.mark.line < p.mark.line || k.mark.index + 1024 < p.mark.index {
+        if k.required { fail scan_bad(p, k.mark, "could not find expected ':'") }
+        p.keys[i].possible = false
+        return false
+    }
+    true
+}
+
+priv fn save_key(mut p: Parser) fails { Bad } {
+    let required = p.flow == 0 && p.indent == p.mark.column
+    if p.key_allowed {
+        let number = p.parsed + (p.tokens.len() - p.head).to_i64()
+        let key = SimpleKey { possible: true, required, number, mark: p.mark }
+        remove_key(mut p)?
+        let last = p.keys.len() - 1
+        p.keys[last] = key
+        p.keys_by_token.insert(number, last)
+    }
+}
+
+priv fn remove_key(mut p: Parser) fails { Bad } {
+    let i = p.keys.len() - 1
+    let k = p.keys[i]
+    if k.possible {
+        if k.required { fail scan_bad(p, k.mark, "could not find expected ':'") }
+        p.keys[i].possible = false
+        let _ = p.keys_by_token.remove(k.number)
+    }
+}
+
+priv fn roll_indent(mut p: Parser, column: i64, number: i64, typ: Tok, mark: Mark) fails { Bad } {
+    if p.flow > 0 { return }
+    if p.indent < column {
+        p.indents.push(p.indent)
+        p.indent = column
+        if p.indents.len() > 10000 { fail scan_bad(p, p.keys[p.keys.len() - 1].mark, "exceeded max depth of 10000") }
+        insert_token(mut p, if number > -1 { number - p.parsed } else { number }, Token { typ, start: mark, end: mark })
+    }
+}
+
+priv fn unroll_indent(mut p: Parser, column: i64, scan: Mark) {
+    if p.flow > 0 { return }
+    let block = scan
+    block.index -= 1
+    while p.indent > column {
+        // A comment indented like the block that ends here belongs to it, so the end goes before it.
+        let stop = block.index
+        let i = p.comments.len()
+        while i > 0 {
+            i -= 1
+            let c: view Comment = p.comments[i]
+            if c.end.index < stop { break }
+            if c.start.column == p.indent + 1 { block = c.start }
+            stop = c.scan.index
+        }
+        insert_token(mut p, -1, Token { typ: .BlockEnd, start: block, end: block })
+        p.indent = p.indents[p.indents.len() - 1]
+        p.indents.truncate(p.indents.len() - 1)
+    }
+}
+
+priv fn fetch_next(mut p: Parser) fails { Bad } {
+    need(mut p, 1)?
+    if !p.started {
+        p.indent = -1
+        p.keys.push(SimpleKey {})
+        p.key_allowed = true
+        p.started = true
+        plain_token(mut p, .StreamStart, p.mark)
+        return
+    }
+    let scan = p.mark
+    to_next_token(mut p)?
+    unroll_indent(mut p, p.mark.column, scan)
+    need(mut p, 4)?
+    let c = cur(p)
+    if c == 0 {
+        if p.mark.column != 0 { p.mark.column = 0; p.mark.line += 1 }
+        unroll_indent(mut p, -1, p.mark)
+        remove_key(mut p)?
+        p.key_allowed = false
+        plain_token(mut p, .StreamEnd, p.mark)
+        return
+    }
+    if p.mark.column == 0 && c == '%' {
+        unroll_indent(mut p, -1, p.mark)
+        remove_key(mut p)?
+        p.key_allowed = false
+        let token = scan_directive(mut p)?
+        insert_token(mut p, -1, move token)
+        return
+    }
+    if at_doc_marker(p) {
+        unroll_indent(mut p, -1, p.mark)
+        remove_key(mut p)?
+        p.key_allowed = false
+        let start = p.mark
+        skip(mut p); skip(mut p); skip(mut p)
+        plain_token(mut p, if c == '-' { Tok.DocStart } else { Tok.DocEnd }, start)
+        return
+    }
+    let comment = p.mark
+    if p.tokens.len() > 0 && (p.flow == 0 && c == ':' || p.flow > 0 && c == ',') { comment = p.tokens[p.tokens.len() - 1].start }
+    fetch_content(mut p, c)?
+    // A lone `-` has no line comment: the text after it introduces what follows.
+    if p.tokens.len() > 0 && p.tokens[p.tokens.len() - 1].typ == .BlockEntry { return }
+    line_comment(mut p, comment)?
+}
+
+priv fn single(mut p: Parser, typ: Tok) {
+    let start = p.mark
+    skip(mut p)
+    plain_token(mut p, typ, start)
+}
+
+priv fn flow_open(mut p: Parser, typ: Tok) fails { Bad } {
+    save_key(mut p)?
+    p.keys.push(SimpleKey { number: p.parsed + (p.tokens.len() - p.head).to_i64(), mark: p.mark })
+    p.flow += 1
+    if p.flow > 10000 { fail scan_bad(p, p.keys[p.keys.len() - 1].mark, "exceeded max depth of 10000") }
+    p.key_allowed = true
+    single(mut p, typ)
+}
+
+priv fn flow_close(mut p: Parser, typ: Tok) fails { Bad } {
+    remove_key(mut p)?
+    if p.flow > 0 {
+        p.flow -= 1
+        let last = p.keys.len() - 1
+        let _ = p.keys_by_token.remove(p.keys[last].number)
+        p.keys.truncate(last)
+    }
+    p.key_allowed = false
+    single(mut p, typ)
+}
+
+priv fn fetch_content(mut p: Parser, c: u8) fails { Bad } {
+    let spaced = is_blankz(p.buf, p.pos + 1)
+    if c == '[' { return flow_open(mut p, .FlowSeqStart)? }
+    if c == '{' { return flow_open(mut p, .FlowMapStart)? }
+    if c == ']' { return flow_close(mut p, .FlowSeqEnd)? }
+    if c == '}' { return flow_close(mut p, .FlowMapEnd)? }
+    if c == ',' {
+        remove_key(mut p)?
+        p.key_allowed = true
+        single(mut p, .FlowEntry)
+        return
+    }
+    if c == '-' && spaced {
+        if p.flow == 0 {
+            if !p.key_allowed { fail scan_bad(p, p.mark, "block sequence entries are not allowed in this context") }
+            roll_indent(mut p, p.mark.column, -1, .BlockSeqStart, p.mark)?
+        }
+        remove_key(mut p)?
+        p.key_allowed = true
+        single(mut p, .BlockEntry)
+        return
+    }
+    if c == '?' && (p.flow > 0 || spaced) {
+        if p.flow == 0 {
+            if !p.key_allowed { fail scan_bad(p, p.mark, "mapping keys are not allowed in this context") }
+            roll_indent(mut p, p.mark.column, -1, .BlockMapStart, p.mark)?
+        }
+        remove_key(mut p)?
+        p.key_allowed = p.flow == 0
+        single(mut p, .Key)
+        return
+    }
+    if c == ':' && (p.flow > 0 || spaced) { return fetch_value(mut p)? }
+    if c == '*' || c == '&' {
+        save_key(mut p)?
+        p.key_allowed = false
+        let token = scan_anchor(mut p, if c == '*' { Tok.Alias } else { Tok.Anchor })?
+        insert_token(mut p, -1, move token)
+        return
+    }
+    if c == '!' {
+        save_key(mut p)?
+        p.key_allowed = false
+        let token = scan_tag(mut p)?
+        insert_token(mut p, -1, move token)
+        return
+    }
+    if (c == '|' || c == '>') && p.flow == 0 {
+        remove_key(mut p)?
+        p.key_allowed = true
+        let token = scan_block(mut p, c == '|')?
+        insert_token(mut p, -1, move token)
+        return
+    }
+    if c == '\'' || c == '"' {
+        save_key(mut p)?
+        p.key_allowed = false
+        let token = scan_quoted(mut p, c == '\'')?
+        insert_token(mut p, -1, move token)
+        return
+    }
+    let reserved = is_blankz(p.buf, p.pos) || one_of(c, "-?:,[]{}#&*!|>'\"%@`")
+    if !reserved || c == '-' && !is_blank(ahead(p, 1)) || p.flow == 0 && (c == '?' || c == ':') && !spaced {
+        save_key(mut p)?
+        p.key_allowed = false
+        let token = scan_plain(mut p)?
+        insert_token(mut p, -1, move token)
+        return
+    }
+    fail scan_bad(p, p.mark, "found character that cannot start any token")
+}
+
+priv fn fetch_value(mut p: Parser) fails { Bad } {
+    let last = p.keys.len() - 1
+    if key_valid(mut p, last)? {
+        let k = p.keys[last]
+        insert_token(mut p, k.number - p.parsed, Token { typ: .Key, start: k.mark, end: k.mark })
+        roll_indent(mut p, k.mark.column, k.number, .BlockMapStart, k.mark)?
+        p.keys[last].possible = false
+        let _ = p.keys_by_token.remove(k.number)
+        p.key_allowed = false
+    } else {
+        if p.flow == 0 {
+            if !p.key_allowed { fail scan_bad(p, p.mark, "mapping values are not allowed in this context") }
+            roll_indent(mut p, p.mark.column, -1, .BlockMapStart, p.mark)?
+        }
+        p.key_allowed = p.flow == 0
+    }
+    single(mut p, .Value)
+}
+
+priv fn to_next_token(mut p: Parser) fails { Bad } {
+    let scan = p.mark
+    loop {
+        need(mut p, 1)?
+        if p.mark.column == 0 && get(p.buf, p.start) == 0xef && get(p.buf, p.start + 1) == 0xbb && get(p.buf, p.start + 2) == 0xbf { skip(mut p) }
+        need(mut p, 1)?
+        while cur(p) == ' ' || (p.flow > 0 || !p.key_allowed) && cur(p) == '\t' {
+            skip(mut p)
+            need(mut p, 1)?
+        }
+        // `- # text` above a nested block introduces that block, so it stops being a line comment.
+        if p.comments.len() > 0 && p.tokens.len() > 1 {
+            let n = p.tokens.len()
+            let last = p.comments.len() - 1
+            if p.tokens[n - 2].typ == .BlockSeqStart && p.tokens[n - 1].typ == .BlockEntry && p.comments[last].line.len() > 0 && !is_break(p.buf, p.pos) {
+                let text = std.mem.take(mut p.comments[last].line)
+                p.comments[last].head = move text
+                if p.comments[last].start.line == p.mark.line - 1 { p.comments[last].token = p.mark }
+            }
+        }
+        if cur(p) == '#' { scan_comments(mut p, scan)? }
+        if !is_break(p.buf, p.pos) { break }
+        need(mut p, 2)?
+        skip_line(mut p)
+        if p.flow == 0 { p.key_allowed = true }
+    }
+}
+
+priv fn skip_blanks(mut p: Parser) fails { Bad } {
+    need(mut p, 1)?
+    while is_blank(cur(p)) { skip(mut p); need(mut p, 1)? }
+}
+
+priv fn read_alpha(mut p: Parser, mut s: Vec<u8>) fails { Bad } {
+    need(mut p, 1)?
+    while is_alpha(cur(p)) { read(mut p, mut s); need(mut p, 1)? }
+}
+
+/// The end of a line that may only hold a comment.
+priv fn finish_line(mut p: Parser, start: Mark) fails { Bad } {
+    if !is_breakz(p.buf, p.pos) { fail scan_bad(p, start, "did not find expected comment or line break") }
+    if is_break(p.buf, p.pos) { need(mut p, 2)?; skip_line(mut p) }
+}
+
+priv fn scan_directive(mut p: Parser) -> Token fails { Bad } {
+    let start = p.mark
+    skip(mut p)
+    let name: Vec<u8> = []
+    read_alpha(mut p, mut name)?
+    if name.len() == 0 { fail scan_bad(p, start, "could not find expected directive name") }
+    if !is_blankz(p.buf, p.pos) { fail scan_bad(p, start, "found unexpected non-alphabetical character") }
+    let token = Token { typ: .TagDirective, start, end: start }
+    let what = std.text.from_utf8_lossy(name)
+    if what == "YAML" {
+        skip_blanks(mut p)?
+        token.typ = .VersionDirective
+        token.major = version_number(mut p, start)?
+        if cur(p) != '.' { fail scan_bad(p, start, "did not find expected digit or '.' character") }
+        skip(mut p)
+        token.minor = version_number(mut p, start)?
+    } else if what == "TAG" {
+        skip_blanks(mut p)?
+        token.value = tag_handle(mut p, true, start)?
+        need(mut p, 1)?
+        if !is_blank(cur(p)) { fail scan_bad(p, start, "did not find expected whitespace") }
+        skip_blanks(mut p)?
+        token.prefix = tag_uri(mut p, [], start)?
+        need(mut p, 1)?
+        if !is_blankz(p.buf, p.pos) { fail scan_bad(p, start, "did not find expected whitespace or line break") }
+    } else {
+        fail scan_bad(p, start, "found unknown directive name")
+    }
+    token.end = p.mark
+    skip_blanks(mut p)?
+    if cur(p) == '#' {
+        while !is_breakz(p.buf, p.pos) { skip(mut p); need(mut p, 1)? }
+    }
+    finish_line(mut p, start)?
+    token
+}
+
+priv fn version_number(mut p: Parser, start: Mark) -> i64 fails { Bad } {
+    need(mut p, 1)?
+    let value: i64 = 0
+    let length: u64 = 0
+    while is_digit(cur(p)) {
+        length += 1
+        if length > 2 { fail scan_bad(p, start, "found extremely long version number") }
+        value = value * 10 + (cur(p) - '0').to_i64()
+        skip(mut p)
+        need(mut p, 1)?
+    }
+    if length == 0 { fail scan_bad(p, start, "did not find expected version number") }
+    value
+}
+
+priv fn scan_anchor(mut p: Parser, typ: Tok) -> Token fails { Bad } {
+    let s: Vec<u8> = []
+    let start = p.mark
+    skip(mut p)
+    read_alpha(mut p, mut s)?
+    let c = cur(p)
+    if s.len() == 0 || !(is_blankz(p.buf, p.pos) || c == '?' || c == ':' || c == ',' || c == ']' || c == '}' || c == '%' || c == '@' || c == '`') {
+        fail scan_bad(p, start, "did not find expected alphabetic or numeric character")
+    }
+    Token { typ, start, end: p.mark, value: move s }
+}
+
+priv fn scan_tag(mut p: Parser) -> Token fails { Bad } {
+    let start = p.mark
+    let handle: Vec<u8> = []
+    let suffix: Vec<u8> = []
+    need(mut p, 2)?
+    if ahead(p, 1) == '<' {
+        skip(mut p)
+        skip(mut p)
+        suffix = tag_uri(mut p, [], start)?
+        if cur(p) != '>' { fail scan_bad(p, start, "did not find the expected '>'") }
+        skip(mut p)
+    } else {
+        handle = tag_handle(mut p, false, start)?
+        if handle.len() > 1 && handle[handle.len() - 1] == '!' {
+            suffix = tag_uri(mut p, [], start)?
+        } else {
+            suffix = tag_uri(mut p, handle, start)?
+            handle = [33]
+            if suffix.len() == 0 { handle = []; suffix = [33] }
+        }
+    }
+    need(mut p, 1)?
+    if !is_blankz(p.buf, p.pos) { fail scan_bad(p, start, "did not find expected whitespace or line break") }
+    Token { typ: .Tag, start, end: p.mark, value: move handle, suffix: move suffix }
+}
+
+priv fn tag_handle(mut p: Parser, directive: bool, start: Mark) -> Vec<u8> fails { Bad } {
+    need(mut p, 1)?
+    if cur(p) != '!' { fail scan_bad(p, start, "did not find expected '!'") }
+    let s: Vec<u8> = []
+    read(mut p, mut s)
+    read_alpha(mut p, mut s)?
+    if cur(p) == '!' { read(mut p, mut s) }
+    else if directive && s.len() != 1 { fail scan_bad(p, start, "did not find expected '!'") }
+    s
+}
+
+priv fn tag_uri(mut p: Parser, head: Vec<u8>, start: Mark) -> Vec<u8> fails { Bad } {
+    let s: Vec<u8> = []
+    let any = head.len() > 0
+    for i in 1..std.num.max(head.len(), 1) { s.push(head[i]) }
+    need(mut p, 1)?
+    while is_alpha(cur(p)) || one_of(cur(p), ";/?:@&=+$$,.!~*'()[]%") {
+        if cur(p) == '%' { uri_escape(mut p, start, mut s)? } else { read(mut p, mut s) }
+        need(mut p, 1)?
+        any = true
+    }
+    if !any { fail scan_bad(p, start, "did not find expected tag URI") }
+    s
+}
+
+priv fn uri_escape(mut p: Parser, start: Mark, mut s: Vec<u8>) fails { Bad } {
+    let w: u64 = 1024
+    while w > 0 {
+        need(mut p, 3)?
+        if !(cur(p) == '%' && is_hex(ahead(p, 1)) && is_hex(ahead(p, 2))) { fail scan_bad(p, start, "did not find URI escaped octet") }
+        let octet = ((as_hex(ahead(p, 1)) << 4) + as_hex(ahead(p, 2))).to_u8()
+        if w == 1024 {
+            w = width(octet)
+            if w == 0 { fail scan_bad(p, start, "found an incorrect leading UTF-8 octet") }
+        } else if octet & 0xc0 != 0x80 {
+            fail scan_bad(p, start, "found an incorrect trailing UTF-8 octet")
+        }
+        s.push(octet)
+        skip(mut p); skip(mut p); skip(mut p)
+        w -= 1
+    }
+}
+
+priv fn scan_block(mut p: Parser, literal: bool) -> Token fails { Bad } {
+    let start = p.mark
+    skip(mut p)
+    need(mut p, 1)?
+    let chomp: i64 = 0
+    let increment: i64 = 0
+    for turn in 0..2 {
+        let c = cur(p)
+        if chomp == 0 && (c == '+' || c == '-') {
+            chomp = if c == '+' { 1 } else { -1 }
+            skip(mut p)
+            need(mut p, 1)?
+        } else if increment == 0 && is_digit(c) {
+            if c == '0' { fail scan_bad(p, start, "found an indentation indicator equal to 0") }
+            increment = (c - '0').to_i64()
+            skip(mut p)
+            need(mut p, 1)?
+        } else {
+            break
+        }
+        let _ = turn
+    }
+    skip_blanks(mut p)?
+    if cur(p) == '#' {
+        line_comment(mut p, start)?
+        while !is_breakz(p.buf, p.pos) { skip(mut p); need(mut p, 1)? }
+    }
+    finish_line(mut p, start)?
+    let end = p.mark
+    let indent: i64 = if increment > 0 { if p.indent >= 0 { p.indent + increment } else { increment } } else { 0 }
+    let s: Vec<u8> = []
+    let leading: Vec<u8> = []
+    let trailing: Vec<u8> = []
+    block_breaks(mut p, mut indent, mut trailing, start, mut end)?
+    need(mut p, 1)?
+    let leading_blank = false
+    while p.mark.column == indent && cur(p) != 0 {
+        let trailing_blank = is_blank(cur(p))
+        if !literal && !leading_blank && !trailing_blank && leading.len() > 0 && leading[0] == '\n' {
+            if trailing.len() == 0 { s.push(' ') }
+        } else {
+            s.append_copy(leading)
+        }
+        leading.clear()
+        s.append_copy(trailing)
+        trailing.clear()
+        leading_blank = is_blank(cur(p))
+        while !is_breakz(p.buf, p.pos) { read(mut p, mut s); need(mut p, 1)? }
+        need(mut p, 2)?
+        read_line(mut p, mut leading)
+        block_breaks(mut p, mut indent, mut trailing, start, mut end)?
+    }
+    if chomp != -1 { s.append_copy(leading) }
+    if chomp == 1 { s.append_copy(trailing) }
+    Token { typ: .Scalar, start, end, value: move s, style: if literal { LITERAL } else { FOLDED } }
+}
+
+priv fn block_breaks(mut p: Parser, mut indent: i64, mut breaks: Vec<u8>, start: Mark, mut end: Mark) fails { Bad } {
+    end = p.mark
+    let deepest: i64 = 0
+    loop {
+        need(mut p, 1)?
+        while (indent == 0 || p.mark.column < indent) && cur(p) == ' ' { skip(mut p); need(mut p, 1)? }
+        if p.mark.column > deepest { deepest = p.mark.column }
+        if (indent == 0 || p.mark.column < indent) && cur(p) == '\t' {
+            fail scan_bad(p, start, "found a tab character where an indentation space is expected")
+        }
+        if !is_break(p.buf, p.pos) { break }
+        need(mut p, 2)?
+        read_line(mut p, mut breaks)
+        end = p.mark
+    }
+    if indent == 0 {
+        indent = deepest
+        if indent < p.indent + 1 { indent = p.indent + 1 }
+        if indent < 1 { indent = 1 }
+    }
+}
+
+priv fn at_doc_marker(p: Parser) -> bool {
+    let c = cur(p)
+    p.mark.column == 0 && (c == '-' || c == '.') && ahead(p, 1) == c && ahead(p, 2) == c && is_blankz(p.buf, p.pos + 3)
+}
+
+/// Joins a line break and the blank lines after it the way folding does.
+priv fn fold(mut s: Vec<u8>, mut leading: Vec<u8>, mut trailing: Vec<u8>) {
+    if leading.len() > 0 && leading[0] == '\n' {
+        if trailing.len() == 0 { s.push(' ') } else { s.append_copy(trailing) }
+    } else {
+        s.append_copy(leading)
+        s.append_copy(trailing)
+    }
+    trailing.clear()
+    leading.clear()
+}
+
+priv fn scan_quoted(mut p: Parser, one: bool) -> Token fails { Bad } {
+    let start = p.mark
+    skip(mut p)
+    let s: Vec<u8> = []
+    let leading: Vec<u8> = []
+    let trailing: Vec<u8> = []
+    let spaces: Vec<u8> = []
+    let quote: u8 = if one { '\'' } else { '"' }
+    loop {
+        need(mut p, 4)?
+        if at_doc_marker(p) { fail scan_bad(p, start, "found unexpected document indicator") }
+        if cur(p) == 0 { fail scan_bad(p, start, "found unexpected end of stream") }
+        let blanks = false
+        while !is_blankz(p.buf, p.pos) {
+            let c = cur(p)
+            if one && c == '\'' && ahead(p, 1) == '\'' {
+                s.push('\'')
+                skip(mut p)
+                skip(mut p)
+            } else if c == quote {
+                break
+            } else if !one && c == '\\' && is_break(p.buf, p.pos + 1) {
+                need(mut p, 3)?
+                skip(mut p)
+                skip_line(mut p)
+                blanks = true
+                break
+            } else if !one && c == '\\' {
+                quoted_escape(mut p, start, mut s)?
+            } else {
+                read(mut p, mut s)
+            }
+            need(mut p, 2)?
+        }
+        need(mut p, 1)?
+        if cur(p) == quote { break }
+        while is_blank(cur(p)) || is_break(p.buf, p.pos) {
+            if is_blank(cur(p)) {
+                if !blanks { read(mut p, mut spaces) } else { skip(mut p) }
+            } else {
+                need(mut p, 2)?
+                if !blanks {
+                    spaces.clear()
+                    read_line(mut p, mut leading)
+                    blanks = true
+                } else {
+                    read_line(mut p, mut trailing)
+                }
+            }
+            need(mut p, 1)?
+        }
+        if blanks { fold(mut s, mut leading, mut trailing) } else { s.append_copy(spaces); spaces.clear() }
+    }
+    skip(mut p)
+    Token { typ: .Scalar, start, end: p.mark, value: move s, style: if one { SINGLE } else { DOUBLE } }
+}
+
+priv fn quoted_escape(mut p: Parser, start: Mark, mut s: Vec<u8>) fails { Bad } {
+    let digits: u64 = 0
+    let c = ahead(p, 1)
+    if c == '0' { s.push(0) }
+    else if c == 'a' { s.push(7) }
+    else if c == 'b' { s.push(8) }
+    else if c == 't' || c == '\t' { s.push(9) }
+    else if c == 'n' { s.push(10) }
+    else if c == 'v' { s.push(11) }
+    else if c == 'f' { s.push(12) }
+    else if c == 'r' { s.push(13) }
+    else if c == 'e' { s.push(27) }
+    else if c == ' ' || c == '"' || c == '\'' || c == '\\' { s.push(c) }
+    else if c == 'N' { push_char(mut s, 0x85) }
+    else if c == '_' { push_char(mut s, 0xa0) }
+    else if c == 'L' { push_char(mut s, 0x2028) }
+    else if c == 'P' { push_char(mut s, 0x2029) }
+    else if c == 'x' { digits = 2 }
+    else if c == 'u' { digits = 4 }
+    else if c == 'U' { digits = 8 }
+    else { fail scan_bad(p, start, "found unknown escape character") }
+    skip(mut p)
+    skip(mut p)
+    if digits > 0 {
+        need(mut p, digits.to_i64())?
+        let value: u64 = 0
+        for k in 0..digits {
+            if !is_hex(ahead(p, k)) { fail scan_bad(p, start, "did not find expected hexdecimal number") }
+            value = (value << 4) + as_hex(ahead(p, k)).to_u64()
+        }
+        if value >= 0xd800 && value <= 0xdfff || value > 0x10ffff { fail scan_bad(p, start, "found invalid Unicode character escape code") }
+        push_char(mut s, value.to_u32())
+        for k in 0..digits { let _ = k; skip(mut p) }
+    }
+}
+
+priv fn scan_plain(mut p: Parser) -> Token fails { Bad } {
+    let s: Vec<u8> = []
+    let leading: Vec<u8> = []
+    let trailing: Vec<u8> = []
+    let spaces: Vec<u8> = []
+    let blanks = false
+    let indent = p.indent + 1
+    let start = p.mark
+    let end = p.mark
+    loop {
+        need(mut p, 4)?
+        if at_doc_marker(p) || cur(p) == '#' { break }
+        while !is_blankz(p.buf, p.pos) {
+            let c = cur(p)
+            if c == ':' && is_blankz(p.buf, p.pos + 1) || p.flow > 0 && (c == ',' || c == '?' || c == '[' || c == ']' || c == '{' || c == '}') { break }
+            if blanks {
+                fold(mut s, mut leading, mut trailing)
+                blanks = false
+            } else if spaces.len() > 0 {
+                s.append_copy(spaces)
+                spaces.clear()
+            }
+            read(mut p, mut s)
+            end = p.mark
+            need(mut p, 2)?
+        }
+        if !(is_blank(cur(p)) || is_break(p.buf, p.pos)) { break }
+        need(mut p, 1)?
+        while is_blank(cur(p)) || is_break(p.buf, p.pos) {
+            if is_blank(cur(p)) {
+                if blanks && p.mark.column < indent && cur(p) == '\t' { fail scan_bad(p, start, "found a tab character that violates indentation") }
+                if !blanks { read(mut p, mut spaces) } else { skip(mut p) }
+            } else {
+                need(mut p, 2)?
+                if !blanks {
+                    spaces.clear()
+                    read_line(mut p, mut leading)
+                    blanks = true
+                } else {
+                    read_line(mut p, mut trailing)
+                }
+            }
+            need(mut p, 1)?
+        }
+        if p.flow == 0 && p.mark.column < indent { break }
+    }
+    if blanks { p.key_allowed = true }
+    Token { typ: .Scalar, start, end, value: move s }
+}
+
+/// Reads from the `#` that is `peek` characters ahead to the end of that line.
+priv fn read_comment(mut p: Parser, seen: i64, mut start: Mark, mut text: Vec<u8>, mark_start: bool) fails { Bad } {
+    loop {
+        need(mut p, 1)?
+        if is_breakz(p.buf, p.pos) {
+            if p.mark.index >= seen { break }
+            need(mut p, 2)?
+            skip_line(mut p)
+        } else if p.mark.index >= seen {
+            if mark_start && text.len() == 0 { start = p.mark }
+            read(mut p, mut text)
+        } else {
+            skip(mut p)
+        }
+    }
+}
+
+priv fn line_comment(mut p: Parser, token: Mark) fails { Bad } {
+    if p.newlines > 0 { return }
+    let start = Mark {}
+    let text: Vec<u8> = []
+    let peek: i64 = 0
+    while peek < 512 {
+        need(mut p, peek + 1)?
+        let c = ahead(p, peek.to_u64())
+        if is_blank(c) { peek += 1; continue }
+        if c == '#' {
+            let seen = p.mark.index + peek
+            read_comment(mut p, seen, mut start, mut text, true)?
+        }
+        break
+    }
+    if text.len() > 0 { p.comments.push(Comment { token, start, line: move text }) }
+}
+
+/// Splits a run of comment lines into the foot of what came before and the head of what comes next.
+priv fn scan_comments(mut p: Parser, scan_from: Mark) fails { Bad } {
+    let scan = scan_from
+    let last = p.tokens.len() - 1
+    if p.tokens[last].typ == .FlowEntry && p.tokens.len() > 1 { last -= 1 }
+    let token_typ = p.tokens[last].typ
+    let token = p.tokens[last].start
+    let start = Mark {}
+    let next_indent = std.num.max(p.indent, 0)
+    let recent_empty = false
+    let first_empty = p.newlines <= 1
+    let line = p.mark.line
+    let column = p.mark.column
+    let text: Vec<u8> = []
+    // The line where a comment still counts as the foot of the content above it.
+    let foot_line: i64 = -1
+    if scan.line > 0 {
+        foot_line = p.mark.line - p.newlines + 1
+        if p.newlines == 0 && p.mark.column > 1 { foot_line += 1 }
+    }
+    let peek: i64 = 0
+    while peek < 512 {
+        need(mut p, peek + 1)?
+        column += 1
+        let at = p.pos + peek.to_u64()
+        let c = get(p.buf, at)
+        if is_blank(c) { peek += 1; continue }
+        let close_flow = p.flow > 0 && (c == ']' || c == '}')
+        let here = Mark { index: p.mark.index + peek, line, column }
+        if close_flow || is_breakz(p.buf, at) {
+            if close_flow || !recent_empty {
+                if close_flow || first_empty && (start.line == foot_line && token_typ != .Value || start.column - 1 < next_indent) {
+                    if text.len() > 0 {
+                        if start.column - 1 < next_indent { token = start }
+                        let foot = std.mem.take(mut text)
+                        p.comments.push(Comment { scan, token, start, end: here, foot: move foot })
+                        scan = here
+                        token = here
+                    }
+                } else if text.len() > 0 && c != 0 {
+                    text.push('\n')
+                }
+            }
+            if !is_break(p.buf, at) { break }
+            first_empty = false
+            recent_empty = true
+            column = 0
+            line += 1
+            peek += 1
+            continue
+        }
+        if text.len() > 0 && column - 1 < next_indent && column != start.column {
+            let foot = std.mem.take(mut text)
+            p.comments.push(Comment { scan, token, start, end: here, foot: move foot })
+            scan = here
+            token = here
+        }
+        if c != '#' { break }
+        if text.len() == 0 { start = here } else { text.push('\n') }
+        recent_empty = false
+        read_comment(mut p, p.mark.index + peek, mut start, mut text, false)?
+        // The original resets this to zero and its loop then adds one.
+        peek = 1
+        column = 0
+        line = p.mark.line
+        next_indent = std.num.max(p.indent, 0)
+    }
+    if text.len() > 0 {
+        p.comments.push(Comment { scan, token: start, start, end: Mark { index: p.mark.index + peek - 1, line, column }, head: move text })
+    }
+}

@@ -1,0 +1,230 @@
+/// `accounts/` for Go's tests to call: one function that takes a name and a JSON list of arguments and
+/// writes a JSON answer. `run.sh` builds it into a library.
+namespace accounts_parity
+
+priv fn at(v: std.json.Value, i: u64) -> std.json.Value { v.at(i) ?? std.json.Value.Null }
+priv fn s(v: std.json.Value, i: u64) -> str { at(v, i).as_str() ?? "" }
+priv fn n(v: std.json.Value, i: u64) -> i64 { at(v, i).as_i64() ?? 0 }
+priv fn b(v: std.json.Value, i: u64) -> bool { at(v, i).as_bool() ?? false }
+priv fn text(x: str) -> str { std.json.encode(accounts.text_value(x)) }
+priv fn flag(x: bool) -> str { if x { "true" } else { "false" } }
+priv fn maybe(x: Option<i64>) -> str { match x { .Some(t) => "$t", .None => "null" } }
+
+priv fn response(v: std.json.Value) -> accounts.Response {
+    let r = accounts.Response { status: (v.get("status") ?? std.json.Value.Null).as_u64().unwrap_or(0).to_u32(), body: accounts.field_raw(v, "body") }
+    let h = accounts.section(v, "headers")
+    for k in accounts.keys_of(h) { r.headers.push(accounts.head(k, accounts.field_raw(h, k))) }
+    r
+}
+
+priv fn request(r: accounts.Request) -> str {
+    let d = accounts.empty_doc()
+    accounts.put_text(mut d, "url", r.url); accounts.put_text(mut d, "body", r.body); accounts.put_text(mut d, "method", r.method)
+    std.json.encode(d)
+}
+
+priv fn failure(f: accounts.Failure, p: accounts.Provider) -> std.json.Value {
+    let d = accounts.empty_doc()
+    accounts.put_text(mut d, "kind", "${f.kind}"); accounts.put_text(mut d, "stage", f.stage); accounts.put_text(mut d, "code", f.code)
+    accounts.put(mut d, "status", std.json.Value.from_u64(f.status.to_u64()))
+    accounts.put(mut d, "wait", std.json.Value.from_i64(f.retry_after ?? -1))
+    accounts.put(mut d, "final", accounts.flag_value(f.is_final(p)))
+    accounts.put(mut d, "ended", accounts.flag_value(f.ended))
+    d
+}
+
+priv fn reply(r: accounts.Reply, p: accounts.Provider) -> str {
+    let d = accounts.empty_doc()
+    match r {
+        .Fresh { value } => accounts.put(mut d, "value", value),
+        .No(no) => { accounts.put(mut d, "failure", failure(no.failure, p)); accounts.put(mut d, "again", accounts.flag_value(no.again)); accounts.put_text(mut d, "rejected", no.rejected) },
+    }
+    std.json.encode(d)
+}
+
+/// `[grant, held token, file, [what was heard so far]]` to the step that comes next. A rotation is a pure
+/// function of what it hears, so it can be run again from the start for every step.
+priv fn rotate(v: std.json.Value) -> str {
+    let g: accounts.Grant = match s(v, 0) { "claude" => .Claude, "siwc" => .Siwc, "antigravity" => .Antigravity, _ => .Codex }
+    let r = accounts.Rotation.begin(g, s(v, 1), "")
+    let heard = at(v, 2)
+    let now: i64 = 0
+    for i in 0..heard.len() {
+        let h = at(heard, i)
+        now = (h.get("now") ?? std.json.Value.Null).as_i64() ?? 0
+        let said: accounts.Heard = match accounts.field_raw(h, "kind") {
+            "text" => .Text(match h.get_view("text") { .Some(t) => t.as_str(), .None => .None }),
+            "done" => .Done, "taken" => .Taken, "failed" => .Failed, "unsure" => .Unsure
+            "answer" => .Answer(response(h)), "not-sent" => .Cut(.NotSent), _ => .Cut(.Unknown),
+        }
+        r.hear(said, now)
+    }
+    let d = accounts.empty_doc()
+    match r.step {
+        .Read => accounts.put_text(mut d, "step", "read"),
+        .Claim { key } => { accounts.put_text(mut d, "step", "claim"); accounts.put_text(mut d, "key", key) },
+        .Look { key } => { accounts.put_text(mut d, "step", "look"); accounts.put_text(mut d, "key", key) },
+        .Ask { token } => { accounts.put_text(mut d, "step", "ask"); accounts.put_text(mut d, "token", token) },
+        .Note { key, receipt } => { accounts.put_text(mut d, "step", "note"); accounts.put_text(mut d, "key", key); accounts.put_text(mut d, "text", receipt) },
+        .Drop { key } => { accounts.put_text(mut d, "step", "drop"); accounts.put_text(mut d, "key", key) },
+        .Forget { key } => { accounts.put_text(mut d, "step", "forget"); accounts.put_text(mut d, "key", key) },
+        .Save { text } => { accounts.put_text(mut d, "step", "save"); accounts.put_text(mut d, "text", text) },
+        .Rest { .. } => accounts.put_text(mut d, "step", "rest"),
+        .Stop => accounts.put_text(mut d, "step", "stop"),
+    }
+    if r.end is .Some(.Fresh) { accounts.put(mut d, "value", r.record()) }
+    if r.end is .Some(.Adopted) { accounts.put_text(mut d, "end", "adopted") }
+    if r.end is .Some(.Unsaved { .. }) { accounts.put_text(mut d, "end", "unsaved") }
+    if r.verdict is .Some(f) { accounts.put(mut d, "failure", failure(f, g.provider())) }
+    std.json.encode(d)
+}
+
+/// An account from Go's: `{provider, doc, standing}`, the standing in this package's own words.
+priv fn account(v: std.json.Value) -> Option<accounts.Account> {
+    let p = accounts.Provider.from_text(accounts.field_raw(v, "provider")) ?? return .None
+    let st: accounts.Standing = std.json.decode<accounts.Standing>(std.json.encode(accounts.section(v, "standing"))) catch { std.json.Bad { .. } => return .None }
+    .Some(accounts.Account { id: "a", provider: p, doc: accounts.section(v, "doc"), standing: st })
+}
+priv fn policy(v: std.json.Value) -> accounts.Policy {
+    accounts.Policy { lazy: accounts.as_flag(v.get_view("lazy")) ?? false, lead: (v.get("lead") ?? std.json.Value.Null).as_i64() ?? 0, skip_tos: accounts.as_flag(v.get_view("skip")) ?? false }
+}
+priv fn due(x: Option<i64>, now: i64) -> str { match x { .Some(t) => "[$t,true,${t <= now}]", .None => "[0,false,false]" } }
+
+priv fn fail_account(v: std.json.Value) -> str {
+    let .Some(a) = account(at(v, 0)) else { return "null" }
+    let fs: Vec<accounts.Failure> = []
+    let list = at(v, 1)
+    for i in 0..list.len() {
+        let x = at(list, i)
+        let kind: accounts.FailKind = match accounts.field_raw(x, "kind") { "not-sent" => .NotSent, "unknown" => .Unknown, "deferred" => .Deferred, _ => .Refused }
+        let f = if kind is .Unknown { accounts.Failure.unknown(accounts.field_raw(x, "stage")) } else { accounts.Failure.refused((x.get("status") ?? std.json.Value.Null).as_u64().unwrap_or(0).to_u32(), accounts.field_raw(x, "code"), accounts.field_raw(x, "text")) }
+        f.kind = kind
+        let wait = (x.get("wait") ?? std.json.Value.Null).as_i64() ?? -1
+        if wait >= 0 { f.retry_after = .Some(wait) }
+        f.siwc = accounts.as_flag(x.get_view("siwc")) ?? false
+        f.ended = accounts.as_flag(x.get_view("ended")) ?? false
+        f.tos = accounts.as_flag(x.get_view("tos")) ?? false
+        fs.push(f)
+    }
+    let after = a.failed(fs, n(v, 2), policy(at(v, 3)), s(v, 4), b(v, 5))
+    let d = accounts.empty_doc()
+    accounts.put(mut d, "standing", std.json.Value.parse(std.json.encode(a.standing)) ?? std.json.Value.Null)
+    accounts.put(mut d, "doc", a.doc)
+    accounts.put(mut d, "after", std.json.Value.parse(std.json.encode(after)) ?? std.json.Value.Null)
+    std.json.encode(d)
+}
+
+priv fn pair(p: (str, str)) -> str { "[${text(p.0)},${text(p.1)}]" }
+
+priv fn answer(op: str, v: std.json.Value) -> str {
+    match op {
+        "claude.file" => text(accounts.claude.file_name(s(v, 0), s(v, 1), s(v, 2))),
+        "claude.url" => text(accounts.claude.authorize_url(s(v, 0), s(v, 1), b(v, 2))),
+        "claude.exchange" => request(accounts.claude.exchange(s(v, 0), s(v, 1), s(v, 2))),
+        "claude.refresh" => request(accounts.claude.refresh(s(v, 0))),
+        "claude.wait" => "${accounts.claude.retry_after(response(at(v, 0)), n(v, 1))}",
+        "claude.read" => reply(accounts.claude.read_refresh(response(at(v, 0)), s(v, 1), n(v, 2)), .Claude),
+        "claude.tokens" => match accounts.claude.read_tokens(s(v, 0), s(v, 1), n(v, 2)) { .Some(x) => std.json.encode(x), .None => "null" },
+        "claude.profile" => { let d = at(v, 1); let ok = accounts.claude.apply_profile(mut d, response(at(v, 0))); if ok { std.json.encode(d) } else { "null" } },
+        "claude.apply" => { let d = at(v, 0); accounts.claude.apply(mut d, at(v, 1), n(v, 2)); std.json.encode(d) },
+        "claude.hold" => flag(accounts.is_hold_body(s(v, 0))),
+        "claude.predecessor" => {
+            let all: Vec<accounts.Account> = []
+            let list = at(v, 0)
+            for i in 0..list.len() { let x = at(list, i); all.push(accounts.Account { id: accounts.field_raw(x, "id"), provider: accounts.Provider.from_text(accounts.field_raw(x, "provider")) ?? .Codex, doc: accounts.section(x, "doc") }) }
+            let a = accounts.Account { id: accounts.field_raw(at(v, 1), "id"), provider: .Claude, doc: accounts.section(at(v, 1), "doc") }
+            match accounts.claude_predecessor(all, a) { .Some(x) => text(x.id), .None => "null" }
+        },
+        "challenge" => text(accounts.challenge_of(s(v, 0))),
+        "claim.key" => text(accounts.claim_key(s(v, 0), s(v, 1))),
+        "codex.file" => text(accounts.codex.file_name(s(v, 0), s(v, 1), s(v, 2))),
+        "codex.url" => text(accounts.codex.authorize_url(s(v, 0), s(v, 1))),
+        "codex.exchange" => request(accounts.codex.exchange(s(v, 0), s(v, 1))),
+        "codex.refresh" => request(accounts.codex.refresh(s(v, 0))),
+        "codex.read" => reply(accounts.codex.read_refresh(response(at(v, 0)), n(v, 1)), .Codex),
+        "siwc.refresh" => request(accounts.codex.refresh_siwc(s(v, 0), s(v, 1))),
+        "siwc.tokens" => match accounts.codex.read_siwc_tokens(s(v, 0), s(v, 1), s(v, 2), n(v, 3)) { .Some(x) => std.json.encode(x), .None => "null" },
+        "codex.rejection" => match accounts.codex.rejection(n(v, 0).to_u32(), s(v, 1)) { .Some(x) => text(x), .None => "null" },
+        "claims" => match accounts.read_claims(s(v, 0)) { .Some(c) => "[${text(c.email)},${text(c.account_id)},${text(c.plan)}]", .None => "null" },
+        "rotate" => rotate(v),
+        "google.email" => text(accounts.google.clean_email(s(v, 0))),
+        "google.binding" => text(accounts.google.binding(s(v, 0))),
+        "google.url" => text(accounts.google.authorize_url(s(v, 0), s(v, 2), s(v, 1))),
+        "google.exchange" => request(accounts.google.exchange(s(v, 0), s(v, 1), s(v, 2))),
+        "google.refresh" => request(accounts.google.refresh(s(v, 0), b(v, 1))),
+        "google.unified" => flag(accounts.google.is_unified(at(v, 0))),
+        "google.ended" => text(accounts.google.ended(n(v, 0).to_u32(), s(v, 1))),
+        "google.wait" => maybe(accounts.google.retry_after(response(at(v, 0)), n(v, 1))),
+        "google.hidden" => match accounts.google.hidden_error(s(v, 0)) { .Some(x) => "$x", .None => "null" },
+        "google.tos" => flag(accounts.google.is_tos_body(n(v, 0).to_u32(), s(v, 1))),
+        "google.read" => reply(accounts.google.read_refresh(response(at(v, 0)), n(v, 1)), .Antigravity),
+        "google.apply" => { let d = at(v, 0); accounts.google.apply(mut d, at(v, 1)); std.json.encode(d) },
+        "google.scopes" => "[${accounts.google.has_scopes(s(v, 0))},${accounts.google.has_aicode(s(v, 0))}]",
+        "google.userinfo" => match accounts.google.read_userinfo(response(at(v, 0))) { .Some(p) => pair(p), .None => "null" },
+        "google.project" => text(accounts.google.clean_project(s(v, 0))),
+        "google.is_project" => flag(accounts.google.is_project(s(v, 0))),
+        "google.project_in" => text(accounts.project_in(at(v, 0))),
+        "google.tier" => text(accounts.login_tier(at(v, 0))),
+        "google.region" => text(accounts.region_in(at(v, 0))),
+        "google.ineligible" => flag(accounts.ineligible(at(v, 0), s(v, 1)) != ""),
+        "google.host" => text(accounts.google_host(s(v, 0))),
+        "google.poll" => text(accounts.poll_url(s(v, 0), s(v, 1))),
+        "google.load" => request(accounts.load_request("t", s(v, 0), false)),
+        "time" => maybe(accounts.time_of(at(v, 0))),
+        "span" => "${accounts.span_of(at(v, 0))}",
+        "http.date" => maybe(accounts.parse_http_date(s(v, 0))),
+        "jwt.expiry" => maybe(accounts.token_expiry(s(v, 0))),
+        "expiry" => maybe(accounts.stated_expiry(at(v, 0))),
+        "stamp" => text(accounts.stamp(n(v, 0))),
+        "form" => { let f: Vec<(str, str)> = []; for i in 0..at(v, 0).len() { f.push((s(at(at(v, 0), i), 0), s(at(at(v, 0), i), 1))) }; text(accounts.form(f)) },
+        "render" => text(accounts.render(at(v, 0))),
+        "next" => "${accounts.next_refresh(n(v, 0), n(v, 1), n(v, 2), n(v, 3), n(v, 4))}",
+        "grant.wait" => "${accounts.grant_wait(n(v, 0).to_u32())}",
+        "check" => match account(at(v, 0)) { .Some(a) => maybe(a.next_check(n(v, 1), policy(at(v, 2)))), .None => "\"no account\"" },
+        "outer.due" => match account(at(v, 0)) { .Some(a) => due(a.outer_due(n(v, 1)), n(v, 1)), .None => "null" },
+        "siwc.due" => match account(at(v, 0)) { .Some(a) => due(a.siwc_due(n(v, 1)), n(v, 1)), .None => "null" },
+        "fail" => fail_account(v),
+        "keep" => { let d = at(v, 0); accounts.keep_settings(mut d, at(v, 1), accounts.Provider.from_text(s(v, 2)) ?? .Codex); std.json.encode(d) },
+        "plan" => { let d = at(v, 0); accounts.put_plan(mut d, s(v, 1), s(v, 2), b(v, 3)); std.json.encode(d) },
+        "callback" => match accounts.parse_callback(s(v, 0)) { .Some(c) => "[${text(c.code)},${text(c.state)},${text(c.error)},${text(c.detail)}]", .None => "null" },
+        "key" => text(accounts.canonical_key(s(v, 0))),
+        "awake" => match accounts.read_pmset(s(v, 0)) { .Some(why) => text(why), .None => "null" },
+        "account" => match accounts.read_account("x", s(v, 0)) { .Ok(a) => text(a.provider.label()), .Err(e) => text("${e.trouble}") },
+        _ => "\"no such function: $op\"",
+    }
+}
+
+priv fn heard(h: accounts.Heard) -> str {
+    match h { .Text(.Some(t)) => "[\"text\",${text(t)}]", .Text(.None) => "[\"none\"]", .Done => "[\"done\"]", .Taken => "[\"taken\"]", .Failed => "[\"failed\"]", _ => "[\"unsure\"]" }
+}
+
+/// The claims and the atomic write, on the real disk.
+priv fn on_disk(op: str, v: std.json.Value) -> str needs { std.sys.Fs } {
+    match op {
+        "disk.claim" => heard(accounts.claim(s(v, 0), s(v, 1), s(v, 2))),
+        "disk.look" => heard(accounts.look(s(v, 0), s(v, 1))),
+        "disk.note" => heard(accounts.write_or_fail(std.path.join(std.path.join(s(v, 0), s(v, 1)), "receipt"), s(v, 2))),
+        "disk.drop" => heard(accounts.drop_claim(s(v, 0), s(v, 1))),
+        "disk.held" => {
+            // Whether somebody has the account's lock right now.
+            let fd = std.sys.Fs.open("${s(v, 0)}.lock", .ReadWriteCreate) catch { std.sys.IoError { .. } => return "false" }
+            defer std.sys.Fs.close_quiet(move fd)
+            let free = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+            flag(!free)
+        },
+        "disk.write" => heard(accounts.write_or_fail(s(v, 0), s(v, 1))),
+        _ => "\"no such function: $op\"",
+    }
+}
+
+/// Writes the answer into `out` and returns its length. If that's more than `out` holds, nothing was
+/// written and the caller tries again with more room; a claim is never asked for twice, because its
+/// answer is short.
+@export("bp_go_accounts")
+pub fn call(op: [u8], args: [u8], mut out: [u8]) -> i64 {
+    let v = std.json.Value.parse_bytes(args) catch { std.json.Bad { .. } => return -1 }
+    let name = std.text.from_utf8_lossy(op)
+    let r = if name.starts_with("disk.") { provide { std.sys.SystemFs } { on_disk(name, v) } } else { answer(name, v) }
+    if r.len() <= out.len { for i in 0..r.len() { out[i] = r.byte(i) } }
+    r.len().to_i64()
+}

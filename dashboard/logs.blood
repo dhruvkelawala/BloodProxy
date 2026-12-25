@@ -1,0 +1,423 @@
+/// The proxy's log files, read a page at a time. A cursor says where a reader got to, and proves by a
+/// digest that the file is still the one it was.
+namespace dashboard
+
+const MAIN_LOG: str = "main.log"
+const LONGEST_LINE: u64 = 8_388_608
+const PROOF: u64 = 4096
+const CHUNK: u64 = 32_768
+
+/// The local time zone, asked at most once for each hour that comes by.
+priv struct Zone { hours: Map<i64, i64> = Map.new() }
+priv fn Zone.offset(mut z: Zone, unix: i64) -> i64 needs { std.sys.Clock } {
+    let hour = unix.div_floor(900)
+    if z.hours.lookup(hour) is .Some(o) { return o }
+    let o = std.sys.Clock.zone_offset(std.time.Timestamp { ns: unix * 1_000_000_000 }) catch { std.sys.IoError { .. } => 0 }
+    z.hours.insert(hour, o)
+    o
+}
+
+priv fn digits_at(s: [u8], at: u64, n: u64) -> Option<i64> {
+    let v: i64 = 0
+    for i in at..at + n { if !std.text.is_ascii_digit(s[i]) { return .None }; v = v * 10 + (s[i] - '0').to_i64() }
+    .Some(v)
+}
+
+/// Local time written as `2006-01-02 15:04:05`, with these two marks in the middle, in Unix seconds.
+priv fn local_seconds(s: [u8], between: u8, mark: u8, mut z: Zone) -> Option<i64> needs { std.sys.Clock } {
+    if s.len != 19 || s[4] != '-' || s[7] != '-' || s[10] != between || s[13] != mark || s[16] != mark { return .None }
+    let (y, mo, d) = (digits_at(s, 0, 4) ?? return .None, digits_at(s, 5, 2) ?? return .None, digits_at(s, 8, 2) ?? return .None)
+    let (h, mi, sec) = (digits_at(s, 11, 2) ?? return .None, digits_at(s, 14, 2) ?? return .None, digits_at(s, 17, 2) ?? return .None)
+    if h > 23 || mi > 59 || sec > 59 { return .None }
+    let day = std.time.parse_date("${pad4(y)}-${pad2(mo)}-${pad2(d)}") catch { std.Malformed { .. } => return .None }
+    let local = std.time.days_from_civil(day) * 86_400 + h * 3600 + mi * 60 + sec
+    .Some(local - z.offset(local - z.offset(local)))
+}
+priv fn pad4(n: i64) -> str { "${10_000 + n}"[1..5].clone() }
+
+/// When a log line was written, or 0.
+priv fn line_time(line: str, mut z: Zone) -> i64 needs { std.sys.Clock } {
+    let b: Vec<u8> = std.bytes.of_str(line)
+    let from: u64 = if b.len() > 0 && b[0] == '[' { 1 } else { 0 }
+    if b.len() < from + 19 { return 0 }
+    local_seconds(b.view_of()[from..from + 19], ' ', ':', mut z) ?? 0
+}
+
+/// How old a rotated log is, the biggest first, or `.None` for another file. The current one is 0.
+priv fn log_age(name: str, mut z: Zone) -> Option<i64> needs { std.sys.Clock } {
+    if name == MAIN_LOG { return .Some(0) }
+    if name.starts_with("main.log.") { if go_atoi(name[9..name.len()].clone()) is .Some(n) { return .Some(n) } }
+    if !name.starts_with("main-") { return .None }
+    let rest = name[5..name.len()].clone()
+    if rest.ends_with(".gz") { rest = rest[0..rest.len() - 3].clone() }
+    if !rest.ends_with(".log") { return .None }
+    rest = rest[0..rest.len() - 4].clone()
+    rest = rest[0..rest.find(".") ?? rest.len()].clone()
+    let b: Vec<u8> = std.bytes.of_str(whole_seconds(rest))
+    match local_seconds(b, 'T', '-', mut z) { .Some(t) => .Some(std.i64.MAX - t), .None => .None }
+}
+/// Go also takes a fraction after the seconds, and it counts for nothing here.
+priv fn whole_seconds(t: str) -> str {
+    if t.len() < 21 || !t.is_char_boundary(19) || t.byte(19) != ',' { return t.clone() }
+    for i in 20..t.len() { if !std.text.is_ascii_digit(t.byte(i)) { return t.clone() } }
+    t[0..19].clone()
+}
+
+/// Whether a file is one of the proxy's logs: `log_age` without a clock.
+priv fn is_log_file(name: str) -> bool {
+    provide { std.sys.Clock.Fixed } { let z = Zone {}; log_age(name, mut z) is .Some(_) }
+}
+
+/// The log files, oldest first.
+priv fn in_order(all: Vec<LogFile>, mut z: Zone) -> Vec<LogFile> needs { std.sys.Clock } {
+    let aged: Vec<(i64, LogFile)> = []
+    for f in all { if log_age(f.name, mut z) is .Some(n) { aged.push((n, f.clone())) } }
+    aged.sort_by({ (a: (i64, LogFile), b: (i64, LogFile)) -> Ordering => b.0.cmp(a.0) })
+    let out: Vec<LogFile> = []
+    for x in aged { out.push(x.1.clone()) }
+    out
+}
+
+/// Why the logs can't be read.
+/// `why` is empty when the disk failed.
+priv struct Unread { why: str = "" }
+priv fn part(name: str, from: u64, most: u64) -> Option<Vec<u8>> needs { LogFolder } fails { Unread } { LogFolder.read(name, from, most) catch { std.sys.IoError { .. } => fail Unread {} } }
+
+/// Where the last whole line of a file ends. `.None` when the file is gone.
+priv fn boundary(f: LogFile) -> Option<u64> needs { LogFolder } fails { Unread } {
+    let at = f.size
+    while at > 0 {
+        let n = std.num.min(CHUNK, at)
+        at -= n
+        let .Some(b) = part(f.name, at, n)? else { return .None }
+        let i = b.len()
+        while i > 0 { i -= 1; if b[i] == '\n' { return .Some(at + i + 1) } }
+    }
+    .Some(0)
+}
+
+/// Where to start so that `limit` whole lines are left before `end`.
+priv fn tail_start(f: LogFile, end: u64, limit: u64) -> u64 needs { LogFolder } fails { Unread } {
+    if limit == 0 { return 0 }
+    let (at, breaks) = (end, 0u64)
+    while at > 0 {
+        let n = std.num.min(CHUNK, at)
+        at -= n
+        let .Some(b) = part(f.name, at, n)? else { return 0 }
+        let i = b.len()
+        while i > 0 { i -= 1; if b[i] == '\n' { breaks += 1; if breaks > limit { return at + i + 1 } } }
+    }
+    0
+}
+
+priv struct Lines { lines: Vec<str> = [], end: u64 = 0, latest: i64 = 0, full: bool = false }
+
+/// The lines from an offset up to `to`, at most `limit` unless that is 0. `partial` keeps a last line
+/// that has no end yet.
+priv fn read_lines(f: LogFile, from: u64, to: u64, limit: u64, partial: bool, mut z: Zone) -> Option<Lines> needs { LogFolder, std.sys.Clock } fails { Unread } {
+    let out = Lines { end: from }
+    let line: Vec<u8> = []
+    let at = from
+    while at < to {
+        let .Some(b) = part(f.name, at, std.num.min(CHUNK, to - at))? else { return .None }
+        if b.len() == 0 { break }
+        for i in 0..b.len() {
+            if b[i] != '\n' { line.push(b[i]); if line.len() > LONGEST_LINE { fail Unread { why: ": log line exceeds $LONGEST_LINE bytes" } }; continue }
+            out.keep(line, mut z)
+            line.clear()
+            out.end = at + i + 1
+            if limit > 0 && out.lines.len() >= limit { out.full = true; return .Some(out) }
+        }
+        at += b.len()
+    }
+    if partial && line.len() > 0 { out.keep(line, mut z) }
+    .Some(out)
+}
+priv fn Lines.keep(mut l: Lines, raw: Vec<u8>, mut z: Zone) needs { std.sys.Clock } {
+    let n = raw.len()
+    while n > 0 && raw[n - 1] == '\r' { n -= 1 }
+    let s = std.text.from_utf8_lossy(raw.view_of()[0..n])
+    l.latest = std.num.max(l.latest, line_time(s, mut z))
+    l.lines.push(s)
+}
+
+priv struct Cursor { file: str, offset: i64, size: i64, modified: i64, modified_ns: i64, latest: i64, proof: str }
+
+priv fn cursor_text(c: Cursor) -> str {
+    let ns = if c.modified_ns != 0 { ",\"modTimeUnixNano\":${c.modified_ns}" } else { "" }
+    let j = "{\"v\":1,\"file\":${accounts.render(text(c.file))},\"offset\":${c.offset},\"size\":${c.size},\"modTime\":${c.modified}$ns,\"latestTimestamp\":${c.latest},\"fingerprint\":${accounts.render(text(c.proof))}}"
+    std.enc.base64_str(j, .UrlNoPad)
+}
+priv fn read_cursor(raw: str) -> Option<Cursor> {
+    let bytes = accounts.from_base64url(accounts.trimmed(raw)) ?? return .None
+    let .Some(v) = whole_value(bytes) else { return .None }
+    if !v.is_object() { return .None }
+    let c = Cursor {
+        file: text_field(v, "file") catch { Unfit {} => return .None } ?? "", proof: text_field(v, "fingerprint") catch { Unfit {} => return .None } ?? "",
+        offset: whole_field(v, "offset") ?? return .None, size: whole_field(v, "size") ?? return .None, modified: whole_field(v, "modTime") ?? return .None,
+        modified_ns: whole_field(v, "modTimeUnixNano") ?? return .None, latest: whole_field(v, "latestTimestamp") ?? return .None,
+    }
+    if whole_field(v, "v") != .Some(1) || c.offset < 0 || c.size < 0 || c.modified < 0 || c.latest < 0 || accounts.trimmed(c.proof) == "" { return .None }
+    if !is_log_file(c.file) { return .None }
+    .Some(c)
+}
+priv fn whole_field(v: std.json.Value, name: str) -> Option<i64> {
+    let .Some(x) = pick(v, name) else { return .Some(0) }
+    match x { .Number { value } => go_atoi(value.text), _ => .None }
+}
+
+/// A digest of how the first `upto` bytes begin and end.
+priv fn proof_of(name: str, upto: u64) -> Option<str> needs { LogFolder } fails { Unread } {
+    let n = std.num.min(upto, PROOF)
+    let .Some(head) = part(name, 0, n)? else { return .None }
+    let .Some(tail) = part(name, upto - n, n)? else { return .None }
+    if head.len() < n || tail.len() < n { return .None }
+    let b = std.bytes.Bytes.new()
+    b.push_str("log-cursor-v1:$upto:")
+    b.push_bytes(head)
+    b.push_str(":${upto - n}:")
+    b.push_bytes(tail)
+    let sum = std.crypto.sha256(b)
+    .Some(std.enc.base64_str(sum[0..12], .UrlNoPad))
+}
+priv fn proof_end(offset: i64, size: i64) -> u64 { if offset == 0 && size > 0 { size.to_u64() } else { offset.to_u64() } }
+
+/// `.None` when the file is gone.
+priv fn cursor_at(f: LogFile, offset: u64, latest: i64) -> Option<str> needs { LogFolder } fails { Unread } {
+    let (o, size) = (offset.to_i64(), f.size.to_i64())
+    let .Some(proof) = proof_of(f.name, proof_end(o, size))? else { return .None }
+    .Some(cursor_text(Cursor { file: f.name.clone(), offset: o, size, modified: f.modified_ns.div_floor(1_000_000_000), modified_ns: f.modified_ns, latest, proof }))
+}
+priv fn newest_cursor(files: Vec<LogFile>, latest: i64) -> str needs { LogFolder } fails { Unread } {
+    for i in 0..files.len() {
+        let f = files[files.len() - 1 - i]
+        if boundary(f)? is .Some(end) { if cursor_at(f, end, latest)? is .Some(c) { return c.clone() } }
+    }
+    ""
+}
+
+priv struct Reading { lines: Vec<str> = [], latest: i64 = 0, cursor: str = "" }
+
+/// The last `limit` lines, or everything when it's 0.
+priv fn tail(files: Vec<LogFile>, limit: u64, latest: i64, mut z: Zone) -> Reading needs { LogFolder, std.sys.Clock } fails { Unread } {
+    let out = Reading { latest }
+    for i in 0..files.len() {
+        let left = if limit > 0 { limit.saturating_sub(out.lines.len()) } else { 0 }
+        if limit > 0 && left == 0 { break }
+        let f = files[files.len() - 1 - i].clone()
+        let .Some(end) = boundary(f)? else { continue }
+        let .Some(got) = read_lines(f, tail_start(f, end, left)?, end, left, false, mut z)? else { continue }
+        let all = got.lines.clone()
+        all.append_cloned(out.lines)
+        out.lines = all
+        out.latest = std.num.max(out.latest, got.latest)
+    }
+    out.cursor = newest_cursor(files, out.latest)?
+    out
+}
+
+/// Whether a file is the one a cursor was made from. False too when it has been cut short.
+priv fn is_file_of(f: LogFile, c: Cursor) -> bool needs { LogFolder } fails { Unread } {
+    let end = proof_end(c.offset, c.size)
+    if f.size < c.offset.to_u64() || f.size < end { return false }
+    proof_of(f.name, end)? == .Some(c.proof.clone())
+}
+priv fn Cursor.moment(c: Cursor) -> i64 { if c.modified_ns > 0 { c.modified_ns } else { c.modified * 1_000_000_000 } }
+priv fn changed_since(f: LogFile, c: Cursor) -> bool { f.size > 0 && f.modified_ns > c.moment() }
+
+/// The file a cursor belongs to now. The current log becomes a rotated one under another name, so it's
+/// looked for there too.
+priv fn locate(files: Vec<LogFile>, c: Cursor) -> Option<u64> needs { LogFolder } fails { Unread } {
+    let blank = c.file == MAIN_LOG && c.offset == 0 && c.size == 0
+    let rotated_since = blank && files.any({ f => f.name != MAIN_LOG && changed_since(f, c) })
+    let held_back = false
+    if files.find_index({ f => f.name == c.file }) is .Some(i) {
+        if is_file_of(files[i], c)? {
+            // An empty log looks like any other, so its cursor may belong to one rotated away since.
+            if rotated_since { held_back = true }
+            else if blank && !(files[i].size == 0 && files[i].modified_ns == c.moment()) && files.any({ f => f.name != MAIN_LOG && f.size > 0 && !changed_since(f, c) }) { return .None }
+            else { return .Some(i) }
+        }
+    }
+    if c.file != MAIN_LOG || (blank && !held_back) { return .None }
+    if blank {
+        for i in 0..files.len() { if files[i].name != MAIN_LOG && changed_since(files[i], c) { if is_file_of(files[i], c)? { return .Some(i) } } }
+        return .None
+    }
+    for n in 0..files.len() {
+        let i = files.len() - 1 - n
+        if files[i].name != MAIN_LOG { if is_file_of(files[i], c)? { return .Some(i) } }
+    }
+    .None
+}
+
+/// What was written since a cursor. True means the cursor leads nowhere any more.
+priv fn read_on(files: Vec<LogFile>, raw: str, limit: u64, mut z: Zone) -> (Reading, bool) needs { LogFolder, std.sys.Clock } fails { Unread } {
+    let .Some(c) = read_cursor(raw) else { return (Reading {}, true) }
+    if log_age(c.file, mut z) is .None { return (Reading {}, true) }
+    let out = Reading { latest: c.latest, cursor: raw.clone() }
+    let .Some(first) = locate(files, c)? else { return (out, true) }
+    let reached: Option<(LogFile, u64)> = .None
+    for i in first..files.len() {
+        let left = if limit > 0 { limit.saturating_sub(out.lines.len()) } else { 0 }
+        if limit > 0 && left == 0 { break }
+        let f = files[i].clone()
+        let .Some(got) = read_lines(f, if i == first { c.offset.to_u64() } else { 0 }, f.size, left, false, mut z)? else { return (out, true) }
+        if got.lines.len() > 0 {
+            out.lines.append_cloned(got.lines)
+            out.latest = std.num.max(out.latest, got.latest)
+            reached = .Some((f, got.end))
+        }
+        if got.full { break }
+    }
+    if reached is .Some(r) {
+        let .Some(next) = cursor_at(r.0, r.1, out.latest)? else { return (out, true) }
+        out.cursor = next
+    }
+    (out, false)
+}
+
+priv fn logs_json(lines: Vec<str>, count: i64, latest: i64, cursor: str, reset: bool) -> Response {
+    let out: Vec<(str, std.json.Value)> = [("lines", texts(lines)), ("line-count", num(count)), ("latest-timestamp", num(latest)), ("next-cursor", text(cursor))]
+    if reset { out.push(("cursor-reset", flag(true))) }
+    reply(200, obj(out))
+}
+
+priv fn logs(r: Request, s: Seat) -> Response needs { LogFolder, std.sys.Clock } {
+    if !s.settings.observability.log_to_file { return refusal(400, "logging to file disabled") }
+    let raw = r.asked_bare("cursor")
+    let after = go_atoi(r.asked_bare("after")) ?? 0
+    if after < 0 { after = 0 }
+    let found = LogFolder.list() catch { std.sys.IoError { .. } => return refusal(500, "failed to list log files") }
+    let .Some(all) = found else {
+        let latest = after
+        if raw != "" { if read_cursor(raw) is .Some(c) { latest = std.num.max(latest, c.latest) } }
+        return logs_json([], 0, latest, "", raw != "")
+    }
+    let limit: i64 = 0
+    if r.asked_bare("limit") != "" {
+        let .Some(n) = go_atoi(r.asked_bare("limit")) else { return refusal(400, "invalid limit: must be a positive integer") }
+        if n <= 0 { return refusal(400, "invalid limit: must be greater than zero") }
+        limit = n
+    }
+    log_page(all, raw, after, limit.to_u64()) catch { Unread { why } => refusal(500, "failed to read log files$why") }
+}
+
+priv fn log_page(all: Vec<LogFile>, raw: str, after: i64, limit: u64) -> Response needs { LogFolder, std.sys.Clock } fails { Unread } {
+    let z = Zone {}
+    let files = in_order(all, mut z)
+    if raw != "" {
+        let (got, reset) = read_on(files, raw, limit, mut z)?
+        if reset { got = tail(files, limit, got.latest, mut z)? }
+        return logs_json(got.lines, got.lines.len().to_i64(), got.latest, got.cursor, reset)
+    }
+    if after == 0 && limit > 0 { let got = tail(files, limit, 0, mut z)?; return logs_json(got.lines, got.lines.len().to_i64(), got.latest, got.cursor, false) }
+    let (total, latest, keep) = (0i64, 0i64, false)
+    let kept: Vec<str> = []
+    for f in files {
+        let .Some(got) = read_lines(f, 0, f.size, 0, true, mut z)? else { continue }
+        for l in got.lines {
+            total += 1
+            let t = line_time(l, mut z)
+            // A line without a time belongs to the one before it.
+            if t > 0 { latest = std.num.max(latest, t); keep = after == 0 || t > after }
+            if after == 0 || keep { kept.push(l.clone()) }
+        }
+        if limit > 0 && kept.len() > limit { kept = kept.slice(kept.len() - limit, kept.len()) }
+    }
+    latest = std.num.max(latest, after)
+    logs_json(kept, total, latest, newest_cursor(files, latest)?, false)
+}
+
+/// Empties the current log and removes the old ones.
+priv fn logs_clear(s: Seat) -> Response needs { LogFolder, std.sys.Clock } {
+    if !s.settings.observability.log_to_file { return refusal(400, "logging to file disabled") }
+    let found = LogFolder.list() catch { std.sys.IoError { .. } => return refusal(500, "failed to list log directory") }
+    let .Some(all) = found else { return refusal(404, "log directory not found") }
+    let z = Zone {}
+    let removed: i64 = 0
+    for f in all {
+        if f.name == MAIN_LOG { LogFolder.empty(f.name) catch { std.sys.IoError { kind, .. } => if !(kind is .NotFound) { return refusal(500, "failed to truncate log file") } }; continue }
+        if log_age(f.name, mut z) is .None { continue }
+        LogFolder.remove(f.name) catch { std.sys.IoError { kind, .. } => if !(kind is .NotFound) { return refusal(500, "failed to remove ${f.name}") } }
+        removed += 1
+    }
+    reply(200, obj([("success", flag(true)), ("message", text("Logs cleared successfully")), ("removed", num(removed))]))
+}
+
+/// The logs of requests that failed. With every request logged there's no separate list.
+priv fn error_logs(s: Seat) -> Response needs { LogFolder } {
+    let out: Vec<LogFile> = []
+    if !s.settings.observability.request_log {
+        for f in LogFolder.list() catch { std.sys.IoError { .. } => return refusal(500, "failed to list request error logs") } ?? [] { if f.name.starts_with("error-") && f.name.ends_with(".log") { out.push(f.clone()) } }
+    }
+    out.sort_by({ (a: LogFile, b: LogFile) -> Ordering => b.modified_ns.div_floor(1_000_000_000).cmp(a.modified_ns.div_floor(1_000_000_000)) })
+    let files: Vec<std.json.Value> = []
+    for f in out { files.push(obj([("name", text(f.name)), ("size", num(f.size.to_i64())), ("modified", num(f.modified_ns.div_floor(1_000_000_000)))])) }
+    reply(200, obj([("files", list(files))]))
+}
+
+priv fn log_download(f: LogFile) -> Response needs { LogFolder } {
+    let data = LogFolder.read(f.name, 0, f.size) catch { std.sys.IoError { .. } => return refusal(500, "failed to read log file") } ?? return refusal(404, "log file not found")
+    Response { status: 200, body: data, headers: [accounts.head("Content-Type", "text/plain; charset=utf-8"), accounts.head("Content-Disposition", "attachment; filename=\"${f.name.replace("\\", "\\\\").replace("\"", "\\\"")}\"")] }
+}
+
+priv fn error_log(given: str) -> Response needs { LogFolder } {
+    let name = accounts.trimmed(given)
+    if name == "" || name.contains("/") || name.contains("\\") { return refusal(400, "invalid log file name") }
+    if !name.starts_with("error-") || !name.ends_with(".log") { return refusal(404, "log file not found") }
+    let all = LogFolder.list() catch { std.sys.IoError { .. } => return refusal(500, "failed to read log file") } ?? []
+    match all.find_index({ f => f.name == name }) { .Some(i) => log_download(all[i]), .None => refusal(404, "log file not found") }
+}
+
+/// Only the end of a request id is in the file's name.
+priv fn short_id(id: str) -> str { if id.len() > 8 && id.is_char_boundary(id.len() - 8) { id[id.len() - 8..id.len()].clone() } else { id.clone() } }
+
+/// The parts of a request log's name: `v1-messages-2026-12-24T132811_2-1a2b3c4d.log`.
+priv struct LogName { prefix: str, time: str = "", seq: i64 = 0 }
+
+priv fn read_log_name(name: str) -> LogName {
+    let base = name[0..name.rfind(".") catch { NotFound { .. } => name.len() }].clone()
+    let hyphen = base.rfind("-") catch { NotFound { .. } => 0 }
+    if hyphen == 0 { return LogName { prefix: base } }
+    let before = base[0..hyphen].clone()
+    let out = LogName { prefix: before.clone() }
+    let mark = before.rfind("_") catch { NotFound { .. } => before.len() }
+    if mark < before.len() { if go_atoi(before[mark + 1..before.len()].clone()) is .Some(n) { out.seq = n; out.prefix = before[0..mark].clone() } }
+    let n = out.prefix.len()
+    if n >= 17 && out.prefix.is_char_boundary(n - 17) {
+        let t = out.prefix[n - 17..n].clone()
+        if is_log_time(t) { out.time = t; if n > 17 && out.prefix.byte(n - 18) == '-' { out.prefix = out.prefix[0..n - 18].clone() } }
+    }
+    out
+}
+priv fn is_log_time(t: str) -> bool {
+    let b: Vec<u8> = std.bytes.of_str(t)
+    if b[4] != '-' || b[7] != '-' || b[10] != 'T' { return false }
+    for (from, n) in [(0u64, 4u64), (5, 2), (8, 2), (11, 6)] { if digits_at(b, from, n) is .None { return false } }
+    if (try std.time.parse_date(t[0..10])) is .Err(_) { return false }
+    (digits_at(b, 11, 2) ?? 99) < 24 && (digits_at(b, 13, 2) ?? 99) < 60 && (digits_at(b, 15, 2) ?? 99) < 60
+}
+
+priv fn is_newer(a: LogFile, b: LogFile) -> bool {
+    if a.modified_ns != b.modified_ns { return a.modified_ns > b.modified_ns }
+    let (x, y) = (read_log_name(a.name), read_log_name(b.name))
+    if x.time != "" && y.time != "" {
+        if x.time != y.time { return std.text.cmp(x.time, y.time) is .Greater }
+        if x.prefix == y.prefix && x.seq != y.seq { return x.seq > y.seq }
+    }
+    std.text.cmp(a.name, b.name) is .Greater
+}
+
+/// A request's log, found by the id at the end of its name.
+priv fn request_log(given: str) -> Response needs { LogFolder } {
+    let id = accounts.trimmed(given)
+    if id == "" { return refusal(400, "missing request ID") }
+    if id.contains("/") || id.contains("\\") { return refusal(400, "invalid request ID") }
+    let found = LogFolder.list() catch { std.sys.IoError { .. } => return refusal(500, "failed to list log directory") }
+    let .Some(all) = found else { return refusal(404, "log directory not found") }
+    let best: Option<LogFile> = .None
+    let end = "-${short_id(id)}.log"
+    for f in all { if f.name.ends_with(end) { let better = match best { .Some(b) => is_newer(f, b), .None => true }; if better { best = .Some(f.clone()) } } }
+    match best { .Some(f) => log_download(f), .None => refusal(404, "log file not found for the given request ID") }
+}

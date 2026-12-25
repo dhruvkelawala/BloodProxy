@@ -1,0 +1,528 @@
+/// Conversations without a session id are told apart by their turns: each one reduced to what a client
+/// resends unchanged, then hashed. Thinking, signatures, timestamps and ids in instructions don't count.
+namespace router.turns
+
+const LARGE: u64 = 16_384
+const SAMPLE: u64 = 12_288
+const MOST_TURNS: u64 = 4096
+const MOST_PARTS: u64 = 256
+/// How many of the last turns are compared when a client has compacted its history.
+pub const TAIL: u64 = 32
+
+pub struct Part { pub kind: str, pub mime: str = "", pub value: Vec<u8>, pub digest: str = "", pub size: u64 = 0, pub sampled: bool = false }
+pub struct Turn { pub role: str, pub parts: Vec<Part> }
+
+pub fn role(raw: str) -> str {
+    let r = router.text.key(raw)
+    match r {
+        "system" | "developer" => "system",
+        "assistant" | "model" | "ai" => "assistant",
+        "tool" | "function" => "tool",
+        _ => r,
+    }
+}
+
+priv fn present(b: [u8], o: router.json.Node, name: str) -> bool { router.json.get(b, o, name).present() }
+priv fn get(b: [u8], o: router.json.Node, name: str) -> router.json.Node { router.json.get(b, o, name) }
+priv fn low(b: [u8], o: router.json.Node, name: str) -> str { router.text.key(router.json.text(b, get(b, o, name))) }
+
+/// The turns of a request body, in the shape `format` gives them; an empty format is guessed.
+pub fn read(format: str, b: [u8]) -> Vec<Turn> {
+    let turns: Vec<Turn> = []
+    if b.len() == 0 { return turns }
+    let root = router.json.parse(b)
+    if !root.exists() { return turns }
+    let f = router.text.key(if format == "" { guess(b, root) } else { format.clone() })
+    if f == "claude" { messages(b, root, true, mut turns) }
+    else if f == "gemini" || f == "antigravity" { gemini(b, root, mut turns) }
+    else if f == "interactions" { interactions(b, root, mut turns) }
+    else if f == "openai-response" || f == "codex" { responses(b, root, mut turns) }
+    else { messages(b, root, false, mut turns) }
+    let out: Vec<Turn> = []
+    for t in turns {
+        let n = normal(t)
+        if n.role != "" && !n.parts.is_empty() { out.push(n) }
+    }
+    out
+}
+
+priv fn guess(b: [u8], doc: router.json.Node) -> str {
+    let inner = get(b, doc, "request")
+    let root = if inner.is_object() && !present(b, doc, "contents") { inner } else { doc }
+    if get(b, root, "contents").is_array() || present(b, root, "systemInstruction") || present(b, root, "system_instruction") { return "gemini" }
+    if present(b, root, "instructions") { return "openai-response" }
+    let input = get(b, root, "input")
+    if input.present() {
+        if input.is_text() { return "interactions" }
+        let at: u64 = 0
+        if input.is_array() { while router.json.next(b, input, mut at) is .Some(m) {
+            let kind = low(b, m.value, "type")
+            if kind.contains("user_input") || kind.contains("instruction") { return "interactions" }
+        } } else {
+            let kind = low(b, input, "type")
+            if kind.contains("user_input") || kind.contains("instruction") { return "interactions" }
+        }
+        return "openai-response"
+    }
+    if present(b, root, "system") { "claude" } else { "openai" }
+}
+
+priv fn add(mut turns: Vec<Turn>, role: str, move parts: Vec<Part>) {
+    if turns.len() >= MOST_TURNS || parts.is_empty() { return }
+    let kept: Vec<Part> = []
+    extend(mut kept, move parts)
+    turns.push(Turn { role: role.clone(), parts: kept })
+}
+
+priv fn messages(b: [u8], root: router.json.Node, system: bool, mut turns: Vec<Turn>) {
+    if system {
+        let s = get(b, root, "system")
+        if s.present() { add(mut turns, "system", parts(b, s, true)) }
+    }
+    let list = get(b, root, "messages")
+    if !list.is_tree() { message(b, list, mut turns); return }
+    let at: u64 = 0
+    while turns.len() < MOST_TURNS && router.json.next(b, list, mut at) is .Some(m) { message(b, m.value, mut turns) }
+}
+
+priv fn message(b: [u8], v: router.json.Node, mut turns: Vec<Turn>) {
+    let r = role(router.json.text(b, get(b, v, "role")))
+    if r == "" { r = "unknown" }
+    let mask = r == "system"
+    let content = get(b, v, "content")
+    let p = parts(b, content, mask)
+    for name in ["tool_calls", "tool_call", "function_call", "tool_use"] {
+        let call = get(b, v, name)
+        if call.present() { p.append_move(parts(b, call, mask)) }
+    }
+    if p.is_empty() && !content.exists() { p = parts(b, v, mask) }
+    add(mut turns, r, p)
+}
+
+priv fn responses(b: [u8], root: router.json.Node, mut turns: Vec<Turn>) {
+    let notes = get(b, root, "instructions")
+    if notes.present() { add(mut turns, "system", parts(b, notes, true)) }
+    let input = get(b, root, "input")
+    if !input.present() { return }
+    if !input.is_tree() {
+        if input.is_text() { add(mut turns, "user", parts(b, input, false)) } else { response_item(b, input, mut turns) }
+        return
+    }
+    let at: u64 = 0
+    while turns.len() < MOST_TURNS && router.json.next(b, input, mut at) is .Some(m) { response_item(b, m.value, mut turns) }
+}
+
+priv fn response_item(b: [u8], item: router.json.Node, mut turns: Vec<Turn>) {
+    let kind = low(b, item, "type")
+    if kind == "reasoning" || kind == "response.output_text" { return }
+    let r = role(router.json.text(b, get(b, item, "role")))
+    if r == "" {
+        r = if kind.contains("function_call_output") || kind.contains("tool_result") { "tool" }
+            else if kind.contains("function_call") || kind.contains("tool_call") { "assistant" }
+            else if kind.contains("compaction") { "system" } else { "unknown" }
+    }
+    with_content(b, item, "content", r, mut turns)
+}
+
+priv fn with_content(b: [u8], item: router.json.Node, name: str, r: str, mut turns: Vec<Turn>) {
+    let content = get(b, item, name)
+    let p = parts(b, content, r == "system")
+    if p.is_empty() && !content.exists() { p = parts(b, item, r == "system") }
+    add(mut turns, r, p)
+}
+
+priv fn gemini(b: [u8], doc: router.json.Node, mut turns: Vec<Turn>) {
+    let inner = get(b, doc, "request")
+    let root = if inner.is_object() && !present(b, doc, "contents") { inner } else { doc }
+    let cached = get(b, root, "cachedContent")
+    if !cached.present() { cached = get(b, root, "cached_content") }
+    if cached.present() {
+        let p = text_part(b, cached, false)
+        p.kind = "resource"
+        add(mut turns, "system", [p])
+    }
+    let system = get(b, root, "systemInstruction")
+    if !system.present() { system = get(b, root, "system_instruction") }
+    if system.present() { add(mut turns, "system", parts(b, system, true)) }
+    let contents = get(b, root, "contents")
+    if !contents.is_array() { return }
+    let at: u64 = 0
+    while turns.len() < MOST_TURNS && router.json.next(b, contents, mut at) is .Some(m) {
+        let r = role(router.json.text(b, get(b, m.value, "role")))
+        with_content(b, m.value, "parts", if r == "" { "user" } else { r }, mut turns)
+    }
+}
+
+priv fn interactions(b: [u8], root: router.json.Node, mut turns: Vec<Turn>) {
+    let system = get(b, root, "system_instruction")
+    if !system.present() { system = get(b, root, "systemInstruction") }
+    if system.present() { add(mut turns, "system", parts(b, system, true)) }
+    interaction(b, get(b, root, "input"), "", mut turns)
+}
+
+priv fn inherited(from: str) -> str {
+    let r = role(from)
+    if r == "" { "user" } else { r }
+}
+
+priv fn interaction(b: [u8], v: router.json.Node, from: str, mut turns: Vec<Turn>) {
+    if !v.present() || turns.len() >= MOST_TURNS { return }
+    if !v.is_object() {
+        if v.is_array() {
+            let at: u64 = 0
+            while turns.len() < MOST_TURNS && router.json.next(b, v, mut at) is .Some(m) { interaction(b, m.value, from, mut turns) }
+            return
+        }
+        let r = inherited(from)
+        add(mut turns, r, parts(b, v, r == "system"))
+        return
+    }
+    let own = role(router.json.text(b, get(b, v, "role")))
+    let steps = get(b, v, "steps")
+    if steps.is_array() {
+        let at: u64 = 0
+        let next = if own == "" { from.clone() } else { own }
+        while turns.len() < MOST_TURNS && router.json.next(b, steps, mut at) is .Some(m) { interaction(b, m.value, next, mut turns) }
+        return
+    }
+    let kind = low(b, v, "type")
+    let r = if own != "" { own }
+        else if kind.contains("system") || kind.contains("developer") { "system" }
+        else if kind.contains("user") { "user" }
+        else if kind.contains("model") || kind.contains("assistant") { "assistant" }
+        else if kind.contains("tool") || kind.contains("function") { "tool" }
+        else { inherited(from) }
+    with_content(b, v, "content", r, mut turns)
+}
+
+priv fn hidden(b: [u8], v: router.json.Node) -> bool {
+    if !v.is_object() { return false }
+    let kind = low(b, v, "type")
+    kind == "thinking" || kind == "thought" || kind.contains("reasoning") || get(b, v, "thought").kind is .True
+}
+
+priv fn is_tool(kind: str) -> bool { kind.contains("tool") || kind.contains("function_call") || kind == "function" }
+
+priv fn is_media(b: [u8], v: router.json.Node) -> bool {
+    for name in ["image_url", "inlineData", "inline_data", "fileData", "file_data", "source"] { if present(b, v, name) { return true } }
+    false
+}
+
+priv fn gemini_tool(b: [u8], v: router.json.Node) -> str {
+    if present(b, v, "functionCall") || present(b, v, "function_call") { return "tool:function_call" }
+    if present(b, v, "functionResponse") || present(b, v, "function_response") { return "tool:function_response" }
+    ""
+}
+
+priv fn parts(b: [u8], v: router.json.Node, mask: bool) -> Vec<Part> {
+    if !v.present() { return [] }
+    if v.is_text() { return [text_part(b, v, mask)] }
+    if !v.is_tree() { return [Part { kind: "value", value: b[v.from..v.to].to_vec(), size: v.to - v.from }] }
+    if v.is_array() {
+        let out: Vec<Part> = []
+        let dropped: u64 = 0
+        let at: u64 = 0
+        while router.json.next(b, v, mut at) is .Some(m) {
+            if !m.value.present() { continue }
+            if out.len() >= MOST_PARTS { dropped += 1; continue }
+            extend(mut out, parts(b, m.value, mask))
+        }
+        more(mut out, dropped)
+        return out
+    }
+    if hidden(b, v) { return [] }
+    let call = gemini_tool(b, v)
+    let text = get(b, v, "text")
+    if call != "" {
+        let out: Vec<Part> = []
+        if text.is_text() {
+            let p = text_part(b, text, mask)
+            if !p.value.is_empty() { out.push(p) }
+        }
+        out.push(json_part(call, steady(b, v, true)))
+        return out
+    }
+    let kind = low(b, v, "type")
+    let content = get(b, v, "content")
+    let inner = get(b, v, "parts")
+    if text.is_text() {
+        let p = text_part(b, text, mask)
+        if !p.value.is_empty() || (!content.present() && !inner.present() && !is_tool(kind) && !is_media(b, v)) { return [p] }
+    }
+    if content.present() { return parts(b, content, mask) }
+    if inner.present() { return parts(b, inner, mask) }
+    if (kind == "input_text" || kind == "output_text" || kind == "text") && text.present() { return [text_part(b, text, mask)] }
+    if is_tool(kind) { return [json_part("tool:$kind", steady(b, v, false))] }
+    if is_media(b, v) { return [json_part("media", steady(b, v, false))] }
+    if content.exists() || inner.exists() { return [] }
+    [json_part("json", steady(b, v, false))]
+}
+
+priv fn cut_down(kind: str, whole: [u8]) -> Part {
+    Part { kind: kind.clone(), value: sample(whole), digest: router.text.hex(std.crypto.sha256(whole)), size: whole.len(), sampled: true }
+}
+
+priv fn text_part(b: [u8], v: router.json.Node, mask: bool) -> Part {
+    let t = std.bytes.of_str(tidy(router.json.text(b, v), mask))
+    if t.len() > LARGE { return cut_down("text", t) }
+    Part { kind: "text", size: t.len(), value: t }
+}
+
+priv fn json_part(kind: str, raw: [u8]) -> Part {
+    if raw.len() > LARGE { return cut_down(kind, raw) }
+    let value = router.json.compact(raw) ?? raw.to_vec()
+    Part { kind: kind.clone(), size: value.len(), value }
+}
+
+/// The third, the middle and the end of something long.
+priv fn sample(v: [u8]) -> Vec<u8> {
+    if v.len() <= SAMPLE { return v.to_vec() }
+    let third = SAMPLE / 3
+    let middle = (v.len() - third) / 2
+    let out: Vec<u8> = []
+    for c in v[0..third] { out.push(c) }
+    for c in v[middle..middle + third] { out.push(c) }
+    for c in v[v.len() - (SAMPLE - third * 2)..v.len()] { out.push(c) }
+    out
+}
+
+/// An object's text without the thought signatures that change on every reply.
+priv fn steady(b: [u8], v: router.json.Node, without_text: bool) -> Vec<u8> {
+    if !v.is_object() { return b[v.from..v.to].to_vec() }
+    rebuilt(b, v, if without_text { 1 } else { 0 }) ?? []
+}
+
+/// Level 0 and 1 are a part (1 leaves its text out), 2 its `extra_content`, 3 that object's `google`.
+priv fn rebuilt(b: [u8], v: router.json.Node, level: u32) -> Option<Vec<u8>> {
+    let out: Vec<u8> = ['{']
+    let at: u64 = 0
+    while router.json.next(b, v, mut at) is .Some(m) {
+        let name = router.json.text(b, m.key)
+        if name == "thoughtSignature" || name == "thought_signature" || (level == 1 && name == "text") { continue }
+        let below: u32 = if level < 2 && (name == "extra_content" || name == "extraContent") { 2 } else if level == 2 && name == "google" { 3 } else { 0 }
+        let inner = b[m.value.from..m.value.to].to_vec()
+        if below > 0 && m.value.is_object() {
+            let .Some(kept) = rebuilt(b, m.value, below) else { continue }
+            inner = kept
+        }
+        if out.len() > 1 { out.push(',') }
+        for c in b[m.key.from..m.key.to] { out.push(c) }
+        out.push(':')
+        for c in inner { out.push(c) }
+    }
+    if level >= 2 && out.len() == 1 { return .None }
+    out.push('}')
+    .Some(out)
+}
+
+priv fn marks_rest(p: Part) -> bool { p.kind == "value" && std.text.from_utf8_lossy(p.value).starts_with("<truncated:") }
+
+priv fn more(mut parts: Vec<Part>, dropped: u64) {
+    if dropped == 0 { return }
+    let n = parts.len()
+    let total = if n > 0 && marks_rest(parts[n - 1]) { parts[n - 1].size + dropped } else { dropped }
+    if n > 0 && marks_rest(parts[n - 1]) { parts.truncate(n - 1) }
+    parts.push(Part { kind: "value", value: std.bytes.of_str("<truncated:$total parts>"), size: total })
+}
+
+/// Appends up to the limit, and counts what is left out in a marker at the end.
+priv fn extend(mut parts: Vec<Part>, move added: Vec<Part>) {
+    let left: u64 = 0
+    let n = added.len()
+    if n > 0 && marks_rest(added[n - 1]) { left = added[n - 1].size; added.truncate(n - 1) }
+    let space = if parts.len() < MOST_PARTS { MOST_PARTS - parts.len() } else { 0 }
+    if added.len() > space { left += added.len() - space; added.truncate(space) }
+    parts.append_move(move added)
+    more(mut parts, left)
+}
+
+priv fn normal(t: Turn) -> Turn {
+    let r = role(t.role)
+    let kept: Vec<Part> = []
+    for p in t.parts {
+        if p.value.is_empty() { continue }
+        let q = p.clone()
+        q.kind = router.text.key(q.kind)
+        if q.size == 0 { q.size = q.value.len() }
+        if q.kind == "text" {
+            if r == "system" || !q.sampled { q.value = std.bytes.of_str(tidy(std.text.from_utf8_lossy(q.value), r == "system")) }
+            if !q.sampled { q.size = q.value.len() }
+        }
+        if !q.value.is_empty() { kept.push(q) }
+    }
+    let parts: Vec<Part> = []
+    extend(mut parts, move kept)
+    // Parallel tool calls come back in any order.
+    let places: Vec<u64> = []
+    let tools: Vec<Part> = []
+    for i in 0..parts.len() { if parts[i].kind.starts_with("tool:") || parts[i].kind.contains("function_call") { places.push(i); tools.push(parts[i].clone()) } }
+    if tools.len() > 1 {
+        tools.sort_by { a, b =>
+            let o = a.value.cmp(b.value)
+            if o is .Equal { a.digest.cmp(b.digest) } else { o }
+        }
+        for i in 0..places.len() { parts[places[i]] = tools[i].clone() }
+    }
+    Turn { role: r, parts }
+}
+
+priv fn put(mut h: std.crypto.Sha256, v: [u8]) {
+    h.update(std.bytes.of_str("${v.len()}:"))
+    h.update(v)
+    h.update(b"\x00")
+}
+
+pub fn fingerprint(turn: Turn) -> str {
+    let t = normal(turn)
+    let h = std.crypto.Sha256.new()
+    put(mut h, std.bytes.of_str("cpa-session-turn-v1"))
+    put(mut h, std.bytes.of_str(t.role))
+    for p in t.parts {
+        put(mut h, std.bytes.of_str(p.kind))
+        put(mut h, std.bytes.of_str(router.text.key(p.mime)))
+        put(mut h, std.bytes.of_str("${p.size}"))
+        if t.role != "system" || !p.sampled { put(mut h, std.bytes.of_str(p.digest)) }
+        if !p.sampled && (p.size > LARGE || p.value.len() > LARGE) { put(mut h, sample(p.value)) } else { put(mut h, p.value) }
+    }
+    router.text.hex(h.finish())
+}
+
+/// What the matcher compares: a hash per turn, how many turns must match, the last ones again, and a
+/// hash of the instructions.
+@derive(Eq, Hash)
+pub struct Trail { pub marks: Vec<str> = [], pub least: u64 = 0, pub tail: Vec<str> = [], pub setting: str = "" }
+
+pub fn trail(turns: Vec<Turn>) -> Trail {
+    let t = Trail {}
+    let h = std.crypto.Sha256.new()
+    let instructed = false
+    for i in 0..turns.len() {
+        let m = fingerprint(turns[i])
+        if role(turns[i].role) == "system" { put(mut h, std.bytes.of_str(m)); instructed = true } else if t.least == 0 { t.least = i + 1 }
+        t.marks.push(m)
+    }
+    t.tail = ending(t.marks)
+    if instructed { t.setting = router.text.hex(h.finish()) }
+    t
+}
+
+pub fn ending(marks: Vec<str>) -> Vec<str> { if marks.len() > TAIL { marks.slice(marks.len() - TAIL, marks.len()) } else { marks.clone() } }
+
+/// The hash of the instructions as far as the marks alone can tell.
+pub fn setting(marks: Vec<str>, least: u64) -> str {
+    if least <= 1 || marks.is_empty() { return "" }
+    let h = std.crypto.Sha256.new()
+    for i in 0..std.num.min(least - 1, marks.len()) { put(mut h, std.bytes.of_str(marks[i])) }
+    router.text.hex(h.finish())
+}
+
+// Text.
+
+priv fn blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 }
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn hexed(c: u8) -> bool { digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+priv fn wordy(c: u8) -> bool { digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+priv fn edge(b: [u8], i: u64) -> bool { (i > 0 && wordy(b[i - 1])) != (i < b.len() && wordy(b[i])) }
+
+priv fn tidy(raw: str, mask: bool) -> str {
+    let s = unthink(raw.replace("\r\n", "\n").replace("\r", "\n"))
+    if mask { s = masked(masked(s, false), true) }
+    router.text.trim(s)
+}
+
+priv fn tag_at(b: [u8], i: u64, close: bool) -> u64 {
+    for word in (if close { ["</think>", "</thinking>"] } else { ["<think>", "<thinking>"] }) {
+        if i + word.len() > b.len() { continue }
+        let same = true
+        for k in 0..word.len() { if std.text.ascii_lower(b[i + k]) != word.byte(k) { same = false; break } }
+        if same { return word.len() }
+    }
+    0
+}
+
+/// Every `<think>...</think>` and the space around it become one space.
+priv fn unthink(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '<' { i += 1; continue }
+        let opened = tag_at(b, i, false)
+        if opened == 0 { i += 1; continue }
+        let end = i + opened
+        let closed: u64 = 0
+        while end < b.len() {
+            if b[end] == '<' { closed = tag_at(b, end, true); if closed > 0 { break } }
+            end += 1
+        }
+        if closed == 0 { break }
+        end += closed
+        while end < b.len() && blank(b[end]) { end += 1 }
+        let start = i
+        while start > from && blank(b[start - 1]) { start -= 1 }
+        for c in b[from..start] { out.push(c) }
+        out.push(' ')
+        from = end
+        i = end
+    }
+    if from == 0 && out.is_empty() { return s.clone() }
+    for c in b[from..b.len()] { out.push(c) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Whether `b` at `i` looks like `shape`: `d` a digit, `h` a hex digit, `v` 1 to 5, `r` 8, 9, a or b, `t` a T or a space.
+priv fn shaped(b: [u8], i: u64, shape: str) -> bool {
+    if i + shape.len() > b.len() { return false }
+    for k in 0..shape.len() {
+        let c = b[i + k]
+        let want = shape.byte(k)
+        let ok = if want == 'd' { digit(c) } else if want == 'h' { hexed(c) } else if want == 'v' { c >= '1' && c <= '5' }
+            else if want == 'r' { c == '8' || c == '9' || c == 'a' || c == 'b' || c == 'A' || c == 'B' }
+            else if want == 't' { c == 'T' || c == ' ' } else { c == want }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn zone(b: [u8], i: u64) -> u64 {
+    if i < b.len() && b[i] == 'Z' { return i + 1 }
+    if i < b.len() && (b[i] == '+' || b[i] == '-') {
+        if shaped(b, i + 1, "dd:dd") { return i + 6 }
+        if shaped(b, i + 1, "dddd") { return i + 5 }
+    }
+    i
+}
+
+/// The end of a timestamp at `i`, or 0.
+priv fn timestamp(b: [u8], i: u64) -> u64 {
+    if !shaped(b, i, "dddd-dd-ddtdd:dd:dd") { return 0 }
+    let plain = i + 19
+    let fraction = plain
+    if fraction + 1 < b.len() && b[fraction] == '.' && digit(b[fraction + 1]) {
+        fraction += 1
+        while fraction < b.len() && digit(b[fraction]) { fraction += 1 }
+    }
+    for end in [zone(b, fraction), fraction, zone(b, plain), plain] { if edge(b, end) { return end } }
+    0
+}
+
+priv fn masked(s: str, uuids: bool) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if !hexed(b[i]) || !edge(b, i) { i += 1; continue }
+        let end: u64 = if !uuids { timestamp(b, i) }
+            else if shaped(b, i, "hhhhhhhh-hhhh-vhhh-rhhh-hhhhhhhhhhhh") && edge(b, i + 36) { i + 36 } else { 0 }
+        if end == 0 { i += 1; continue }
+        for c in b[from..i] { out.push(c) }
+        router.json.push(mut out, if uuids { "<uuid>" } else { "<timestamp>" })
+        from = end
+        i = end
+    }
+    if from == 0 { return s.clone() }
+    for c in b[from..b.len()] { out.push(c) }
+    std.text.from_utf8_lossy(out)
+}

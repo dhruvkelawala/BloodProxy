@@ -1,0 +1,281 @@
+package openai
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	blood "github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+)
+
+var toolNames = []string{"shell", "apply_patch", "mcp__server__" + strings.Repeat("very_long_name", 6), "mcp__very_long_namevery_long_namevery_long_namevery_long_namever", "with space", "with_space"}
+
+func toolsFor(r *rand.Rand, claude bool) string {
+	var out []string
+	for i := r.Intn(4); i > 0; i-- {
+		n := blood.Pick(r, toolNames...)
+		if claude {
+			out = append(out, blood.Pick(r, `{"name":"`+n+`","input_schema":{"type":"object"}}`, `{"type":"custom","name":"`+n+`","input_schema":{}}`, `{"type":"web_search_20250305","name":"web_search"}`))
+		} else {
+			out = append(out, blood.Pick(r, `{"type":"function","function":{"name":"`+n+`"}}`, `{"type":"custom","custom":{"name":"`+n+`"}}`, `{"type":"custom","name":"`+n+`"}`))
+		}
+	}
+	return "[" + strings.Join(out, ",") + "]"
+}
+
+// itemsAnswer is a Codex answer full of messages, tool calls, reasoning and images.
+func itemsAnswer(r *rand.Rand) string {
+	var b strings.Builder
+	add := func(data string) { b.WriteString(event(r, data)) }
+	tier := maybeField(r, 1, `,"service_tier":"priority"`)
+	if r.Intn(12) > 0 {
+		add(`{"type":"response.created"` + tier + `,"response":{"id":"resp_1","created_at":1790000001,"model":"gpt-6-luna","status":"in_progress","output":[]}}`)
+	}
+	text := func() string { return blood.Pick(r, `"hi "`, `"é🙂"`, `""`, `"a\n\n"`, `"b\n"`, `"`+blood.Soup(r, 4)+`"`) }
+	note := func() string {
+		return fmt.Sprintf(`{"type":"%s","url":"%s","title":"t<b>","start_index":%d,"end_index":%d%s}`, blood.Pick(r, "url_citation", "url_citation", "url_citation", "file_citation"), blood.Pick(r, "https://a", "https://b", ""), r.Intn(3), 1+r.Intn(4), maybeField(r, 3, `,"id":"n1"`))
+	}
+	key := func(kind string, i int) string {
+		s := ""
+		if r.Intn(8) > 0 {
+			s += fmt.Sprintf(`,"item_id":"%s_%d"`, kind, i)
+		}
+		if r.Intn(8) > 0 {
+			s += fmt.Sprintf(`,"output_index":%d`, i)
+		}
+		return s
+	}
+	n := 1 + r.Intn(4)
+	var done []string
+	if r.Intn(6) == 0 {
+		// Interleaved: events of different items in any order.
+		var all []string
+		for i := 0; i < n; i++ {
+			all = append(all, itemEvents(r, i, key, text, note, &done)...)
+		}
+		r.Shuffle(len(all), func(i, j int) { all[i], all[j] = all[j], all[i] })
+		for _, e := range all {
+			add(e)
+		}
+	} else {
+		for i := 0; i < n; i++ {
+			for _, e := range itemEvents(r, i, key, text, note, &done) {
+				add(e)
+			}
+		}
+	}
+	usage := blood.Pick(r, `{"input_tokens":10,"output_tokens":5,"total_tokens":15}`, `{"input_tokens":10,"input_tokens_details":{"cached_tokens":4,"cache_write_tokens":2},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":2},"total_tokens":15}`, `{"input_tokens":10,"input_tokens_details":{"cached_tokens":4,"cache_write_tokens":-2}}`, `null`)
+	output := blood.Pick(r, `[]`, `[`+strings.Join(done, ",")+`]`, `[`+strings.Join(done, ",")+`]`)
+	switch k := r.Intn(12); {
+	case k < 8:
+		add(`{"type":"response.completed","response":{"id":"resp_1","status":"completed"` + tier + maybeField(r, 8, `,"created_at":1790000001,"model":"gpt-6-luna"`) + `,"output":` + output + `,"usage":` + usage + `}}`)
+	case k < 10:
+		add(`{"type":"response.incomplete","response":{"id":"resp_1","status":"incomplete","created_at":1,"incomplete_details":{"reason":"` + blood.Pick(r, "max_output_tokens", "content_filter", "x", "max_tokens") + `"},"output":` + output + `,"usage":` + usage + `}}`)
+	case k == 10:
+		add(`{"type":"response.failed","response":{"id":"resp_1","status":"failed","error":` + randomError(r) + `}}`)
+	}
+	return b.String()
+}
+
+func maybeField(r *rand.Rand, p int, s string) string {
+	if r.Intn(10) < p {
+		return s
+	}
+	return ""
+}
+
+func itemEvents(r *rand.Rand, i int, key func(string, int) string, text, note func() string, done *[]string) []string {
+	var out []string
+	add := func(p int, format string, a ...any) {
+		if r.Intn(10) < p {
+			out = append(out, fmt.Sprintf(format, a...))
+		}
+	}
+	id := maybeField(r, 9, fmt.Sprintf(`,"id":"%%s_%d"`, i))
+	index := maybeField(r, 9, fmt.Sprintf(`,"output_index":%d`, i))
+	withID := func(kind string) string { return strings.ReplaceAll(id, "%s", kind) }
+	switch r.Intn(8) {
+	case 0, 1, 2, 3:
+		phase := blood.Pick(r, "", "", `,"phase":"commentary"`, `,"phase":"final_answer"`)
+		add(8, `{"type":"response.output_item.added"%s,"item":{"type":"message"%s%s,"role":"assistant","content":[]}}`, index, withID("msg"), phase)
+		add(6, `{"type":"response.content_part.added"%s,"part":{"type":"output_text","text":""}}`, key("msg", i))
+		for k := r.Intn(4); k > 0; k-- {
+			add(9, `{"type":"%s"%s,"delta":%s}`, blood.Pick(r, "response.output_text.delta", "response.output_text.delta", "response.refusal.delta"), key("msg", i), text())
+			add(2, `{"type":"response.output_text.annotation.added"%s,"annotation":%s}`, key("msg", i), note())
+		}
+		add(5, `{"type":"response.output_text.done"%s,"text":"x"%s}`, key("msg", i), maybeField(r, 3, `,"annotations":[`+note()+`]`))
+		add(4, `{"type":"response.content_part.done"%s,"part":{"type":"output_text","text":"x","annotations":[%s]}}`, key("msg", i), note())
+		item := fmt.Sprintf(`{"type":"message"%s%s,"role":"assistant","content":[%s]}`, withID("msg"), phase, blood.Pick(r, `{"type":"output_text","text":`+text()+`}`, `{"type":"output_text","text":`+text()+`,"annotations":[`+note()+`,`+note()+`]},{"type":"refusal","refusal":"no"}`, `{"type":"refusal","text":"t"}`, ``))
+		*done = append(*done, item)
+		add(9, `{"type":"response.output_item.done"%s,"item":%s}`, index, item)
+	case 4:
+		add(8, `{"type":"response.output_item.added"%s,"item":{"type":"reasoning"%s,"summary":[]}}`, index, withID("rs"))
+		add(6, `{"type":"response.reasoning_summary_part.added"%s,"summary_index":0,"part":{"type":"summary_text","text":""}}`, key("rs", i))
+		for k := r.Intn(3); k > 0; k-- {
+			add(9, `{"type":"%s"%s,"delta":%s}`, blood.Pick(r, "response.reasoning_summary_text.delta", "response.reasoning_text.delta"), key("rs", i), text())
+		}
+		add(7, `{"type":"%s"%s,"text":"x"}`, blood.Pick(r, "response.reasoning_summary_text.done", "response.reasoning_text.done"), key("rs", i))
+		add(6, `{"type":"response.reasoning_summary_part.done"%s,"summary_index":0,"part":{"type":"summary_text","text":"x"}}`, key("rs", i))
+		item := fmt.Sprintf(`{"type":"reasoning"%s,"summary":[{"type":"summary_text","text":%s},{"type":"summary_text","text":%s}]%s%s}`, withID("rs"), text(), text(), maybeField(r, 3, `,"content":[{"type":"reasoning_text","text":"deep"}]`), maybeField(r, 6, `,"encrypted_content":"`+blood.Pick(r, "gAAAAsealed", "")+`"`))
+		*done = append(*done, item)
+		add(9, `{"type":"response.output_item.done"%s,"item":%s}`, index, item)
+	case 5, 6:
+		name := blood.Pick(r, toolNames...)
+		custom := r.Intn(3) == 0
+		kind, ev, field := "function_call", "response.function_call_arguments", "arguments"
+		if custom {
+			kind, ev, field = "custom_tool_call", "response.custom_tool_call_input", "input"
+		}
+		full := blood.Pick(r, `"{\"a\":1}"`, `"*** Begin Patch\n*** End Patch"`, `""`, `"{\"path\":\"é\"}"`)
+		add(8, `{"type":"response.output_item.added"%s,"item":{"type":"%s"%s,"call_id":"call_%d","name":"%s","%s":""}}`, index, kind, withID("fc"), i, name, field)
+		for k := r.Intn(3); k > 0; k-- {
+			add(9, `{"type":"%s.delta"%s,"delta":%s}`, ev, key("fc", i), blood.Pick(r, `"{\"a\":"`, `"1}"`, `""`, `"\n<x>"`))
+		}
+		add(8, `{"type":"%s.done"%s,"%s":%s}`, ev, key("fc", i), field, full)
+		item := fmt.Sprintf(`{"type":"%s"%s,"call_id":"call_%d","name":"%s","%s":%s}`, kind, withID("fc"), i, name, field, full)
+		*done = append(*done, item)
+		add(9, `{"type":"response.output_item.done"%s,"item":%s}`, index, item)
+	case 7:
+		if r.Intn(2) == 0 {
+			add(8, `{"type":"response.image_generation_call.partial_image"%s,"output_format":"%s","partial_image_b64":"%s"}`, key("ig", i), blood.Pick(r, "png", "jpeg", "", "image/x", "WEBP"), blood.Pick(r, "AAAA", "BBBB", ""))
+			item := fmt.Sprintf(`{"type":"image_generation_call"%s,"output_format":"png","result":"%s"}`, withID("ig"), blood.Pick(r, "AAAA", "BBBB", ""))
+			*done = append(*done, item)
+			add(9, `{"type":"response.output_item.done"%s,"item":%s}`, index, item)
+			break
+		}
+		add(9, `{"type":"response.output_item.added"%s,"item":{"type":"web_search_call"%s,"status":"in_progress"}}`, index, withID("ws"))
+		add(5, `{"type":"response.web_search_call.searching"%s}`, key("ws", i))
+		item := fmt.Sprintf(`{"type":"web_search_call"%s,"status":"completed","action":%s}`, withID("ws"), blood.Pick(r, `{"type":"search","query":"q <b>"}`, `{"type":"search","queries":["a","b"]}`, `{"type":"open_page","url":"https://a"}`, `{}`, `{"type":"search","query":"q","sources":[{"type":"url","url":"https://s"}]}`))
+		*done = append(*done, item)
+		add(9, `{"type":"response.output_item.done"%s,"item":%s}`, index, item)
+	}
+	return out
+}
+
+// chatHandlerOutput is what handleStreamingResponse writes for these chunks, and the HTTP error it sends
+// when the first thing it sees is a failure.
+func chatHandlerOutput(h *OpenAIAPIHandler, chunks [][]byte, failed *interfaces.ErrorMessage) (string, *interfaces.ErrorMessage) {
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "/", nil)
+	if len(chunks) == 0 {
+		if failed != nil {
+			return "", failed
+		}
+		return "data: [DONE]\n\n", nil
+	}
+	fmt.Fprintf(c.Writer, "data: %s\n\n", string(chunks[0]))
+	if chunkTerminalError(chunks[0]) != nil {
+		return w.Body.String(), nil
+	}
+	// Unbuffered, so that a failure comes after every chunk, as it does from the executor.
+	data, errs := make(chan []byte), make(chan *interfaces.ErrorMessage, 1)
+	go func() {
+		defer close(data)
+		for _, x := range chunks[1:] {
+			select {
+			case data <- x:
+			case <-time.After(time.Minute):
+				return
+			}
+		}
+		if failed != nil {
+			errs <- failed
+		}
+	}()
+	h.handleStreamResult(c, c.Writer, func(error) {}, data, errs, chunkHasFinishReason(chunks[0]))
+	return w.Body.String(), nil
+}
+
+func collect(res *cliproxyexecutor.StreamResult) (chunks [][]byte, failed *interfaces.ErrorMessage) {
+	for c := range res.Chunks {
+		if c.Err != nil {
+			status, _ := statusAndText(c.Err)
+			failed = &interfaces.ErrorMessage{StatusCode: status, Error: c.Err}
+			break
+		}
+		if len(c.Payload) > 0 {
+			chunks = append(chunks, c.Payload)
+		}
+	}
+	return chunks, orEmpty(chunks, failed)
+}
+
+// learnt compares what the router is told once a stream has failed, whether or not it had begun.
+func learnt(d *blood.Diff, name, in string, failed *interfaces.ErrorMessage, got string) {
+	if failed != nil {
+		d.Same(name, in, fmt.Sprint(failed.StatusCode), strings.Split(got, " ")[0])
+	}
+}
+
+// orEmpty is what the auth manager makes of a stream that ends without a payload or an error.
+func orEmpty(chunks [][]byte, failed *interfaces.ErrorMessage) *interfaces.ErrorMessage {
+	if len(chunks) == 0 && failed == nil {
+		return &interfaces.ErrorMessage{StatusCode: 500, Error: &cliproxyauth.Error{Code: "empty_stream", Message: "upstream stream closed before first payload"}}
+	}
+	return failed
+}
+
+var createdNow = regexp.MustCompile(`"created":\d{10}`)
+
+func TestBloodCodexChat(t *testing.T) {
+	gin.SetMode(gin.ReleaseMode)
+	d := blood.NewDiff(t)
+	r := rand.New(rand.NewSource(31))
+	ex := executor.NewCodexExecutor(&config.Config{})
+	h := NewOpenAIAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
+	for i := 0; i < blood.N(); i++ {
+		body := []byte(`{"model":"gpt-6-luna","stream":true,"messages":[{"role":"user","content":"hi"}],"tools":` + toolsFor(r, false) + `}`)
+		s := itemsAnswer(r)
+		if r.Intn(5) == 0 {
+			s = codexAnswer(r)
+		}
+		wire := &fakeWire{status: 200, chunks: cut(r, s)}
+		args := append([][]byte{body, []byte("gpt-6-luna")}, wire.chunks...)
+		got := blood.Call("codex.chat.stream", args...)
+		in := fmt.Sprintf("%s\n%s", body, s)
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(wire))
+		opts := cliproxyexecutor.Options{Stream: true, SourceFormat: sdktranslator.FormatOpenAI, OriginalRequest: body, Headers: http.Header{}}
+		res, err := ex.ExecuteStream(ctx, codexAuth(), cliproxyexecutor.Request{Model: "gpt-6-luna", Payload: body}, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunks, failed := collect(res)
+		want, first := chatHandlerOutput(h, chunks, failed)
+		learnt(d, "chat.status", in, failed, string(got[1]))
+		d.Same("chat.stream", in, want, string(got[0]))
+		if first != nil {
+			d.Same("chat.first", in, fmt.Sprintf("%d %s", first.StatusCode, first.Error), string(got[1]))
+		}
+		wire = &fakeWire{status: 200, chunks: cut(r, s)}
+		ctx = context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(wire))
+		opts.Stream = false
+		whole, err := ex.Execute(ctx, codexAuth(), cliproxyexecutor.Request{Model: "gpt-6-luna", Payload: body}, opts)
+		got = blood.Call("codex.chat.whole", []byte(s), body)
+		msg := ""
+		if err != nil {
+			status, text := statusAndText(err)
+			msg = fmt.Sprintf("%d %s", status, text)
+		}
+		d.Same("chat.whole.error", in, msg, string(got[1]))
+		d.Same("chat.whole", in, createdNow.ReplaceAllString(string(whole.Payload), `"created":0`), createdNow.ReplaceAllString(string(got[0]), `"created":0`))
+	}
+	d.Done()
+	_ = errors.New
+}

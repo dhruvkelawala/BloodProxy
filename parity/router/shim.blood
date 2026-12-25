@@ -1,0 +1,405 @@
+/// One entry point for every function under test: `op` names it, `ask` is its arguments as JSON and
+/// `body` a request body or other raw bytes. The answer is JSON. The return value is the length needed;
+/// when that is more than `out` holds, nothing was written.
+///
+/// Nothing is kept between calls. Go's stateful types send every operation so far, each with its time.
+namespace router_parity
+
+@export("bp_router")
+pub fn call(op: [u8], ask: [u8], body: [u8], mut out: [u8]) -> i64 {
+    let name = std.text.from_utf8_lossy(op)
+    let answer = std.bytes.of_str(run(name, std.text.from_utf8_lossy(ask), body))
+    if answer.len() <= out.len() { for i in 0..answer.len() { out[i] = answer[i] } }
+    answer.len().to_i64()
+}
+
+@derive(std.Json) pub struct Line { pub name: str, pub value: str }
+@derive(std.Json) pub struct Who { pub headers: Vec<Line> = [], pub format: str = "", pub scope: str = "", pub execution: str = "" }
+@derive(std.Json) struct Named { found: bool = false, id: str = "", parent: str = "", root: str = "", aliases: Vec<str> = [], agent: str = "", client: str = "", scope: str = "", fork: bool = false, subagent: bool = false }
+@derive(std.Json) struct Ids { id: str, fallback: str, aliases: Vec<str>, fork: bool }
+@derive(std.Json) struct Texts { s: Vec<str> = [] }
+@derive(std.Json) struct Piece { kind: str, mime: str = "", value: str = "", digest: str = "", size: u64 = 0, sampled: bool = false }
+@derive(std.Json) struct Said { role: str, parts: Vec<Piece> = [] }
+@derive(std.Json) struct Trail { marks: Vec<str> = [], least: u64 = 0, tail: Vec<str> = [], setting: str = "" }
+@derive(std.Json) struct PrefixOp { op: str, now: i64, space: str = "", trail: Trail = Trail {}, account: str = "", session: str = "", since: u64 = 0, fenced: bool = false, sessions: Vec<str> = [] }
+@derive(std.Json) struct PrefixRun { ttl: i64, turns: u64 = 0, groups: u64 = 0, marks: u64 = 0, all: bool = false, ops: Vec<PrefixOp> = [] }
+@derive(std.Json) struct PrefixAnswer { ok: bool = false, account: str = "", last: str = "", session: str = "", bound: str = "", parent: str = "", length: u64 = 0, fork: bool = false, compaction: bool = false, moved: bool = false, kind: str = "", touched: u64 = 0, count: u64 = 0, accounts: Vec<str> = [] }
+
+pub fn read<T: std.Json>(s: str) -> T {
+    std.json.decode<T>(s) catch { std.json.Bad { .. } => { assert false; read<T>(s) } }
+}
+
+pub fn request(w: Who, body: [u8]) -> router.session.Request {
+    let headers: Vec<router.text.Header> = []
+    for h in w.headers { headers.push(router.text.Header { name: h.name.clone(), value: h.value.clone() }) }
+    router.session.Request { headers, body: body.to_vec(), format: w.format.clone(), caller_scope: w.scope.clone(), execution: w.execution.clone() }
+}
+
+priv fn text(body: [u8]) -> str { std.text.from_utf8_lossy(body) }
+priv fn lines(l: Vec<Line>) -> Vec<router.text.Header> {
+    let out: Vec<router.text.Header> = []
+    for h in l { out.push(router.text.Header { name: h.name.clone(), value: h.value.clone() }) }
+    out
+}
+@derive(std.Json) struct Answered { provider: str, status: u32, headers: Vec<Line>, now: i64 }
+@derive(std.Json) struct Failed { status: u32, text: str, retry: Option<i64>, whole: bool, request: bool, busy: bool, code: str, signals: Vec<router.text.Header> }
+@derive(std.Json) struct Policy { kind: str, validation: bool, may: bool, stays: bool, stays_on: bool }
+@derive(std.Json) struct Tie { bound: bool, signed: bool, token: str, warm: bool }
+@derive(std.Json) struct Asked { fault: router.fault.Fault, thrown: router.failure.Failure, model: str, rules: Vec<router.rule.Rule> }
+@derive(std.Json) struct Bits { fault: router.fault.Fault, model: str = "", rules: Vec<router.rule.Rule> = [] }
+@derive(std.Json) struct Probe { op: str, now: i64, recovered: bool = false, failed: bool = false, retry: Option<i64> = .None }
+priv fn checks(ops: Vec<Probe>) -> str {
+    let jobs: Vec<router.recovery.Job> = []
+    let out: Vec<bool> = []
+    for o in ops {
+        match o.op {
+            "start" => router.recovery.started(mut jobs, "a", 0, o.now),
+            "finish" => router.recovery.finished(mut jobs, "a", o.recovered, o.failed, o.retry, o.now),
+            _ => {},
+        }
+        out.push(router.recovery.may_ask(jobs, "a", o.now))
+        out.push(router.recovery.due(jobs, "a", o.now))
+    }
+    std.json.encode(out)
+}
+@derive(std.Json) struct Said_ { status: u32, text: str }
+@derive(std.Json) struct Aimed { accounts: Vec<router.account.Account>, provider: str, only: str }
+@derive(std.Json) struct Renamed { rules: Vec<router.model.Alias>, asked: str }
+@derive(std.Json) struct Renaming { upstream: str, force: bool, shown: str }
+@derive(std.Json) struct Judged { bits: Vec<bool>, code: str, message: str, status: u32, act: str }
+
+priv fn trail(t: Trail) -> router.turns.Trail { router.turns.Trail { marks: t.marks.clone(), least: t.least, tail: t.tail.clone(), setting: t.setting.clone() } }
+
+priv fn unhex(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    for i in 0..b.len() / 2 {
+        let digit: u32 = 0
+        for k in 0..2u64 { let c = b[i * 2 + k]; digit = digit * 16 + (if c <= '9' { c - '0' } else { c - 'a' + 10 }).to_u32() }
+        out.push(digit.to_u8())
+    }
+    out
+}
+
+priv fn run(op: str, ask: str, body: [u8]) -> str {
+    match op {
+        "explicit" => match router.session.explicit(request(read<Who>(ask), body)) {
+            .Some(i) => std.json.encode(Named { found: true, id: i.id, parent: i.parent, root: i.root, aliases: i.aliases, agent: i.agent, client: i.client, scope: i.caller_scope, fork: i.fork, subagent: i.subagent }),
+            .None => std.json.encode(Named {}),
+        },
+        "names" => { let n = router.session.names(request(read<Who>(ask), body)); std.json.encode(Ids { id: n.id, fallback: n.fallback, aliases: n.aliases, fork: n.fork }) },
+        "implied" => { let n = router.session.implied(request(read<Who>(ask), body)); std.json.encode(Ids { id: n.id, fallback: n.fallback, aliases: [], fork: false }) },
+        "derive" => { let w = read<Who>(ask); router.session.derive(w.format, body, w.scope) },
+        "claude_session" => router.session.claude_session(body),
+        "bound" => router.session.bound(read<Texts>(ask).s[0]),
+        "clean" => router.session.clean(read<Texts>(ask).s[0]),
+        "number_of" => { let t = read<Texts>(ask); if router.session.is_number_of(t.s[0], t.s[1]) { "yes" } else { "no" } },
+        "json" => { let t = read<Texts>(ask); let n = router.json.get(body, router.json.parse(body), t.s[0]); router.json.text(body, n) },
+        "json_valid" => if router.json.valid(body) { "yes" } else { "no" },
+        "compact" => match router.json.compact(body) { .Some(b) => std.text.from_utf8_lossy(b), .None => "" },
+        "turns" => {
+            let out: Vec<Said> = []
+            for t in router.turns.read(read<Who>(ask).format, body) {
+                let parts: Vec<Piece> = []
+                for p in t.parts { parts.push(Piece { kind: p.kind.clone(), mime: p.mime.clone(), value: router.text.hex(p.value), digest: p.digest.clone(), size: p.size, sampled: p.sampled }) }
+                out.push(Said { role: t.role.clone(), parts })
+            }
+            std.json.encode(out)
+        },
+        "fingerprint" => {
+            let s = read<Said>(ask)
+            let parts: Vec<router.turns.Part> = []
+            for p in s.parts { parts.push(router.turns.Part { kind: p.kind.clone(), mime: p.mime.clone(), value: unhex(p.value), digest: p.digest.clone(), size: p.size, sampled: p.sampled }) }
+            router.turns.fingerprint(router.turns.Turn { role: s.role.clone(), parts })
+        },
+        "trail" => {
+            let t = router.turns.trail(router.turns.read(read<Who>(ask).format, body))
+            std.json.encode(Trail { marks: t.marks, least: t.least, tail: t.tail, setting: t.setting })
+        },
+        "prefix" => prefix(read<PrefixRun>(ask)),
+        "replace" => { let t = read<Texts>(ask); let p = router.pattern.compile(t.s[0]) catch { _ => return "bad" }; "=${router.pattern.replace(p, t.s[1], t.s[2])}" },
+        "failure" => {
+            let a = read<Answered>(ask)
+            let f = match a.provider { "claude" => router.failure.claude(a.status, lines(a.headers), text(body), 0, a.now), "codex" => router.failure.codex(a.status, lines(a.headers), text(body), a.now), _ => router.failure.plain(a.status, lines(a.headers), text(body), a.now) }
+            std.json.encode(Failed { status: f.status, text: f.text.clone(), retry: f.retry_after, whole: f.whole, request: f.request, busy: f.busy, code: f.fault().code, signals: router.failure.rejected_signals(a.provider, lines(a.headers)) })
+        },
+        "fault" => {
+            let a = read<Asked>(ask)
+            let f = a.fault.clone()
+            let g = a.thrown.fault()
+            let bits: Vec<bool> = [f.harmless(), f.no_model(), f.challenge(), f.grant(), f.no_credit(), f.request_invalid(), f.request_scoped(), f.moves(), f.refreshable(), f.quota(), f.full_model(), f.missing_model(a.model), f.closed(), f.transport(), f.terms(), router.fault.request_fault(f.status, f.message)]
+            let act = router.rule.find(a.rules, f.status, f.code, if f.message == "" { f.shown() } else { f.message })
+            std.json.encode(Judged { bits, code: g.code, message: g.message, status: g.status, act: match act { .Some(x) => "${if x.stop { "stop" } else { "continue" }}${if x.rest { "-and-cooldown" } else { "" }}", .None => "" } })
+        },
+        "bits" => {
+            let a = read<Bits>(ask)
+            let f = a.fault.clone()
+            let bits: Vec<bool> = [f.harmless(), f.no_model(), f.challenge(), f.grant(), f.no_credit(), f.request_invalid(), f.request_scoped(), f.moves(), f.refreshable(), f.quota(), f.full_model(), f.missing_model(a.model), f.closed(), f.transport(), f.terms()]
+            std.json.encode(bits)
+        },
+        "rule" => {
+            let a = read<Bits>(ask)
+            let f = a.fault.clone()
+            let act = router.rule.find(a.rules, f.status, f.code, if f.message == "" { f.shown() } else { f.message })
+            std.json.encode(match act { .Some(x) => "${if x.stop { "stop" } else { "continue" }}${if x.rest { "-and-cooldown" } else { "" }}", .None => "" })
+        },
+        "renewal" => std.json.encode(read<Texts>(ask).s.map({ x => router.words.renewal(x) })),
+        "checks" => checks(read<Vec<Probe>>(ask)),
+        "fault_of" => { let t = read<Said_>(ask); if router.fault.request_fault(t.status, t.text) { "yes" } else { "no" } },
+        "unstored" => if router.fault.unstored_item(read<Texts>(ask).s[0]) { "yes" } else { "no" },
+        "target" => { let t = read<Aimed>(ask); router.profile.target(t.accounts, t.provider, t.only, 1).1 },
+        "alias" => { let a = read<Renamed>(ask); let r = router.model.resolve(a.rules, a.asked); std.json.encode(Renaming { upstream: r.upstream, force: r.force, shown: r.shown }) },
+        "story" => story(read<Story>(ask)),
+        "play" => play(read<Play>(ask)),
+        "summary" => std.json.encode(read<Texts>(ask).s.map({ x => router.words.summary(x) })),
+        "marks" => { let w = read<Who>(ask); let m = router.signed.marks(w.format, body); std.json.encode(Tie { bound: m.bound, signed: m.signed, token: router.signed.continuation(body), warm: router.session.keeps_warm(body) }) },
+        "google" => {
+            let f = read<router.failure.Failure>(ask)
+            let kind = match router.google.policy(f) { .None => "none", .Terms => "terms", .Request => "request" }
+            std.json.encode(Policy { kind, validation: router.google.validation(f.status, f.code, f.text), may: router.google.may_continue(f), stays: router.google.is_final(f, false), stays_on: router.google.is_final(f, true) })
+        },
+        "life" => life(read<Life>(ask)),
+        _ => "unknown",
+    }
+}
+
+priv fn found(m: Option<router.prefix.Match>) -> PrefixAnswer {
+    let .Some(x) = m else { return PrefixAnswer {} }
+    PrefixAnswer { ok: true, account: x.account.clone(), last: x.last_account.clone(), session: x.session.clone(), bound: x.bound_session.clone(), parent: x.parent.clone(), length: x.length, fork: x.fork,
+        compaction: x.compaction, moved: x.moved, kind: x.kind.clone(), touched: x.touched }
+}
+
+priv fn prefix(r: PrefixRun) -> str {
+    let m = router.prefix.sized(r.ttl, r.turns, r.groups, r.marks)
+    let answers: Vec<PrefixAnswer> = []
+    for o in r.ops {
+        let t = trail(o.trail)
+        let since: Option<u64> = if o.fenced { .Some(o.since) } else { .None }
+        let a = PrefixAnswer {}
+        match o.op {
+            "find" => { a = found(m.find(o.space, t, o.now)) },
+            "peek" => { a = found(m.peek(o.space, t, o.now)) },
+            "bind" => { if m.bind(o.space, t, o.account, o.session, since, o.now) is .Some(b) {
+                a = PrefixAnswer { ok: true, session: b.session, parent: b.parent, fork: b.fork, compaction: b.compaction, moved: b.moved, kind: b.kind, touched: b.touched }
+            } },
+            "touch" => { a.ok = m.touch(o.space, t, o.account, o.session, since, o.now) },
+            "remove" => { a.ok = m.remove(o.space, t, o.account, o.since, o.now) },
+            "unbind" => { a.ok = m.unbind(o.space, o.session, o.account, o.since, o.now) },
+            "mark" => m.mark_moved_trail(o.space, t),
+            "mark_session" => m.mark_moved(o.space, o.session),
+            "release_account" => { a.count = m.release_account(o.account, o.sessions, o.now) },
+            "release_sessions" => { a.count = m.release_sessions(o.sessions, o.now) },
+            "past" => { if m.past(o.space, t) is .Some(p) { a = PrefixAnswer { ok: true, account: p.account, moved: p.moved } } },
+            "holders" => { let (accounts, space) = m.holders(o.session, o.now); a = PrefixAnswer { ok: !accounts.is_empty(), accounts, session: space } },
+            "holder" => { if m.holder(o.space, o.session, o.now) is .Some(h) { a = PrefixAnswer { ok: true, account: h.account, moved: h.moved } } },
+            "clear" => m.clear(),
+            "clock" => { a.touched = m.clock },
+            _ => {},
+        }
+        if !r.all { answers.clear() }
+        answers.push(a)
+    }
+    std.json.encode(answers)
+}
+
+@derive(std.Json) struct Change { op: str, now: i64, model: str = "", fault: Option<router.fault.Fault> = .None, retry: Option<i64> = .None, whole: bool = false, seq: u64 = 0, clock: u64 = 0, signals: Vec<router.text.Header> = [], never: bool = false, seconds: i64 = 0, until: i64 = 0, next: i64 = 0, ask: Vec<str> = [] }
+@derive(std.Json) struct Life { account: router.account.Account, ops: Vec<Change> }
+@derive(std.Json) struct Stage { ok: bool, account: router.account.Account, blocks: Vec<router.account.Block>, views: Vec<View> }
+@derive(std.Json) struct View { lost: bool, round: Option<i64>, limit: bool, busy: bool, reason: str, claude: Option<Vec<router.text.Header>> }
+
+/// Runs a history of outcomes on one account and shows it after each.
+priv fn life(l: Life) -> str {
+    let a = l.account.clone()
+    let out: Vec<Stage> = []
+    for c in l.ops {
+        let ok = true
+        match c.op {
+            "outcome" => { ok = a.record_outcome(router.account.Outcome { model: c.model.clone(), fault: c.fault.clone(), retry_after: c.retry, whole: c.whole, seq: c.seq, signals: c.signals.clone() }, router.account.Policy { never_cools: c.never, passing_seconds: c.seconds }, c.clock, c.now) },
+            "off" => a.turn(true, c.clock, c.never, c.now),
+            "on" => a.turn(false, c.clock, c.never, c.now),
+            "renewed" => a.renewed(router.account.Renewal { until: c.until, next: c.next }, c.clock, c.never, c.now),
+            "reset" => a.reset_quota(c.clock, c.now),
+            "refused" => { let f = c.fault.clone() ?? router.fault.Fault {}; a.refresh_failed(router.failure.Failure { status: f.status, text: f.message, code: f.code, retry_after: c.retry }, c.now) },
+            _ => {},
+        }
+        let blocks: Vec<router.account.Block> = []
+        let views: Vec<View> = []
+        for m in c.ask {
+            let why = match a.reason(m, c.now) { .None => "", .Overload => "overload", .Limit => "limit", .SignedOut => "signed out", .Other => "other" }
+            views.push(View { lost: a.lost(m, c.now), round: a.next_round(m, c.now), limit: a.has_open_limit(m, c.now), busy: a.was_busy(m), reason: why, claude: if m == "" { .None } else { a.claude_signals(m, c.now) } })
+        }
+        for m in c.ask { blocks.push(a.block(m, false, c.now)); blocks.push(a.block(m, true, c.now)) }
+        out.push(Stage { ok, account: a.clone(), blocks, views })
+    }
+    std.json.encode(out)
+}
+
+@derive(std.Json) struct Asking { who: Who, body: str, keepalive: bool = false }
+@derive(std.Json) struct Turn { op: str, now: i64, ask: u64 = 0, model: str = "", ready: Vec<router.rotation.Seat> = [], away: Vec<str> = [], account: str = "", provider: str = "", fault: Option<router.fault.Fault> = .None, all: bool = false }
+@derive(std.Json) struct Play { ttl: i64, rebind: str, fixed: Vec<str>, subagents: bool, strategy: router.rotation.Strategy, asks: Vec<Asking>, ops: Vec<Turn> }
+@derive(std.Json) struct Bond { keys: Vec<str>, account: str, session: str, aliases: Vec<str>, provider: str, moved: bool, expires: i64 }
+@derive(std.Json) struct Outcome { account: str = "", code: str = "", status: u32 = 0, canonical: str = "", session: str = "", parent: str = "", fork: bool = false, compaction: bool = false, moved: bool = false, count: u64 = 0, bonds: Vec<Bond> = [] }
+
+/// Runs a history of picks, outcomes and releases, and shows each answer and the bindings after it.
+priv fn play(p: Play) -> str {
+    let a = router.affinity.affinity(p.ttl, p.rebind, p.fixed, p.subagents)
+    a.rotation.strategy = p.strategy
+    let threads: Vec<router.affinity.Thread> = []
+    for q in p.asks { threads.push(router.affinity.Thread { keepalive: q.keepalive }) }
+    let out: Vec<Outcome> = []
+    for o in p.ops {
+        let r = Outcome {}
+        match o.op {
+            "pick" => {
+                let i = o.ask
+                let room = router.affinity.Room { ready: o.ready.clone(), away: o.away.clone(), none: if o.ready.is_empty() { .Some(router.affinity.no_account("no auth candidates")) } else { .None } }
+                let c = a.pick(mut threads[i], request(p.asks[i].who, std.bytes.of_str(p.asks[i].body)), o.model, room, o.now)
+                r.account = c.account.clone()
+                if c.fault is .Some(f) { r.code = f.code.clone(); r.status = f.status }
+            },
+            "result" => a.settle(mut threads[o.ask], request(p.asks[o.ask].who, std.bytes.of_str(p.asks[o.ask].body)), o.account, o.provider, o.fault, o.now),
+            "account" => { r.count = a.release_account(o.account, o.all, o.now) },
+            "session" => { r.count = a.release_session(o.account, o.now) },
+            _ => {},
+        }
+        if o.op == "pick" {
+            let t = threads[o.ask].clone()
+            r.canonical = t.canonical.clone()
+            r.session = t.session.clone()
+            r.parent = t.parent.clone()
+            r.fork = t.fork
+            r.compaction = t.compaction
+            r.moved = t.moved
+        }
+        for g in a.cache.groups { if o.now < g.expires { r.bonds.push(Bond { keys: g.keys.clone(), account: g.account.clone(), session: g.binding.session.clone(), aliases: g.binding.aliases.clone(), provider: g.binding.provider.clone(), moved: g.moved, expires: g.expires }) } }
+        out.push(r)
+    }
+    std.json.encode(out)
+}
+
+@derive(std.Json) struct Act { ok: bool, how: str = "", wait: i64, failure: router.failure.Failure, ran_as: str = "" }
+@derive(std.Json) struct Renewal { ok: bool, until: i64, rotated: bool = true, why: router.failure.Failure = router.failure.Failure {} }
+@derive(std.Json) struct Usage { recovered: bool, failed: bool, retry: Option<i64> = .None }
+@derive(std.Json) struct Script { account: str, acts: Vec<Act>, renewals: Vec<Renewal>, usage: Vec<Usage> }
+@derive(std.Json) struct Wish { gap: i64, who: Who, body: str, model: str, count: bool = false, compact: bool = false, stream: bool = false, pin: str = "", profile: Option<router.profile.Profile> = .None, thread: str = "", token: str = "", reset: str = "", toggle: str = "" }
+@derive(std.Json) struct Story { config: router.Config, strategy: router.rotation.Strategy, ttl: i64, rebind: str, fixed: Vec<str>, subagents: bool, accounts: Vec<router.account.Account>, scripts: Vec<Script>, start: i64, overlap: bool = false, wishes: Vec<Wish> }
+@derive(std.Json) struct Sent { at: i64, account: str, provider: str, model: str, session: str, parent: str, moved: bool }
+@derive(std.Json) struct Told { sent: Vec<Sent> = [], at: i64 = 0, status: u32 = 0, body: str = "", headers: Vec<router.text.Header> = [], stuck: bool = false }
+
+/// A request on its way: what it waits for, and when that is over.
+struct Live { wish: u64, run: router.Run, step: router.Step, at: i64, act: Option<Act> = .None, told: Told = Told {}, late: bool = false, over: bool = false }
+
+/// Plays whole requests against scripted providers: one after another, or each from its own moment on.
+priv fn story(s: Story) -> str {
+    let r = router.new(s.config, s.strategy, s.ttl, s.rebind, s.fixed, s.subagents)
+    for a in s.accounts { r.put(a, s.start) }
+    let used: Vec<(u64, u64, u64)> = []
+    for _x in s.scripts { used.push((0, 0, 0)) }
+    let now = s.start
+    let out: Vec<Told> = []
+    for _w in s.wishes { out.push(Told {}) }
+    let live: Vec<Live> = []
+    let next: u64 = 0
+    let starts = s.start
+    if !s.wishes.is_empty() { starts += s.wishes[0].gap }
+    loop {
+        let soon: Option<u64> = .None
+        for k in 0..live.len() { if !live[k].over { if soon is .None || live[k].at < live[soon ?? 0].at { soon = .Some(k) } } }
+        let begin = next < s.wishes.len() && (match soon { .Some(k) => s.overlap && starts <= live[k].at, .None => true })
+        if !begin {
+            let k = soon ?? break
+            now = live[k].at
+            go_on(mut r, mut live[k], s, mut used, now)
+        } else {
+            let w = s.wishes[next].clone()
+            if !s.overlap { starts = now + w.gap }
+            now = starts
+            if w.reset != "" { r.reset_quota(w.reset, now) }
+            if w.toggle != "" { let i = r.accounts.find_index({ a => a.id == w.toggle }) ?? 0; let off = !r.accounts[i].off(); r.disable(w.toggle, off, now) }
+            let who = request(w.who, std.bytes.of_str(w.body))
+            let (run, step) = r.begin(router.Ask { request: who, model: w.model.clone(), count: w.count, compact: w.compact, stream: w.stream, pin: w.pin.clone(), profile: w.profile.clone() }, now)
+            let l = Live { wish: next, run, step, at: now }
+            advance(mut r, mut l, s, mut used, now)
+            live.push(l)
+            next += 1
+            if s.overlap && next < s.wishes.len() { starts += s.wishes[next].gap }
+        }
+    }
+    for l in live { out[l.wish] = l.told.clone() }
+    std.json.encode(out)
+}
+
+/// The wait is over.
+priv fn go_on(mut r: router.Router, mut l: Live, s: Story, mut used: Vec<(u64, u64, u64)>, now: i64) {
+    let act = l.act.clone()
+    l.act = .None
+    if act is .Some(x) { finished(mut r, mut l, s, x, now) } else { l.step = r.resume(mut l.run, now) }
+    advance(mut r, mut l, s, mut used, now)
+}
+priv fn finished(mut r: router.Router, mut l: Live, s: Story, act: Act, now: i64) {
+    let w = s.wishes[l.wish].clone()
+    let to = l.told.sent[l.told.sent.len() - 1].account.clone()
+    if act.ok && w.thread != "" { r.own_thread(w.who.scope, w.thread, to, now) }
+    if act.ok && w.token != "" && l.told.sent[l.told.sent.len() - 1].provider == "antigravity" { r.own_continuation(w.who.scope, w.token, to, now) }
+    l.late = w.stream && !act.ok && act.how == "late"
+    let silent = w.stream && act.how == "empty"
+    let failure = act.failure.clone()
+    failure.inside = w.stream && act.how == "first"
+    if silent { let f = router.failure.silent(act.failure.headers); f.sent = act.failure.sent; l.step = r.report(mut l.run, router.Report { failure: .Some(f) }, now) } else {
+        l.step = r.report(mut l.run, router.Report { failure: if act.ok { .None } else { .Some(failure) }, ran_as: act.ran_as.clone(), begun: w.stream && act.how == "late" }, now)
+    }
+}
+
+/// Does what the router says until something takes time.
+priv fn advance(mut r: router.Router, mut l: Live, s: Story, mut used: Vec<(u64, u64, u64)>, now: i64) {
+    let steps: u64 = 0
+    loop {
+        steps += 1
+        if steps > 400 { l.told.stuck = true; break }
+        match l.step.clone() {
+            .Send { send } => {
+                l.told.sent.push(Sent { at: now - s.start, account: send.account.clone(), provider: send.provider.clone(), model: send.model.clone(), session: send.session.clone(), parent: send.parent.clone(), moved: send.moved })
+                let k = s.scripts.find_index({ x => x.account == send.account }) ?? 0
+                let n = used[k].0
+                used[k] = (n + 1, used[k].1, used[k].2)
+                let act = s.scripts[k].acts[n % s.scripts[k].acts.len()].clone()
+                if act.wait > 0 { l.at = now + act.wait; l.act = .Some(act); return }
+                finished(mut r, mut l, s, act, now)
+            },
+            .Refresh { account } => {
+                let k = s.scripts.find_index({ x => x.account == account }) ?? 0
+                let n = used[k].1
+                used[k] = (used[k].0, n + 1, used[k].2)
+                let x = s.scripts[k].renewals[n % s.scripts[k].renewals.len()].clone()
+                let i = s.accounts.find_index({ a => a.id == account }) ?? 0
+                // Go plans the next refresh in half a minute when the new token is already near its end.
+                let near = x.until != 0 && x.until <= (match s.accounts[i].runs_on() { "claude" => 4 * router.account.HOUR, "codex" => 96 * router.account.HOUR, _ => 30 * router.account.MINUTE })
+                l.step = r.refreshed(mut l.run, if x.ok { router.Token { until: if x.until == 0 { 0 } else { now + x.until }, next: if near { now + 30 * router.account.SECOND } else { 0 }, rotated: x.rotated } } else if x.why.status == 0 && x.why.text == "" { router.Token { quiet: true } } else { router.Token { failure: .Some(x.why) } }, now)
+            },
+            .Check { accounts } => {
+                let answers: Vec<router.Checked> = []
+                for a in accounts {
+                    let k = s.scripts.find_index({ x => x.account == a }) ?? 0
+                    let n = used[k].2
+                    used[k] = (used[k].0, used[k].1, n + 1)
+                    let x = s.scripts[k].usage[n % s.scripts[k].usage.len()].clone()
+                    answers.push(router.Checked { account: a.clone(), recovered: x.recovered, failed: x.failed, retry_after: x.retry })
+                }
+                l.step = r.checked(mut l.run, answers, now)
+            },
+            .Wait { until, spread } => { let _s = spread; l.at = until + now % 997; return },
+            .Done => { l.told.status = 200; break },
+            .Fail { refusal } => {
+                if s.wishes[l.wish].stream && refusal.kind is .Provider && l.late { l.told.status = 200; break }
+                let a = refusal.reply(s.wishes[l.wish].who.format, s.config.cooldown_status, now)
+                l.told.status = a.status
+                l.told.body = a.body.clone()
+                l.told.headers = a.headers.clone()
+                for h in a.extra { l.told.headers.push(h.clone()) }
+                break
+            },
+        }
+    }
+    l.told.at = now - s.start
+    l.over = true
+}

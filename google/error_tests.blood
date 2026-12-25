@@ -1,0 +1,69 @@
+/// What the router is told about an error from Google.
+namespace google.error_tests
+
+priv fn details(status: str, message: str, list: str) -> str { "{\"error\":{\"code\":0,\"message\":\"$message\",\"status\":\"$status\",\"details\":[$list]}}" }
+
+priv fn info(reason: str, meta: str) -> str { "{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"$reason\",\"domain\":\"cloudcode-pa.googleapis.com\",\"metadata\":{$meta}}" }
+
+priv fn retry(wait: str) -> str { "{\"@type\":\"type.googleapis.com/google.rpc.RetryInfo\",\"retryDelay\":\"$wait\"}" }
+
+priv fn read(status: u16, body: str) -> google.errors.Fault { google.errors.read(status, [], std.bytes.of_str(body), 1000) }
+
+const S: i64 = 1_000_000_000
+
+test "a limit per minute is not a quota used up" {
+    let full = "RESOURCE_EXHAUSTED"
+    let cases: Vec<(str, google.errors.Limit, Option<i64>)> = [
+        ("", .Slow, .None),
+        (details(full, "slow", "${info("RATE_LIMIT_EXCEEDED", "")},${retry("0.5s")}"), .Again, .Some(S / 2)),
+        (details(full, "slow", "${info("RATE_LIMIT_EXCEEDED", "")},${retry("30s")}"), .Rest, .Some(30 * S)),
+        (details(full, "slow", "${info("QUOTA_EXHAUSTED", "")},${retry("3h")}"), .Spent, .Some(10800 * S)),
+        (details(full, "Your daily quota is used up", ""), .Spent, .None),
+        (details(full, "gone", info("INSUFFICIENT_G1_CREDITS_BALANCE", "")), .Spent, .None),
+        (details(full, "Your quota will reset after 2m5s.", ""), .Slow, .Some(125 * S)),
+        // Google's own host has `daily` in its name.
+        (details(full, "at daily-cloudcode-pa.googleapis.com", ""), .Slow, .None),
+    ]
+    for c in cases {
+        let f = read(429, c.0)
+        assert f.limit == c.1 && f.retry_ns == c.2
+    }
+}
+
+test "a blocked account, a bad request and a dead token are told apart" {
+    let terms = read(403, details("PERMISSION_DENIED", "no", info("TOS_VIOLATION", "\"appeal_url\":\"https://support.google.com/a\",\"appeal_url_link_text\":\"Appeal\"")))
+    assert terms.terms && terms.account && terms.stop && terms.appeal == .Some(google.errors.Appeal { url: "https://support.google.com/a", text: "Appeal" })
+    let check = read(403, details("PERMISSION_DENIED", "Verify your account", info("VALIDATION_REQUIRED", "\"validation_url\":\"https://accounts.google.com/v\"")))
+    assert check.validation && check.account && !check.terms
+    let expired = read(401, details("UNAUTHENTICATED", "old", info("ACCESS_TOKEN_EXPIRED", "")))
+    let dead = read(401, details("UNAUTHENTICATED", "no", info("API_KEY_INVALID", "")))
+    assert expired.account && !expired.signed_out && dead.signed_out
+    // Refused without a reason: asking with every other account would only spread it.
+    assert read(403, details("PERMISSION_DENIED", "no", "")).stop
+}
+
+test "Google's own hiccups may be tried again" {
+    assert read(503, details("UNAVAILABLE", "x", "")).limit == .None
+    assert read(502, "502 Bad Gateway").hiccup && !read(400, "502 Bad Gateway").hiccup
+    assert google.errors.pause(0, .None) == S / 10 && google.errors.pause(2, .None) == 4 * S / 10 && google.errors.pause(2, .Some(5)) == 5
+}
+
+priv fn wait(name: str, v: str) -> Option<i64> { google.errors.wait_header([(name.clone(), v.clone())], 784_111_770) }
+
+test "a header's wait is read as seconds, milliseconds or a date" {
+    assert wait("Retry-After", "5") == .Some(5 * S) && wait("retry-after-ms", "1500") == .Some(3 * S / 2)
+    assert wait("Retry-After", "Sun, 06 Nov 1994 08:49:37 GMT") == .Some(7 * S) && wait("Retry-After", "soon") is .None
+}
+
+test "an error inside an answer that said 200 is found" {
+    let f = google.errors.in_band(google.json.known("[{\"error\":{\"code\":8,\"message\":\"m\"}}]"))
+    assert f is .Some(x) && x.status == 429 && x.body == "{\"error\":{\"code\":8,\"message\":\"m\"}}"
+    assert google.errors.in_band(google.json.known("{\"response\":{\"candidates\":[]}}")) is .None
+}
+
+test "no token gets through in an error" {
+    let f = read(401, "{\"error\":{\"message\":\"bad ya29.a0-SECRET_x and 1//0SECRET and https://x/?plt=SECRET&a=1\"}}")
+    assert !f.body.contains("SECRET") && !"$f".contains("SECRET") && f.body.contains("[REDACTED]&a=1")
+    let b = google.response.answer(std.bytes.of_str("{\"error\":{\"code\":401,\"message\":\"ya29.SECRET\"}}"), .Gemini, google.names.Names {}, "", false) catch { google.response.Broken { message, .. } => { assert !message.contains("SECRET"); return } }
+    assert b.body == ""
+}

@@ -1,0 +1,422 @@
+// Go's schedule, failure rules and merges against Blood's on random input. run.sh adds it by overlay.
+package auth
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"math/rand"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	bloodcall "github.com/router-for-me/CLIProxyAPI/v8/docs"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
+)
+
+//COMMON
+
+var noon = time.UnixMilli(1798113600000)
+
+func jwtUntil(exp any) string {
+	raw, _ := json.Marshal(map[string]any{"exp": exp})
+	return "e30." + base64.RawURLEncoding.EncodeToString(raw) + ".sig"
+}
+
+func aTime(r *rand.Rand) any {
+	at := noon.Add(time.Duration(r.Intn(2000000)-1000000) * time.Second)
+	switch r.Intn(9) {
+	case 0:
+		return at.Unix()
+	case 1:
+		return at.UnixMilli()
+	case 2:
+		return fmt.Sprint(at.Unix())
+	case 3:
+		return at.UTC().Format("2006-01-02 15:04:05")
+	case 4:
+		return at.In(time.FixedZone("", 5*3600+1800)).Format(time.RFC3339)
+	case 5:
+		return []any{"", "soon", nil, true, 0, -5, "0", "0001-01-01T00:00:00Z", []any{}}[r.Intn(9)]
+	default:
+		return at.UTC().Format(time.RFC3339)
+	}
+}
+
+func stampSoup(r *rand.Rand) string {
+	s := pick(r, "2026-12-24T12:00:00Z", "2026-02-29T01:02:03+01:00", "2024-02-29 23:59:59", "2026-12-24 12:00", "2026-12-24T12:00:00.123456789-07:30", "1798113600", "1798113600000", "0001-01-01T00:00:00Z", "9999-12-31T23:59:59Z", "2026-12-24T1:02:03Z")
+	b := []byte(s)
+	for n := r.Intn(3); n > 0; n-- {
+		i := r.Intn(len(b))
+		switch r.Intn(3) {
+		case 0:
+			b[i] = "0123456789:-+TZ., tz"[r.Intn(20)]
+		case 1:
+			b = append(b[:i], b[i+1:]...)
+		default:
+			b = append(b[:i], append([]byte{"0123456789:-+TZ., "[r.Intn(18)]}, b[i:]...)...)
+		}
+		if len(b) == 0 {
+			break
+		}
+	}
+	return string(b)
+}
+
+func token(r *rand.Rand, name string) string {
+	if r.Intn(3) == 0 {
+		at := aTime(r)
+		return jwtUntil(at)
+	}
+	return pick(r, name, name, name+"2", "", " "+name+" ")
+}
+
+func randomDoc(r *rand.Rand, p string) map[string]any {
+	doc := map[string]any{"type": p}
+	some := func(m map[string]any, odds int, k string, v any) {
+		if r.Intn(odds) > 0 {
+			m[k] = v
+		}
+	}
+	some(doc, 10, "access_token", token(r, "at"))
+	some(doc, 10, "refresh_token", pick(r, "rt", "rt", "rt2", "", " rt "))
+	some(doc, 6, "expired", aTime(r))
+	some(doc, 2, "last_refresh", aTime(r))
+	if r.Intn(6) == 0 {
+		doc[pick(r, "refreshToken", "accessToken")] = "old"
+	}
+	if r.Intn(5) == 0 {
+		doc["expires_in"], doc["timestamp"] = []any{3600, "3600", -1, 1.5, "x"}[r.Intn(5)], aTime(r)
+	}
+	if r.Intn(8) == 0 {
+		doc[pick(r, "refresh_interval_seconds", "refresh_interval")] = []any{900, "15m", "1.5h", "600", 0, "x", 12.5}[r.Intn(7)]
+	}
+	if r.Intn(12) == 0 {
+		doc["auth_kind"] = pick(r, "apikey", "api-key", "oauth", " API_KEY ")
+	}
+	if r.Intn(12) == 0 {
+		doc["disabled_reason"] = pick(r, "account_on_hold", "TOS_VIOLATION", "x")
+	}
+	if r.Intn(20) == 0 {
+		doc["tos_violation"] = true
+	}
+	if p == "codex" && r.Intn(3) == 0 {
+		s := map[string]any{}
+		some(s, 8, "access_token", token(r, "sat"))
+		some(s, 8, "refresh_token", pick(r, "srt", "srt", "srt2", ""))
+		some(s, 8, "client_id", pick(r, "c", "c", " "))
+		some(s, 4, "expired", aTime(r))
+		some(s, 2, "expires_at", aTime(r))
+		some(s, 2, "last_refresh", aTime(r))
+		if r.Intn(4) == 0 {
+			s["earliest_refresh_at"] = aTime(r)
+		}
+		if r.Intn(8) == 0 {
+			s["expires_in"] = 3600
+		}
+		doc["siwc"] = s
+		if r.Intn(2) == 0 {
+			doc["use_siwc"] = []any{true, "true", 1, false, "no", "0"}[r.Intn(6)]
+		}
+	}
+	raw, _ := json.Marshal(doc)
+	back := map[string]any{}
+	_ = json.Unmarshal(raw, &back)
+	return back
+}
+
+func aFault(r *rand.Rand) *Error {
+	switch r.Intn(9) {
+	case 0:
+		return nil
+	case 1:
+		return &Error{Code: "unauthorized", Message: "unauthorized", HTTPStatus: 401}
+	case 2:
+		return &Error{Code: "invalid_grant", Message: "invalid_grant", HTTPStatus: 400}
+	case 3:
+		return &Error{Code: "refresh_outcome_unknown", Message: "refresh_outcome_unknown: transport", HTTPStatus: []int{0, 401}[r.Intn(2)]}
+	case 4:
+		return &Error{Code: "account_on_hold", Message: "x", HTTPStatus: 400}
+	case 5:
+		return &Error{Code: "refresh_token_expired", Message: "x", HTTPStatus: 400}
+	case 6:
+		return &Error{Code: "tos_violation", Message: "x", HTTPStatus: 403}
+	default:
+		return &Error{Code: "refresh_failed", Message: "x", HTTPStatus: 500}
+	}
+}
+
+func maybeTime(r *rand.Rand, odds int) time.Time {
+	if r.Intn(odds) > 0 {
+		return time.Time{}
+	}
+	return noon.Add(time.Duration(r.Intn(7200)-3600) * time.Second)
+}
+
+func randomAuth(r *rand.Rand) *Auth {
+	p := pick(r, "claude", "claude", "codex", "codex", "antigravity")
+	a := &Auth{ID: "a", Provider: p, Metadata: randomDoc(r, p), Status: StatusActive, Attributes: map[string]string{AttributePath: "/x", AttributeSourceBackend: AuthSourceFile}}
+	if r.Intn(4) == 0 {
+		a.Status = []Status{StatusError, StatusError, StatusDisabled}[r.Intn(3)]
+		a.Unavailable = r.Intn(4) > 0
+		a.LastError = aFault(r)
+	}
+	if r.Intn(6) == 0 {
+		a.Disabled, a.Status = true, StatusDisabled
+	}
+	if r.Intn(3) == 0 {
+		a.RefreshError = aFault(r)
+	}
+	if r.Intn(25) == 0 {
+		a.StatusMessage = pick(r, "account_on_hold", "tos_violation", "x")
+	}
+	a.NextRefreshAfter, a.NextRetryAfter, a.LastRefreshedAt = maybeTime(r, 4), maybeTime(r, 8), maybeTime(r, 4)
+	a.RequiresSignIn = r.Intn(4) == 0
+	if r.Intn(4) == 0 {
+		a.RejectedRefreshToken = pick(r, "rt", "rt2")
+	}
+	if r.Intn(5) == 0 {
+		a.RejectedSIWCRefreshToken = "srt"
+	}
+	if r.Intn(6) == 0 {
+		a.RejectedAccessToken = pick(r, "at", "sat")
+	}
+	if r.Intn(10) == 0 {
+		a.RejectedSIWCAccessToken = "sat"
+	}
+	a.RefreshFailures = r.Intn(4)
+	if a.RequiresSignIn {
+		a.RenewalEventAt = maybeTime(r, 2)
+	}
+	return a
+}
+
+func fault(e *Error) any {
+	if e == nil {
+		return nil
+	}
+	return map[string]any{"code": e.Code, "message": e.Message, "status": e.HTTPStatus, "retryable": e.Retryable}
+}
+
+func standing(a *Auth) map[string]any {
+	status := map[Status]string{StatusActive: "Active", StatusError: "Error", StatusDisabled: "Disabled", "": "Active"}[a.Status]
+	return map[string]any{"status": status, "status_message": a.StatusMessage, "disabled": a.Disabled, "unavailable": a.Unavailable, "last_error": fault(a.LastError), "refresh_error": fault(a.RefreshError),
+		"last_refreshed": bloodcall.Ms(a.LastRefreshedAt), "next_refresh": bloodcall.Ms(a.NextRefreshAfter), "next_retry": bloodcall.Ms(a.NextRetryAfter), "refresh_failures": a.RefreshFailures, "needs_sign_in": a.RequiresSignIn,
+		"sign_in_since": bloodcall.Ms(a.RenewalEventAt), "rejected_access": a.RejectedAccessToken, "rejected_siwc_access": a.RejectedSIWCAccessToken, "rejected_refresh": a.RejectedRefreshToken,
+		"rejected_siwc_refresh": a.RejectedSIWCRefreshToken, "warned_for": a.RenewalWarnedRefreshToken}
+}
+
+func sent(a *Auth) map[string]any { return map[string]any{"provider": a.Provider, "doc": a.Metadata, "standing": standing(a)} }
+
+func show(v any) string { raw, _ := json.Marshal(v); return string(raw) }
+
+func ms(t time.Time, ok bool) any {
+	if !ok {
+		return nil
+	}
+	return bloodcall.Ms(t)
+}
+
+func answer(op string, args ...any) any {
+	var n int64
+	if !bloodcall.Into(&n, op, args...) {
+		return nil
+	}
+	return n
+}
+
+func TestBloodCompare(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	c := newTally(t)
+	defer c.report()
+	manager := NewManager(nil, nil, nil)
+	for i := 0; i < rounds; i++ {
+		s := stampSoup(r)
+		at, ok := parseTimeValue(s)
+		c.same("parseTimeValue", s, ms(at, ok), answer("time", s))
+		var v any = aTime(r)
+		raw, _ := json.Marshal(v)
+		_ = json.Unmarshal(raw, &v)
+		at, ok = parseTimeValue(v)
+		c.same("parseTimeValue", string(raw), ms(at, ok), answer("time", v))
+		d := soup(r, 5, []string{"1", "2", "0", ".", "5", "h", "m", "s", "ms", "us", "µs", "-", "+", " ", "e3", "ns", "9999999999"})
+		c.same("parseDurationValue", d, int64(parseDurationValue(d)), answer("span", d))
+		tok := pick(r, jwtUntil(aTime(r)), jwtUntil([]any{1.9e9, "1900000000", 0, -1, nil, 1e30, " 5 "}[r.Intn(7)]), "a.b.c", "x", " "+jwtUntil(1900000000)+" ", "e30."+base64.URLEncoding.EncodeToString([]byte(`{"exp":1900000000}`))+".s", "e30.bnVsbA.s")
+		at, ok = parseJWTExp(tok)
+		c.same("parseJWTExp", tok, ms(at, ok), answer("jwt.expiry", tok))
+		doc := randomDoc(r, "claude")
+		if r.Intn(3) == 0 {
+			delete(doc, "expired")
+			doc[pick(r, "token", "Token")] = map[string]any{pick(r, "expiry", "expire", "expires"): aTime(r)}
+			raw, _ = json.Marshal(doc)
+			doc = map[string]any{}
+			_ = json.Unmarshal(raw, &doc)
+		}
+		at, ok = expirationFromMap(doc)
+		c.same("expirationFromMap", show(doc), ms(at, ok), answer("expiry", doc))
+		hold := pick(r, "", "oops ", "status 400: ") + show(map[string]any{"error": pick(r, "invalid_grant", " INVALID_GRANT ", "x"), "error_description": pick(r, "account_on_hold", " Account_On_Hold", "x"), "error_uri": pick(r, "https://claude.ai/restricted", "https://claude.ai/restricted/1?x", "HTTPS://Claude.AI:443/Restricted", "http://claude.ai/restricted", "https://claude.ai/restrictedx", "https://u@claude.ai/restricted", "https://evil.ai/restricted", "")}) + pick(r, "", " tail", "}")
+		c.same("IsClaudeAccountOnHoldOAuthBody", hold, IsClaudeAccountOnHoldOAuthBody(hold), bloodcall.Bool("claude.hold", hold))
+		n := r.Intn(20)
+		c.same("invalidGrantBackoffDuration", n, invalidGrantBackoffDuration(n).Milliseconds(), answer("grant.wait", n))
+		tos := show(map[string]any{"error": map[string]any{"code": []any{403, 7, 400}[r.Intn(3)], "status": pick(r, "PERMISSION_DENIED", "x"), "details": []any{map[string]any{"@type": pick(r, "type.googleapis.com/google.rpc.ErrorInfo", "x"), "reason": pick(r, "TOS_VIOLATION", "tos_violation ", "x")}}}})
+		status := []int{403, 400, 0}[r.Intn(3)]
+		c.same("isStructuredAntigravityTOSPayload", tos, isStructuredAntigravityTOSPayload(status, tos), bloodcall.Bool("google.tos", status, tos))
+	}
+	for i := 0; i < rounds; i++ {
+		a := randomAuth(r)
+		in := show(sent(a))
+		at, ok := nextRefreshCheckAtFor(manager, a)
+		c.same("nextRefreshCheckAt", in, ms(at, ok), answer("check", sent(a), noon.UnixMilli(), map[string]any{}))
+		if a.Provider == "codex" {
+			due, has, now := CodexOuterNeedsRefresh(a, noon)
+			c.same("CodexOuterNeedsRefresh", in, triple(due, has, now), tripleOf("outer.due", a))
+			due, has, now = CodexSIWCNeedsRefresh(a, noon)
+			c.same("CodexSIWCNeedsRefresh", in, triple(due, has, now), tripleOf("siwc.due", a))
+		}
+	}
+	for c.n["CodexOuterNeedsRefresh"] < rounds {
+		a := randomAuth(r)
+		if a.Provider != "codex" {
+			continue
+		}
+		in := show(sent(a))
+		due, has, now := CodexOuterNeedsRefresh(a, noon)
+		c.same("CodexOuterNeedsRefresh", in, triple(due, has, now), tripleOf("outer.due", a))
+		due, has, now = CodexSIWCNeedsRefresh(a, noon)
+		c.same("CodexSIWCNeedsRefresh", in, triple(due, has, now), tripleOf("siwc.due", a))
+	}
+	compareFailures(r, c)
+	compareMerges(r, c)
+}
+
+func nextRefreshCheckAtFor(m *Manager, a *Auth) (time.Time, bool) { return m.nextRefreshCheckAt(noon, a, time.Minute) }
+
+func triple(due time.Time, has, now bool) string {
+	if !has {
+		return "nothing"
+	}
+	return fmt.Sprint(bloodcall.Ms(due), now)
+}
+func tripleOf(op string, a *Auth) string {
+	var v []any
+	bloodcall.Into(&v, op, sent(a), noon.UnixMilli())
+	if !v[1].(bool) {
+		return "nothing"
+	}
+	return fmt.Sprint(int64(v[0].(float64)), v[2])
+}
+
+type statusFailure struct {
+	status int
+	code   string
+	text   string
+	wait   *time.Duration
+}
+
+func (e *statusFailure) Error() string              { return e.text }
+func (e *statusFailure) StatusCode() int            { return e.status }
+func (e *statusFailure) ErrorCode() string          { return e.code }
+func (e *statusFailure) RetryAfter() *time.Duration { return e.wait }
+
+func randomFailure(r *rand.Rand, siwc bool) (error, map[string]any) {
+	switch r.Intn(6) {
+	case 0:
+		return &codex.RefreshPreSendError{Stage: "connect"}, map[string]any{"kind": "not-sent", "stage": "connect", "siwc": siwc}
+	case 1:
+		return &codex.RefreshOutcomeUnknownError{Stage: "transport"}, map[string]any{"kind": "unknown", "stage": "transport", "siwc": siwc}
+	}
+	f := &statusFailure{status: []int{0, 400, 400, 401, 403, 429, 500, 503}[r.Intn(8)]}
+	f.text = fmt.Sprintf("token refresh failed with status %d: %s", f.status, pick(r, "", `{"error":"invalid_grant"}`, `{"error":"invalid_grant","error_description":"Refresh token expired"}`, `{"error":"invalid_grant","error_description":"account_on_hold"}`,
+		"refresh_token_reused", "TOKEN_REVOKED", "overloaded", "401 unauthorized"))
+	out := map[string]any{"kind": "refused", "status": f.status, "text": f.text, "siwc": siwc}
+	if r.Intn(4) == 0 {
+		d := time.Duration(r.Intn(900)) * time.Second
+		f.wait = &d
+		out["wait"] = d.Milliseconds()
+	}
+	return f, out
+}
+
+// What a failed refresh does to an account: every field of its standing but the wording.
+func compareFailures(r *rand.Rand, c *tally) {
+	for i := 0; i < rounds; i++ {
+		a := randomAuth(r)
+		var err error
+		var fs []map[string]any
+		e1, f1 := randomFailure(r, false)
+		err, fs = e1, append(fs, f1)
+		if a.Provider == "codex" && r.Intn(4) == 0 {
+			e2, f2 := randomFailure(r, true)
+			if r.Intn(2) == 0 {
+				err, fs = codex.WrapSIWCRefreshError(e2), []map[string]any{f2}
+			} else {
+				err, fs = codex.NewPartitionRefreshError(e1, codex.WrapSIWCRefreshError(e2)), append(fs, f2)
+			}
+		}
+		refused := ""
+		if r.Intn(3) == 0 {
+			refused = pick(r, "at", "sat", "gone")
+		}
+		forced := r.Intn(5) == 0
+		skip := r.Intn(2) == 0
+		in := show(sent(a)) + show(fs) + fmt.Sprint(refused, forced)
+		var got struct {
+			Standing map[string]any
+			Doc      map[string]any
+			After    struct{ Final, Keeps_access, Save bool }
+		}
+		bloodcall.Into(&got, "fail", sent(a), fs, noon.UnixMilli(), map[string]any{"skip": skip}, refused, forced)
+		d := ApplyCredentialRefreshFailure(a, err, noon, RefreshFailureOptions{RejectedAccessToken: refused, Force: forced, SkipAntigravityTOS: skip})
+		want := standing(a)
+		words := func(m map[string]any) string {
+			// Blood words its messages itself, so that no provider's text reaches a log.
+			delete(m, "status_message")
+			for _, k := range []string{"last_error", "refresh_error"} {
+				if e, ok := m[k].(map[string]any); ok {
+					delete(e, "message")
+					delete(e, "retryable")
+					if k == "last_error" && e["code"] != "unauthorized" && e["code"] != "refresh_outcome_unknown" && e["code"] != "account_on_hold" && e["code"] != "tos_violation" {
+						delete(e, "code")
+					}
+				}
+			}
+			return show(m)
+		}
+		c.same("ApplyCredentialRefreshFailure", in, words(want)+fmt.Sprint(d.Terminal, d.RetainAccess, d.tosViolation || d.accountOnHold)+show(a.Metadata), words(got.Standing)+fmt.Sprint(got.After.Final, got.After.Keeps_access, got.After.Save)+show(got.Doc))
+	}
+}
+
+func compareMerges(r *rand.Rand, c *tally) {
+	keys := []string{"access_token", "refresh_token", "expired", "email", "note", "priority", "disabled", "proxy_url", "scope", "oauth_client", "aicode_scope_granted", "antigravity_capability_hints", "organization_type", "rate_limit_tier", "auth_kind", "Last_Refresh", "use_siwc"}
+	doc := func() map[string]any {
+		m := map[string]any{}
+		for _, k := range keys {
+			if r.Intn(2) == 0 {
+				m[k] = []any{"a", "b", 1.0, true, false, map[string]any{"x": 1.0}}[r.Intn(6)]
+			}
+		}
+		if v, ok := m["proxy_url"]; ok {
+			m["proxy_url"] = strings.Repeat("p", len(fmt.Sprint(v)))
+		}
+		if v, ok := m["auth_kind"]; ok {
+			_ = v
+			m["auth_kind"] = pick(r, "apikey", "oauth")
+		}
+		if r.Intn(3) == 0 {
+			m["siwc"] = map[string]any{"access_token": pick(r, "a", "b"), pick(r, "x", "y"): "z"}
+		}
+		return m
+	}
+	for i := 0; i < rounds; i++ {
+		p := pick(r, "claude", "codex", "antigravity")
+		fresh, old := doc(), doc()
+		in := p + show(fresh) + show(old)
+		var got map[string]any
+		bloodcall.Into(&got, "keep", fresh, old, p)
+		target := &Auth{Provider: p, Metadata: fresh}
+		MergeExistingAuthMetadata(target, old)
+		c.same("MergeExistingAuthMetadata", in, show(target.Metadata), show(got))
+
+	}
+}

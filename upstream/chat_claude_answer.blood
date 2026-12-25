@@ -1,0 +1,323 @@
+/// Claude's answers as `/v1/chat/completions` chunks and bodies.
+namespace upstream
+
+/// Claude's token counts, added up over the events that restate them.
+@derive(Copy)
+priv struct Spent { any: bool = false, input: i64 = 0, output: i64 = 0, write: i64 = 0, read: i64 = 0, thought: Option<i64> = .None }
+
+priv fn spend(mut s: Spent, u: Json) {
+    if !u.exists() { return }
+    s.any = true
+    if u.get("input_tokens").exists() { s.input = u.get("input_tokens").int() }
+    if u.get("output_tokens").exists() { s.output = u.get("output_tokens").int() }
+    if u.get("cache_creation_input_tokens").exists() { s.write = u.get("cache_creation_input_tokens").int() }
+    if u.get("cache_read_input_tokens").exists() { s.read = u.get("cache_read_input_tokens").int() }
+    if u.get("output_tokens_details.thinking_tokens").exists() { s.thought = .Some(u.get("output_tokens_details.thinking_tokens").int()) }
+}
+
+priv fn put_spent(mut d: Doc, s: Spent) {
+    // Sums wrap as Go's do: a provider may send any number, and an overflow would end the process.
+    let input = s.input.wrapping_add(s.write).wrapping_add(s.read)
+    for f in [("prompt_tokens", input), ("completion_tokens", s.output), ("total_tokens", input.wrapping_add(s.output)), ("prompt_tokens_details.cached_tokens", s.read), ("prompt_tokens_details.cached_creation_tokens", s.write), ("prompt_tokens_details.cache_write_tokens", s.write)] {
+        let _ = Doc.put_int(mut d, "usage.${f.0}", f.1)
+    }
+    if s.thought is .Some(n) { let _ = Doc.put_int(mut d, "usage.completion_tokens_details.reasoning_tokens", n) }
+}
+
+/// The names a client gave its tools, by the ones Claude was given.
+priv fn chat_tool_names(request: [u8]) -> Names {
+    let n = Names { long: [], short: [] }
+    let tools = json(request).get("tools")
+    if !tools.is_array() { return n }
+    for t in tools.items() {
+        let own = t.get("function.name").text()
+        if !t.get("type").is("function") || own == "" { continue }
+        let sent = claude_name(own)
+        if !n.short.contains(sent) { n.short.push(sent); n.long.push(own) }
+    }
+    n
+}
+
+priv fn why_ended(reason: str) -> str {
+    match reason { "tool_use" => "tool_calls", "max_tokens" | "model_context_window_exceeded" => "length", "refusal" | "sensitive" => "content_filter", _ => "stop" }
+}
+
+priv fn chat_error(e: Json) -> str { built("{\"error\":{\"message\":\"\",\"type\":\"\"}}", [("error.message", e.get("error.message").text()), ("error.type", e.get("error.type").text())]) }
+
+@derive(Copy)
+priv struct Tool { block: i64, index: i64, sent: bool = false }
+
+/// Turns Claude's events into chat chunks.
+priv struct ChatFromClaude {
+    request: std.bytes.Bytes,
+    asked: str,
+    names: Names,
+    id: str = "",
+    created: i64 = 0,
+    model: str = "",
+    fallbacks: Fallbacks,
+    spent: Spent,
+    told: bool = false,
+    tools: Vec<Tool>,
+    calls: i64 = 0,
+}
+
+priv fn claude_chunk(s: ChatFromClaude) -> Doc {
+    let d = doc("{\"id\":\"\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}")
+    put_head(mut d, s)
+    d
+}
+
+priv fn put_head(mut d: Doc, s: ChatFromClaude) {
+    let model: str = if s.model == "" { s.asked.clone() } else { s.model.clone() }
+    if model != "" { let _ = Doc.put(mut d, "model", model) }
+    if s.id != "" { let _ = Doc.put(mut d, "id", s.id) }
+    if s.created > 0 { let _ = Doc.put_int(mut d, "created", s.created) }
+}
+
+priv fn put_fallbacks(mut d: Doc, f: Fallbacks, last: str) {
+    let _ = Doc.put_raw(mut d, "choices.0.delta.fallback", last)
+    let _ = Doc.put_raw(mut d, "choices.0.delta.fallbacks", joined(f.list))
+}
+
+priv fn put_call(mut d: Doc, index: i64, arguments: str) {
+    let _ = Doc.put_int(mut d, "choices.0.delta.tool_calls.0.index", index)
+    let _ = Doc.put(mut d, "choices.0.delta.tool_calls.0.function.arguments", arguments)
+}
+
+/// The chunk one of Claude's events becomes, or "" when it says nothing to a chat client.
+priv fn claude_chat_event(mut s: ChatFromClaude, event: [u8], now: i64) -> str {
+    let e = json(event)
+    match e.get("type").text() {
+        "message_start" => {
+            let m = e.get("message")
+            if !m.exists() { return claude_chunk(s).str() }
+            s.id = m.get("id").text()
+            s.created = now
+            s.fallbacks = no_fallbacks()
+            let model = trim(m.get("model").text())
+            if model != "" { s.model = model.clone() }
+            let d = claude_chunk(s)
+            let _ = d.put("id", s.id)
+            let _ = d.put("choices.0.delta.role", "assistant")
+            let fell = fell_before(mut s.fallbacks, s.request, split_model(s.asked).0, model, .None)
+            if fell != "" { let _ = d.put_raw("choices.0.delta.fallback", fell) }
+            s.calls = 0
+            spend(mut s.spent, m.get("usage"))
+            d.str()
+        }
+        "content_block_start" => {
+            let b = e.get("content_block")
+            if b.get("type").is("fallback") {
+                let from = trim(b.get("from.model").text())
+                let to = trim(b.get("to.model").text())
+                if to != "" { s.model = to.clone() }
+                let fell = fell_at(mut s.fallbacks, b, if from == "" { s.asked.clone() } else { from }, if to == "" { s.model.clone() } else { to.clone() }, .None)
+                let d = claude_chunk(s)
+                if fell != "" { put_fallbacks(mut d, s.fallbacks, fell) } else if to == "" { return "" }
+                return d.str()
+            }
+            if !b.get("type").is("tool_use") { return "" }
+            let block = e.get("index").int()
+            let kept: Vec<Tool> = []
+            for t in s.tools { if t.block != block { kept.push(Tool { block: t.block, index: t.index, sent: t.sent }) } }
+            kept.push(Tool { block, index: s.calls })
+            s.tools = kept
+            let d = claude_chunk(s)
+            let at: str = "choices.0.delta.tool_calls.0"
+            let _ = d.put_int("$at.index", s.calls)
+            let _ = d.put("$at.id", b.get("id").text())
+            let _ = d.put("$at.type", "function")
+            let _ = d.put("$at.function.name", restored(s.names, b.get("name").text()))
+            let _ = d.put("$at.function.arguments", "")
+            s.calls += 1
+            d.str()
+        }
+        "content_block_delta" => {
+            let x = e.get("delta")
+            let kind = x.get("type").text()
+            let d = claude_chunk(s)
+            if kind == "text_delta" && x.get("text").exists() { let _ = d.put("choices.0.delta.content", x.get("text").text()); return d.str() }
+            if kind == "thinking_delta" && x.get("thinking").exists() { let _ = d.put("choices.0.delta.reasoning_content", x.get("thinking").text()); return d.str() }
+            let piece = x.get("partial_json").text()
+            if kind != "input_json_delta" || piece == "" { return "" }
+            for i in 0..s.tools.len() { if s.tools[i].block == e.get("index").int() { s.tools[i].sent = true; put_call(mut d, s.tools[i].index, piece); return d.str() } }
+            ""
+        }
+        "content_block_stop" => {
+            for i in 0..s.tools.len() {
+                if s.tools[i].block != e.get("index").int() { continue }
+                let t = s.tools.remove(i) catch { NotFound => return "" }
+                if t.sent { return "" }
+                let d = claude_chunk(s)
+                put_call(mut d, t.index, "{}")
+                return d.str()
+            }
+            ""
+        }
+        "message_delta" => {
+            let u = e.get("usage")
+            let (model, more) = if u.exists() { fell_in(mut s.fallbacks, u.get("iterations"), s.asked, .None) } else { ("", false) }
+            let d = claude_chunk(s)
+            let why = e.get("delta").get("stop_reason")
+            if why.exists() { let _ = d.put("choices.0.finish_reason", why_ended(why.text())) }
+            if model != "" { s.model = model.clone(); let _ = d.put("model", model) }
+            if more { put_fallbacks(mut d, s.fallbacks, s.fallbacks.list[s.fallbacks.list.len() - 1]) }
+            if u.exists() { spend(mut s.spent, u); put_spent(mut d, s.spent) }
+            d.str()
+        }
+        "message_stop" => {
+            if !s.spent.any || s.told { return "" }
+            s.told = true
+            let d = doc("{\"id\":\"\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"\",\"choices\":[]}")
+            if s.id != "" { let _ = d.put("id", s.id) }
+            put_head(mut d, s)
+            put_spent(mut d, s.spent)
+            d.str()
+        }
+        "error" => if e.get("error").exists() { chat_error(e) } else { "" },
+        _ => "",
+    }
+}
+
+/// A Claude answer streamed to a chat client.
+pub struct ClaudeChatStream {
+    priv lines: Lines
+    priv watch: ClaudeStream
+    priv chat: ChatFromClaude
+    priv sent: ChatOut
+    priv closed: bool = false
+    pub usage: Usage = Usage {}
+    /// A chunk has gone to the client, so a failure can no longer be an HTTP error.
+    pub started: bool = false
+    pub failure: Option<Failure> = .None
+}
+
+/// `request` is the chat request as the client sent it, `asked` the model name it used.
+pub fn ClaudeChatStream.new(request: [u8], asked: str) -> ClaudeChatStream {
+    let own = std.bytes.Bytes.new()
+    own.push_bytes(request)
+    ClaudeChatStream {
+        lines: Lines.new(), watch: ClaudeStream.new(), sent: ChatOut {},
+        chat: ChatFromClaude { request: own, asked: asked.clone(), names: chat_tool_names(request), fallbacks: no_fallbacks(), spent: Spent {}, tools: [] },
+    }
+}
+
+priv fn claude_chat_line(mut s: ClaudeChatStream, line: [u8], now: i64, mut out: std.bytes.Bytes) {
+    let more = watch_line(mut s.watch, line)
+    s.usage = s.watch.usage
+    if begins(line, "data:") {
+        let chunk = claude_chat_event(mut s.chat, bare(line[5..]), now)
+        let fine = chunk == "" || put_chunk(mut s.sent, chunk, mut out)
+        s.started = s.sent.started
+        if !fine { s.closed = true; s.failure = why_broken(mut s.watch); return }
+    }
+    if !more { end_claude_chat(mut s, mut out) }
+}
+
+priv fn end_claude_chat(mut s: ClaudeChatStream, mut out: std.bytes.Bytes) {
+    s.closed = true
+    s.failure = end_chat(s.sent, why_broken(mut s.watch), mut out)
+}
+
+/// Adds bytes from upstream, received `now` seconds after 1970, and appends what the client should
+/// get. It answers false once the answer is over.
+pub fn ClaudeChatStream.feed(mut s: ClaudeChatStream, chunk: [u8], now: i64, mut out: std.bytes.Bytes) -> bool {
+    for l in s.lines.feed(chunk) { if !s.closed { claude_chat_line(mut s, l, now, mut out) } }
+    !s.closed
+}
+
+/// The upstream stream is over. When it ended too soon this appends the error a client needs, or, if
+/// nothing was sent, sets `failure` for an HTTP error.
+pub fn ClaudeChatStream.finish(mut s: ClaudeChatStream, now: i64, mut out: std.bytes.Bytes) {
+    if s.closed { return }
+    if s.lines.rest() is .Some(l) { claude_chat_line(mut s, l, now, mut out) }
+    if !s.closed { end_claude_chat(mut s, mut out) }
+}
+
+/// One chat body from Claude's event stream, for a client that didn't ask for a stream.
+pub fn claude_chat_whole(data: [u8], request: [u8], asked: str, now: i64) -> Whole fails { Failure } {
+    let events = claude_events(data)?
+    let names = chat_tool_names(request)
+    let d = doc("{\"id\":\"\",\"object\":\"chat.completion\",\"created\":0,\"model\":\"\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}")
+    let id: str = ""
+    let model: str = ""
+    let created: i64 = 0
+    let reason: str = ""
+    let text: str = ""
+    let thought: str = ""
+    let thinks = false
+    let fell = no_fallbacks()
+    let spent = Spent {}
+    let calls: Vec<(i64, str, str, str)> = []
+    for raw in events.list {
+        let e = json(raw)
+        let index = e.get("index").int()
+        let b = e.get("content_block")
+        let x = e.get("delta")
+        match e.get("type").text() {
+            "message_start" => {
+                let m = e.get("message")
+                if !m.exists() { continue }
+                id = m.get("id").text()
+                if !blank(m.get("model")) { model = trim(m.get("model").text()) }
+                let _ = fell_before(mut fell, request, split_model(asked).0, model, .Some(("content_offset", 0)))
+                created = now
+                spend(mut spent, m.get("usage"))
+            }
+            "content_block_start" => {
+                if b.get("type").is("fallback") {
+                    let from = trim(b.get("from.model").text())
+                    if !blank(b.get("to.model")) { model = trim(b.get("to.model").text()) }
+                    let _ = fell_at(mut fell, b, if from == "" { asked } else { from }, model, .Some(("content_offset", text.len().to_i64())))
+                } else if b.get("type").is("tool_use") {
+                    let kept: Vec<(i64, str, str, str)> = []
+                    for c in calls { if c.0 != index { kept.push(c.clone()) } }
+                    kept.push((index, b.get("id").text(), b.get("name").text(), ""))
+                    calls = kept
+                }
+            }
+            "content_block_delta" => {
+                if x.get("type").is("text_delta") { text.push(x.get("text").text()) }
+                else if x.get("type").is("thinking_delta") { if x.get("thinking").exists() { thinks = true; thought.push(x.get("thinking").text()) } }
+                else if x.get("type").is("input_json_delta") { for i in 0..calls.len() { if calls[i].0 == index { calls[i].3.push(x.get("partial_json").text()) } } }
+            }
+            "content_block_stop" => { for i in 0..calls.len() { if calls[i].0 == index && calls[i].3 == "" { calls[i].3 = "{}" } } }
+            "message_delta" => {
+                if x.get("stop_reason").exists() { reason = x.get("stop_reason").text() }
+                let u = e.get("usage")
+                if u.exists() {
+                    let (last, _) = fell_in(mut fell, u.get("iterations"), asked, .Some(("content_offset", 0)))
+                    if last != "" { model = last }
+                    spend(mut spent, u)
+                }
+            }
+            _ => {}
+        }
+    }
+    if spent.any { put_spent(mut d, spent) }
+    let _ = d.put("id", id)
+    let _ = d.put_int("created", created)
+    let _ = d.put("model", if model == "" { asked } else { model })
+    let _ = d.put("choices.0.message.content", text)
+    if fell.list.len() > 0 {
+        let _ = d.put_raw("choices.0.message.fallback", fell.list[fell.list.len() - 1])
+        let _ = d.put_raw("choices.0.message.fallbacks", joined(fell.list))
+    }
+    if thinks { let _ = d.put("choices.0.message.reasoning_content", thought) }
+    let why = why_ended(reason)
+    calls.sort_by { a, b => a.0.cmp(b.0) }
+    let n: u64 = 0
+    for c in calls {
+        if c.0 < 0 { continue }
+        let at: str = "choices.0.message.tool_calls.$n"
+        let _ = d.put("$at.id", c.1)
+        let _ = d.put("$at.type", "function")
+        let _ = d.put("$at.function.name", restored(names, c.2))
+        let _ = d.put("$at.function.arguments", c.3)
+        n += 1
+    }
+    if n > 0 && why != "length" { let _ = d.put("choices.0.finish_reason", "tool_calls") }
+    else if why != "stop" { let _ = d.put("choices.0.finish_reason", why) }
+    Whole { body: d.take(), usage: events.usage }
+}

@@ -1,0 +1,146 @@
+/// `dashboard` behind a bare HTTP server, for comparing it with Go's proxy. It talks plain HTTP on
+/// 127.0.0.1 only, and refuses to call anywhere else.
+///
+///     server PORT CONFIG AUTH_DIR LOG_DIR PANEL CATALOG
+namespace server
+
+/// Nobody uses the accounts here, so there is no traffic to tell of.
+layer Quiet: dashboard.Traffic needs { dashboard.Catalog } {
+    fn in_flight() -> dashboard.InFlight { dashboard.InFlight {} }
+    fn live(_id: str) -> dashboard.Live { dashboard.Live {} }
+    fn reset(id: str) -> Vec<str> { let out: Vec<str> = []; for m in dashboard.Catalog.served(id) { out.push(m.id.clone()) }; out }
+    fn release_session(_session: str) -> dashboard.Released { dashboard.Released {} }
+    fn release_account(_id: str) -> dashboard.Released { dashboard.Released {} }
+    fn verify(_id: str, _model: str) fails { dashboard.Unverified } { fail dashboard.Unverified { status: 502, message: "no upstream here" } }
+    fn take_usage(_most: i64) -> Vec<str> { [] }
+    fn config_saved(_file: Vec<u8>) {}
+    fn accounts_changed() {}
+}
+
+/// The models, from a file the comparison wrote: `{"channels": {NAME: [...]}, "served": {FILE: [...]}}`.
+layer Listed(path: str): dashboard.Catalog needs { std.sys.Fs } {
+    fn served(id: str) -> Vec<dashboard.Model> {
+        let out: Vec<dashboard.Model> = []
+        if accounts.section(catalog(path), "served").get_view(id) is .Some(v) { for i in 0..v.len() { if v.at_view(i) is .Some(m) {
+            out.push(dashboard.Model { id: accounts.field(m, "id"), display_name: accounts.field(m, "display_name"), kind: accounts.field(m, "type"), owned_by: accounts.field(m, "owned_by") })
+        } } }
+        out
+    }
+    fn channel(name: str) -> Option<str> { match accounts.section(catalog(path), "channels").get_view(name) { .Some(v) => .Some(accounts.render(v)), .None => .None } }
+    fn refresh() -> str fails { dashboard.CatalogError } { fail dashboard.CatalogError { message: "no network here" } }
+}
+fn catalog(path: str) -> std.json.Value needs { std.sys.Fs } { accounts.parse_doc(std.sys.Fs.read_text(path) ?? "") ?? accounts.empty_doc() }
+
+layer Offline: accounts.Wire { fn send(_req: accounts.Request) -> accounts.Response fails { accounts.WireError } { fail .NotSent } }
+layer Said: dashboard.Notes needs { std.sys.Stdio } { fn warn(line: str) { std.sys.Stdio.eprintln("warn: $line") } }
+
+/// One plain request to this machine.
+layer Near: dashboard.Outbound needs { std.sys.Net } { fn call(c: dashboard.Call) -> dashboard.Answer fails { dashboard.Unreached } { near(c)? } }
+
+fn near(c: dashboard.Call) -> dashboard.Answer needs { std.sys.Net } fails { dashboard.Unreached } {
+    let at = if c.proxy != "" { c.proxy.clone() } else { c.url.clone() }
+    if !at.starts_with("http://127.0.0.1:") || !c.url.starts_with("http://") { fail dashboard.Unreached {} }
+    let rest = at[17..at.len()].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let port = std.num.parse_u64(rest[0..slash]) catch { _ => fail dashboard.Unreached {} }
+    let own = c.url[7..c.url.len()].clone()
+    let cut = own.find("/") ?? own.len()
+    let target = if c.proxy != "" { c.url.clone() } else if cut == own.len() { "/" } else { own[cut..own.len()].clone() }
+    let b = std.bytes.Bytes.new()
+    b.push_str("${c.method} $target HTTP/1.1\r\nHost: ${if c.host == "" { own[0..cut].clone() } else { c.host.clone() }}\r\nConnection: close\r\n")
+    for h in c.headers { b.push_str("${h.name}: ${h.value}\r\n") }
+    if c.body.len() > 0 || c.method == "POST" || c.method == "PUT" { b.push_str("Content-Length: ${c.body.len()}\r\n") }
+    b.push_str("\r\n")
+    b.push_bytes(c.body)
+    let got = std.bytes.Bytes.new()
+    try {
+        let s = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .None)?
+        defer std.sys.Net.close_quiet(move s)
+        std.sys.Net.send(s, b)?
+        while std.sys.Net.recv(s, mut got)? > 0 {}
+    } catch { std.sys.IoError { .. } => fail dashboard.Unreached {} }
+    let all: Vec<u8> = std.bytes.Bytes.into_vec(move got)
+    let Head { lines, body } = split(all)
+    let words = lines[0].split(" ")
+    if words.len() < 2 { fail dashboard.Unreached {} }
+    let out = dashboard.Answer { status: (std.num.parse_u64(words[1]) ?? 0).to_u32(), body: all.slice(body, all.len()) }
+    for i in 1..lines.len() { if header_of(lines[i]) is .Some(h) { out.headers.push(h.clone()) } }
+    out
+}
+
+fn header_of(line: str) -> Option<accounts.Header> {
+    let colon = line.find(":") ?? return .None
+    let (name, value) = (line[0..colon].clone(), accounts.trimmed(line[colon + 1..line.len()].clone()))
+    .Some(accounts.Header { name, value })
+}
+
+struct Head { lines: Vec<str>, body: u64 }
+/// The lines before the blank one, and where what follows it begins.
+fn split(b: Vec<u8>) -> Head {
+    let i: u64 = 0
+    while i + 3 < b.len() { if b[i] == '\r' && b[i + 1] == '\n' && b[i + 2] == '\r' && b[i + 3] == '\n' { return Head { lines: std.text.from_utf8_lossy(b.view_of()[0..i]).split("\r\n"), body: i + 4 } }; i += 1 }
+    Head { lines: [""], body: b.len() }
+}
+
+fn serve_one(d: dashboard.Dashboard, k: accounts.Keeper, c: std.os.Fd) needs { dashboard.Needs, std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    let (from, need) = (0u64, std.u64.MAX)
+    let lines: Vec<str> = []
+    while b.len() < need {
+        let n = std.sys.Net.recv_upto(c, mut b, 65_536) catch { std.sys.IoError { .. } => return }
+        if n == 0 { break }
+        if need != std.u64.MAX { continue }
+        let copy: Vec<u8> = b.view_of().to_vec()
+        let h = split(copy)
+        if h.body == copy.len() && !(copy.len() >= 4 && copy[copy.len() - 1] == '\n' && copy[copy.len() - 3] == '\n') { continue }
+        lines = h.lines
+        from = h.body
+        let len: u64 = 0
+        for l in lines { let low = std.text.lower(l); if low.starts_with("content-length:") { len = std.num.parse_u64(low[15..low.len()].trim()) ?? 0 } }
+        need = from + len
+    }
+    if lines.len() == 0 { return }
+    let words = lines[0].split(" ")
+    if words.len() < 3 { return }
+    let mark = words[1].find("?") ?? words[1].len()
+    let r = dashboard.Request { method: words[0].clone(), path: words[1][0..mark].clone(), query: if mark < words[1].len() { words[1][mark + 1..words[1].len()].clone() } else { "" }, body: b.view_of()[from..b.len()].to_vec(), client: "127.0.0.1" }
+    for i in 1..lines.len() { if header_of(lines[i]) is .Some(h) { r.headers.push(h.clone()) } }
+    let a = if dashboard.owns(r.path) { d.answer(k, r) } else { dashboard.Response { status: 404 } }
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${a.status} X\r\nConnection: close\r\nContent-Length: ${a.body.len()}\r\n")
+    for h in a.headers { out.push_str("${h.name}: ${h.value}\r\n") }
+    out.push_str("\r\n")
+    out.push_bytes(a.body)
+    try { std.sys.Net.send(c, out)?; std.sys.Net.shutdown_write(c)? } catch { std.sys.IoError { .. } => {} }
+}
+
+fn worker(d: dashboard.Dashboard, k: accounts.Keeper, listener: std.os.Fd) needs { dashboard.Needs, std.sys.Net } {
+    loop {
+        let c = std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(2)); continue } }
+        defer std.sys.Net.close_quiet(move c)
+        if (try std.sys.Net.set_nonblocking(c, false)) is .Err(_) { return }
+        serve_one(d, k, c)
+    }
+}
+fn tender(d: dashboard.Dashboard, k: accounts.Keeper) needs { dashboard.Needs } { loop { let ms = d.tend(k); if ms < 0 { return }; std.sys.Clock.sleep(std.time.millis(std.num.min(ms, 50))) } }
+
+fn run(args: Vec<str>) -> u8 needs { dashboard.Needs, std.sys.Net, std.sys.Stdio } {
+    let d = dashboard.Dashboard.open(dashboard.Options {}) catch { std.os.Errno { .. } => return 1 }
+    defer dashboard.Dashboard.close(move d)
+    let k = accounts.Keeper.open(args[2], accounts.Policy {}) catch { std.sys.IoError { .. } => return 1 }
+    defer accounts.Keeper.close(move k)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost((std.num.parse_u64(args[0]) ?? 0).to_u16()), std.sys.ListenOptions {}) catch { std.sys.IoError { .. } => return 1 }
+    defer std.sys.Net.close_quiet(move listener)
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(_) { return 1 }
+    std.sys.Stdio.eprintln("ready")
+    std.tasks.for_n_unordered(5, 5) { i => if i == 0 { tender(d, k) } else { worker(d, k, listener) } }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() < 6 { return 2 }
+        provide { dashboard.ConfigFile.OnDisk(args[1]), dashboard.LogFolder.OnDisk(args[3]), dashboard.Panel.OnDisk(args[4]), Listed(args[5]), Quiet, Offline, Near, Said, dashboard.Ports.Live, accounts.Power.Always } { run(args) }
+    }
+}

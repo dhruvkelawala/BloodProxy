@@ -1,0 +1,53 @@
+namespace gateway.seam_tests
+
+test "moments keep their meaning on the way from one piece to another" {
+    assert gateway.seam.ns_of_ms(gateway.seam.NEVER) == 0
+    assert gateway.seam.ms_of_ns(0) == gateway.seam.NEVER
+    assert gateway.seam.ns_of_ms(1_790_000_000_123) == 1_790_000_000_123_000_000
+    assert gateway.seam.ms_of_ns(1_790_000_000_123_000_000) == 1_790_000_000_123
+    // A rest that ends within this millisecond isn't over yet.
+    assert gateway.seam.ms_of_ns(1_790_000_000_123_000_001) == 1_790_000_000_124
+    assert gateway.seam.seconds(1_790_000_000_999_999_999) == 1_790_000_000
+    assert gateway.seam.ns_of_seconds(1_790_000_000) == 1_790_000_000_000_000_000
+    for far in [std.i64.MAX, std.i64.MAX - 1, 9_223_372_036_855] { assert gateway.seam.ns_of_ms(far) == std.i64.MAX }
+    assert gateway.seam.ns_of_seconds(std.i64.MAX) == std.i64.MAX
+    assert gateway.seam.ms_of_ns(std.i64.MAX) > 0
+}
+
+test "headers go there and back unchanged, repeats and all" {
+    let h: Vec<(str, str)> = [("Anthropic-Beta", "a"), ("anthropic-beta", "b, c"), ("X-Empty", "")]
+    assert gateway.seam.from_router(gateway.seam.to_router(h)) == h
+    assert gateway.seam.from_accounts(gateway.seam.to_accounts(h)) == h
+}
+
+test "an account without a token is never picked, and one that doesn't say when it ends may be" {
+    let a = accounts.Account { id: "x.json", provider: .Claude, doc: accounts.empty_doc() }
+    assert gateway.seam.token_until(a) == 1
+    accounts.put_text(mut a.doc, "access_token", "t")
+    assert gateway.seam.token_until(a) == 0
+    accounts.put_text(mut a.doc, "expired", "2026-12-24T00:00:00Z")
+    assert gateway.seam.token_until(a) == 1_798_070_400_000_000_000
+}
+
+test "callers and accounts get the names Go gives them" {
+    // printf 'cli-proxy-api:caller-scope:v1\0client-key' | shasum -a 256
+    assert gateway.seam.caller_scope(" client-key ") == "3c8eb7be1e5d46b78473f75b5e8d99b329af32b39e6307118547dbdd8f819a2e"
+    assert gateway.seam.caller_scope("  ") == ""
+    // printf 'claude:/x/a.json' | shasum -a 256 | cut -c1-16
+    assert gateway.seam.account_index("claude", "/x/a.json") == "023822d809317b7a"
+}
+
+test "a stream's failure says whether anything had begun" {
+    let now = 1_790_000_000_000_000_000
+    let f = upstream.Failure { status: 429, text: "{\"error\":{\"type\":\"usage_limit_reached\"}}", retry_at: .Some(1_790_000_060) }
+    let r = gateway.seam.from_stream("codex", f, [], false, now)
+    assert r.inside && r.whole && r.retry_after == .Some(60_000_000_000)
+    assert !gateway.seam.from_stream("claude", f, [], true, now).inside
+    assert gateway.seam.from_stream("claude", upstream.Failure { status: 502, text: "upstream stream closed before message_stop" }, [], true, now).cut_short
+}
+
+test "a refresh that never took place leaves no mark" {
+    assert gateway.seam.from_fault(.Claude, accounts.Fault { code: "refresh_failed", message: "asleep", retryable: true }).1
+    assert !gateway.seam.from_fault(.Claude, accounts.Fault { code: "invalid_grant", message: "no", status: 400 }).1
+    assert gateway.seam.from_fault(.Antigravity, accounts.Fault { code: "invalid_grant", message: "no", status: 400 }).0.code == router.fault.GRANT_GONE
+}

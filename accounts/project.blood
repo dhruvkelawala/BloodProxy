@@ -1,0 +1,242 @@
+/// Which Google Cloud project an Antigravity account works in, and whether it's allowed to.
+namespace accounts
+
+const POLLS: u32 = 30
+const LOAD: str = "/v1internal:loadCodeAssist"
+const ONBOARD: str = "/v1internal:onboardUser"
+
+pub struct Project { pub id: str = "", pub paid_tier: str = "", pub current_tier: str = "", pub place: str = "" }
+
+/// Why no project came of it.
+@derive(Eq, Show)
+pub enum NoProject {
+    /// Google refused the account, its plan or its region.
+    Ineligible(str),
+    /// Google answered with an error status.
+    Status(u32),
+    Wire(WireError),
+    /// An answer nobody could make sense of.
+    Unclear(str),
+}
+
+priv fn cloud(url: str, access: str, unified: bool) -> Request {
+    let r = Request { url: url.clone(), headers: [head("Content-Type", "application/json"), head("Accept", "application/json"), head("User-Agent", USER_AGENT)] }.bearing(access)
+    // Google's newer client has to say which kind of account it means.
+    if unified { r.headers.push(head("X-Aicode-Account-Track", "consumer")) }
+    r
+}
+
+pub fn load_request(access: str, project: str, unified: bool) -> Request {
+    let r = cloud("${google.CLOUD_CODE}$LOAD", access, unified)
+    let doc = empty_doc()
+    let meta = empty_doc()
+    put_text(mut meta, "ideType", "ANTIGRAVITY")
+    put(mut doc, "metadata", meta)
+    put_text(mut doc, "mode", "FULL_ELIGIBILITY_CHECK")
+    put_known(mut doc, "cloudaicompanionProject", google.clean_project(project))
+    r.body = render(doc)
+    r
+}
+
+priv fn ask(req: Request) -> std.json.Value needs { Wire } fails { NoProject } {
+    let r = Wire.send(req) catch { e => fail .Wire(e) }
+    if !r.ok() { fail .Status(r.status) }
+    if r.body.len() > google.LARGEST { fail .Unclear("too long") }
+    if google.hidden_error(r.body) is .Some(s) { fail .Status(s) }
+    parse_doc(r.body) ?? fail .Unclear("not an object")
+}
+
+/// The project an answer names, under any of the names Google has used for it.
+pub fn project_in(doc: std.json.Value) -> str {
+    for k in ["cloudaicompanionProject", "cloudaicompanion_project", "projectId", "project"] {
+        if doc.get_view(k) is .Some(v) {
+            let id = google.clean_project(match v { .Str { value } => value.clone(), .Object { .. } => field_raw(v, "id"), _ => "" })
+            if id != "" { return id }
+        }
+    }
+    ""
+}
+
+/// A tier or region name: letters, digits, `-` and `_`, up to 64.
+priv fn is_name(s: str) -> bool {
+    if s.len() == 0 || s.len() > 64 || !std.text.is_ascii_alnum(s.byte(0)) { return false }
+    for i in 0..s.len() { let c = s.byte(i); if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { return false } }
+    true
+}
+
+pub fn tier_in(doc: std.json.Value, keys: [str]) -> str {
+    for k in keys { let id = field_raw(section(doc, k), "id"); if is_name(id) { return id } }
+    ""
+}
+
+/// The tier to sign up for: the paid one, the current one, or the default of those allowed.
+pub fn login_tier(doc: std.json.Value) -> str {
+    let t = tier_in(doc, ["paidTier", "paid_tier"])
+    if t != "" { return t }
+    t = tier_in(doc, ["currentTier", "current_tier"])
+    if t != "" { return t }
+    for k in ["allowedTiers", "allowed_tiers"] {
+        if doc.get_view(k) is .Some(list) {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(x) {
+                    let default = is_true(x, "isDefault") || is_true(x, "is_default")
+                    if default && is_name(field_raw(x, "id")) { return field_raw(x, "id") }
+                }
+            }
+        }
+    }
+    ""
+}
+priv fn is_true(doc: std.json.Value, key: str) -> bool { match doc.get_view(key) { .Some(v) => v.as_bool() == .Some(true), .None => false } }
+
+pub fn region_in(doc: std.json.Value) -> str { for k in ["region", "regionCode", "region_code"] { let r = field_raw(doc, k); if is_name(r) { return r } }; "" }
+
+/// Google lists the tiers an account may not have. Being refused another tier for a known reason is fine;
+/// anything else means no. Empty when the account may go on.
+pub fn ineligible(doc: std.json.Value, tier: str) -> str {
+    for k in ["projectValidationError", "project_validation_error"] { if doc.get_view(k) is .Some(v) { if !v.is_null() { return "project validation" } } }
+    for k in ["ineligibleTiers", "ineligible_tiers"] {
+        let .Some(list) = doc.get_view(k) else { continue }
+        if !list.is_array() { return "malformed tier list" }
+        for i in 0..list.len() {
+            let t = list.at(i) ?? std.json.Value.Null
+            let (id, reason): (str, str) = ("", "")
+            for f in ["tierId", "tier_id"] {
+                if t.get_view(f) is .Some(v) { let s = v.as_str() ?? ""; if !is_name(s) || (id != "" && s != id) { return "malformed tier" }; id = s }
+            }
+            if tier == "" || id == "" || std.text.eq_ignore_ascii_case(id, tier) { return "account, tier or region" }
+            for f in ["reasonCode", "reason_code"] {
+                if t.get_view(f) is .Some(v) { let s = v.as_str() ?? ""; if !is_known_denial(s) || (reason != "" && s != reason) { return "unknown reason" }; reason = s }
+            }
+            if reason == "" { return "no reason given" }
+        }
+    }
+    ""
+}
+
+priv fn is_known_denial(s: str) -> bool {
+    for k in ["DASHER_USER", "INELIGIBLE_ACCOUNT", "NON_USER_ACCOUNT", "RESTRICTED_AGE", "RESTRICTED_NETWORK", "UNKNOWN_LOCATION", "UNSUPPORTED_CLIENT", "UNSUPPORTED_LOCATION", "VALIDATION_REQUIRED"] { if k == s { return true } }
+    false
+}
+
+/// Finds the account's project, signing it up for one if it has none. A sign-in (`login`) insists on
+/// proof that the account is eligible; a later lookup takes what it can get.
+pub fn find_project(access: str, unified: bool, login: bool) -> Project needs { Wire, std.sys.Clock } fails { NoProject } {
+    let first = ask(load_request(access, "", unified))?
+    let tier = if login { login_tier(first) } else { any_tier(first) }
+    if login { let why = ineligible(first, tier); if why != "" { fail .Ineligible(why) } }
+    let p = Project { id: project_in(first), current_tier: tier_in(first, ["currentTier", "current_tier"]), place: region_in(first), paid_tier: paid_tier(first, login) }
+    if login && p.id != "" && !google.is_project(p.id) { fail .Unclear("project id") }
+    if p.id == "" {
+        if login && tier == "" { fail .Ineligible("no tier on offer") }
+        p.id = onboard(access, unified, tier, endpoint_in(first))?
+        if p.id == "" || (login && !google.is_project(p.id)) { fail .Unclear("project id") }
+        return p
+    }
+    if p.paid_tier != "" { return p }
+    // Asked again with the project, Google adds the paid tier.
+    let second = try { ask(load_request(access, p.id, unified))? } catch { e => {
+        let soft = !login && !(e == NoProject.Status(401)) && !(e == NoProject.Status(403))
+        if soft { return p }
+        fail e
+    } }
+    let named = project_in(second)
+    if login {
+        let t = login_tier(second)
+        if t == "" { t = tier.clone() }
+        let why = if t != tier { ineligible(first, t) } else { "" }
+        if why == "" { why = ineligible(second, t) }
+        if why != "" { fail .Ineligible(why) }
+        if named != "" && named != p.id { fail .Unclear("two projects") }
+    }
+    p.paid_tier = paid_tier(second, login)
+    if named != "" { p.id = named }
+    let current = tier_in(second, ["currentTier", "current_tier"])
+    if current != "" { p.current_tier = current }
+    let place = region_in(second)
+    if place != "" { p.place = place }
+    p
+}
+
+priv fn paid_tier(doc: std.json.Value, login: bool) -> str {
+    if login { return tier_in(doc, ["paidTier", "paid_tier"]) }
+    for k in ["paidTier", "paid_tier"] { let id = field(section(doc, k), "id"); if id != "" { return id } }
+    ""
+}
+
+priv fn any_tier(doc: std.json.Value) -> str {
+    if doc.get_view("allowedTiers") is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(x) { if is_true(x, "isDefault") && field(x, "id") != "" { return field(x, "id") } } }
+    }
+    let id = field(section(doc, "currentTier"), "id")
+    if id != "" { id } else { "free-tier" }
+}
+
+/// The address an answer sends us to instead, if it's Google's and nothing more than a host.
+pub fn google_host(raw: str) -> str {
+    let t = raw.bare()
+    while t.ends_with("/") { t = t[0..t.len() - 1].clone() }
+    let low = std.text.lower(t)
+    if !low.starts_with("https://") { return "" }
+    let host = low[8..low.len()].clone()
+    if host.ends_with(":443") { host = host[0..host.len() - 4].clone() }
+    if host.len() > 253 || !(host == "googleapis.com" || host.ends_with(".googleapis.com")) { return "" }
+    for label in host.split(".") {
+        if label.len() == 0 || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return "" }
+        for i in 0..label.len() { let c = label.byte(i); if !std.text.is_ascii_lower(c) && !std.text.is_ascii_digit(c) && c != '-' { return "" } }
+    }
+    "https://$host"
+}
+
+priv fn endpoint_in(doc: std.json.Value) -> str { for k in ["endpointUrl", "endpoint_url"] { let e = google_host(field_raw(doc, k)); if e != "" { return e } }; "" }
+
+/// Asks for a project and waits up to half a minute for it. The question is put once: only an address
+/// that doesn't know it at all is followed by the usual one.
+priv fn onboard(access: str, unified: bool, tier: str, endpoint: str) -> str needs { Wire, std.sys.Clock } fails { NoProject } {
+    let bases: Vec<str> = if endpoint != "" && endpoint != google.CLOUD_CODE { [endpoint.clone(), google.CLOUD_CODE] } else { [google.CLOUD_CODE] }
+    for i in 0..bases.len() {
+        try { return onboard_at(bases[i], access, unified, tier)? } catch {
+            NoProject.Status(s) => { if i + 1 == bases.len() || !(s == 404 || s == 405 || s == 501) { fail .Status(s) } },
+            e => fail e,
+        }
+    }
+    ""
+}
+
+priv fn onboard_at(base: str, access: str, unified: bool, tier: str) -> str needs { Wire, std.sys.Clock } fails { NoProject } {
+    let req = cloud("$base$ONBOARD", access, unified)
+    let body = empty_doc()
+    put_text(mut body, "tierId", tier)
+    let meta = empty_doc()
+    put_text(mut meta, "ideType", "ANTIGRAVITY")
+    put(mut body, "metadata", meta)
+    req.body = render(body)
+    let op = ask(req)?
+    let deadline = later(now_ms(), 30 * SECOND)
+    let poll = poll_url(base, field_raw(op, "name"))
+    for _n in 0..POLLS {
+        if is_true(op, "done") { let id = project_in(section(op, "response")); if id == "" { fail .Unclear("no project") }; return id }
+        if poll == "" { fail .Unclear("operation name") }
+        if now_ms() >= deadline { break }
+        std.sys.Clock.sleep(std.time.millis(SECOND))
+        let again = cloud(poll, access, unified)
+        again.method = "GET"
+        op = ask(again)?
+    }
+    if is_true(op, "done") { let id = project_in(section(op, "response")); if id != "" { return id } }
+    fail .Unclear("sign-up didn't finish")
+}
+
+/// Where to ask how an operation is doing, or nothing if its name could lead anywhere else.
+pub fn poll_url(base: str, raw: str) -> str {
+    let n = raw.bare()
+    if n == "" || n.len() > 512 || n.contains("://") { return "" }
+    if n.starts_with("/") { n = n[1..n.len()].clone() }
+    if n.starts_with("v1internal/") { n = n[11..n.len()].clone() }
+    if n == "" || n == "v1internal" || n.starts_with("v1internal/") { return "" }
+    for part in n.split("/") {
+        if part == "" || part == "." || part == ".." { return "" }
+        for i in 0..part.len() { let c = part.byte(i); if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '.' && c != ':' && c != '~' { return "" } }
+    }
+    "$base/v1internal/$n"
+}

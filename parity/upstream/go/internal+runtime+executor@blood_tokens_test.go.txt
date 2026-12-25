@@ -1,0 +1,61 @@
+package executor
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"math/rand"
+	"net/http"
+	"strings"
+	"testing"
+
+	blood "github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+	"github.com/tiktoken-go/tokenizer"
+)
+
+var prose = []string{"The", " quick", "brownFox", " HTTPServer", "'s", "'RE", "'ll", "’s", "'ſ", " don't", "123", "45678", "٣٤٥", " ", "  ", "\n", "\r\n", "\n\n  ", "\t", "\u00a0", "\u2003", "\u0085", "();", "{\"a\": ", "://", "//\n", "---", "é", "e\u0301", "\u0301", "Ǆ", "ǅ", "ʰ", "漢字", "かな", "한국어", "Привет", " мир", "ΑΒΓ", "🙂", "👩‍👩‍👧", "\u200d", "ß", "İ", "ⅷ", "½", "_", "snake_case", "AAAAAAAAAAAAAAAAAAAAAAAA", "xq", "\u0000", "\x7f", "\n  \n", " \n \t\n", "\ufffd", "func main() {\n\treturn nil\n}\n", "؟", "ا", "ُ"}
+
+func words(r *rand.Rand) string {
+	var b strings.Builder
+	for k := r.Intn(14); k > 0; k-- {
+		if r.Intn(12) == 0 {
+			// Any character there is, assigned or not.
+			c := rune(r.Intn(0x30000))
+			if c < 0xd800 || c > 0xdfff {
+				b.WriteRune(c)
+				continue
+			}
+		}
+		b.WriteString(blood.Pick(r, prose...))
+	}
+	return b.String()
+}
+
+func TestBloodTokens(t *testing.T) {
+	d := blood.NewDiff(t)
+	r := rand.New(rand.NewSource(51))
+	enc, err := tokenizer.Get(tokenizer.O200kBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex := codexWithoutDisguise()
+	for i := 0; i < blood.N(); i++ {
+		s := words(r)
+		n, _ := enc.Count(s)
+		d.Same("tokens", fmt.Sprintf("%q", s), fmt.Sprint(n), string(blood.Call("tokens", []byte(s))[0]))
+		model := gptModel(r)
+		src := []byte(foreignRequest(r, model))
+		c, _ := helps.CountClaudeInputTokens(src)
+		d.Same("tokens.claude", string(src), fmt.Sprint(c), string(blood.Call("tokens.claude", src)[0]))
+		res, err := ex.CountTokens(context.Background(), nil, listed(cliproxyexecutor.Request{Model: model, Payload: src}, "pro"), cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, OriginalRequest: bytes.Clone(src), Headers: http.Header{}})
+		want := string(res.Payload)
+		if err != nil {
+			want = err.Error()
+		}
+		d.Same("tokens.codex", string(src), want, string(blood.Call("tokens.codex", src, []byte(model))[0]))
+	}
+	d.Done()
+}

@@ -1,0 +1,365 @@
+/// The router explored with `pkg/verify`: every order of requests, answers, refreshes, usage checks, waits
+/// and switched-off accounts that a small set of accounts allows, on the functions that ship.
+///
+/// The laws are judged from what goes in and what comes out, against tables written here. Nothing of the
+/// router's own state or code is consulted.
+namespace router.laws
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Law {
+    /// A client pinned to one account never runs on another.
+    Pinned,
+    /// A model never runs where it isn't offered.
+    Offered,
+    /// The model is the one asked for, or the owner's own other name for it.
+    SameModel,
+    /// Only Google's models reach Antigravity.
+    OnlyGoogle,
+    /// A conversation stays on its account while that account is fit to serve it.
+    Stays,
+    /// An account that is turned off is never picked. A request that was on it already may still go again
+    /// with the token it was waiting for, as in Go.
+    NotOff,
+    /// Every request ends, with an account's answer or an error.
+    Ends,
+}
+
+/// A mistake planted between the router and the rest, to show that its law would be missed.
+@derive(Copy, Eq, Hash, Show)
+pub enum Slip { None, DropsPin, OffersAll, SwapsModel, OpensGoogle, Forgets, KeepsOff, GoesRound }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Fate { Fine, ModelLimit, AccountLimit, Refused, Down, Missing, Invalid }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Act { Ask(u64), Answer(u64, Fate), Renew(u64, bool), Usage(u64, bool), Wake(u64), Pass, Toggle, Idle }
+
+@derive(Copy, Eq, Hash)
+pub enum Phase { Away, Renewing, Checking, Waiting(i64) }
+
+@derive(Eq, Hash)
+pub struct Flight { pub kind: u64, pub run: router.Run, pub phase: Phase, pub on: str = "", pub steps: u32 = 0, pub sent: bool = false, pub again: bool = false }
+
+@derive(Eq, Hash)
+pub struct Home { pub kind: u64, pub account: str }
+@derive(Eq, Hash)
+pub struct Trouble { pub account: str, pub until: i64 }
+
+@derive(Eq, Hash)
+pub struct World {
+    pub router: router.Router
+    pub now: i64 = 0
+    pub asked: u64 = 0
+    pub passed: u64 = 0
+    pub toggled: u64 = 0
+    pub live: Vec<Flight> = []
+    /// Where each conversation was last served well.
+    pub homes: Vec<Home> = []
+    /// Until when each account has a known reason not to serve, by what its provider answered.
+    pub trouble: Vec<Trouble> = []
+    pub off: bool = false
+    pub broken: Option<Law> = .None
+}
+
+@derive(Copy)
+pub struct Machine { pub strategy: router.rotation.Strategy = .RoundRobin, pub sticky: bool = true, pub slip: Slip = .None, pub asks: u64 = 2, pub at_once: u64 = 2, pub kinds: u64 = 31, pub passes: u64 = 1, pub toggles: u64 = 1, pub rounds: i64 = 1, pub fates: u64 = 127 }
+
+const SECOND: i64 = 1_000_000_000
+const START: i64 = 1_000 * SECOND
+const EVER: i64 = 1_000_000 * SECOND
+
+/// What the owner has: two Claude accounts, one Codex, one Antigravity.
+const ACCOUNTS: [str; 4] = ["ana", "bob", "cy", "gem"]
+const PROVIDERS: [str; 4] = ["claude", "claude", "codex", "antigravity"]
+const BOB: str = "9f3e0c1a-1111-4222-8333-444455556666"
+
+/// The kinds of request: what is asked for, what must be sent for it, and which accounts may serve it.
+const KINDS: u64 = 5
+const ASKED: [str; 5] = ["opus", "opus", "both", "quick", "gemini"]
+const SENT: [str; 5] = ["opus", "opus", "both", "haiku", "gemini"]
+/// `Machine.fates` and `Machine.kinds` are sums of these, so that each proof stays small enough to finish.
+const FATES: [Fate; 7] = [.Fine, .Refused, .ModelLimit, .Down, .AccountLimit, .Missing, .Invalid]
+const FINE: u64 = 1
+const REFUSED: u64 = 2
+const MODEL_LIMIT: u64 = 4
+const DOWN: u64 = 8
+const ACCOUNT_LIMIT: u64 = 16
+const MISSING: u64 = 32
+const INVALID: u64 = 64
+const OPUS: u64 = 1
+const PINNED: u64 = 2
+const BOTH: u64 = 4
+const QUICK: u64 = 8
+const GEMINI: u64 = 16
+
+priv fn may(kind: u64, account: str) -> bool {
+    match kind {
+        0 => account == "ana" || account == "bob",
+        1 => account == "bob",
+        2 => account == "ana" || account == "cy",
+        3 => account == "ana" || account == "bob",
+        _ => account == "gem",
+    }
+}
+
+priv fn offers(m: Machine, account: str) -> Vec<str> {
+    if m.slip is .OffersAll { return ["opus", "both", "quick", "gemini"] }
+    match account {
+        "ana" => ["opus", "both", "quick"],
+        "bob" => ["opus", "quick"],
+        "cy" => ["both"],
+        _ => if m.slip is .OpensGoogle { ["gemini", "opus"] } else { ["gemini"] },
+    }
+}
+
+pub fn begin(m: Machine) -> World {
+    let config = router.Config { rounds: m.rounds, sticky: m.sticky }
+    let r = router.new(config, m.strategy, 3600 * SECOND, "any", [], true)
+    for i in 0..4u64 {
+        let a = router.account.Account { id: ACCOUNTS[i], provider: PROVIDERS[i], offers: offers(m, ACCOUNTS[i]) }
+        if PROVIDERS[i] == "claude" { a.aliases = [router.model.Alias { name: "haiku", alias: "quick" }] }
+        if ACCOUNTS[i] == "bob" { a.account_ref = BOB }
+        r.put(a, START)
+    }
+    World { router: r, now: START }
+}
+
+priv fn World.breaks(mut w: World, law: Law) { if w.broken is .None { w.broken = .Some(law) } }
+priv fn World.home(w: World, kind: u64) -> str { match w.homes.find_index({ h => h.kind == kind }) { .Some(i) => w.homes[i].account.clone(), .None => "" } }
+priv fn World.settle(mut w: World, kind: u64, account: str) {
+    w.homes.retain({ h => h.kind != kind })
+    if account != "" { w.homes.push(Home { kind, account: account.clone() }) }
+    w.homes.sort_by({ a, b => a.kind.cmp(b.kind) })
+}
+priv fn World.fit(w: World, account: str) -> bool { w.trouble.find_index({ t => t.account == account && t.until > w.now }) is .None && !(w.off && account == "ana") }
+priv fn World.hurt(mut w: World, account: str, until: i64) {
+    match w.trouble.find_index({ t => t.account == account }) {
+        .Some(i) => { if w.trouble[i].until < until { w.trouble[i].until = until } },
+        .None => { w.trouble.push(Trouble { account: account.clone(), until }); w.trouble.sort_by({ a, b => a.account.cmp(b.account) }) },
+    }
+}
+
+/// The router's word on a request: judged, and carried out as far as it goes without outside news.
+priv fn World.obey(mut w: World, m: Machine, mut f: Flight, step: router.Step) -> bool {
+    f.steps += 1
+    if f.steps > 40 { w.breaks(.Ends) }
+    match step {
+        .Send { send } => {
+            let model = if m.slip is .SwapsModel && w.off { "sonnet" } else { send.model.clone() }
+            if f.kind == 1 && send.account != "bob" { w.breaks(.Pinned) }
+            if model != SENT[f.kind] { w.breaks(.SameModel) }
+            if send.provider == "antigravity" && f.kind != 4 { w.breaks(.OnlyGoogle) }
+            if !may(f.kind, send.account) { w.breaks(.Offered) }
+            if w.off && send.account == "ana" && !(f.again && send.account == f.on) { w.breaks(.NotOff) }
+            let home = w.home(f.kind)
+            if m.sticky && !f.sent && home != "" && home != send.account && w.fit(home) { w.breaks(.Stays) }
+            f.on = send.account.clone()
+            f.sent = true
+            f.phase = .Away
+            f.again = false
+            true
+        },
+        .Refresh { account } => { f.on = account.clone(); f.phase = .Renewing; true },
+        .Check { accounts } => { f.on = std.text.join(accounts, " "); f.phase = .Checking; true },
+        .Wait { until, .. } => { f.phase = .Waiting(until); true },
+        .Done | .Fail { .. } => false,
+    }
+}
+
+priv fn World.carry(mut w: World, m: Machine, i: u64, given: Flight, step: router.Step) {
+    let f = given.clone()
+    if w.obey(m, mut f, step) { w.live[i] = f; return }
+    let rest: Vec<Flight> = []
+    for k in 0..w.live.len() { if k != i { rest.push(w.live[k].clone()) } }
+    w.live = rest
+}
+
+priv fn answer(fate: Fate) -> router.failure.Failure {
+    match fate {
+        .ModelLimit => router.failure.Failure { status: 429, text: "This request would exceed your account's rate limit.", retry_after: .Some(20 * SECOND) },
+        .AccountLimit => router.failure.Failure { status: 429, text: "This request would exceed your account's rate limit.", retry_after: .Some(3600 * SECOND), whole: true },
+        .Refused => router.failure.Failure { status: 401, text: "Invalid bearer token" },
+        .Down => router.failure.Failure { status: 503, text: "upstream error" },
+        .Missing => router.failure.Failure { status: 404, text: "{\"error\":{\"code\":\"model_not_found\",\"message\":\"The model does not exist\"}}" },
+        _ => router.failure.Failure { status: 400, text: "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"messages: too long\"}}" },
+    }
+}
+
+/// How long an answer keeps an account from being fit, at most. A bad request says nothing about it.
+priv fn grief(fate: Fate) -> i64 {
+    match fate { .ModelLimit => 20 * SECOND, .Down => 60 * SECOND, .Fine | .Invalid => 0, _ => EVER }
+}
+
+priv fn World.ask(mut w: World, m: Machine, kind: u64) {
+    if m.slip is .Forgets { w.router.affinity = begin(m).router.affinity }
+    let session = if kind == 4 { "g" } else { "s$kind" }
+    let request = router.session.Request { headers: [router.text.Header { name: "X-Claude-Code-Session-Id", value: session }], body: std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"), format: "claude", caller_scope: "me", execution: "" }
+    let ask = router.Ask { request, model: ASKED[kind] }
+    if kind == 1 && !(m.slip is .DropsPin) { ask.profile = .Some(router.profile.Profile { rules: [router.profile.Rule { provider: "claude", only: BOB }] }) }
+    let (run, step) = w.router.begin(ask, w.now)
+    let f = Flight { kind, run, phase: .Away }
+    w.asked += 1
+    if w.obey(m, mut f, step) { w.live.push(f) }
+}
+
+/// One thing happens. `.None` when it can't now.
+pub fn step(m: Machine, from: World, act: Act) -> Option<World> {
+    let w = from.clone()
+    match act {
+        .Ask(kind) => w.ask(m, kind),
+        .Pass => { w.now += 61 * SECOND; w.passed += 1 },
+        .Toggle => {
+            w.off = !w.off
+            w.toggled += 1
+            if !(m.slip is .KeepsOff) { w.router.disable("ana", w.off, w.now) }
+        },
+        .Idle => {},
+        .Answer(i, fate) => {
+            let f = w.live[i].clone()
+            if fate is .Fine { w.settle(f.kind, f.on) } else {
+                if w.home(f.kind) == f.on { w.settle(f.kind, "") }
+                w.hurt(f.on, w.now + grief(fate))
+            }
+            let failure: Option<router.failure.Failure> = if fate is .Fine { .None } else { .Some(answer(fate)) }
+            f.again = fate is .Refused
+            let step = w.router.report(mut f.run, router.Report { failure }, w.now)
+            w.carry(m, i, f, step)
+        },
+        .Renew(i, good) => {
+            let f = w.live[i].clone()
+            if good { w.trouble.retain({ t => t.account != f.on }) }
+            let token = if good { router.Token { rotated: true } } else { router.Token { failure: .Some(router.failure.Failure { status: 400, text: "invalid_grant" }) } }
+            f.again = true
+            let step = w.router.refreshed(mut f.run, token, w.now)
+            w.carry(m, i, f, step)
+        },
+        .Usage(i, good) => {
+            let f = w.live[i].clone()
+            let answers: Vec<router.Checked> = []
+            for a in f.on.split(" ") { answers.push(router.Checked { account: a.clone(), recovered: good }) }
+            f.again = false
+            let step = w.router.checked(mut f.run, answers, w.now)
+            w.carry(m, i, f, step)
+        },
+        .Wake(i) => {
+            let f = w.live[i].clone()
+            let .Waiting(until) = f.phase else { return .None }
+            if until > w.now { w.now = until }
+            f.again = false
+            let step = if m.slip is .GoesRound { let (run, again) = w.router.begin(f.run.ask, w.now); f.run = run; again } else { w.router.resume(mut f.run, w.now) }
+            w.carry(m, i, f, step)
+        },
+    }
+    .Some(w)
+}
+
+impl verify.Model<World, Act> for Machine {
+    fn init(m: Self, mut out: Vec<World>) { out.push(begin(m)) }
+
+    fn actions(m: Self, s: World, mut out: Vec<Act>) {
+        if s.broken is .Some(_) { out.push(.Idle); return }
+        if s.asked < m.asks && s.live.len() < m.at_once { for k in 0..KINDS { if (m.kinds >> k) % 2 == 1 { out.push(.Ask(k)) } } }
+        for i in 0..s.live.len() {
+            match s.live[i].phase {
+                .Away => for k in 0..FATES.len { if (m.fates >> k) % 2 == 1 { out.push(.Answer(i, FATES[k])) } },
+                .Renewing => { out.push(.Renew(i, true)); out.push(.Renew(i, false)) },
+                .Checking => { out.push(.Usage(i, true)); out.push(.Usage(i, false)) },
+                .Waiting(_) => out.push(.Wake(i)),
+            }
+        }
+        if s.passed < m.passes { out.push(.Pass) }
+        if s.toggled < m.toggles { out.push(.Toggle) }
+        // Without this a request that nothing can move on would go unnoticed.
+        if s.live.is_empty() { out.push(.Idle) }
+    }
+
+    fn step(m: Self, s: World, a: Act) -> Option<World> { step(m, s, a) }
+
+    fn check(_m: Self, s: World, mut broken: Vec<verify.FailureId>) { if s.broken is .Some(law) { broken.push(verify.FailureId.invariant("router", .Custom("$law"))) } }
+}
+impl verify.Named<Act> for Machine {
+    fn action_name(_m: Self, a: Act) -> str { match a { .Ask(_) => "ask", .Answer(_, _) => "answer", .Renew(_, _) => "renew", .Usage(_, _) => "usage", .Wake(_) => "wake", .Pass => "pass", .Toggle => "toggle", .Idle => "idle" } }
+}
+
+pub fn explore(m: Machine, name: str, max: u64) -> verify.Proof<Act> {
+    verify.spec<Machine, World, Act>(m).try_explore(.{ name: name.clone(), max_states: .Some(max), deadlock: true }).verdict
+}
+
+priv fn prove(name: str, m: Machine) needs { std.test.Asserts, std.sys.Stdio } {
+    let proof = explore(m, name, 600_000)
+    if proof is .Proved { stats: .Graph { states, edges, depth, .. } } { std.sys.Stdio.eprintln("  $name: proved over $states states, $edges edges, depth $depth") }
+    if proof is .Violated { witness: .Trace { steps, .. }, .. } { for a in steps { std.sys.Stdio.eprintln("    $a") } }
+    if proof is .Bounded { states, edges, depth, .. } { std.sys.Stdio.eprintln("  $name: $states states, $edges edges, depth $depth") }
+    proof.assert_proved()
+}
+
+test "any one request to Claude, with a second round and time passing" {
+    provide { std.sys.Host } { prove("one request, Claude", Machine { asks: 1, kinds: OPUS + PINNED }) }
+}
+// With a single request each kind is explored apart from the others, so a test for each covers them all.
+test "any one request either provider can serve, with a second round and time passing" {
+    provide { std.sys.Host } { prove("one request, both", Machine { asks: 1, kinds: BOTH }) }
+}
+test "any one request to the quick model, with a second round and time passing" {
+    provide { std.sys.Host } { prove("one request, quick", Machine { asks: 1, kinds: QUICK }) }
+}
+test "any one request to Gemini, with a second round and time passing" {
+    provide { std.sys.Host } { prove("one request, Gemini", Machine { asks: 1, kinds: GEMINI }) }
+}
+test "one request over three rounds" {
+    provide { std.sys.Host } { prove("three rounds", Machine { asks: 1, rounds: 3, passes: 0, toggles: 0, fates: REFUSED + DOWN + MODEL_LIMIT }) }
+}
+test "two requests one after the other, with every answer" {
+    provide { std.sys.Host } { prove("two in turn", Machine { rounds: 0, at_once: 1, toggles: 0, passes: 0, kinds: OPUS + PINNED + BOTH }) }
+}
+test "two in turn of the other kinds, with every answer" {
+    provide { std.sys.Host } { prove("two in turn, others", Machine { rounds: 0, at_once: 1, toggles: 0, passes: 0, kinds: OPUS + QUICK + GEMINI }) }
+}
+test "two in turn while an account is turned off" {
+    provide { std.sys.Host } { prove("two in turn, an account off", Machine { rounds: 0, at_once: 1, passes: 0, kinds: OPUS + PINNED + BOTH, fates: FINE + REFUSED + ACCOUNT_LIMIT + DOWN }) }
+}
+test "two in turn with waits between rounds" {
+    provide { std.sys.Host } { prove("two in turn, two rounds", Machine { at_once: 1, kinds: OPUS + PINNED, fates: FINE + REFUSED + DOWN }) }
+}
+test "three in turn on one conversation" {
+    provide { std.sys.Host } { prove("three in turn", Machine { asks: 3, at_once: 1, kinds: OPUS, rounds: 0, fates: FINE + DOWN + ACCOUNT_LIMIT }) }
+}
+test "two at once, pinned and not, with refused tokens" {
+    provide { std.sys.Host } { prove("two at once, tokens", Machine { kinds: OPUS + PINNED, fates: FINE + REFUSED, rounds: 0 }) }
+}
+test "two at once, pinned and not, with limits" {
+    provide { std.sys.Host } { prove("two at once, limits", Machine { kinds: OPUS + PINNED, fates: FINE + MODEL_LIMIT, rounds: 0 }) }
+}
+test "two at once with refused tokens and limits together" {
+    provide { std.sys.Host } { prove("two at once, both", Machine { kinds: OPUS, fates: FINE + REFUSED + MODEL_LIMIT, rounds: 0, passes: 0, toggles: 0 }) }
+}
+test "two at once over two providers" {
+    provide { std.sys.Host } { prove("two at once, two providers", Machine { kinds: OPUS + BOTH, fates: FINE + ACCOUNT_LIMIT + MISSING, rounds: 0 }) }
+}
+test "two at once of the other kinds" {
+    provide { std.sys.Host } { prove("two at once, others", Machine { kinds: PINNED + BOTH + GEMINI + QUICK, fates: FINE + DOWN + INVALID, rounds: 0 }) }
+}
+test "weighted turns" {
+    provide { std.sys.Host } { prove("weighted", Machine { strategy: .Weighted, rounds: 0, at_once: 1, passes: 0, fates: FINE + REFUSED + MODEL_LIMIT }) }
+}
+test "fill first" {
+    provide { std.sys.Host } { prove("fill first", Machine { strategy: .FillFirst, rounds: 0, at_once: 1, passes: 0, fates: FINE + REFUSED + MODEL_LIMIT }) }
+}
+test "without sticky conversations" {
+    provide { std.sys.Host } { prove("not sticky", Machine { sticky: false, rounds: 0, at_once: 1, passes: 0, fates: FINE + REFUSED + MODEL_LIMIT }) }
+}
+
+priv fn caught(m: Machine, law: Law) -> verify.BreakVerdict { verify.breaks("${m.slip}", explore(m, "slip", 600_000), op: .Some("router"), kind: .Some(.Custom("$law"))) }
+
+test "a mistake against each law is caught, and as that law" {
+    let m = Machine { at_once: 1 }
+    verify.assert_all_break([
+        caught(Machine { slip: .DropsPin, ..m }, .Pinned),
+        caught(Machine { slip: .OffersAll, kinds: OPUS, ..m }, .Offered),
+        caught(Machine { slip: .SwapsModel, ..m }, .SameModel),
+        caught(Machine { slip: .OpensGoogle, kinds: OPUS, ..m }, .OnlyGoogle),
+        caught(Machine { slip: .Forgets, ..m }, .Stays),
+        caught(Machine { slip: .KeepsOff, ..m }, .NotOff),
+        caught(Machine { slip: .GoesRound, asks: 1, kinds: OPUS, fates: MODEL_LIMIT, passes: 0, toggles: 0, ..m }, .Ends),
+    ])
+}

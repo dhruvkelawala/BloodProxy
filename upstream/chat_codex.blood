@@ -1,0 +1,380 @@
+/// `/v1/chat/completions` answered by a GPT model: the request as Codex takes it, and Codex's events as
+/// chat chunks.
+namespace upstream
+
+/// A custom tool's own definition, which chat clients may nest under `custom`.
+priv fn custom_part(tool: Json) -> Json from { tool } { let c = tool.get("custom"); if c.is_object() { c } else { tool } }
+
+priv fn add_name(mut names: Vec<str>, name: str) { if name != "" && !names.contains(name) { names.push(name.clone()) } }
+
+/// Every tool name a chat request mentions, in the order Go meets them.
+priv fn chat_names(b: Json) -> Names {
+    let names: Vec<str> = []
+    if b.get("tools").is_array() {
+        for t in b.get("tools").items() {
+            if t.get("type").is("function") { add_name(mut names, t.get("function.name").text()) }
+            else if t.get("type").is("custom") { add_name(mut names, custom_part(t).get("name").text()) }
+        }
+    }
+    let c = b.get("tool_choice")
+    if c.is_object() {
+        if c.get("type").is("function") { let n = c.get("function.name").text(); add_name(mut names, if n == "" { c.get("name").text() } else { n }) }
+        else if c.get("type").is("custom") { add_name(mut names, custom_part(c).get("name").text()) }
+    }
+    if b.get("messages").is_array() {
+        for m in b.get("messages").items() {
+            if !m.get("role").is("assistant") || !m.get("tool_calls").is_array() { continue }
+            for t in m.get("tool_calls").items() { let n = t.get("function.name").text(); add_name(mut names, if n == "" { t.get("custom.name").text() } else { n }) }
+        }
+    }
+    short_names(names)
+}
+
+/// The custom tools a chat request declares, less those also declared as functions.
+priv fn chat_customs(b: Json) -> Vec<str> {
+    let functions: Vec<str> = []
+    let customs: Vec<str> = []
+    if !b.get("tools").is_array() { return customs }
+    for t in b.get("tools").items() { if t.get("type").is("function") { functions.push(t.get("function.name").text()) } }
+    for t in b.get("tools").items() { if t.get("type").is("custom") { let n = custom_part(t).get("name").text(); if !functions.contains(n) { customs.push(n) } } }
+    customs
+}
+
+priv fn built(start: str, fields: Vec<(str, str)>) -> str {
+    let d = doc(start)
+    for f in fields { let _ = d.put(f.0, f.1) }
+    d.str()
+}
+
+priv fn file_part(item: Json) -> Option<str> {
+    let d = doc("{\"type\":\"input_file\"}")
+    let any = false
+    for f in ["file_id", "file_data", "file_url"] { let v = item.get("file.$f").text(); if v != "" { let _ = d.put(f, v); any = true } }
+    if !any { return .None }
+    let name = item.get("file.filename").text()
+    if name != "" { let _ = d.put("filename", name) }
+    .Some(d.str())
+}
+
+priv fn as_text_part(item: Json) -> str { built("{\"type\":\"input_text\"}", [("text", text_of(item.raw))]) }
+
+/// One part of a tool's result.
+priv fn result_part(item: Json) -> str {
+    let kind = item.get("type").text()
+    if kind == "text" || kind == "input_text" || kind == "output_text" { return built("{\"type\":\"input_text\"}", [("text", item.get("text").text())]) }
+    if kind == "image_url" || kind == "input_image" {
+        let nested = kind == "image_url"
+        let url = item.get(if nested { "image_url.url" } else { "image_url" }).text()
+        let id = item.get(if nested { "image_url.file_id" } else { "file_id" }).text()
+        let detail = item.get(if nested { "image_url.detail" } else { "detail" }).text()
+        if url == "" && id == "" { return as_text_part(item) }
+        let fields: Vec<(str, str)> = []
+        if url != "" { fields.push(("image_url", url)) }
+        if id != "" { fields.push(("file_id", id)) }
+        if detail != "" { fields.push(("detail", detail)) }
+        return built("{\"type\":\"input_image\"}", fields)
+    }
+    if kind == "file" { return file_part(item) ?? as_text_part(item) }
+    as_text_part(item)
+}
+
+priv fn has_image(content: Json) -> bool {
+    if !content.is_array() { return false }
+    for i in content.items() {
+        let k = i.get("type").text()
+        if k == "image_url" && (i.get("image_url.url").text() != "" || i.get("image_url.file_id").text() != "") { return true }
+        if k == "input_image" && (i.get("image_url").text() != "" || i.get("file_id").text() != "") { return true }
+    }
+    false
+}
+
+priv fn put_result(mut d: Doc, content: Json) {
+    if content.is_text() {
+        let said = content.text()
+        if has_image(json(said)) { put_parts(mut d, json(said)) } else { let _ = Doc.put(mut d, "output", said) }
+    } else if content.is_array() { put_parts(mut d, content) }
+    else { let _ = Doc.put(mut d, "output", text_of(content.raw)) }
+}
+
+priv fn put_parts(mut d: Doc, content: Json) {
+    let parts: Vec<str> = []
+    for i in content.items() { parts.push(result_part(i)) }
+    let _ = Doc.put_raw(mut d, "output", joined(parts))
+}
+
+/// A call waiting for its result.
+priv struct Waiting { id: str, asked: str, custom: bool, answered: bool = false }
+
+/// Pairs tool results with the calls they answer. Ids used more than once can't be trusted.
+priv struct Calls {
+    all: Vec<Waiting>,
+    /// Where the calls of the latest assistant turn start in `all`.
+    batch: u64 = 0,
+    doubled: Vec<str>,
+    by_asked: Map<str, u64>,
+    by_id: Map<str, u64>,
+    unclear: Set<str>,
+    used: Set<str>,
+}
+
+priv fn forget_call(mut c: Calls, at: u64) {
+    let asked = c.all[at].asked.clone()
+    let id = c.all[at].id.clone()
+    if asked != "" && c.by_asked.lookup(asked) is .Some(x) && x == at { let _ = c.by_asked.remove(asked) }
+    if id != "" && c.by_id.lookup(id) is .Some(x) && x == at { let _ = c.by_id.remove(id) }
+}
+
+priv fn mark_unclear(mut c: Calls, asked: str, id: str) {
+    if asked != "" {
+        if c.by_asked.lookup(asked) is .Some(p) { let other = c.all[p].id.clone(); if other != "" { let _ = c.unclear.insert(other) }; forget_call(mut c, p) }
+        let _ = c.unclear.insert(asked.clone())
+    }
+    if id != "" {
+        if c.by_id.lookup(id) is .Some(p) { let other = c.all[p].asked.clone(); if other != "" { let _ = c.unclear.insert(other) }; forget_call(mut c, p) }
+        let _ = c.unclear.insert(id.clone())
+    }
+}
+
+/// The call a tool message answers.
+priv fn answered_call(mut c: Calls, id: str) -> Option<u64> {
+    let found = NOWHERE
+    if id == "" { for i in c.batch..c.all.len() { if !c.all[i].answered { found = i; break } } }
+    else {
+        if c.doubled.contains(id) { return .None }
+        for i in c.batch..c.all.len() { if !c.all[i].answered && (c.all[i].asked == id || c.all[i].id == id) { found = i; break } }
+        if found == NOWHERE && !c.unclear.contains(id) {
+            if c.by_asked.lookup(id) is .Some(x) && !c.all[x].answered { found = x }
+            else if c.by_id.lookup(id) is .Some(x) && !c.all[x].answered { found = x }
+        }
+    }
+    if found == NOWHERE { return .None }
+    c.all[found].answered = true
+    forget_call(mut c, found)
+    .Some(found)
+}
+
+priv struct Called { custom: bool, name: str, input: str }
+
+priv fn read_call(t: Json, customs: Vec<str>) -> Option<Called> {
+    if t.get("type").is("custom") { return .Some(Called { custom: true, name: t.get("custom.name").text(), input: t.get("custom.input").text() }) }
+    if !t.get("type").is("function") { return .None }
+    let name = t.get("function.name").text()
+    let input = t.get("function.arguments").text()
+    let custom = customs.contains(name)
+    if custom && trim(name) == "apply_patch" && unwrap_patch(input) is .Some(p) { input = p }
+    .Some(Called { custom, name, input })
+}
+
+priv fn short_call_id(id: str) -> str {
+    if id.len() <= 64 { return id.clone() }
+    let tail: str = "_${std.enc.hex_str(std.crypto.sha256(id)[0..8])}"
+    "${cut_to(id, 64 - tail.len())}$tail"
+}
+
+priv fn add_calls(mut c: Calls, turn: u64, list: Vec<Json>, customs: Vec<str>, names: Names, mut input: Vec<str>) {
+    let ids: Vec<str> = []
+    for t in list {
+        let id = t.get("id").text()
+        if id == "" || read_call(t, customs) is .None { continue }
+        let _ = c.used.insert(id.clone())
+        if ids.contains(id) && !c.doubled.contains(id) { c.doubled.push(id.clone()) }
+        ids.push(id)
+    }
+    let doubled = c.doubled.clone()
+    for id in doubled { if c.by_asked.contains(id) || c.by_id.contains(id) { mark_unclear(mut c, id, id) } }
+    for j in 0..list.len() {
+        let .Some(call) = read_call(list[j], customs) else { continue }
+        let asked = list[j].get("id").text()
+        if asked != "" && c.doubled.contains(asked) { continue }
+        let id = asked.clone()
+        if id == "" {
+            let base: str = "call_missing_${turn}_$j"
+            id = base.clone()
+            let n: u64 = 0
+            while c.used.contains(id) { n += 1; id = "${base}_$n" }
+            let _ = c.used.insert(id.clone())
+        }
+        let short = short_call_id(id)
+        if short != id {
+            let n: u64 = 0
+            while c.used.contains(short) { n += 1; short = short_call_id("${id}_$n") }
+            let _ = c.used.insert(short.clone())
+            id = short
+        }
+        let at = c.all.len()
+        c.all.push(Waiting { id: id.clone(), asked: asked.clone(), custom: call.custom })
+        if asked != "" {
+            if c.unclear.contains(asked) || c.unclear.contains(id) || c.by_asked.contains(asked) || c.by_id.contains(id) { mark_unclear(mut c, asked, id) }
+            else { c.by_asked.insert(asked.clone(), at); c.by_id.insert(id.clone(), at) }
+        }
+        let name = shortened(names, call.name)
+        input.push(built("{}", [("type", if call.custom { "custom_tool_call" } else { "function_call" }), ("call_id", id), ("name", name), (if call.custom { "input" } else { "arguments" }, call.input)]))
+    }
+}
+
+priv fn chat_turn(m: Json, role: str, mut drops: Drops, mut refused: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let sendable: u64 = 0
+    let user = role == "user"
+    let text_kind: str = if role == "assistant" { "output_text" } else { "input_text" }
+    let c = m.get("content")
+    if c.is_text() && !c.is("") {
+        sendable = 1
+        parts.push(built("{}", [("type", text_kind.clone()), ("text", c.text())]))
+    } else if c.is_array() {
+        for p in c.items() {
+            let kind = p.get("type").text()
+            if kind == "text" {
+                let said = p.get("text").text()
+                if said != "" { sendable += 1 }
+                parts.push(built("{}", [("type", text_kind.clone()), ("text", said)]))
+            }
+            if !user { continue }
+            if kind == "image_url" {
+                let u = p.get("image_url.url")
+                parts.push(if u.exists() { built("{\"type\":\"input_image\"}", [("image_url", u.text())]) } else { "{\"type\":\"input_image\"}" })
+                sendable += 1
+            } else if kind == "file" {
+                if file_part(p) is .Some(f) { parts.push(f); sendable += 1 } else { drop_part(mut drops, kind) }
+            } else if kind == "input_audio" {
+                let data = p.get("input_audio.data").text()
+                let format = p.get("input_audio.format").text()
+                if data == "" { drop_part(mut drops, kind); continue }
+                let fields: Vec<(str, str)> = [("input_audio.data", data)]
+                if format != "" { fields.push(("input_audio.format", format)) }
+                parts.push(built("{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"\"}}", fields))
+                sendable += 1
+            } else if kind == "video_url" && refused == "" { refused = kind }
+        }
+    }
+    if user {
+        end_turn(mut drops, sendable)
+        if refused == "" { refused = drops.first.clone() }
+    }
+    parts
+}
+
+/// A chat request as a Responses request for Codex.
+pub fn chat_to_codex(body: [u8], model: str, stream: bool) -> Doc fails { Refused } {
+    let b = json(body)
+    let d = doc("{\"instructions\":\"\"}")
+    let _ = d.put_bool("stream", stream)
+    for p in ["max_completion_tokens", "max_tokens", "max_output_tokens"] { if b.get(p).is_number() { let _ = d.put_int("max_output_tokens", b.get(p).int()); break } }
+    let effort: str = if b.get("reasoning_effort").is_text() { trim(b.get("reasoning_effort").text()) } else { "" }
+    let _ = d.put("reasoning.effort", if effort == "" { "medium" } else { effort })
+    if service_tier(b.get("service_tier"), true) is .Some(t) { let _ = d.put("service_tier", t) }
+    let _ = d.put_bool("parallel_tool_calls", !b.get("parallel_tool_calls").is_false())
+    let _ = d.put_raw("include", "[\"reasoning.encrypted_content\"]")
+    let _ = d.put("model", model)
+    let names = chat_names(b)
+    let customs = chat_customs(b)
+    let calls = Calls { all: [], doubled: [], by_asked: Map.new(), by_id: Map.new(), unclear: Set.new(), used: Set.new() }
+    let input: Vec<str> = []
+    let drops = Drops {}
+    let refused: str = ""
+    if b.get("messages").is_array() {
+        let turns = b.get("messages").items()
+        for m in turns {
+            if !m.get("role").is("assistant") || !m.get("tool_calls").is_array() { continue }
+            for t in m.get("tool_calls").items() { let id = t.get("id").text(); if id != "" && (t.get("type").is("function") || t.get("type").is("custom")) { let _ = calls.used.insert(id) } }
+        }
+        for i in 0..turns.len() {
+            let m = turns[i]
+            let role = m.get("role").text()
+            if role == "tool" {
+                let .Some(at) = answered_call(mut calls, m.get("tool_call_id").text()) else { continue }
+                let r = doc(built("{}", [("type", if calls.all[at].custom { "custom_tool_call_output" } else { "function_call_output" }), ("call_id", calls.all[at].id.clone())]))
+                put_result(mut r, m.get("content"))
+                input.push(r.str())
+                continue
+            }
+            calls.batch = calls.all.len()
+            calls.doubled = []
+            let parts = chat_turn(m, role, mut drops, mut refused)
+            if role != "assistant" || parts.len() > 0 {
+                let t = doc(built("{\"type\":\"message\"}", [("role", if role == "system" { "developer" } else { role.clone() })]))
+                let _ = t.put_raw("content", joined(parts))
+                input.push(t.str())
+            }
+            if role == "assistant" && m.get("tool_calls").is_array() { add_calls(mut calls, i, m.get("tool_calls").items(), customs, names, mut input) }
+        }
+    }
+    if input.len() > 0 { let _ = d.put_raw("input", joined(input)) }
+    let f = b.get("response_format")
+    if f.exists() {
+        let _ = d.put_raw("text", "{}")
+        if f.get("type").is("text") { let _ = d.put("text.format.type", "text") }
+        else if f.get("type").is("json_schema") && f.get("json_schema").exists() {
+            let s = f.get("json_schema")
+            let _ = d.put("text.format.type", "json_schema")
+            for k in ["name", "strict"] { if s.get(k).exists() { put_value(mut d, "text.format.$k", s.get(k)) } }
+            if s.get("schema").exists() { let _ = d.put_raw("text.format.schema", s.get("schema").raw) }
+        }
+    }
+    if b.get("text.verbosity").exists() { let _ = d.put_raw("text.verbosity", b.get("text.verbosity").raw) }
+    if b.get("tools").is_array() && b.get("tools").count() > 0 {
+        let tools: Vec<str> = []
+        for t in b.get("tools").items() { if chat_tool(t, names) is .Some(x) { tools.push(x) } }
+        let _ = d.put_raw("tools", joined(tools))
+    }
+    let c = b.get("tool_choice")
+    if c.is_text() { let _ = d.put("tool_choice", c.text()) }
+    else if c.is_object() {
+        let kind = c.get("type").text()
+        if kind == "function" || kind == "custom" {
+            let name: str = if kind == "function" { c.get("function.name").text() } else { custom_part(c).get("name").text() }
+            if kind == "function" && customs.contains(name) { kind = "custom" }
+            let fields: Vec<(str, str)> = [("type", kind)]
+            if name != "" { fields.push(("name", shortened(names, name))) }
+            let _ = d.put_raw("tool_choice", built("{}", fields))
+        } else if kind != "" { let _ = d.put_raw("tool_choice", c.raw) }
+    }
+    let _ = d.put_bool("store", false)
+    if refused == "" { refused = drops.first.clone() }
+    if refused != "" { fail unsupported(refused) }
+    d
+}
+
+/// The service tier as Codex spells it, or `.None` to leave it out.
+priv fn service_tier(v: Json, codex: bool) -> Option<str> {
+    if !v.is_text() { return .None }
+    let t = low(v.text())
+    if t == "fast" || t == "priority" { return .Some("priority") }
+    if codex && t == "ultrafast" { return .Some(t) }
+    .None
+}
+
+priv fn chat_tool(t: Json, names: Names) -> Option<str> {
+    let kind = t.get("type").text()
+    if kind == "custom" {
+        let c = custom_part(t)
+        let d = doc(c.raw)
+        let _ = d.put("type", "custom")
+        if c.get("format.type").is("grammar") && c.get("format.grammar").is_object() {
+            let _ = d.put_raw("format", c.get("format.grammar").raw)
+            let _ = d.put("format.type", "grammar")
+        }
+        let _ = d.put("name", shortened(names, c.get("name").text()))
+        return .Some(d.str())
+    }
+    if kind != "" && kind != "function" { return if t.is_object() { .Some(text_of(t.raw)) } else { .None } }
+    if kind != "function" { return .None }
+    let d = doc("{\"type\":\"function\"}")
+    let f = t.get("function")
+    if f.exists() {
+        if f.get("name").exists() { let _ = d.put("name", shortened(names, f.get("name").text())) }
+        if f.get("description").exists() { put_value(mut d, "description", f.get("description")) }
+        if f.get("parameters").exists() { let _ = d.put_raw("parameters", f.get("parameters").raw) }
+        if f.get("strict").exists() { put_value(mut d, "strict", f.get("strict")) } else { let _ = d.put_bool("strict", false) }
+    }
+    .Some(d.str())
+}
+
+/// What a `/v1/chat/completions` request for a GPT model becomes.
+pub fn codex_chat(client: Vec<(str, str)>, body: [u8], model: str, who: CodexAccount, shape: CodexShape) -> Sending fails { Refused } {
+    let base = split_model(model).0
+    let d = chat_to_codex(body, base, true)?
+    carry_summary(mut d, body, "openai", "codex", base)
+    codex_body(mut d, body, "openai", model, client, who, shape)?
+    codex_send(move d, client, who, shape)
+}

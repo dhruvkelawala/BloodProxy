@@ -1,0 +1,94 @@
+/// What a token says about itself. Nothing here checks a signature: the token came from the provider
+/// over TLS, and these fields only name and date it.
+namespace accounts
+
+/// Base64 in the URL alphabet, padded or not, as Go's two decoders accept it between them.
+pub fn from_base64url(s: str) -> Option<Vec<u8>> {
+    let body = s.replace("\n", "").replace("\r", "")
+    let n = body.len()
+    let marks: u64 = 0
+    while marks < n && marks < 2 && body.byte(n - 1 - marks) == '=' { marks += 1 }
+    let core = body[0..n - marks].clone()
+    if core.contains("=") || core.len() % 4 == 1 { return .None }
+    if marks > 0 {
+        // Go adds the padding that seems missing and then wants the whole to be exact.
+        let extra: u64 = match s.len() % 4 { 2 => 2, 3 => 1, _ => 0 }
+        if marks + extra > 2 || (core.len() + marks + extra) % 4 != 0 { return .None }
+    }
+    .Some(std.enc.base64_decode_vec_with(core, .UrlNoPad, .Lenient) catch { std.Malformed { .. } => return .None })
+}
+
+priv fn payload(token: str) -> Option<std.json.Value> {
+    let parts = token.split(".")
+    if parts.len() != 3 { return .None }
+    let .Some(bytes) = from_base64url(parts[1]) else { return .None }
+    .Some(std.json.Value.parse_bytes(bytes) catch { std.json.Bad { .. } => return .None })
+}
+
+/// When a JWT access token expires, or `.None` when it isn't a JWT that says.
+pub fn token_expiry(token: str) -> Option<i64> {
+    let .Some(p) = payload(token.bare()) else { return .None }
+    let .Some(exp) = p.get_view("exp") else { return .None }
+    match exp {
+        .Number { .. } => { let n = exp.as_f64() ?? 0.0; if n > 0.0 { .Some(from_unix(n.to_i64())) } else { .None } },
+        .Str { value } => match parse_int(trimmed(value)) { .Some(n) => if n > 0 { .Some(from_unix(n)) } else { .None }, .None => .None },
+        _ => .None,
+    }
+}
+
+/// Who a Codex sign-in belongs to.
+@derive(Eq)
+pub struct Claims { pub email: str = "", pub account_id: str = "", pub plan: str = "" }
+
+pub const DEFAULT_PLAN: str = "free"
+
+pub fn Claims.plan_or_free(c: Claims) -> str { let p = c.plan.bare(); if p != "" { p } else { DEFAULT_PLAN } }
+
+@derive(Copy) priv enum Shape { Text, Whole, Flag, Texts, Many, Moment, Any }
+
+/// Go decodes the claims into fixed types and gives up on the token if one doesn't fit.
+priv fn fits(v: std.json.Value, shape: Shape) -> bool {
+    if v.is_null() { return true }
+    match shape {
+        .Any => true,
+        .Text => v.is_str(),
+        .Flag => v.is_bool(),
+        .Whole => match v { .Number { value } => parse_int(value.text) is .Some(_), _ => false },
+        .Moment => match v { .Str { value } => value.contains("T") && parse_stamp(value) is .Some(_), _ => false },
+        .Many => v.is_array(),
+        .Texts => {
+            if !v.is_array() { return false }
+            for i in 0..v.len() { if v.at_view(i) is .Some(x) { if !x.is_str() && !x.is_null() { return false } } }
+            true
+        },
+    }
+}
+
+priv fn all_fit(doc: std.json.Value, shapes: [(str, Shape)]) -> bool {
+    for s in shapes { if doc.get_view(s.0) is .Some(v) { if !fits(v, s.1) { return false } } }
+    true
+}
+
+pub fn read_claims(id_token: str) -> Option<Claims> {
+    let .Some(p) = payload(id_token) else { return .None }
+    if p.is_null() { return .Some(Claims {}) }
+    if !p.is_object() { return .None }
+    let top: [(str, Shape); 13] = [("at_hash", .Text), ("aud", .Texts), ("auth_provider", .Text), ("auth_time", .Whole), ("email", .Text), ("email_verified", .Flag),
+        ("exp", .Whole), ("iat", .Whole), ("iss", .Text), ("jti", .Text), ("rat", .Whole), ("sid", .Text), ("sub", .Text)]
+    if !all_fit(p, top) { return .None }
+    let key: str = "https://api.openai.com/auth"
+    if p.get_view(key) is .Some(raw) { if !raw.is_object() && !raw.is_null() { return .None } }
+    let auth = section(p, key)
+    let inner: [(str, Shape); 6] = [("chatgpt_account_id", .Text), ("chatgpt_plan_type", .Text), ("chatgpt_subscription_last_checked", .Moment), ("chatgpt_user_id", .Text), ("groups", .Many), ("user_id", .Text)]
+    if !all_fit(auth, inner) { return .None }
+    if auth.get_view("organizations") is .Some(orgs) {
+        if !fits(orgs, .Many) { return .None }
+        for i in 0..orgs.len() {
+            if orgs.at_view(i) is .Some(o) {
+                if !o.is_object() && !o.is_null() { return .None }
+                if !all_fit(o, [("id", .Text), ("is_default", .Flag), ("role", .Text), ("title", .Text)]) { return .None }
+            }
+        }
+    }
+    .Some(Claims { email: field_raw(p, "email"), account_id: field_raw(auth, "chatgpt_account_id"), plan: field_raw(auth, "chatgpt_plan_type") })
+}

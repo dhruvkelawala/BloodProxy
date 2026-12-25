@@ -1,0 +1,158 @@
+/// How values cross to Go. Text is a length, a colon and the bytes; lists are a count and their items.
+/// Every export writes its answer into `out` and returns the length it needed. When that is more than
+/// `out` holds, nothing was written and the caller asks again with more room.
+namespace settings
+
+pub struct Wire { b: std.bytes.Bytes }
+
+priv fn wire() -> Wire { Wire { b: std.bytes.Bytes.new() } }
+
+pub fn Wire.num(mut w: Wire, n: i64) { w.b.push_i64(n); w.b.push_byte(' ') }
+
+pub fn Wire.text(mut w: Wire, s: str) {
+    w.b.push_u64(s.len())
+    w.b.push_byte(':')
+    w.b.push_str(s)
+}
+
+pub fn Wire.flag(mut w: Wire, x: bool) { w.num(if x { 1 } else { 0 }) }
+
+priv fn give(b: [u8], mut out: [u8]) -> i64 {
+    let n = b.len
+    if n <= out.len { for i in 0..n { out[i] = b[i] } }
+    n.to_i64()
+}
+
+pub fn Wire.give(w: Wire, mut out: [u8]) -> i64 { give(w.b, mut out) }
+
+priv fn wire_error(message: str, mut out: [u8]) -> i64 {
+    let w = wire()
+    w.b.push_byte('E')
+    w.b.push_str(message)
+    give(w.b, mut out)
+}
+
+pub struct Unwire { b: Vec<u8>, at: u64 = 0 }
+
+priv fn unwire(b: [u8]) -> Unwire { Unwire { b: b.to_vec() } }
+
+pub fn Unwire.num(mut r: Unwire) -> i64 {
+    let minus = r.b[r.at] == '-'
+    if minus { r.at += 1 }
+    let v: i64 = 0
+    while r.b[r.at] >= '0' && r.b[r.at] <= '9' { v = v * 10 + (r.b[r.at] - '0').to_i64(); r.at += 1 }
+    r.at += 1
+    if minus { -v } else { v }
+}
+
+pub fn Unwire.bytes(mut r: Unwire) -> Vec<u8> {
+    let n = r.num().to_u64()
+    let v = r.b.slice(r.at, r.at + n)
+    r.at += n
+    v
+}
+
+pub fn Unwire.text(mut r: Unwire) -> str { std.text.from_utf8_lossy(r.bytes()) }
+pub fn Unwire.flag(mut r: Unwire) -> bool { r.num() == 1 }
+
+pub fn Unwire.texts(mut r: Unwire) -> Vec<str> {
+    let n = r.num()
+    let v: Vec<str> = []
+    for i in 0..n { let _ = i; v.push(r.text()) }
+    v
+}
+
+priv fn kind_num(k: settings.yml.Kind) -> i64 {
+    match k { .Zero => 0, .Document => 1, .Sequence => 2, .Mapping => 4, .Scalar => 8, .Alias => 16 }
+}
+
+priv fn kind_of(n: i64) -> settings.yml.Kind {
+    if n == 1 { .Document } else if n == 2 { .Sequence } else if n == 4 { .Mapping } else if n == 8 { .Scalar } else if n == 16 { .Alias } else { .Zero }
+}
+
+priv fn put_tree(mut w: Wire, t: settings.yml.Tree, docs: Vec<u32>) {
+    w.num(t.nodes.len().to_i64())
+    for n in t.nodes {
+        w.num(kind_num(n.kind))
+        w.num(n.style.to_i64())
+        w.text(n.tag)
+        w.text(n.value)
+        w.text(n.anchor)
+        w.num(if n.alias == settings.yml.NONE { -1 } else { n.alias.to_i64() })
+        w.text(n.head)
+        w.text(n.line_comment)
+        w.text(n.foot)
+        w.num(n.line)
+        w.num(n.column)
+        w.num(n.content.len().to_i64())
+        for c in n.content { w.num(c.to_i64()) }
+    }
+    w.num(docs.len().to_i64())
+    for d in docs { w.num(d.to_i64()) }
+}
+
+priv fn get_tree(mut r: Unwire, mut docs: Vec<u32>) -> settings.yml.Tree {
+    let t = settings.yml.Tree.new()
+    let n = r.num()
+    for i in 0..n {
+        let _ = i
+        let node = settings.yml.Node { kind: kind_of(r.num()) }
+        node.style = r.num().to_u32()
+        node.tag = r.text()
+        let value = r.bytes()
+        if value.view_of().is_valid_utf8() { node.value = std.text.from_utf8_lossy(value) } else {
+            // A Go string can hold any bytes; a Blood tree holds them the way they will be written.
+            node.value = settings.yml.binary_text(value)
+            node.tag = "!!binary"
+            node.style |= settings.yml.TAGGED
+        }
+        node.anchor = r.text()
+        let alias = r.num()
+        node.alias = if alias < 0 { settings.yml.NONE } else { alias.to_u32() }
+        node.head = r.text()
+        node.line_comment = r.text()
+        node.foot = r.text()
+        node.line = r.num()
+        node.column = r.num()
+        let kids = r.num()
+        for k in 0..kids { let _ = k; node.content.push(r.num().to_u32()) }
+        t.add(move node)
+    }
+    let m = r.num()
+    for i in 0..m { let _ = i; docs.push(r.num().to_u32()) }
+    t
+}
+
+/// Reads a value of a config type, as `put_val` writes it.
+priv fn get_val(mut r: Unwire, ty: u32) -> Val {
+    let c = r.b[r.at]
+    r.at += 1
+    let t: view Type = TYPES[ty.to_u64()]
+    if c == 'n' { return .Null }
+    if c == 'b' { return .Bool { value: r.flag() } }
+    if c == 'i' { return .Int { value: r.num() } }
+    if c == 'u' { return .Uint { value: std.num.parse_u64(r.text()) ?? 0 } }
+    if c == 'f' {
+        let s = r.text()
+        return .Float { value: if s == "NaN" { 0.0 / 0.0 } else if s == "+Inf" { 1.0 / 0.0 } else if s == "-Inf" { -1.0 / 0.0 } else { std.num.parse_f64(s) ?? 0.0 } }
+    }
+    if c == 't' { return .Text { value: r.text() } }
+    if c == 'd' { return .Time { value: r.text() } }
+    let inner = if t.kind == .Pointer { t.elem } else { ty }
+    let elem = if t.kind == .Any { ty } else { t.elem }
+    let n = r.num()
+    if c == 'l' {
+        let items: Vec<Val> = []
+        for i in 0..n { let _ = i; items.push(get_val(mut r, elem)) }
+        return .List { items: move items }
+    }
+    if c == 'm' {
+        let keys: Vec<Val> = []
+        let values: Vec<Val> = []
+        for i in 0..n { let _ = i; keys.push(get_val(mut r, T_ANY)); values.push(get_val(mut r, elem)) }
+        return .Dict { keys: move keys, values: move values }
+    }
+    let fields: Vec<Val> = []
+    for i in 0..n.to_u64() { fields.push(get_val(mut r, FIELDS[TYPES[inner.to_u64()].from.to_u64() + i].ty)) }
+    .Struct { ty: inner, fields: move fields }
+}

@@ -1,0 +1,75 @@
+// Replaces yaml.v3's parser and node encoder with Blood's, so that yaml.v3's own tests run on them.
+package yaml
+
+import (
+	"errors"
+	"io"
+	"reflect"
+)
+
+type bloodDocs struct {
+	docs    []*Node
+	problem string
+}
+
+var bloodParsers = map[*parser]*bloodDocs{}
+var bloodEncoders = map[*encoder]int{}
+
+func (p *parser) parse() *Node {
+	d := bloodParsers[p]
+	if d == nil {
+		data := p.parser.input
+		if p.parser.input_reader != nil {
+			var err error
+			if data, err = io.ReadAll(p.parser.input_reader); err != nil {
+				fail(errors.New("yaml: input error: " + err.Error()))
+			}
+		}
+		d = &bloodDocs{}
+		d.docs, d.problem = bloodRead(data)
+		bloodParsers[p] = d
+	}
+	if len(d.docs) == 0 {
+		if d.problem != "" {
+			fail(errors.New(d.problem))
+		}
+		return nil
+	}
+	doc := d.docs[0]
+	d.docs = d.docs[1:]
+	if p.textless {
+		clearText(doc)
+	}
+	return doc
+}
+
+func clearText(n *Node) {
+	n.Line, n.Column, n.HeadComment, n.LineComment, n.FootComment = 0, 0, "", "", ""
+	for _, c := range n.Content {
+		clearText(c)
+	}
+}
+
+func (e *encoder) marshalDoc(tag string, in reflect.Value) {
+	node, _ := (*Node)(nil), false
+	if in.IsValid() {
+		node, _ = in.Interface().(*Node)
+	}
+	if node == nil {
+		e.marshalDocGo(tag, in)
+		return
+	}
+	e.init()
+	out, problem := bloodWrite(node, e.indent)
+	if problem != "" {
+		fail(errors.New(problem))
+	}
+	if bloodEncoders[e] > 0 {
+		out = append([]byte("---\n"), out...)
+	}
+	bloodEncoders[e]++
+	yaml_emitter_flush(&e.emitter)
+	if err := e.emitter.write_handler(&e.emitter, out); err != nil {
+		fail(err)
+	}
+}

@@ -1,0 +1,251 @@
+/// What the dashboard asks of the rest of the proxy. The proxy provides the real ones; tests fake them.
+///
+/// Times are milliseconds since 1970, and `accounts.NEVER` stands for "not set", as in `accounts`.
+namespace dashboard
+
+/// The proxy's config file.
+pub shareable service ConfigFile {
+    fn read() -> Vec<u8> fails { std.sys.IoError }
+    /// Replaces the file, all at once, if it still holds `before`. Answers false and changes nothing if
+    /// someone else has written it since.
+    fn swap(before: Vec<u8>, after: Vec<u8>) -> bool fails { std.sys.IoError }
+}
+
+/// The config file at `path`, which may be a link to it. Whoever swaps holds the lock file beside it, and
+/// readers see the old file or the new one. An editor that ignores the lock is noticed unless it writes
+/// between the last look at the file and its replacement.
+pub layer ConfigFile.OnDisk(path: str): ConfigFile needs { std.sys.Fs } {
+    fn read() -> Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+    fn swap(before: Vec<u8>, after: Vec<u8>) -> bool fails { std.sys.IoError } { swap_file(std.sys.Fs.resolve(path)?, before, after)? }
+}
+
+priv fn swap_file(path: str, before: Vec<u8>, after: Vec<u8>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Not a lock on the file itself: replacing the file would leave the next one waiting on the old one.
+    let done: Result<bool, std.sys.IoError> = accounts.with_file_lock(path) { try swap_locked(path, before, after) }?
+    match done { .Ok(b) => b, .Err(e) => fail e }
+}
+priv fn swap_locked(path: str, before: Vec<u8>, after: Vec<u8>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = Swap.begin(before, after)
+    loop {
+        match s.step {
+            .Look => s.saw(std.sys.Fs.read(path)?),
+            .Write => { check_writable(path)?; std.sys.Fs.write(path, s.after)?; s.step = .Done(true) },
+            .Done(b) => return b,
+        }
+    }
+}
+
+/// A file its owner made read-only stays as it is, though replacing it needs only the folder.
+priv fn check_writable(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?
+    std.sys.Fs.close(move fd)?
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SwapStep { Look, Write, Done(bool) }
+
+/// Mistakes the model plants, to see them caught.
+@derive(Copy, Eq, Hash, Show)
+pub enum SwapSlip { None, LooksAway, SaysSaved }
+
+/// What to do while holding the lock, one step at a time, so every order of steps can be checked.
+@derive(Eq, Hash)
+pub struct Swap { pub before: Vec<u8>, pub after: Vec<u8>, pub step: SwapStep = .Look, pub slip: SwapSlip = .None }
+
+pub fn Swap.begin(before: Vec<u8>, after: Vec<u8>, slip: SwapSlip = .None) -> Swap { Swap { before: before.clone(), after: after.clone(), slip } }
+/// What the file holds now decides whether it's replaced.
+pub fn Swap.saw(mut s: Swap, now: Vec<u8>) {
+    s.step = if now == s.before || s.slip is .LooksAway { .Write } else { .Done(s.slip is .SaysSaved) }
+}
+
+/// An error from a provider, as the router remembers it. `message` may be the provider's own words; it is
+/// only ever compared with known markers, never shown.
+@derive(Eq)
+pub struct Trouble { pub code: str = "", pub message: str = "", pub status: u32 = 0 }
+
+/// A quota as last seen. `signals` are the provider's own headers about it.
+@derive(Eq)
+pub struct Quota {
+    pub exceeded: bool = false
+    /// `quota`, `credential_quota` when it covers every model, or `cloudflare challenge`.
+    pub reason: str = ""
+    pub recover_at: i64 = -9223372036854775808
+    pub backoff: i64 = 0
+    pub observed_at: i64 = -9223372036854775808
+    pub signals: Vec<(str, str)> = []
+}
+
+@derive(Eq)
+pub struct ModelLive {
+    pub model: str
+    pub failing: bool = false
+    pub disabled: bool = false
+    pub unavailable: bool = false
+    pub message: str = ""
+    pub next_retry: i64 = -9223372036854775808
+    pub error: Option<Trouble> = .None
+    pub quota: Quota = Quota {}
+}
+
+/// Requests in one stretch of ten minutes, numbered from 1970.
+@derive(Copy, Eq)
+pub struct Bucket { pub slot: i64, pub success: i64 = 0, pub failed: i64 = 0 }
+
+/// What the router knows of one account or upstream key. The default is one that was never used.
+@derive(Eq)
+pub struct Live {
+    pub success: i64 = 0
+    pub failed: i64 = 0
+    pub recent: Vec<Bucket> = []
+    /// Trouble with requests, apart from what `accounts.Standing` says about signing in.
+    pub failing: bool = false
+    pub unavailable: bool = false
+    pub message: str = ""
+    pub next_retry: i64 = -9223372036854775808
+    pub error: Option<Trouble> = .None
+    pub quota: Quota = Quota {}
+    pub models: Vec<ModelLive> = []
+    /// When the current sign-in last answered a request.
+    pub verified_at: i64 = -9223372036854775808
+}
+
+/// Requests on their way now. A provider with none is left out.
+pub struct InFlight { pub count: i64 = 0, pub oldest: i64 = -9223372036854775808, pub by_provider: Vec<(str, i64)> = [] }
+
+/// Session bindings let go: `active` is false when session affinity is off.
+@derive(Copy)
+pub struct Released { pub removed: i64 = 0, pub cached: i64 = 0, pub prefixes: i64 = 0, pub active: bool = false }
+
+/// Why a test request to an account failed.
+pub struct Unverified { pub status: u32, pub message: str }
+
+/// Live traffic. Accounts go by their file name, upstream keys by the id `key_id` gives them.
+pub shareable service Traffic {
+    fn in_flight() -> InFlight
+    fn live(id: str) -> Live
+    /// Clears an account's cooldowns and names the models that has freed.
+    fn reset(id: str) -> Vec<str>
+    fn release_session(session: str) -> Released
+    fn release_account(id: str) -> Released
+    /// Sends one small request through this account. An empty model means whichever suits.
+    fn verify(id: str, model: str) fails { Unverified }
+    /// Takes the oldest usage records off the queue, each one a JSON document.
+    fn take_usage(most: i64) -> Vec<str>
+    /// The config file was saved and now holds this.
+    fn config_saved(file: Vec<u8>)
+    /// Account files were added, changed or removed.
+    fn accounts_changed()
+}
+
+pub struct Model { pub id: str, pub display_name: str = "", pub kind: str = "", pub owned_by: str = "" }
+
+pub struct CatalogError { pub message: str }
+
+/// The models the proxy knows.
+pub shareable service Catalog {
+    /// The models an account serves.
+    fn served(id: str) -> Vec<Model>
+    /// A JSON list of a channel's models, or `.None` for a channel nobody knows. Channels are lowercase.
+    fn channel(name: str) -> Option<str>
+    /// Fetches the catalogs afresh and answers a JSON object that says what came of it.
+    fn refresh() -> str fails { CatalogError }
+}
+
+/// One request the owner asked for. It has no `Show`: it may carry a token.
+pub struct Call {
+    pub method: str
+    pub url: str
+    pub headers: Vec<accounts.Header> = []
+    /// Replaces the `Host` header when it isn't empty.
+    pub host: str = ""
+    pub body: Vec<u8> = []
+    /// A proxy's address, or empty to connect directly. The environment's proxies are never used.
+    pub proxy: str = ""
+    pub timeout: i64 = 60_000
+    /// Header names to drop when a redirect leaves Google's Cloud Code hosts.
+    pub cloud_code_only: Vec<str> = []
+}
+
+pub struct Answer { pub status: u32, pub headers: Vec<accounts.Header> = [], pub body: Vec<u8> = [] }
+
+/// The request couldn't be made, or its answer didn't come. `partial` means the answer broke off.
+@derive(Copy)
+pub struct Unreached { pub partial: bool = false }
+
+/// The way out for requests that aren't sign-ins. Whoever provides it follows up to ten redirects as Go's
+/// client does, without `Authorization` or cookies once they leave the host's domain; unpacks gzip unless
+/// the caller asked for an encoding; and logs neither headers nor bodies.
+pub shareable service Outbound { fn call(c: Call) -> Answer fails { Unreached } }
+
+pub struct LogFile { pub name: str, pub size: u64, pub modified_ns: i64 }
+
+/// The folder the proxy writes its logs in.
+pub shareable service LogFolder {
+    /// The files in it, or `.None` when there is no such folder.
+    fn list() -> Option<Vec<LogFile>> fails { std.sys.IoError }
+    /// Up to `most` bytes from an offset, or `.None` when the file is gone.
+    fn read(name: str, from: u64, most: u64) -> Option<Vec<u8>> fails { std.sys.IoError }
+    /// Empties a file without replacing it, because the proxy has it open.
+    fn empty(name: str) fails { std.sys.IoError }
+    fn remove(name: str) fails { std.sys.IoError }
+}
+
+pub layer LogFolder.OnDisk(dir: str): LogFolder needs { std.sys.Fs } {
+    fn list() -> Option<Vec<LogFile>> fails { std.sys.IoError } { log_files(dir)? }
+    fn read(name: str, from: u64, most: u64) -> Option<Vec<u8>> fails { std.sys.IoError } { log_part("$dir/$name", from, most)? }
+    fn empty(name: str) fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open("$dir/$name", std.sys.OpenHow.Truncate)?
+        std.sys.Fs.close(move fd)?
+    }
+    fn remove(name: str) fails { std.sys.IoError } { std.sys.Fs.remove("$dir/$name")? }
+}
+
+priv fn log_files(dir: str) -> Option<Vec<LogFile>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { return .None }
+    let out: Vec<LogFile> = []
+    for e in std.sys.Fs.list(dir)? {
+        if e.kind is .Dir { continue }
+        // A file may be rotated away between the listing and this.
+        if (try std.sys.Fs.stat("$dir/${e.name}")) is .Ok(st) { out.push(LogFile { name: e.name.clone(), size: st.len, modified_ns: st.modified.ns }) }
+    }
+    .Some(out)
+}
+
+priv fn log_part(path: str, from: u64, most: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return .None }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let b = std.bytes.Bytes.new()
+    while b.len() < most {
+        if std.sys.Fs.read_at(fd, from + b.len(), std.num.min(most - b.len(), 1_048_576), mut b)? == 0 { break }
+    }
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+/// The pages browsers come back to after a sign-in live on ports the providers fix. Someone has to listen
+/// there and send the browser on to the proxy.
+pub shareable service Ports {
+    /// Starts sending visitors of a port on to an address, with their query. False if the port is taken.
+    fn open(port: u32, to: str) -> bool
+    fn close(port: u32)
+    /// Sends on whoever is waiting at an open port. `Dashboard.tend` calls it many times a second.
+    fn serve()
+}
+
+/// The web page itself. `.None` when it isn't installed.
+pub shareable service Panel {
+    fn page() -> Option<Vec<u8>> fails { std.sys.IoError }
+    fn install(page: Vec<u8>) fails { std.sys.IoError }
+}
+
+/// The page as a file, `static/management.html` beside the config unless the owner put it elsewhere.
+pub layer Panel.OnDisk(path: str): Panel needs { std.sys.Fs } {
+    fn page() -> Option<Vec<u8>> fails { std.sys.IoError } { if std.sys.Fs.exists(path)? { .Some(std.sys.Fs.read(path)?) } else { .None } }
+    fn install(page: Vec<u8>) fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.Fs.write_atomic(path, page)?
+    }
+}
+
+/// The proxy's own log. Nothing this package writes there holds a key or a token.
+pub shareable service Notes { fn warn(line: str) }

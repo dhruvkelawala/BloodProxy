@@ -1,0 +1,360 @@
+/// One refresh, step by step, with nothing of the outside world in it: `Rotation` says what to do next
+/// and is told how it went. `keeper.blood` carries the steps out on real files and a real wire, and
+/// `rotation_model_tests.blood` runs the same code against every possible interruption.
+///
+/// The order is the point. A claim on the refresh token is on disk before the token is sent, the answer
+/// is on disk before the account file changes, and the account file is on disk before anyone uses the
+/// new token. Whatever happens in between, the next refresh finds out from the disk how far this one got.
+namespace accounts
+
+/// A sign-in that can be refreshed. A Codex account can hold two.
+@derive(Copy, Eq, Hash, Show)
+pub enum Grant { Claude, Codex, Siwc, Antigravity }
+
+/// Whether a refresh token works only once. Google's work again and again, so losing an answer from
+/// Google costs nothing and needs no claim. Claiming one would only lock the owner out.
+pub fn Grant.single_use(g: Grant) -> bool { !(g is .Antigravity) }
+pub fn Grant.provider(g: Grant) -> Provider { match g { .Claude => .Claude, .Codex | .Siwc => .Codex, .Antigravity => .Antigravity } }
+priv fn Grant.tries(g: Grant) -> u32 { if g.single_use() { 3 } else { 1 } }
+
+/// An answer to a refresh, read.
+pub struct Refusal {
+    pub failure: Failure
+    /// Ask again shortly: the provider said it had trouble, and nothing else.
+    pub again: bool = false
+    /// The provider's name for a refusal that will never change, to be remembered.
+    pub rejected: str = ""
+}
+pub enum Reply { Fresh { value: std.json.Value }, No(Refusal) }
+
+/// The refresh token an account file holds for this sign-in.
+pub fn Grant.token(g: Grant, doc: std.json.Value) -> str {
+    match g {
+        .Siwc => field(section(doc, "siwc"), "refresh_token"),
+        .Claude => { let t = field(doc, "refresh_token"); if t != "" { t } else { field(doc, "refreshToken") } },
+        _ => field(doc, "refresh_token"),
+    }
+}
+priv fn Grant.access(g: Grant, doc: std.json.Value) -> str { if g is .Siwc { field(section(doc, "siwc"), "access_token") } else { outer_token(doc) } }
+
+priv fn Grant.client(g: Grant, doc: std.json.Value) -> str {
+    match g { .Claude => claude.CLIENT, .Codex => codex.CLIENT, .Siwc => field(section(doc, "siwc"), "client_id"), .Antigravity => google.CLIENT }
+}
+
+/// The name a claim on `token` goes by in the journal. For Codex it's Go's, so the proxies respect each
+/// other's claims.
+pub fn claim_key(client: str, token: str) -> str { hash_hex("$client\0$token") }
+
+pub fn Grant.request(g: Grant, doc: std.json.Value, token: str) -> Request {
+    match g {
+        .Claude => claude.refresh(token),
+        .Codex => codex.refresh(token),
+        .Siwc => codex.refresh_siwc(token, g.client(doc)),
+        .Antigravity => google.refresh(token, google.is_unified(doc)),
+    }
+}
+
+pub fn Grant.read(g: Grant, doc: std.json.Value, r: Response, token: str, now: i64) -> Reply {
+    match g {
+        .Claude => claude.read_refresh(r, token, now),
+        .Codex => codex.read_refresh(r, now),
+        .Siwc => codex.read_siwc_refresh(r, g.client(doc), field(section(doc, "siwc"), "device_id"), now),
+        .Antigravity => google.read_refresh(r, now),
+    }
+}
+
+pub fn Grant.apply(g: Grant, mut doc: std.json.Value, value: std.json.Value, now: i64) {
+    match g {
+        .Claude => claude.apply(mut doc, value, now),
+        .Codex => codex.apply(mut doc, value, now),
+        .Siwc => codex.apply_siwc(mut doc, value),
+        .Antigravity => google.apply(mut doc, value),
+    }
+}
+
+priv fn Grant.trusts(g: Grant, value: std.json.Value) -> bool {
+    field(value, "access_token") != "" && field(value, "expired") != "" && (!(g is .Siwc) || (field(value, "refresh_token") != "" && field(value, "client_id") != ""))
+}
+
+/// What to do next.
+@derive(Eq, Hash)
+pub enum Step {
+    /// Read the account file.
+    Read,
+    /// Create the claim, durably, unless there's one already.
+    Claim { key: str },
+    /// Read what became of an earlier claim.
+    Look { key: str },
+    /// Send the refresh. Never more than once for one claim.
+    Ask { token: str },
+    /// Write the outcome into the claim, durably.
+    Note { key: str, receipt: str },
+    /// Take the claim back: the token was not used.
+    Drop { key: str },
+    /// Remove a claim whose token turned out to be good for more.
+    Forget { key: str },
+    /// Replace the account file, durably.
+    Save { text: str },
+    Rest { ms: i64 },
+    Stop,
+}
+
+/// How a step went.
+pub enum Heard {
+    /// The file's or the receipt's text; `.None` when there's none.
+    Text(Option<str>),
+    Done,
+    /// The claim was there already.
+    Taken,
+    /// It didn't happen, for certain.
+    Failed,
+    /// It may or may not have happened.
+    Unsure,
+    Answer(Response),
+    Cut(WireError),
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Phase { Open, Claim, Follow, Ask, Note, Reopen, Save, Forget, Settle, Release, Rest, Over }
+
+@derive(Eq, Hash)
+pub enum End {
+    /// A new token is in the account file.
+    Fresh,
+    /// The account file already held other tokens than the caller knew: someone else refreshed it, or
+    /// the owner signed in again. Nothing was sent.
+    Adopted,
+    Failed(Failure),
+    /// The provider gave a new token and the account file couldn't take it. If `noted`, the journal has
+    /// it and any later refresh will finish the job. If not, only this `Rotation` does: `resume` it.
+    Unsaved { failure: Failure, noted: bool },
+}
+
+/// Ways to get it wrong, which the tests plant to show that they'd be noticed. Always `None` elsewhere.
+@derive(Copy, Eq, Hash, Show)
+pub enum Slip { None, ReplaysUnknown, SkipsClaim, SkipsReceipt, UsesBeforeSaving, SavesBlindly }
+
+/// It has no `Show`: it holds tokens.
+@derive(Eq, Hash)
+pub struct Rotation {
+    pub grant: Grant
+    pub step: Step = .Read
+    /// How it ended, once `step` is `Stop`.
+    pub end: Option<End> = .None
+    /// The account file's text as last read or written.
+    pub text: str = ""
+    priv phase: Phase = .Open
+    /// The tokens the caller has. If the file has others, there's nothing to do.
+    priv held: str = ""
+    priv held_access: str = ""
+    /// The refresh token the file held when this began, which the new one replaces.
+    priv origin: str = ""
+    priv token: str = ""
+    priv key: str = ""
+    /// The record of a refresh that worked, as text.
+    priv value: str = ""
+    priv after: str = ""
+    priv trail: Vec<str> = []
+    priv tries: u32 = 0
+    priv noted: bool = false
+    /// The provider gave the same refresh token back, so it's good for more.
+    priv same: bool = false
+    /// The last thing that went wrong, which is how it ends if nothing goes right.
+    pub verdict: Option<Failure> = .None
+    priv again: bool = false
+    priv slip: Slip = .None
+}
+
+/// A refresh for a caller that has these tokens; blank if it has none and wants whatever comes.
+pub fn Rotation.begin(grant: Grant, held_refresh: str, held_access: str, slip: Slip = .None) -> Rotation {
+    Rotation { grant, held: held_refresh.bare(), held_access: held_access.bare(), slip }
+}
+
+priv fn Rotation.stop(mut r: Rotation, end: End) { r.phase = .Over; r.step = .Stop; r.end = .Some(end.clone()) }
+
+priv fn Rotation.fail(mut r: Rotation, f: Failure) {
+    let mine = f.clone()
+    mine.siwc = r.grant is .Siwc
+    r.verdict = .Some(mine.clone())
+    r.stop(.Failed(mine))
+}
+
+priv fn Rotation.go(mut r: Rotation, phase: Phase, step: Step) { r.phase = phase; r.step = step.clone() }
+
+/// The account file as an object, if it's one this sign-in may touch.
+priv fn Rotation.vet(r: Rotation, text: Option<str>) -> Result<std.json.Value, str> {
+    let .Some(t) = text else { return .Err("missing") }
+    let .Some(doc) = parse_doc(t) else { return .Err("malformed") }
+    match Provider.from_text(field(doc, "type")) { .Some(p) => if p != r.grant.provider() { return .Err("other-provider") }, .None => return .Err("other-provider") }
+    if says_api_key(doc) && !(as_flag(doc.get_view("use_siwc")) ?? false) { return .Err("api-key") }
+    .Ok(doc)
+}
+
+priv fn Rotation.claim(mut r: Rotation, token: str) {
+    r.token = token.clone()
+    r.key = claim_key(r.grant.client(r.doc()), token)
+    r.trail = []
+    r.same = false
+    if !r.grant.single_use() || r.slip is .SkipsClaim { r.go(.Ask, .Ask { token: token.clone() }) } else { r.go(.Claim, .Claim { key: r.key.clone() }) }
+}
+
+/// The account file as last read.
+pub fn Rotation.doc(r: Rotation) -> std.json.Value { parse_doc(r.text) ?? empty_doc() }
+/// The new tokens as the provider gave them, once it has.
+pub fn Rotation.record(r: Rotation) -> std.json.Value { parse_doc(r.value) ?? empty_doc() }
+
+/// Tries again if that's allowed, else ends with `f`.
+priv fn Rotation.retry(mut r: Rotation, f: Failure, again: bool) {
+    r.tries += 1
+    r.verdict = .Some(f.clone())
+    if again && r.tries < r.grant.tries() { r.go(.Rest, .Rest { ms: r.tries.to_i64() * SECOND }) } else { r.fail(f) }
+}
+
+/// Tells the rotation how `step` went, which sets the next one. `now` is the time in milliseconds.
+pub fn Rotation.hear(mut r: Rotation, h: Heard, now: i64) {
+    match r.phase {
+        .Open => {
+            let .Text(text) = h else { r.fail(Failure.disk("read")); return }
+            let doc = match r.vet(text) { .Ok(d) => d, .Err(why) => { r.fail(Failure.disk(why)); return } }
+            if text is .Some(t) { r.text = t.clone() }
+            let token = r.grant.token(doc)
+            if (r.held != "" && token != "" && token != r.held) || (r.held_access != "" && r.grant.access(doc) != "" && r.grant.access(doc) != r.held_access) { r.stop(.Adopted); return }
+            if token == "" { r.fail(Failure.not_sent("no-refresh-token")); return }
+            r.origin = token.clone()
+            r.claim(token)
+        },
+        .Claim => match h {
+            .Done => r.go(.Ask, .Ask { token: r.token.clone() }),
+            .Taken => { r.trail = [r.key.clone()]; r.go(.Follow, .Look { key: r.key.clone() }) },
+            .Failed => r.retry(Failure.not_sent("claim"), true),
+            _ => r.fail(Failure.unknown("claim")),
+        },
+        .Follow => r.follow(h, now),
+        .Ask => match h {
+            .Answer(answer) => r.answered(answer, now),
+            .Cut(.NotSent) => r.release(Failure.not_sent("connect"), true),
+            _ => r.settle(Failure.unknown("transport"), ""),
+        },
+        .Note => { r.noted = h is .Done; r.go(.Reopen, .Read) },
+        .Reopen => r.reopen(h, now),
+        .Save => {
+            if !(h is .Done) { r.unsaved("save"); return }
+            r.text = std.mem.take(mut r.after)
+            r.saved(now)
+        },
+        .Forget => if h is .Done { r.finish(now) } else if r.stale(now) { r.fail(Failure.unknown("receipt-expired")) } else { r.stop(.Fresh) },
+        // The outcome is written, or it isn't and the bare claim says "unknown", which is as true.
+        .Settle => { let f = r.verdict.clone() ?? Failure.unknown("transport"); r.fail(f) },
+        .Release => {
+            let f = r.verdict.clone() ?? Failure.not_sent("connect")
+            if h is .Done { r.retry(f, r.again) } else { r.fail(Failure.unknown("claim-release")) }
+        },
+        .Rest => { let t = r.token.clone(); r.claim(t) },
+        .Over => {},
+    }
+}
+
+/// Follows the receipts from a used token to the newest one, however many refreshes back it is.
+priv fn Rotation.follow(mut r: Rotation, h: Heard, now: i64) {
+    let .Text(text) = h else { r.fail(Failure.unknown("receipt-read")); return }
+    let .Some(receipt) = text else {
+        // No claim. On the first look its owner took it back; further on, this is the newest token.
+        if r.value == "" { r.retry(Failure.not_sent("claim-released"), true) } else { r.noted = true; r.go(.Reopen, .Read) }
+        return
+    }
+    let .Some(doc) = parse_doc(receipt) else { r.fail(Failure.unknown("pending")); return }
+    let stage = field_raw(doc, "stage")
+    if stage != "" { r.fail(Failure.unknown(if stage.len() <= 40 { stage } else { "other" })); return }
+    let code = field_raw(doc, "rejected")
+    if code != "" { r.fail(Failure.refused(if code.starts_with("401") { 401 } else { 0 }, code, "token refresh rejected: $code")); return }
+    let value = section(doc, "value")
+    if !r.grant.trusts(value) { r.fail(Failure.unknown("receipt-decode")); return }
+    r.value = render(value)
+    let next = field_raw(value, "refresh_token")
+    let key = claim_key(r.grant.client(r.doc()), next)
+    if next == "" || key == r.key { r.noted = true; r.same = true; r.go(.Reopen, .Read); return }
+    if r.trail.contains(key) { r.fail(Failure.unknown("receipt-cycle")); return }
+    if r.trail.len() >= 1024 { r.fail(Failure.unknown("receipt-chain-limit")); return }
+    r.trail.push(key.clone())
+    r.key = key.clone()
+    r.go(.Follow, .Look { key })
+}
+
+priv fn Rotation.answered(mut r: Rotation, answer: Response, now: i64) {
+    match r.grant.read(r.doc(), answer, r.token, now) {
+        .Fresh { value } => {
+            r.value = render(value)
+            r.noted = false
+            r.trail = []
+            r.same = field(value, "refresh_token") == r.token
+            if r.slip is .UsesBeforeSaving { r.stop(.Fresh); return }
+            if r.grant.single_use() && !(r.slip is .SkipsReceipt) {
+                let out = empty_doc()
+                put(mut out, "value", value)
+                r.go(.Note, .Note { key: r.key.clone(), receipt: render(out) })
+            } else { r.go(.Reopen, .Read) }
+        },
+        .No(no) => {
+            if no.failure.kind is .Unknown || no.rejected != "" { r.settle(no.failure, no.rejected) } else { r.release(no.failure, no.again) }
+        },
+    }
+}
+
+/// Ends with `f` once the claim says so too.
+priv fn Rotation.settle(mut r: Rotation, f: Failure, rejected: str) {
+    if !r.grant.single_use() { r.retry(f, false); return }
+    if r.slip is .ReplaysUnknown { r.release(f, false); return }
+    r.verdict = .Some(f.clone())
+    let out = empty_doc()
+    if rejected != "" { put_text(mut out, "rejected", rejected) } else { put_text(mut out, "stage", f.stage) }
+    r.go(.Settle, .Note { key: r.key.clone(), receipt: render(out) })
+}
+
+/// The token is unused and may be sent again, so the claim goes.
+priv fn Rotation.release(mut r: Rotation, f: Failure, again: bool) {
+    if !r.grant.single_use() || r.slip is .SkipsClaim { r.retry(f, again); return }
+    r.verdict = .Some(f.clone())
+    r.again = again
+    r.go(.Release, .Drop { key: r.key.clone() })
+}
+
+priv fn Rotation.unsaved(mut r: Rotation, why: str) { r.stop(.Unsaved { failure: Failure.disk(why), noted: r.noted }) }
+
+/// Puts the new tokens into the file as it is now, which may not be as it was: the owner may have
+/// changed a setting, or signed in again.
+priv fn Rotation.reopen(mut r: Rotation, h: Heard, now: i64) {
+    let .Text(text) = h else { r.unsaved("read"); return }
+    let doc = empty_doc()
+    if r.slip is .SavesBlindly { doc = r.doc() } else {
+        doc = match r.vet(text) { .Ok(d) => d, .Err(why) => { r.unsaved(why); return } }
+        if text is .Some(t) { r.text = t.clone() }
+    }
+    let there = r.grant.token(doc)
+    if there != r.origin && there != field(r.record(), "refresh_token") { r.stop(.Adopted); return }
+    r.grant.apply(mut doc, r.record(), now)
+    r.after = render(doc)
+    r.go(.Save, .Save { text: r.after.clone() })
+}
+
+priv fn Rotation.saved(mut r: Rotation, now: i64) {
+    // A claim on a token that's still good mustn't outlive this refresh.
+    if r.same && r.grant.single_use() && !(r.slip is .SkipsClaim) { r.go(.Forget, .Forget { key: r.key.clone() }) } else { r.finish(now) }
+}
+
+/// Whether what the receipts gave has run out meanwhile. A token just received never counts.
+priv fn Rotation.stale(r: Rotation, now: i64) -> bool { r.trail.len() > 0 && (parse_stamp(field(r.record(), "expired")) ?? NEVER) <= now }
+
+priv fn Rotation.finish(mut r: Rotation, now: i64) {
+    if !r.stale(now) { r.stop(.Fresh); return }
+    // The access token is no use any more, but the refresh token that came with it was never sent.
+    let next = field(r.record(), "refresh_token")
+    r.origin = next.clone()
+    r.value = ""
+    r.claim(next)
+}
+
+/// Another go at writing what `Unsaved` left in memory.
+pub fn Rotation.resume(mut r: Rotation) requires r.end is .Some(_) {
+    r.end = .None
+    r.go(.Reopen, .Read)
+}

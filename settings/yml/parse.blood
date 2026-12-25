@@ -1,0 +1,637 @@
+/// `yaml.v3`'s parser and node builder: tokens become events, events become nodes with their comments.
+namespace settings.yml
+
+@derive(Copy, Eq)
+priv enum State {
+    StreamStart, ImplicitDocStart, DocStart, DocContent, DocEnd, BlockNode, SeqFirst, SeqEntry, Indentless, MapFirst,
+    MapKey, MapValue, FlowSeqFirst, FlowSeqEntry, FlowPairKey, FlowPairValue, FlowPairEnd, FlowMapFirst, FlowMapKey,
+    FlowMapValue, FlowMapEmpty, End,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Ev { None, StreamStart, StreamEnd, DocStart, DocEnd, Alias, Scalar, SeqStart, SeqEnd, MapStart, MapEnd }
+
+priv struct Event {
+    typ: Ev
+    start: Mark = Mark {}
+    /// The name an anchor or alias has; anchors are never empty.
+    anchor: Vec<u8> = []
+    tag: Vec<u8> = []
+    value: Vec<u8> = []
+    style: u32 = 0
+    head: Vec<u8> = []
+    line: Vec<u8> = []
+    foot: Vec<u8> = []
+}
+
+priv fn parse_bad(context: Mark, at: Mark, problem: str) -> Bad {
+    let line = if context.line != 0 { context.line } else { at.line }
+    if line != 0 { Bad { message: "yaml: line $line: $problem" } } else { Bad { message: "yaml: $problem" } }
+}
+
+priv fn join_comment(mut into: Vec<u8>, move more: Vec<u8>) {
+    if more.len() == 0 { return }
+    if into.len() > 0 { into.push('\n') }
+    into.append_copy(more)
+}
+
+/// Loads the next token and gathers the comments that belong before it. Returns its type.
+priv fn peek_tok(mut p: Parser) -> Tok fails { Bad } {
+    if !p.ready { fetch_more(mut p)? }
+    let typ = p.tokens[p.head].typ
+    let at = p.tokens[p.head].start.index
+    while p.comments_head < p.comments.len() && at >= p.comments[p.comments_head].token.index {
+        let i = p.comments_head
+        // A block's end takes no head comment; it waits for the token after.
+        if p.comments[i].head.len() > 0 && typ == .BlockEnd { break }
+        let c = std.mem.replace(mut p.comments[i], Comment {})
+        join_comment(mut p.head_comment, move c.head)
+        join_comment(mut p.foot_comment, move c.foot)
+        join_comment(mut p.line_comment, move c.line)
+        p.comments_head += 1
+    }
+    typ
+}
+
+priv fn tok_start(p: Parser) -> Mark { p.tokens[p.head].start }
+priv fn tok_end(p: Parser) -> Mark { p.tokens[p.head].end }
+
+priv fn skip_tok(mut p: Parser) {
+    p.ready = false
+    p.parsed += 1
+    p.ended = p.tokens[p.head].typ == .StreamEnd
+    p.head += 1
+}
+
+priv fn pop_state(mut p: Parser) {
+    let n = p.states.len()
+    p.state = p.states[n - 1]
+    p.states.truncate(n - 1)
+}
+
+priv fn pop_mark(mut p: Parser) -> Mark {
+    let n = p.marks.len()
+    let m = p.marks[n - 1]
+    p.marks.truncate(n - 1)
+    m
+}
+
+priv fn take_comments(mut p: Parser, mut e: Event) {
+    e.head = std.mem.take(mut p.head_comment)
+    e.line = std.mem.take(mut p.line_comment)
+    e.foot = std.mem.take(mut p.foot_comment)
+    p.stem_comment = []
+}
+
+priv fn empty_scalar(start: Mark) -> Event { Event { typ: .Scalar, start } }
+
+priv fn next_event(mut p: Parser) -> Event fails { Bad } {
+    if p.ended || p.state == .End { return Event { typ: .None } }
+    match p.state {
+        .StreamStart => {
+            peek_tok(mut p)?
+            p.state = .ImplicitDocStart
+            let start = tok_start(p)
+            skip_tok(mut p)
+            Event { typ: .StreamStart, start }
+        },
+        .ImplicitDocStart => doc_start(mut p, true)?,
+        .DocStart => doc_start(mut p, false)?,
+        .DocContent => {
+            let t = peek_tok(mut p)?
+            if t is .VersionDirective | .TagDirective | .DocStart | .DocEnd | .StreamEnd {
+                pop_state(mut p)
+                empty_scalar(tok_start(p))
+            } else {
+                parse_node(mut p, true, false)?
+            }
+        },
+        .DocEnd => {
+            let t = peek_tok(mut p)?
+            let e = Event { typ: .DocEnd, start: tok_start(p) }
+            if t == .DocEnd { skip_tok(mut p) }
+            p.tags.clear()
+            p.state = .DocStart
+            take_comments(mut p, mut e)
+            if e.head.len() > 0 && e.foot.len() == 0 { e.foot = std.mem.take(mut e.head) }
+            e
+        },
+        .BlockNode => parse_node(mut p, true, false)?,
+        .SeqFirst => seq_entry(mut p, true)?,
+        .SeqEntry => seq_entry(mut p, false)?,
+        .Indentless => indentless_entry(mut p)?,
+        .MapFirst => map_key(mut p, true)?,
+        .MapKey => map_key(mut p, false)?,
+        .MapValue => map_value(mut p)?,
+        .FlowSeqFirst => flow_seq_entry(mut p, true)?,
+        .FlowSeqEntry => flow_seq_entry(mut p, false)?,
+        .FlowPairKey => {
+            let t = peek_tok(mut p)?
+            if t is .Value | .FlowEntry | .FlowSeqEnd {
+                let at = tok_end(p)
+                skip_tok(mut p)
+                p.state = .FlowPairValue
+                empty_scalar(at)
+            } else {
+                p.states.push(.FlowPairValue)
+                parse_node(mut p, false, false)?
+            }
+        },
+        .FlowPairValue => {
+            let t = peek_tok(mut p)?
+            let at = tok_start(p)
+            if t == .Value {
+                skip_tok(mut p)
+                let next = peek_tok(mut p)?
+                if next != .FlowEntry && next != .FlowSeqEnd {
+                    p.states.push(.FlowPairEnd)
+                    return parse_node(mut p, false, false)?
+                }
+            }
+            p.state = .FlowPairEnd
+            empty_scalar(at)
+        },
+        .FlowPairEnd => {
+            peek_tok(mut p)?
+            p.state = .FlowSeqEntry
+            Event { typ: .MapEnd, start: tok_start(p) }
+        },
+        .FlowMapFirst => flow_map_key(mut p, true)?,
+        .FlowMapKey => flow_map_key(mut p, false)?,
+        .FlowMapValue => {
+            let t = peek_tok(mut p)?
+            if t == .Value {
+                skip_tok(mut p)
+                let next = peek_tok(mut p)?
+                if next != .FlowEntry && next != .FlowMapEnd {
+                    p.states.push(.FlowMapKey)
+                    return parse_node(mut p, false, false)?
+                }
+            }
+            p.state = .FlowMapKey
+            empty_scalar(tok_start(p))
+        },
+        .FlowMapEmpty => {
+            peek_tok(mut p)?
+            p.state = .FlowMapKey
+            empty_scalar(tok_start(p))
+        },
+        .End => Event { typ: .None },
+    }
+}
+
+priv fn doc_start(mut p: Parser, implicit: bool) -> Event fails { Bad } {
+    let t = peek_tok(mut p)?
+    if !implicit {
+        while t == .DocEnd { skip_tok(mut p); t = peek_tok(mut p)? }
+    }
+    if implicit && !(t is .VersionDirective | .TagDirective | .DocStart | .StreamEnd) {
+        directives(mut p)?
+        p.states.push(.DocEnd)
+        p.state = .BlockNode
+        let e = Event { typ: .DocStart, start: tok_start(p) }
+        // Text above the last blank line is the document's; text below it is the first node's.
+        let i = p.head_comment.len()
+        while i > 1 {
+            i -= 1
+            if p.head_comment[i] != '\n' { continue }
+            let cut = if i == p.head_comment.len() - 1 { i } else if p.head_comment[i - 1] == '\n' { i - 1 } else { continue }
+            e.head = p.head_comment.slice(0, cut)
+            p.head_comment = p.head_comment.slice(i + 1, p.head_comment.len())
+            break
+        }
+        return e
+    }
+    let start = tok_start(p)
+    if t != .StreamEnd {
+        directives(mut p)?
+        if peek_tok(mut p)? != .DocStart { fail parse_bad(Mark {}, tok_start(p), "did not find expected <document start>") }
+        p.states.push(.DocEnd)
+        p.state = .DocContent
+        skip_tok(mut p)
+        return Event { typ: .DocStart, start }
+    }
+    p.state = .End
+    skip_tok(mut p)
+    Event { typ: .StreamEnd, start }
+}
+
+priv fn directives(mut p: Parser) fails { Bad } {
+    let versioned = false
+    let t = peek_tok(mut p)?
+    while t is .VersionDirective | .TagDirective {
+        let at = tok_start(p)
+        if t == .VersionDirective {
+            if versioned { fail parse_bad(Mark {}, at, "found duplicate %YAML directive") }
+            if p.tokens[p.head].major != 1 || p.tokens[p.head].minor != 1 { fail parse_bad(Mark {}, at, "found incompatible YAML document") }
+            versioned = true
+        } else {
+            let handle = p.tokens[p.head].value.clone()
+            for d in p.tags { if d.handle == handle { fail parse_bad(Mark {}, at, "found duplicate %TAG directive") } }
+            p.tags.push(TagDirective { handle: move handle, prefix: p.tokens[p.head].prefix.clone() })
+        }
+        skip_tok(mut p)
+        t = peek_tok(mut p)?
+    }
+    default_tag(mut p, "!", "!")
+    default_tag(mut p, "!!", LONG)
+}
+
+priv fn default_tag(mut p: Parser, handle: str, prefix: str) {
+    let h = std.bytes.of_str(handle)
+    for d in p.tags { if d.handle == h { return } }
+    p.tags.push(TagDirective { handle: move h, prefix: std.bytes.of_str(prefix) })
+}
+
+priv fn parse_node(mut p: Parser, block: bool, indentless: bool) -> Event fails { Bad } {
+    let t = peek_tok(mut p)?
+    let start = tok_start(p)
+    if t == .Alias {
+        pop_state(mut p)
+        let e = Event { typ: .Alias, start, anchor: p.tokens[p.head].value.clone() }
+        take_comments(mut p, mut e)
+        skip_tok(mut p)
+        return e
+    }
+    let anchor: Vec<u8> = []
+    let tag: Vec<u8> = []
+    let handle: Vec<u8> = []
+    let tagged = false
+    let tag_mark = Mark {}
+    // An anchor and a tag may come in either order, once each.
+    for turn in 0..2 {
+        if t == .Anchor && anchor.len() == 0 {
+            anchor = p.tokens[p.head].value.clone()
+        } else if t == .Tag && !tagged {
+            tagged = true
+            handle = p.tokens[p.head].value.clone()
+            tag = p.tokens[p.head].suffix.clone()
+            tag_mark = tok_start(p)
+        } else {
+            break
+        }
+        let _ = turn
+        skip_tok(mut p)
+        t = peek_tok(mut p)?
+    }
+    if tagged && handle.len() > 0 {
+        let full: Vec<u8> = []
+        for d in p.tags {
+            if d.handle == handle {
+                full = d.prefix.clone()
+                full.append_copy(tag)
+                break
+            }
+        }
+        if full.len() == 0 { fail parse_bad(start, tag_mark, "found undefined tag handle") }
+        tag = move full
+    }
+    let e = Event { typ: .Scalar, start, anchor: move anchor, tag: move tag }
+    if indentless && t == .BlockEntry {
+        p.state = .Indentless
+        e.typ = .SeqStart
+        return e
+    }
+    if t == .Scalar {
+        e.style = p.tokens[p.head].style
+        e.value = std.mem.take(mut p.tokens[p.head].value)
+        pop_state(mut p)
+        take_comments(mut p, mut e)
+        skip_tok(mut p)
+        return e
+    }
+    if t == .FlowSeqStart || t == .FlowMapStart {
+        p.state = if t == .FlowSeqStart { State.FlowSeqFirst } else { State.FlowMapFirst }
+        e.typ = if t == .FlowSeqStart { Ev.SeqStart } else { Ev.MapStart }
+        e.style = FLOW
+        take_comments(mut p, mut e)
+        return e
+    }
+    if block && (t == .BlockSeqStart || t == .BlockMapStart) {
+        p.state = if t == .BlockSeqStart { State.SeqFirst } else { State.MapFirst }
+        e.typ = if t == .BlockSeqStart { Ev.SeqStart } else { Ev.MapStart }
+        e.head = std.mem.take(mut p.stem_comment)
+        return e
+    }
+    if e.anchor.len() > 0 || e.tag.len() > 0 {
+        pop_state(mut p)
+        return e
+    }
+    fail parse_bad(start, tok_start(p), "did not find expected node content")
+}
+
+/// Moves a comment written above `- ` from the first inner entry to the collection it introduces.
+priv fn split_stem(mut p: Parser, len: u64) {
+    if len == 0 { return }
+    let t = peek_tok(mut p) catch {
+        // The original forgets this failure for one step, then reports it.
+        e => {
+            p.pending = .Some(e)
+            return
+        }
+    }
+    if t != .BlockSeqStart && t != .BlockMapStart { return }
+    let whole = std.mem.take(mut p.head_comment)
+    p.stem_comment = whole.slice(0, len)
+    if whole.len() != len { p.head_comment = whole.slice(len + 1, whole.len()) }
+}
+
+priv fn open_collection(mut p: Parser) fails { Bad } {
+    peek_tok(mut p)?
+    p.marks.push(tok_start(p))
+    skip_tok(mut p)
+}
+
+priv fn seq_entry(mut p: Parser, first: bool) -> Event fails { Bad } {
+    if first { open_collection(mut p)? }
+    let t = peek_tok(mut p)?
+    if t == .BlockEntry {
+        let at = tok_end(p)
+        let prior = p.head_comment.len()
+        skip_tok(mut p)
+        split_stem(mut p, prior)
+        t = peek_tok(mut p)?
+        if t != .BlockEntry && t != .BlockEnd {
+            p.states.push(.SeqEntry)
+            return parse_node(mut p, true, false)?
+        }
+        p.state = .SeqEntry
+        return empty_scalar(at)
+    }
+    if t == .BlockEnd {
+        pop_state(mut p)
+        let _ = pop_mark(mut p)
+        let start = tok_start(p)
+        skip_tok(mut p)
+        return Event { typ: .SeqEnd, start }
+    }
+    let context = pop_mark(mut p)
+    fail parse_bad(context, tok_start(p), "did not find expected '-' indicator")
+}
+
+priv fn indentless_entry(mut p: Parser) -> Event fails { Bad } {
+    let t = peek_tok(mut p)?
+    if t == .BlockEntry {
+        let at = tok_end(p)
+        let prior = p.head_comment.len()
+        skip_tok(mut p)
+        split_stem(mut p, prior)
+        t = peek_tok(mut p)?
+        if !(t is .BlockEntry | .Key | .Value | .BlockEnd) {
+            p.states.push(.Indentless)
+            return parse_node(mut p, true, false)?
+        }
+        p.state = .Indentless
+        return empty_scalar(at)
+    }
+    pop_state(mut p)
+    Event { typ: .SeqEnd, start: tok_start(p) }
+}
+
+priv fn map_key(mut p: Parser, first: bool) -> Event fails { Bad } {
+    if first { open_collection(mut p)? }
+    let t = peek_tok(mut p)?
+    if t == .Key {
+        let at = tok_end(p)
+        skip_tok(mut p)
+        t = peek_tok(mut p)?
+        if !(t is .Key | .Value | .BlockEnd) {
+            p.states.push(.MapValue)
+            return parse_node(mut p, true, true)?
+        }
+        p.state = .MapValue
+        return empty_scalar(at)
+    }
+    if t == .BlockEnd {
+        pop_state(mut p)
+        let _ = pop_mark(mut p)
+        let e = Event { typ: .MapEnd, start: tok_start(p) }
+        take_comments(mut p, mut e)
+        skip_tok(mut p)
+        return e
+    }
+    let context = pop_mark(mut p)
+    fail parse_bad(context, tok_start(p), "did not find expected key")
+}
+
+priv fn map_value(mut p: Parser) -> Event fails { Bad } {
+    let t = peek_tok(mut p)?
+    if t == .Value {
+        let at = tok_end(p)
+        skip_tok(mut p)
+        t = peek_tok(mut p)?
+        if !(t is .Key | .Value | .BlockEnd) {
+            p.states.push(.MapKey)
+            return parse_node(mut p, true, true)?
+        }
+        p.state = .MapKey
+        return empty_scalar(at)
+    }
+    p.state = .MapKey
+    empty_scalar(tok_start(p))
+}
+
+priv fn flow_seq_entry(mut p: Parser, first: bool) -> Event fails { Bad } {
+    if first { open_collection(mut p)? }
+    let t = peek_tok(mut p)?
+    if t != .FlowSeqEnd {
+        if !first {
+            if t != .FlowEntry {
+                let context = pop_mark(mut p)
+                fail parse_bad(context, tok_start(p), "did not find expected ',' or ']'")
+            }
+            skip_tok(mut p)
+            t = peek_tok(mut p)?
+        }
+        if t == .Key {
+            p.state = .FlowPairKey
+            let e = Event { typ: .MapStart, start: tok_start(p), style: FLOW }
+            skip_tok(mut p)
+            return e
+        }
+        if t != .FlowSeqEnd {
+            p.states.push(.FlowSeqEntry)
+            return parse_node(mut p, false, false)?
+        }
+    }
+    flow_end(mut p, .SeqEnd)
+}
+
+priv fn flow_end(mut p: Parser, typ: Ev) -> Event {
+    pop_state(mut p)
+    let _ = pop_mark(mut p)
+    let e = Event { typ, start: tok_start(p) }
+    take_comments(mut p, mut e)
+    skip_tok(mut p)
+    e
+}
+
+priv fn flow_map_key(mut p: Parser, first: bool) -> Event fails { Bad } {
+    if first { open_collection(mut p)? }
+    let t = peek_tok(mut p)?
+    if t != .FlowMapEnd {
+        if !first {
+            if t != .FlowEntry {
+                let context = pop_mark(mut p)
+                fail parse_bad(context, tok_start(p), "did not find expected ',' or '}'")
+            }
+            skip_tok(mut p)
+            t = peek_tok(mut p)?
+        }
+        if t == .Key {
+            skip_tok(mut p)
+            t = peek_tok(mut p)?
+            if !(t is .Value | .FlowEntry | .FlowMapEnd) {
+                p.states.push(.FlowMapValue)
+                return parse_node(mut p, false, false)?
+            }
+            p.state = .FlowMapValue
+            return empty_scalar(tok_start(p))
+        }
+        if t != .FlowMapEnd {
+            p.states.push(.FlowMapEmpty)
+            return parse_node(mut p, false, false)?
+        }
+    }
+    flow_end(mut p, .MapEnd)
+}
+
+/// Reads documents one at a time from a stream.
+pub struct Reader {
+    /// Deeper nesting is refused. The scanner already stops at 10000 levels, as the original does, but
+    /// that needs a stack that grows. Lower this for input from outside.
+    max_depth: u64 = 30_000
+    priv p: Parser
+    priv event: Event
+    priv has: bool = false
+    priv begun: bool = false
+    priv anchors: Map<str, u32> = Map.new()
+    priv depth: u64 = 0
+}
+
+pub fn Reader.new(src: [u8]) -> Reader {
+    Reader { p: Parser { src: src.to_vec() }, event: Event { typ: .None } }
+}
+
+priv fn peek_event(mut r: Reader) -> Ev fails { Bad } {
+    if !r.has {
+        let e = next_event(mut r.p)?
+        if r.p.pending is .Some(b) { fail b.clone() }
+        r.event = move e
+        r.has = true
+    }
+    r.event.typ
+}
+
+priv fn text(b: Vec<u8>) -> str { std.text.from_utf8_lossy(b) }
+
+/// The next document of the stream, or `None` at its end.
+pub fn Reader.next(mut r: Reader, mut t: Tree) -> Option<u32> fails { Bad } {
+    if !r.begun {
+        peek_event(mut r)?
+        r.has = false
+        r.begun = true
+    }
+    if peek_event(mut r)? != .DocStart { return .None }
+    let doc = start_node(mut r, mut t, .Document, "")
+    r.has = false
+    let root = build(mut r, mut t)?
+    t.nodes[doc.to_u64()].content.push(root)
+    peek_event(mut r)?
+    t.nodes[doc.to_u64()].foot = text(r.event.foot)
+    r.has = false
+    .Some(doc)
+}
+
+priv fn start_node(mut r: Reader, mut t: Tree, kind: Kind, fallback: str) -> u32 {
+    let tag = text(r.event.tag)
+    let e: view Event = r.event
+    let n = Node { kind, value: text(e.value), line: e.start.line + 1, column: e.start.column + 1, head: text(e.head), line_comment: text(e.line), foot: text(e.foot) }
+    if tag != "" && tag != "!" {
+        n.tag = short_tag(tag)
+        n.style = TAGGED
+    } else if fallback != "" {
+        n.tag = fallback.clone()
+    } else if kind == .Scalar {
+        n.tag = implicit_tag(n.value)
+    }
+    n.style |= e.style
+    let name = text(e.anchor)
+    if kind != .Alias && name != "" { n.anchor = name.clone() }
+    let id = t.add(move n)
+    if kind != .Alias && name != "" { r.anchors.insert(move name, id) }
+    id
+}
+
+priv fn build(mut r: Reader, mut t: Tree) -> u32 fails { Bad } {
+    r.depth += 1
+    if r.depth > r.max_depth { fail Bad { message: "yaml: nested too deeply" } }
+    let id = build_node(mut r, mut t)?
+    r.depth -= 1
+    id
+}
+
+priv fn build_node(mut r: Reader, mut t: Tree) -> u32 fails { Bad } {
+    match peek_event(mut r)? {
+        .Scalar => {
+            let fallback = if r.event.style & QUOTED != 0 { "!!str" } else if text(r.event.value) == "<<" { "!!merge" } else { "" }
+            let id = start_node(mut r, mut t, .Scalar, fallback)
+            r.has = false
+            id
+        },
+        .Alias => {
+            let id = start_node(mut r, mut t, .Alias, "")
+            let name = text(r.event.anchor)
+            t.nodes[id.to_u64()].value = name.clone()
+            match r.anchors.lookup(name) {
+                .Some(to) => { t.nodes[id.to_u64()].alias = to },
+                .None => { fail Bad { message: "yaml: unknown anchor '$name' referenced" } },
+            }
+            r.has = false
+            id
+        },
+        .SeqStart => {
+            let id = start_node(mut r, mut t, .Sequence, "!!seq")
+            r.has = false
+            while peek_event(mut r)? != .SeqEnd {
+                let child = build(mut r, mut t)?
+                t.nodes[id.to_u64()].content.push(child)
+            }
+            t.nodes[id.to_u64()].line_comment = text(r.event.line)
+            t.nodes[id.to_u64()].foot = text(r.event.foot)
+            r.has = false
+            id
+        },
+        .MapStart => build_map(mut r, mut t)?,
+        _ => { fail Bad { message: "yaml: unexpected event" } },
+    }
+}
+
+priv fn build_map(mut r: Reader, mut t: Tree) -> u32 fails { Bad } {
+    let id = start_node(mut r, mut t, .Mapping, "!!map")
+    let block = r.event.style & FLOW == 0
+    let at = id.to_u64()
+    r.has = false
+    while peek_event(mut r)? != .MapEnd {
+        let k = build(mut r, mut t)?.to_u64()
+        t.nodes[at].content.push(k.to_u32())
+        // A dedented comment after a value is seen as the next key's; hand it back.
+        let n = t.nodes[at].content.len()
+        if block && t.nodes[k].foot != "" && n > 2 {
+            let before = t.nodes[at].content[n - 3].to_u64()
+            t.nodes[before].foot = std.mem.take(mut t.nodes[k].foot)
+        }
+        let v = build(mut r, mut t)?.to_u64()
+        t.nodes[at].content.push(v.to_u32())
+        if t.nodes[k].foot == "" && t.nodes[v].foot != "" { t.nodes[k].foot = std.mem.take(mut t.nodes[v].foot) }
+    }
+    t.nodes[at].line_comment = text(r.event.line)
+    t.nodes[at].foot = text(r.event.foot)
+    let n = t.nodes[at].content.len()
+    if block && t.nodes[at].foot != "" && n > 1 {
+        let last_key = t.nodes[at].content[n - 2].to_u64()
+        t.nodes[last_key].foot = std.mem.take(mut t.nodes[at].foot)
+    }
+    r.has = false
+    id
+}
