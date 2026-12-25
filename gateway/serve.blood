@@ -64,7 +64,8 @@ priv fn serve(v: Visit, d: dashboard.Dashboard, k: accounts.Keeper) -> bool need
     out.keep && !out.gone
 }
 
-priv fn joined(h: Vec<(str, str)>, name: str) -> str { let all: Vec<str> = []; for x in h { if std.text.eq_ignore_ascii_case(x.0, name) { all.push(x.1.clone()) } }; std.text.join(all, ",") }
+/// All lines of a header, as one.
+fn joined(h: Vec<(str, str)>, name: str) -> str { let all: Vec<str> = []; for x in h { if std.text.eq_ignore_ascii_case(x.0, name) { all.push(x.1.clone()) } }; std.text.join(all, ",") }
 
 priv fn broken(v: Visit, mut out: Out, plan: Plan) needs { pipe.Bridge, std.sys.Clock } {
     out.cors = false
@@ -74,7 +75,7 @@ priv fn broken(v: Visit, mut out: Out, plan: Plan) needs { pipe.Bridge, std.sys.
 }
 
 priv fn open_door(door: Door, v: Visit, a: Address, id: str, who: str, d: dashboard.Dashboard, k: accounts.Keeper, mut out: Out, plan: Plan, mut note: Note) needs { Around, dashboard.Needs } {
-    if plan.example_keys && door != Door.Preflight && warned(door, a, mut out) { return }
+    if plan.example_keys && door != Door.Preflight && warned(door, v.method, a, mut out) { return }
     match door {
         .Preflight => return out.whole(204, [], []),
         .Nowhere => return out.whole(404, [], []),
@@ -103,8 +104,8 @@ priv fn open_door(door: Door, v: Visit, a: Address, id: str, who: str, d: dashbo
 }
 
 /// While the config still has the example's keys, only the way to change them is open.
-priv fn warned(door: Door, a: Address, mut out: Out) -> bool needs { pipe.Bridge, std.sys.Clock } {
-    if door is .Root || (a.path == "/management.html" && !settings.query_values(a.query, "safe-mode").contains("configure")) {
+priv fn warned(door: Door, method: str, a: Address, mut out: Out) -> bool needs { pipe.Bridge, std.sys.Clock } {
+    if door is .Root || (a.path == "/management.html" && (method == "GET" || method == "HEAD") && !settings.query_values(a.query, "safe-mode").contains("configure")) {
         out.whole(200, [("Content-Type", "text/html; charset=utf-8"), ("Cache-Control", "no-store")], "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Example API key detected</title></head><body><h1>Example API key detected</h1><p>Proxy API endpoints are disabled because <code>api-keys</code> still contains template values.</p><p><a href=\"/management.html?safe-mode=configure\">Open the management page</a>, set strong random keys, then retry.</p></body></html>")
         return true
     }
@@ -159,10 +160,12 @@ pub fn unpack(body: Vec<u8>, encoding: str, most: u64) -> Result<Vec<u8>, str> {
     .Ok(out)
 }
 
-/// The newest model on offer, for a client that leaves the choice to the proxy.
-priv fn any_model() -> str needs { Desk } {
+/// The newest model this kind of request can get, for a client that leaves the choice to the proxy.
+priv fn any_model(kind: Kind) -> str needs { Desk } {
     let (best, at) = ("", -1i64)
+    let can = kind.served_by()
     for m in Desk.offered() {
+        if !m.by.any({ p => can.contains(p) }) { continue }
         let e = upstream.json(m.entry)
         let (id, made) = (e.get("id").text(), e.get("created").int())
         if made > at || (made == at && std.text.cmp(id, best) is .Less) { best = id; at = made }
@@ -173,6 +176,15 @@ priv fn any_model() -> str needs { Desk } {
 /// Everything after this walks through the body by calling itself for each level, and running out of stack
 /// ends the process with every stream in it.
 const TOO_DEEP: str = "Invalid request: the JSON nests more than 500 levels deep"
+
+/// Unpacks the request's body, or tells the client why not and answers false.
+priv fn unpacked(mut job: Job, plan: Plan, mut out: Out) -> bool needs { pipe.Bridge, std.sys.Clock } {
+    let packed = value_of(job.headers, "Content-Encoding")
+    match unpack(job.body, packed, plan.max_body) { .Ok(b) => job.body = b.clone(), .Err(why) => { out.refuse(400, "Invalid request: $why"); return false } }
+    if packed != "" && router.json.deeper(job.body, router.json.MOST_LEVELS) { out.refuse(400, TOO_DEEP); return false }
+    job.headers.retain({ h => !std.text.eq_ignore_ascii_case(h.0, "content-encoding") })
+    true
+}
 
 /// A request for a model, from any door that has one.
 priv fn ask_model(door: Door, v: Visit, a: Address, id: str, client: Option<settings.Client>, k: accounts.Keeper, mut out: Out, plan: Plan, mut note: Note) needs { Around } {
@@ -186,11 +198,10 @@ priv fn ask_model(door: Door, v: Visit, a: Address, id: str, client: Option<sett
             .Unknown { verb } => return out.refuse(404, "Unsupported method: $verb"),
             .Call { asked } => { job.model = asked.model.clone(); job.kind = if asked.verb is .Count { .GeminiCount } else { .Gemini }; job.stream = asked.verb is .Stream },
         }
+        if !unpacked(mut job, plan, mut out) { return }
         for name in ["alt", "$$alt"] { let all = settings.query_values(a.query, name); if all.len() > 0 { job.alt = if all[0] == "sse" { "" } else { all[0].clone() }; break } }
     } else {
-        match unpack(v.body, value_of(v.headers, "Content-Encoding"), plan.max_body) { .Ok(b) => job.body = b.clone(), .Err(why) => return out.refuse(400, "Invalid request: $why") }
-        if value_of(v.headers, "Content-Encoding") != "" && router.json.deeper(job.body, router.json.MOST_LEVELS) { return out.refuse(400, TOO_DEEP) }
-        job.headers.retain({ h => !std.text.eq_ignore_ascii_case(h.0, "content-encoding") })
+        if !unpacked(mut job, plan, mut out) { return }
         let given = job.body.clone()
         let b = upstream.json(given)
         let s = b.get("stream")
@@ -219,7 +230,7 @@ priv fn ask_model(door: Door, v: Visit, a: Address, id: str, client: Option<sett
         }
     }
     let (base, suffix) = router.model.split(job.model)
-    if base == "auto" { job.model = match suffix { .Some(x) => "${any_model()}($x)", .None => any_model() } }
+    if base == "auto" { job.model = match suffix { .Some(x) => "${any_model(job.kind)}($x)", .None => any_model(job.kind) } }
     let provider = match Desk.providers(job.model) { p => if p.len() > 0 { p[0].clone() } else { "" } }
     if provider != "" { Desk.enter(id, provider, accounts.now_ms()) }
     serve_turn(job, mut out, k, mut note)
@@ -240,12 +251,12 @@ pub fn listed_for_others(all: Vec<upstream.Served>) -> Vec<upstream.Served> { [m
 priv fn model_list(v: Visit, a: Address, mut out: Out) needs { Desk, pipe.Bridge, std.sys.Clock } {
     let all = listed_for_others(Desk.offered())
     let asked = settings.query_values(a.query, "client_version")
-    let body = if asked.len() > 0 { upstream.codex_models(all, asked[0]) } else if for_claude(v) { upstream.claude_models(all, false) } else { upstream.openai_models(all) }
+    let body = if asked.len() > 0 { upstream.codex_models(all, asked[0]) } else if for_claude(v) { upstream.claude_models(all, Desk.settings().claude.plain_model_ids) } else { upstream.openai_models(all) }
     out.whole(200, [("Content-Type", LISTED.clone())], body)
 }
 priv fn model_one(v: Visit, name: str, mut out: Out) needs { Desk, pipe.Bridge, std.sys.Clock } {
     let all = listed_for_others(Desk.offered())
-    let body = if for_claude(v) { upstream.claude_models(all, false) } else { upstream.openai_models(all) }
+    let body = if for_claude(v) { upstream.claude_models(all, Desk.settings().claude.plain_model_ids) } else { upstream.openai_models(all) }
     for m in upstream.json(body).get("data").items() { if m.get("id").text() == name { return out.whole(200, [("Content-Type", LISTED.clone())], m.raw) } }
     if for_claude(v) { return out.json(404, "{\"error\":{\"message\":${upstream.quoted("model: $name", true)},\"type\":\"not_found_error\"},\"type\":\"error\"}") }
     out.json(404, "{\"error\":{\"code\":\"model_not_found\",\"message\":${upstream.quoted("The model '$name' does not exist", true)},\"param\":\"model\",\"type\":\"invalid_request_error\"}}")
@@ -332,7 +343,7 @@ priv fn usage_record(v: Visit, a: Address, id: str, who: str, note: Note, status
     let _ = d.put("timestamp", accounts.stamp(started / 1_000_000))
     let _ = d.put_int("latency_ms", (took / 1_000_000).to_i64())
     let _ = d.put_int("ttft_ms", if note.first_ns > started { (note.first_ns - started) / 1_000_000 } else { 0 })
-    for (name, value) in [("auth_index", match seat { .Some(s) => s.index.clone(), .None => "" }), ("auth_id", note.account.clone()), ("provider", note.provider.clone()), ("model", note.model.clone()), ("alias", note.model.clone()), ("endpoint", "${v.method} ${a.path}"), ("client_ip", v.peer.clone()), ("resolved_client_ip", who.clone()), ("user_agent", value_of(v.headers, "User-Agent")), ("request_id", id.clone())] { let _ = d.put(name, value) }
+    for (name, value) in [("auth_index", match seat { .Some(s) => s.index.clone(), .None => "" }), ("auth_id", note.account.clone()), ("provider", note.provider.clone()), ("model", if note.ran == "" { note.model.clone() } else { note.ran.clone() }), ("alias", note.model.clone()), ("endpoint", "${v.method} ${a.path}"), ("client_ip", v.peer.clone()), ("resolved_client_ip", who.clone()), ("user_agent", value_of(v.headers, "User-Agent")), ("request_id", id.clone())] { let _ = d.put(name, value) }
     let _ = d.put_raw("tokens", "{\"input_tokens\":${u.input},\"output_tokens\":${u.output},\"reasoning_tokens\":${u.reasoning},\"cached_tokens\":${u.cached},\"total_tokens\":${u.input.saturating_add(u.output)}}")
     let _ = d.put_bool("failed", status >= 400 || note.why != "")
     d.str()

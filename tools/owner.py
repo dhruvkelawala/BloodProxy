@@ -288,7 +288,53 @@ def redirects():
     for s in (one, two): s.shutdown()
 
 
-SCENES = [long_bodies, wrapped_bodies, redirects, encodings, edited_while_starting, read_only, links, saved_and_put_back, unusable, no_keys, saved_with_a_warning, told_twice]
+def callers_behind_a_proxy():
+    """A line the caller wrote itself doesn't hide the one the trusted proxy added."""
+    with proxy(more="") as p:
+        assert p.put("server/trusted-proxies", ["127.0.0.1"]) == 200; time.sleep(1.5)
+        ask = lambda *hops: raw(p, b"GET /v8/management/server/server-id HTTP/1.1\nHost: x\nConnection: close\nX-Management-Key: admin-key\n" + b"".join(b"X-Forwarded-For: %s\n" % h for h in hops) + b"\n").split(b"\r\n")[0]
+        check("a caller from elsewhere stays one, however many lines say otherwise", b"403" in ask(b"203.0.113.5") and b"403" in ask(b"127.0.0.1", b"203.0.113.5") and b"200" in ask(b"127.0.0.1"), [ask(b"203.0.113.5"), ask(b"127.0.0.1", b"203.0.113.5"), ask(b"127.0.0.1")])
+
+
+def google_lists():
+    """A failed refresh of the model lists says so, and `auto` takes a model that Gemini's own address can serve."""
+    broken, asked = [True], []
+
+    class Google(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("content-length") or 0)); asked.append((self.path, raw))
+            out = {"models": {"gemini-4-neon": {"displayName": "Neon"}}} if "fetchAvailableModels" in self.path else {"response": {"candidates": [{"content": {"role": "model", "parts": [{"text": "hi"}]}, "finishReason": "STOP"}]}, "totalTokens": 3}
+            out = json.dumps({} if broken[0] else out).encode()
+            self.send_response(500 if broken[0] else 200); self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out)
+        def log_message(self, *a): pass
+    web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Google); threading.Thread(target=web.serve_forever, daemon=True).start()
+    with proxy(start=False) as p:
+        (p.dir / "auth").mkdir()
+        login = {"email": "a@example.com", "access_token": "t", "refresh_token": "r", "expired": "2099-01-01T00:00:00Z"}
+        (p.dir / "auth/claude-a.json").write_text(json.dumps({"type": "claude", **login}))
+        (p.dir / "auth/google-a.json").write_text(json.dumps({"type": "antigravity", **login, "project_id": "p", "base_url": f"http://127.0.0.1:{web.server_port}"}))
+        p.start()
+        status, said = p.call("POST", "/v8/management/models/refresh", {})
+        check("lists that all failed are no success", status == 502 and json.loads(said)["ok"] is False, (status, said))
+        broken[0] = False
+        status, said = p.call("POST", "/v8/management/models/refresh", {})
+        check("and lists that came are", status == 200, (status, said)); time.sleep(0.5)
+        status, said = p.call("POST", "/v1beta/models/auto:generateContent", {"contents": [{"role": "user", "parts": [{"text": "hello"}]}]}, {"authorization": "Bearer client-key", "content-type": "application/json"})
+        check("auto at Gemini's address is a model of Google's", status == 200 and b"gemini-4-neon" in asked[-1][1], (status, said, asked[-1:]))
+        for verb in ("generateContent", "countTokens", "streamGenerateContent"):  # Go sends Google an empty request
+            asked.clear()
+            p.call("POST", "/v1beta/models/gemini-4-neon:" + verb, gzip.compress(b'{"contents":[{"role":"user","parts":[{"text":"packed words"}]}]}'), {"authorization": "Bearer client-key", "content-type": "application/json", "content-encoding": "gzip"})
+            check(f"a packed request reaches Google unpacked ({verb})", bool(asked) and b"packed words" in asked[-1][1], asked)
+    web.shutdown()
+
+
+def example_keys():
+    with proxy(keys="[your-api-key-1]") as p:
+        pages = [p.call(m, "/management.html", headers={})[0] for m in ("GET", "HEAD", "POST")]
+        check("the page about example keys is for looking at, not for posting to", pages == [200, 200, 404], pages)
+
+
+SCENES = [example_keys, callers_behind_a_proxy, google_lists, long_bodies, wrapped_bodies, redirects, encodings, edited_while_starting, read_only, links, saved_and_put_back, unusable, no_keys, saved_with_a_warning, told_twice]
 
 if __name__ == "__main__":
     wanted = [f for f in SCENES if len(sys.argv) < 2 or f.__name__ in sys.argv[1:]]

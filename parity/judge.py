@@ -641,6 +641,20 @@ def a_new_management_key(p):
         out += [{"status": [r["status"], new in text, "$2a$" in text]}, {"status": [p.call("GET", "/v8/management/server/server-id", headers={"authorization": "Bearer " + k})["status"] for k in (new, key)]}]
         key = new
     return out
+# Settings that change requests or lists, each seen from outside.
+def rules(kind, protocol, params): return dict(swap=(("requests:", "requests:\n  payload:\n    " + kind + ":\n      - models: [{name: \"*\", protocol: " + protocol + "}]\n        params: " + json.dumps(params)),))
+@scene(**rules("default", "claude", {"max_tokens": 999, "top_k": 7}))
+def defaults_give_way_to_what_was_asked(p): return [p.call("POST", "/v1/chat/completions", {**CHAT, "model": "claude-opus-5-6", "max_completion_tokens": 42}), p.call("POST", "/v1/messages", {"model": "claude-opus-5-6", "max_tokens": 50, "top_k": 3, "messages": [{"role": "user", "content": "hello"}]}, {**KEY, "anthropic-version": "2023-06-01"})]
+@scene(**rules("override", "claude", {"betas": ["made-up-beta"]}))
+def a_rule_puts_betas_in_the_body(p): return [claude(p, stream=False)]
+@scene(swap=(("requests:", "upstream:\n  claude:\n    disable-cloaking-model-list: true\nrequests:"),))
+def other_models_by_their_own_names(p): return [p.call("GET", path, headers={**KEY, "anthropic-version": "2023-06-01"}) for path in ("/v1/models", "/v1/models/gpt-6.1-sol", "/v1/models/claude-opus-5-6")]
+@scene()
+def gemini_stream_as_json(p): return [p.call("POST", GEN + "streamGenerateContent?alt=json", GEMINI)]
+@scene(logins=(("codex-a", "codex"),), only=("client",), swap=(("oauth:", "observability:\n  usage:\n    usage-statistics-enabled: true\noauth:\n  model-alias:\n    codex:\n      - {name: gpt-6.1-sol, alias: my-codex, fork: true}"),))
+def usage_by_the_providers_name(p):
+    codex(p, model="my-codex"); codex(p)
+    return [{"status": [[d[k] for k in ("alias", "model", "provider", "failed")] for d in json.loads(p.call("GET", "/v8/management/observability/usage/queue?count=5", headers={"authorization": "Bearer admin-key"})["body"])]}]
 # What the dashboard's "Verify" says, and what is known of the account afterwards.
 @scene(logins=(("claude-a", "claude"), ("codex-a", "codex"), ("google-a", "antigravity")), only=("client", "left"))
 def verifying_accounts(p):

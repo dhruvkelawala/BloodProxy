@@ -145,6 +145,40 @@ test "the owner's payload rules change what goes out, and never where it goes" {
     }
 }
 
+test "a default fills in what the client left out, by the names the body goes out with" {
+    let p = payload("    default:\n      - models: [{name: \"*\"}]\n        params: {max_tokens: 9, store: true}\n")?
+    // Translated from chat, whose own field has another name.
+    let chat = gateway.Job { kind: .Chat, ..job("{\"max_completion_tokens\":42}") }
+    let sent = std.bytes.of_str("{\"model\":\"claude-opus-5\",\"max_tokens\":42}")
+    assert upstream.json(gateway.apply_rules(p, sent, "claude", chat, "claude-opus-5")).get("max_tokens").int() == 42
+    // What this proxy itself put in a client's own kind of request is no reason to leave the owner's default out.
+    let own = gateway.Job { kind: .Responses, ..job("{\"model\":\"gpt-6.1-sol\"}") }
+    assert upstream.json(gateway.apply_rules(p, std.bytes.of_str("{\"model\":\"gpt-6.1-sol\",\"store\":false}"), "codex", own, "gpt-6.1-sol")).get("store").is_true()
+}
+
+test "no rule names a model to Google, on the outside of a request or inside" {
+    let foreign = payload("    override:\n      - models: [{name: \"*\"}]\n        params: {\"model\": \"claude-opus-5\", \"generationConfig.topK\": 3}\n")?
+    for (inside, kept) in [("{}", false), ("{\"model\":\"gemini-4-neon\"}", true)] {
+        let g = upstream.json(gateway.apply_rules(foreign, std.bytes.of_str("{\"model\":\"gemini-4-neon\",\"request\":$inside}"), "antigravity", job("{}"), "gemini-4-neon"))
+        assert g.get("model").is("gemini-4-neon") && g.get("request.model").exists() == kept && g.get("request.generationConfig.topK").int() == 3
+        assert !kept || g.get("request.model").is("gemini-4-neon")
+    }
+}
+
+test "all that Google told of an account's models is there again after a start" {
+    let body = "{\"models\":{\"gemini-4-neon-high\":{\"maxOutputTokens\":900,\"thinkingLevel\":\"high\"},\"gemini-4-neon-low\":{\"maxOutputTokens\":0}},\"groupedModels\":{\"gemini-4-neon\":{\"supportedThinkingLevels\":[{\"thinkingSuffix\":\"high\"},{\"thinkingSuffix\":\"low\"}]}},\"webSearchModelIds\":[\"gemini-4-neon-high\"],\"deprecatedModelIds\":{\"gemini-old\":{\"newModelId\":\"gemini-4-neon-low\"}}}"
+    let .Some(c) = google.read_catalog(std.bytes.of_str(body)) else { assert false; return }
+    let a = accounts.Account { id: "g.json", provider: .Antigravity, doc: accounts.parse_doc("{\"project_id\":\"p\"}") ?? accounts.empty_doc() }
+    accounts.put(mut a.doc, "antigravity_capability_hints", gateway.catalog_value(a, c, "https://x", 1_798_113_600_000))
+    let .Some(again) = gateway.saved_catalog(accounts.Account { doc: accounts.parse_doc(accounts.render(a.doc)) ?? accounts.empty_doc(), ..a.clone() }) else { assert false; return }
+    assert again.models.len() == 2 && again.search == c.search && again.levels == c.levels
+    assert again.groups.len() == 1 && again.groups[0].name == "gemini-4-neon" && again.groups[0].levels == c.groups[0].levels
+    assert again.reroutes.len() == 1 && again.reroutes[0].from_id == "gemini-old" && again.reroutes[0].to_id == "gemini-4-neon-low"
+    // Another project's list isn't this one's.
+    accounts.put_text(mut a.doc, "project_id", "q")
+    assert gateway.saved_catalog(a) is .None
+}
+
 test "only this proxy's own logs are ever counted or removed, and only while it writes there" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("logs")?

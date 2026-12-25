@@ -266,15 +266,48 @@ pub fn saved_catalog(a: accounts.Account) -> Option<google.Catalog> {
     let h = accounts.section(a.doc, CATALOG_FIELD)
     let ids = list_at(h, "model_ids")
     if ids.len() == 0 || accounts.field(h, "project_id") != accounts.field(a.doc, "project_id") { return .None }
-    .Some(google.Catalog { models: ids })
+    let c = google.Catalog { models: ids, search: list_at(h, "web_search_model_ids") }
+    let renamed = accounts.section(h, "deprecated_model_reroutes")
+    for old in accounts.keys_of(renamed) { let to = accounts.field(renamed, old); if to != "" { c.reroutes.push(google.Reroute { from_id: old.clone(), to_id: to }) } }
+    let levels = accounts.section(h, "modelThinkingLevels")
+    for id in accounts.keys_of(levels) { let level = accounts.field(levels, id); if level != "" { c.levels.push((id.clone(), level)) } }
+    let groups = accounts.section(h, GROUPS_FIELD)
+    for name in accounts.keys_of(groups) {
+        let g = google.Group { name: name.clone(), levels: [] }
+        let most = accounts.section(groups, name)
+        for level in accounts.keys_of(most) { g.levels.push((level.clone(), std.num.max(int_at(most, [level.clone()]) ?? 0, 0).to_u64())) }
+        if g.levels.len() > 0 { c.groups.push(g) }
+    }
+    .Some(c)
 }
+/// The levels of each family of models, which Go doesn't save. The other fields have Go's names.
+const GROUPS_FIELD: str = "blood_thinking_groups"
+const CATALOG_PARTS: [str; 6] = ["model_ids", "web_search_model_ids", "deprecated_model_reroutes", "modelThinkingLevels", "blood_thinking_groups", "grant_fingerprint"]
 
-priv fn catalog_value(a: accounts.Account, c: google.Catalog, base: str, now: i64) -> std.json.Value {
-    let ids = c.models.clone()
+priv fn quoted_list(all: Vec<str>) -> str {
+    let out: Vec<str> = []
+    let ids = all.clone()
     ids.sort()
-    let list: str = ""
-    for id in ids { if list != "" { list.push(",") }; list.push(upstream.quoted(id, true)) }
-    let v = accounts.parse_doc("{\"model_ids\":[$list]}") ?? accounts.empty_doc()
+    for id in ids { out.push(upstream.quoted(id, true)) }
+    "[${std.text.join(out, ",")}]"
+}
+priv fn put_json(mut v: std.json.Value, key: str, json: str) { if accounts.parse_doc("{\"v\":$json}") is .Some(d) { if d.get_view("v") is .Some(x) { accounts.put(mut v, key, x) } } }
+
+fn catalog_value(a: accounts.Account, c: google.Catalog, base: str, now: i64) -> std.json.Value {
+    let v = accounts.empty_doc()
+    put_json(mut v, "model_ids", quoted_list(c.models))
+    if c.search.len() > 0 { put_json(mut v, "web_search_model_ids", quoted_list(c.search)) }
+    let (renamed, levels, groups) = (accounts.empty_doc(), accounts.empty_doc(), accounts.empty_doc())
+    for r in c.reroutes { accounts.put_text(mut renamed, r.from_id, r.to_id) }
+    for l in c.levels { accounts.put_text(mut levels, l.0, l.1) }
+    for g in c.groups {
+        let most = accounts.empty_doc()
+        for l in g.levels { put_json(mut most, l.0, "${l.1}") }
+        accounts.put(mut groups, g.name, most)
+    }
+    if c.reroutes.len() > 0 { accounts.put(mut v, "deprecated_model_reroutes", renamed) }
+    if c.levels.len() > 0 { accounts.put(mut v, "modelThinkingLevels", levels) }
+    if c.groups.len() > 0 { accounts.put(mut v, GROUPS_FIELD, groups) }
     accounts.put_known(mut v, "project_id", accounts.field(a.doc, "project_id"))
     accounts.put_text(mut v, "endpoint", base)
     accounts.put_text(mut v, "route_fingerprint", accounts.hash_hex("$base\0${google.request.AGENT}"))
@@ -284,13 +317,18 @@ priv fn catalog_value(a: accounts.Account, c: google.Catalog, base: str, now: i6
     v
 }
 
-/// Asks Google what each account may use, when that's due. True when something changed.
-pub fn refresh_catalogs(k: accounts.Keeper, now_or_never: bool) -> bool needs { Desk, pipe.Bridge, std.sys.Fs, std.sys.Clock } {
-    let changed = false
+/// How many accounts Google was asked about, and for how many it answered.
+@derive(Copy)
+pub struct Lists { pub all: u32 = 0, pub answered: u32 = 0 }
+
+/// Asks Google what each account may use, when that's due.
+pub fn refresh_catalogs(k: accounts.Keeper, now_or_never: bool) -> Lists needs { Desk, pipe.Bridge, std.sys.Fs, std.sys.Clock } {
+    let asked = Lists {}
     for a in k.all() {
         let now = accounts.now_ms()
         if !(a.provider is .Antigravity) || a.is_disabled() || !a.has_valid_token(now) || (!now_or_never && !Desk.catalog_due(a.id, now)) { continue }
         let .Some(seat) = Desk.seat(a.id) else { continue }
+        asked.all += 1
         let who = google.request.Account { token: a.access_token(), project: seat.project.clone(), base_url: seat.base_url.clone(), unified: seat.unified }
         let sent = google.request.ask_catalog(who)
         let got = fetch("POST", sent.url, sent.headers, std.bytes.of_str(sent.body), seat.proxy, 30_000)
@@ -298,10 +336,10 @@ pub fn refresh_catalogs(k: accounts.Keeper, now_or_never: bool) -> bool needs { 
         if c is .Some(x) {
             if x.models.len() > 0 {
                 Desk.set_catalog(a.id, .Some(x.clone()), now)
-                changed = true
+                asked.answered += 1
                 let old = accounts.section(a.doc, CATALOG_FIELD)
                 let fresh = catalog_value(a, x, google.request.address(who), now)
-                if !accounts.same_field(old, fresh, "model_ids") || !accounts.same_field(old, fresh, "grant_fingerprint") || !accounts.has_key(a.doc, "disabled") {
+                if CATALOG_PARTS.any({ x => !accounts.same_field(old, fresh, x) }) || !accounts.has_key(a.doc, "disabled") {
                     let edits: Vec<(str, Option<std.json.Value>)> = [(CATALOG_FIELD.clone(), .Some(fresh))]
                     if !accounts.has_key(a.doc, "disabled") { edits.push(("disabled", .Some(accounts.flag_value(false)))) }
                     let _ = k.folder.edit(a.id, edits)
@@ -311,6 +349,6 @@ pub fn refresh_catalogs(k: accounts.Keeper, now_or_never: bool) -> bool needs { 
         }
         Desk.set_catalog(a.id, .None, now)
     }
-    if changed { let _ = try k.reload() }
-    changed
+    if asked.answered > 0 { let _ = try k.reload() }
+    asked
 }
