@@ -22,6 +22,82 @@ OWN_GOOGLE = "Go passes for Google's desktop app: its user agent, labels, ids an
 CLAUDE_HEADERS = ("x-claude-1p-request-class", "x-claude-code-prompt-id", "x-claude-code-request-class", "x-claude-code-sandy-plover", "x-stainless-package-version", "x-stainless-runtime-version")
 
 
+# On a real Claude login Go goes further: it signs Claude Code's billing line itself, gives the account a device id,
+# and sends every other client's request as if Claude Code had made it. Dhruv decided on 25 December 2026 that this
+# proxy doesn't, and that a live trial shows whether Claude minds. Each rule below knows the exact disguise, so
+# that something lost from the client's own request still counts as a difference.
+DISGUISE = "Go disguises requests on Claude logins as Claude Code's own; ours go out as the client made them"
+BILLING, IDENTITY, SENT = "x-anthropic-billing-header: ", "You are Claude Code, Anthropic's official CLI for Claude.", "claude-code-20250219"
+GO_BETAS = {"tool-provenance-2026-10-26", "mid-conversation-system-clear-at-2026-08-21", "thinking-binding-controls-2026-08-01", "cache-diagnosis-2026-04-07"}
+OUR_BETAS = {"oauth-2025-04-20", "extended-cache-ttl-2025-04-11"}
+GO_HEADERS = {"anthropic-dangerous-direct-browser-access": "true", "x-app": "cli", "x-claude-code-session-id": "<uuid>", "x-client-request-id": "<uuid>", "x-stainless-arch": "arm64", "x-stainless-lang": "js",
+              "x-stainless-os": "MacOS", "x-stainless-retry-count": "0", "x-stainless-runtime": "node", "x-stainless-timeout": "600"}
+
+
+def said(blocks): return [b.get("text", "") for b in blocks if isinstance(b, dict)] if isinstance(blocks, list) else []
+
+
+def identity(text):
+    """Claude Code's `metadata.user_id` as values, or nothing."""
+    try: d = json.loads(text)
+    except (TypeError, ValueError): return {}
+    return d if isinstance(d, dict) and set(d) == {"device_id", "account_uuid", "session_id"} else {}
+
+
+def undated(blocks): return [b for b in blocks if not (isinstance(b, dict) and b.get("text", "").startswith("<system-reminder>") and "# currentDate" in b.get("text", ""))] if isinstance(blocks, list) else blocks
+
+
+def disguised(at, go, other):
+    if at.startswith("left.files.claude"): return other == "(absent)" and ((at.endswith(".claude_device_ids") and go == ["<hex>"]) or (at.endswith(".disabled") and go is False))
+    if not at.startswith("provider."): return False
+    where, _, name = at.rpartition(".headers.")
+    if where:
+        if name == "anthropic-beta":
+            a, b = str(go).split(","), str(other).split(",")
+            if [x for x in a if x in b] != b: return False
+            return set(a) - set(b) <= GO_BETAS if SENT in b else SENT in a and set(b) == OUR_BETAS
+        if name == "user-agent": return str(go).startswith("claude-cli/") and str(other).startswith(("blood-proxy/", "codex_cli_rs/"))
+        if name == "accept": return (go, other) == ("application/json", "text/event-stream")
+        return other == "(absent)" and GO_HEADERS.get(name) == go
+    field = at.partition(".body.")[2]
+    if field == "diagnostics": return other == "(absent)" and isinstance(go, dict) and set(go) == {"previous_message_id"}
+    if field == "context_management": return other == "(absent)" and go == {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}
+    if field == "metadata": return other == "(absent)" and isinstance(go, dict) and set(go) == {"user_id"} and bool(identity(go["user_id"]))
+    if field == "metadata.user_id":
+        a, b = identity(go), identity(other)
+        return bool(a and b) and b["account_uuid"] == "" and {**a, "account_uuid": ""} == b
+    if field == "system[0].text":
+        own = re.fullmatch(re.escape(BILLING) + r"(cc_version=\S+; cc_entrypoint=\S+; )cch=0+;", str(other))
+        return bool(own) and str(go).startswith(BILLING + own.group(1) + "cch=")
+    if field == "system":
+        if isinstance(other, list) and other and said(other)[0].startswith(BILLING): return go == other[1:]   # Go leaves the line out when it only counts tokens
+        return len(said(go)) == 2 and said(go)[0].startswith(BILLING) and said(go)[1] == IDENTITY and not any(t.startswith(BILLING) or t == IDENTITY for t in said(other))
+    if field == "messages":   # a date up front, and the client's own instructions moved from `system` to a message
+        if not isinstance(go, list) or not isinstance(other, list): return False
+        return [{**m, "content": undated(m.get("content"))} for m in go if m.get("role") != "system"] == other and len(go) - len(other) <= 1
+    if re.fullmatch(r"messages\[0\]\.content", field): return go != other and undated(go) == other
+    if re.fullmatch(r"tools\[\d+\]\.name", field): return str(go) == "mcp__<two words>__<word>_" + str(other)
+    return False
+
+
+def lost_words(go, other):
+    """The client's instructions that Go moved from `system` into a message, wherever ours no longer has them. The
+    rules above look at one field at a time, so without this they would excuse a prompt that got lost."""
+    for i, a in go.get("provider", {}).items():
+        b = other.get("provider", {}).get(i)
+        if not isinstance(a, dict) or not isinstance(b, dict) or not isinstance(a.get("body"), dict) or not isinstance(b.get("body"), dict): continue
+        kept = [t for m in b["body"].get("messages") or [] if isinstance(m, dict) and m.get("role") == "system" for t in said(m.get("content")) or [m.get("content")]]
+        kept += said(b["body"].get("system")) + ([b["body"]["system"]] if isinstance(b["body"].get("system"), str) else [])
+        # What Claude Code itself says about itself is no disguise.
+        if str(b.get("headers", {}).get("user-agent", "")).startswith("claude-cli/"):
+            for t in said(a["body"].get("system")):
+                if not t.startswith(BILLING) and t not in kept: yield f"provider.{i}.body.system (the client's own words)", t, kept or "(absent)"
+        for m in a["body"].get("messages") or []:
+            if isinstance(m, dict) and m.get("role") == "system":
+                for t in said(m.get("content")) or [m.get("content")]:
+                    if t not in kept: yield f"provider.{i}.body.system (the client's own words)", t, kept or "(absent)"
+
+
 def meant(at, go, other):
     """Why a difference is meant to be there, or "" when it isn't. It looks at the values, not only the field."""
     if at.startswith("provider.") and at.rpartition(".headers.")[2] in CLAUDE_HEADERS: return OWN_CLAUDE
@@ -35,7 +111,7 @@ def meant(at, go, other):
     if at.startswith("provider.") and (at.endswith(".body.request.labels") or at.endswith(".body.userAgent")) and other == "(absent)": return OWN_GOOGLE
     if at.startswith("provider.") and at.endswith(".body.requestId") and str(go).startswith("agent/") and other == "agent/<uuid>": return OWN_GOOGLE
     if at.startswith("provider.") and at.endswith(".body.metadata") and go == {"user_id": "<hex>"} and other == "(absent)": return "Go invents a user id for clients that aren't Claude Code"
-    return ""
+    return DISGUISE if disguised(at, go, other) else ""
 
 
 SESSION = "11111111-2222-4333-8444-555555555555"
@@ -87,7 +163,7 @@ def free_port():
 class Under:
     """One proxy under test, with a world of its own."""
 
-    def __init__(self, cmd, config="", logins=(("claude-a", "claude"), ("claude-b", "claude"), ("codex-a", "codex"), ("google-a", "antigravity")), lasts=36_000, lead="", before=None):
+    def __init__(self, cmd, config="", logins=(("claude-a", "claude"), ("claude-b", "claude"), ("codex-a", "codex"), ("google-a", "antigravity")), lasts=36_000, lead="sk-ant-oat01-", before=None):
         self.dir = pathlib.Path(tempfile.mkdtemp(prefix="judge-"))
         (self.dir / "auth").mkdir()
         self.world, self.cmd = World(self.dir, lead), cmd
@@ -337,7 +413,7 @@ def google_parts_in_snake_case(p): p.world.push_google(("status", 200, google_pa
 def out_of_usage(secs=3600): return limit(secs, **{"anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-reset": str(int(time.time()) + secs)})
 def checked(p, *usage):
     p.world.usage = usage; p.world.push(CLAUDE, out_of_usage()); out = [claude(p), claude(p), claude(p, "22222222-2222-4333-8444-555555555555")]; saw(p.world.asked_usage(), "a usage check"); return out
-REAL = dict(logins=(("claude-a", "claude"),), lead="sk-ant-oat01-", only=("client", "usage"), claude_limits=True)
+REAL = dict(logins=(("claude-a", "claude"),), only=("client", "usage"), claude_limits=True)
 WINDOW = lambda n: {"utilization": n, "resets_at": None}
 @scene(**REAL)
 def usage_comes_back_early(p): return checked(p, 200, {"five_hour": WINDOW(10), "seven_day": WINDOW(10)}, {})
@@ -396,7 +472,7 @@ def stops_cleanly(p):
 
 
 # ---- comparing
-IDS = [(re.compile(rb"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"), b"<uuid>"), (re.compile(rb"\b20\d{12}-(?=[0-9a-f]{16})"), b"<when>-"), (re.compile(rb"\$2a\$10\$[./A-Za-z0-9]{53}"), b"<bcrypt>"),
+IDS = [(re.compile(rb"\bcch=(?!00000;)[0-9a-f]{5};"), b"cch=<signed>;"), (re.compile(rb"\bmcp__[a-z]+_[a-z]+__[a-z]+_(?=shell\b)"), b"mcp__<two words>__<word>_"), (re.compile(rb"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"), b"<uuid>"), (re.compile(rb"\b20\d{12}-(?=[0-9a-f]{16})"), b"<when>-"), (re.compile(rb"\$2a\$10\$[./A-Za-z0-9]{53}"), b"<bcrypt>"),
        (re.compile(rb"-?(?<![0-9a-f])[0-9a-f]{16,64}(?![0-9a-f])"), b"<hex>"), (re.compile(rb"\b1[78]\d{8}(\d{3}|\d{6}|\d{9})?\b"), b"<time>"),
        (re.compile(rb"\b20\d\d-\d\d-\d\dT[\d:.]+(Z|[+-]\d\d:\d\d)"), b"<when>"), (re.compile(rb"judge-\w+"), b"<dir>"), (re.compile(rb"127\.0\.0\.1:\d+|(?<=\"port\":)\s*\d+"), b"<port>")]
 KNOWN = (SESSION, "22222222-2222-4333-8444-555555555555", "33333333-2222-4333-8444-555555555555")
@@ -496,16 +572,28 @@ def run(cmd, name):
         p.stop(); p.world.server.shutdown()
 
 
+def compare(name, go, it):
+    out = [(at, x, y, meant(at, x, y)) for at, x, y in differences(go, it, "", SCENES[name][1].get("claude_limits", False))]
+    return out + [(at, x, y, "") for at, x, y in lost_words(go, it)]
+
+
 def judge(name, other):
+    """What differs in a scene, and what Go did otherwise the first time, if it had to be asked again.
+
+    Go doesn't always do the same: now and then it renews a refused token twice, say. So the other proxy, which runs
+    once, has to match something Go really does, and a difference counts when three runs of Go all show it."""
+    asked = []
     try:
         with cf.ThreadPoolExecutor(2) as pool:
             a, b = pool.submit(run, [str(GO), "--config", "{config}"], name), pool.submit(run, other, name)
             (go, gd), (it, od) = a.result(), b.result()
-    except Exception as e: return name, [("(running it)", "", f"{type(e).__name__}: {e}", "")], ""
-    out = []
-    for at, x, y in differences(go, it, "", SCENES[name][1].get("claude_limits", False)):
-        out.append((at, x, y, meant(at, x, y)))
-    return name, out, f"{gd} {od}"
+        out = compare(name, go, it)
+        while any(not why for *_, why in out) and len(asked) < 2:
+            asked += [sorted(at for at, _, _, why in out if not why)]
+            go, gd = run([str(GO), "--config", "{config}"], name)
+            out = compare(name, go, it)
+    except Exception as e: return name, [("(running it)", "", f"{type(e).__name__}: {e}", "")], "", []
+    return name, out, f"{gd} {od}", asked
 
 
 def main():
@@ -515,10 +603,11 @@ def main():
     names = [n for n in SCENES if fnmatch.fnmatch(n, a.only)]
     same = 0
     with cf.ThreadPoolExecutor(a.j) as pool:
-        for name, diffs, dirs in pool.map(lambda n: judge(n, other), names):
+        for name, diffs, dirs, asked in pool.map(lambda n: judge(n, other), names):
             bad = [d for d in diffs if not d[3]]
             same += not bad
             print(f"{'same     ' if not bad else 'DIFFERENT'} {name}" + (f"  ({len(diffs) - len(bad)} allowed)" if len(diffs) > len(bad) else ""), flush=True)
+            if asked and not bad: print(f"            Go did otherwise the first {'time' if len(asked) == 1 else 'two times'}: {', '.join(asked[0][:4])}")
             for at, x, y, _ in bad[:200 if a.v else 6]: print(f"            {at}\n                go    {json.dumps(x)[:300]}\n                other {json.dumps(y)[:300]}")
             if len(bad) > 6 and not a.v: print(f"            ... and {len(bad) - 6} more")
             if bad and a.v: print("            " + dirs)
