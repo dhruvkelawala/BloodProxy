@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Runs the checks on a clean copy of the commit being pushed, so unsaved work can't make them pass. A push of
-# nothing but Markdown skips them. lefthook passes git's lines on stdin: LOCAL_REF SHA REMOTE_REF SHA.
+# Runs the checks on a clean copy of a commit on its way to main, so unsaved work can't make them pass. A push
+# of nothing but Markdown skips them, and so does a branch, which is only for trying something out in CI. lefthook passes git's lines on stdin: LOCAL_REF SHA REMOTE_REF SHA.
 set -euo pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 zero=0000000000000000000000000000000000000000
-while read -r _ sha _ old; do
-    [[ $sha != "$zero" ]] || continue
+while read -r _ sha to old; do
+    [[ $sha != "$zero" && $to == refs/heads/main ]] || continue
     if [[ $old != "$zero" ]] && ! git diff --name-only "$old" "$sha" | grep -qvE '\.md$'; then echo "only Markdown changed; checks skipped"; continue; fi
     copy=$(mktemp -d "${TMPDIR:-/tmp}/blood-proxy-push.XXXXXX")
     trap 'git -C "$root" worktree remove --force "$copy" 2>/dev/null || true' EXIT
