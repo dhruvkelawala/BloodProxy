@@ -138,17 +138,25 @@ def unusable():
 
 
 def no_keys():
-    with proxy(keys="[]") as p:
-        said = lambda: p.log().count("ANYONE WHO CAN REACH THIS PROXY")
-        check("without keys it runs, as Go does, and says so loudly", p.call("GET", "/v1/models", headers={})[0] == 200 and said() == 1)
-        p.file.write_text(p.file.read_text() + "# touched\n")
-        check("and again whenever the config is read", until(lambda: said() == 2))
+    """Without a client key there is no proxy: not at the start, not from the dashboard and not on reload."""
+    for keys in ("[]", ""):
+        with proxy(start=False, keys=keys) as p:
+            runs = p.run(), p.run("--check")
+            check(f"it won't start with api-keys: {keys or 'left blank'}, and says how to add one", all(r.returncode == 1 and "access: {api-keys: [THE-KEY]}" in r.stderr for r in runs), [r.stderr for r in runs])
+    with proxy() as p:
+        before, open_to_all = p.file.read_text(), lambda: p.call("GET", "/v1/models", headers={})[0] == 200
+        whole = p.call("PUT", "/v8/management/config.yaml", before.replace("[client-key]", "[]").encode(), {**ADMIN, "content-type": "application/yaml"})
+        check("the dashboard won't save a config without one, piece by piece or whole", p.put("access/api-keys", []) == 422 and p.call("DELETE", "/v8/management/config/access/api-keys")[0] == 422 and whole[0] == 422 and p.file.read_text() == before, whole)
+        p.file.write_text(before.replace("[client-key]", "[]"))
+        check("a file edited that way isn't taken up, and the log says so", until(lambda: "the old one stays: access.api-keys has no key in it" in p.log()) and not open_to_all() and p.call("GET", "/v1/models", headers={"authorization": "Bearer client-key"})[0] == 200)
+        check("nor does another setting save it", p.put("observability/logs/debug", True) == 422)
+        check("until it has a key again", p.put("access/api-keys", ["new-key"]) == 200 and p.call("GET", "/v1/models", headers={"authorization": "Bearer new-key"})[0] == 200)
 
 
 def saved_with_a_warning():
     with proxy() as p:
         check("a port saved from the dashboard is said to need a restart", p.put("server/port", 1 + p.port % 60000) == 200 and until(lambda: "needs a restart" in p.log()))
-        check("and an emptied key list to let everybody in", p.put("access/api-keys", []) == 200 and until(lambda: p.log().count("ANYONE WHO CAN REACH THIS PROXY") == 1))
+        check("and so is a setting it doesn't use", p.put("observability/pprof/enable", True) == 200 and until(lambda: "the config sets observability.pprof" in p.log()))
 
 
 def told_twice():

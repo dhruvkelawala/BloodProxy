@@ -19,6 +19,7 @@ Ctrl-C stops it once open streams have finished, for as long as `server.shutdown
 ## What's missing
 
 - Plugins, images, audio, video, live sessions, Responses over WebSocket, and providers other than Claude, Codex, Antigravity and Gemini API keys.
+- Models that come from a Gemini API key work only at `/v1beta`. Go also serves them to chat clients at `/v1/chat/completions`. Here `/v1/models` leaves them out.
 - A crash can't be kept to one request. It ends the process and cuts every open stream, so run it under something that restarts it.
 - About 230 requests can be active at once; more wait in a queue.
 - JSON that nests more than 500 levels deep is refused with a 400. Go takes 10,000, but here each level costs stack, and running out of it ends the process.
@@ -30,7 +31,9 @@ Ctrl-C stops it once open streams have finished, for as long as `server.shutdown
 ## Where it means to differ from Go
 
 - **A 5xx to a Claude token refresh.** Go sends the token again. The token may be used up by then, and sending it twice can end the sign-in, so this proxy never does unless the answer proves the token unused. It asks the owner to sign in once the access token runs out.
-- **`access.api-keys` with nothing but blank keys in it.** Go lets everyone in. This proxy won't start with it or save it. An empty list lets everyone in here too, with a warning in the log.
+- **No client keys.** With `access.api-keys` empty, missing or blank, Go lets everyone in. This proxy won't start like that, won't save such a config from the dashboard, and keeps the old one if the file is edited that way.
+- **The dashboard's lockout.** Go counts requests without a key as wrong ones, so a page opened without a key can lock its owner out for half an hour. Here only wrong keys count.
+- **What browsers may keep.** Answers of the management API that hold tokens, keys or config say `Cache-Control: no-store`, which most of Go's don't.
 - **The dashboard page.** Go falls back on a page from its project's website, and replaces a page the owner put there. This proxy takes only a page that matches the digest its GitHub release publishes, and never replaces the owner's own.
 - **A packed request** may unpack to 128 MB unless `server.max-request-body-bytes` says otherwise.
 

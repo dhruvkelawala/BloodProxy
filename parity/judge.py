@@ -111,6 +111,8 @@ def meant(at, go, other):
     if at.startswith("provider.") and (at.endswith(".body.request.labels") or at.endswith(".body.userAgent")) and other == "(absent)": return OWN_GOOGLE
     if at.startswith("provider.") and at.endswith(".body.requestId") and str(go).startswith("agent/") and other == "agent/<uuid>": return OWN_GOOGLE
     if at.startswith("provider.") and at.endswith(".body.metadata") and go == {"user_id": "<hex>"} and other == "(absent)": return "Go invents a user id for clients that aren't Claude Code"
+    # Dhruv, 2026-12-25: "answers from the management API that hold tokens, keys or config carry `Cache-Control: no-store`".
+    if re.fullmatch(r"client\.\d+\.headers\.cache-control", at) and go == "(absent)" and other == "no-store": return "answers that hold tokens, keys or config aren't for a browser to keep"
     return DISGUISE if disguised(at, go, other) else ""
 
 

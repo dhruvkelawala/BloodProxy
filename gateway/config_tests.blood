@@ -1,7 +1,7 @@
 /// The config file from the start to the last edit: who may write it, what holds, and which file it is.
 namespace gateway.config_tests
 
-const PLAIN: str = "config-version: 8\nserver: {host: 127.0.0.1, port: 4000}\nmanagement: {secret-key: hunter2}\nrouting: {retry: {request-retry: 1}}\n# café\n"
+const PLAIN: str = "config-version: 8\nserver: {host: 127.0.0.1, port: 4000}\naccess: {api-keys: [k]}\nmanagement: {secret-key: hunter2}\nrouting: {retry: {request-retry: 1}}\n# café\n"
 priv fn wide(s: str, big: bool) -> Vec<u8> {
     let out: Vec<u8> = []
     for c in "\u{feff}$s".chars() { let (hi, lo) = ((c >> 8 & 255).to_u8(), (c & 255).to_u8()); if big { out.push(hi); out.push(lo) } else { out.push(lo); out.push(hi) } }
@@ -103,15 +103,22 @@ test "what can't be started with can't be saved or taken up either, and the reas
         ("config-version: 8\nserver: {port: 0}\n", "server.port"), ("config-version: 8\nserver: {port: 65536}\n", "server.port"), ("config-version: 8\nserver: {port: 1, host: example.com}\n", "server.host"),
         ("config-version: 8\nserver: {port: 1, tls: {enable: true, cert: a, key: b}}\n", "tls"), ("${with}access: {api-keys: ['']}\n", "blank"), ("${with}access: {api-keys: ['  ', \"\\t\"]}\n", "blank"),
     ] { let .Err(why) = gateway.read_config(std.bytes.of_str(yaml)) else { assert false; return }; assert why.contains(word) }
-    for yaml in ["${with}access: {api-keys: ['', k]}\n", "config-version: 8\nserver: {port: 1, host: '::1'}\n", "config-version: 8\nserver: {port: 1, host: localhost}\n"] { assert gateway.read_config(std.bytes.of_str(yaml)) is .Ok(_) }
+    for yaml in ["${with}access: {api-keys: ['', k]}\n", "config-version: 8\nserver: {port: 1, host: '::1'}\naccess: {api-keys: [k]}\n", "config-version: 8\nserver: {port: 1, host: localhost}\naccess: {api-keys: [k]}\n"] { assert gateway.read_config(std.bytes.of_str(yaml)) is .Ok(_) }
 }
 
-test "running without a key is allowed and never quiet" {
-    let of = std.bytes.of_str("config-version: 8\nserver: {port: 1}\naccess: {api-keys: []}\n")
-    let .Ok(open) = gateway.read_config(of) else { assert false; return }
-    assert gateway.warnings(open).any({ w => w.starts_with("ANYONE WHO CAN REACH THIS PROXY") })
-    let .Ok(shut) = gateway.read_config(std.bytes.of_str("config-version: 8\nserver: {port: 1}\naccess: {api-keys: [k]}\n")) else { assert false; return }
-    assert gateway.warnings(shut).len() == 0
+test "without a client key the proxy neither starts nor takes a config up, and says how to add one" {
+    for access in ["", "access: {}\n", "access: {api-keys: []}\n", "access: {api-keys: }\n"] {
+        let .Err(why) = gateway.read_config(std.bytes.of_str("config-version: 8\nserver: {port: 1}\n$access")) else { assert false; return }
+        assert why.contains("access: {api-keys: [THE-KEY]}") && !why.contains("\n")
+    }
+    let good = std.bytes.of_str("config-version: 8\nserver: {port: 1}\naccess: {api-keys: [k]}\n")
+    let .Ok(s) = gateway.read_config(good) else { assert false; return }
+    assert gateway.warnings(s).len() == 0
+    // One that comes while the proxy runs changes nothing.
+    provide { std.sys.Host, gateway.Desk.Live(good, s, ""), gateway.Log.Live } {
+        assert gateway.take_config(std.bytes.of_str("config-version: 8\nserver: {port: 1}\n")) is .Err(_)
+        assert gateway.Desk.settings().api_keys.len() == 1 && gateway.Desk.in_force(good)
+    }
 }
 
 priv fn retries(n: u64) -> Vec<u8> { std.bytes.of_str(PLAIN.replace("request-retry: 1", "request-retry: $n")) }
@@ -154,7 +161,7 @@ test "the log follows the config at once" {
     provide { std.sys.Host } {
         let d = std.r#test.TempDir.with_prefix("log")?
         defer std.r#test.TempDir.close(move d)?
-        let file = { "config-version: 8\nserver: {port: 1}\nobservability: {logs: {logging-to-file: true, debug: true, logs-max-total-size-mb: 1}}\n" }
+        let file = { "config-version: 8\nserver: {port: 1}\naccess: {api-keys: [k]}\nobservability: {logs: {logging-to-file: true, debug: true, logs-max-total-size-mb: 1}}\n" }
         let .Ok(first) = gateway.read_config(retries(1)) else { assert false; return }
         provide { gateway.Desk.Live(retries(1), first, ""), gateway.Log.Live } {
             gateway.Log.configure(false, "${d.path()}/logs", 0, false)
@@ -200,7 +207,7 @@ test "a proxy that was told to stop goes when the last answer is over, and waits
 }
 
 test "limits that the disk wouldn't take are written down as soon as it does" {
-    let of = std.bytes.of_str("config-version: 8\nserver: {port: 1}\nrouting: {cooldown: {save-cooldown-status: true}}\n")
+    let of = std.bytes.of_str("config-version: 8\nserver: {port: 1}\naccess: {api-keys: [k]}\nrouting: {cooldown: {save-cooldown-status: true}}\n")
     let .Ok(s) = gateway.read_config(of) else { assert false; return }
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, gateway.Desk.Live(of, s, ""), gateway.Log.Live } {
         std.sys.Fs.make_dir_all("/auth")?
@@ -228,7 +235,7 @@ test "limits that the disk wouldn't take are written down as soon as it does" {
 }
 
 test "usage records wait as long as the config says, whether or not more come in" {
-    let of = { "config-version: 8\nserver: {port: 1}\nobservability: {usage: {usage-statistics-enabled: true, redis-usage-queue-retention-seconds: 5}}\n" }
+    let of = { "config-version: 8\nserver: {port: 1}\naccess: {api-keys: [k]}\nobservability: {usage: {usage-statistics-enabled: true, redis-usage-queue-retention-seconds: 5}}\n" }
     let .Ok(s) = gateway.read_config(std.bytes.of_str(of)) else { assert false; return }
     provide { gateway.Desk.Live(std.bytes.of_str(of), s, "") } {
         gateway.Desk.put_usage("a", 100); gateway.Desk.put_usage("b", 104)

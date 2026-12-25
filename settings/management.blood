@@ -5,6 +5,8 @@ priv const SECOND: i64 = 1000000000
 priv const MAX_FAILURES: u64 = 5
 priv const BAN: i64 = 1800000000000
 priv const IDLE: i64 = 7200000000000
+/// How often addresses that have been quiet for `IDLE` are forgotten, as in Go.
+priv const PURGE: i64 = 3600000000000
 priv const REMEMBER: i64 = 3600000000000
 priv const REMEMBER_MOST: u64 = 64
 
@@ -28,6 +30,8 @@ pub struct Gate {
     priv attempts: std.SecureMap<str, Attempts>
     priv known: Vec<Remembered>
     priv salt: Vec<u8>
+    /// When addresses were last looked through.
+    priv purged: i64 = 0
 }
 
 /// `salt` is 32 random bytes. It keeps the digests of accepted keys useless outside this process.
@@ -53,8 +57,9 @@ pub fn is_local(ip: str) -> bool { ip == "127.0.0.1" || ip == "::1" }
 /// Forgets accepted keys. Call it when the secret changes.
 pub fn Gate.forget(mut g: Gate) { g.known.clear() }
 
-/// Drops addresses with no ban and nothing in the last two hours. Go does this every hour.
+/// Drops addresses with no ban and nothing in the last two hours. `check` does this every hour.
 pub fn Gate.purge(mut g: Gate, now: i64) {
+    g.purged = now
     let gone: Vec<str> = []
     g.attempts.for_each { ip, a =>
         let banned = match a.blocked_until { .Some(t) => now < t, .None => false }
@@ -82,9 +87,10 @@ priv fn cleared(mut g: Gate, ip: str) {
 
 priv fn same_text(a: str, b: str) -> bool { std.crypto.ct_eq(std.bytes.of_str(a), std.bytes.of_str(b)) }
 
-/// Lets a caller in or says why not. Five failures from an address ban it for half an hour, and a ban
+/// Lets a caller in or says why not. Five wrong keys from an address ban it for half an hour, and a ban
 /// holds even for the right key. Checking a hashed secret takes tens of milliseconds the first time.
 pub fn Gate.check(mut g: Gate, rules: GateRules, ip: str, key: str, now: i64) fails { Denied } {
+    if now - g.purged > PURGE { g.purge(now) }
     let blocked: Option<i64> = match g.attempts.get_view(ip) { .Some(a) => a.blocked_until, .None => .None }
     if blocked is .Some(until) {
         if now < until { fail refuse_gate(403, "IP banned due to too many failed attempts. Try again in ${whole_seconds(until - now)}") }
@@ -92,10 +98,8 @@ pub fn Gate.check(mut g: Gate, rules: GateRules, ip: str, key: str, now: i64) fa
     }
     if !is_local(ip) && !rules.allow_remote && rules.env_secret == "" { fail refuse_gate(403, "remote management disabled") }
     if rules.secret == "" && rules.env_secret == "" { fail refuse_gate(403, "remote management key not set") }
-    if key == "" {
-        failed(mut g, ip, now)
-        fail refuse_gate(401, "missing management key")
-    }
+    // Go counts this too, and a page that was opened without a key then locks its owner out.
+    if key == "" { fail refuse_gate(401, "missing management key") }
     let good = rules.env_secret != "" && same_text(key, rules.env_secret) || rules.secret != "" && secret_matches(mut g, rules.secret, key, now)
     if !good {
         failed(mut g, ip, now)

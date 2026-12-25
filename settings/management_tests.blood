@@ -37,10 +37,27 @@ test "five failures lock an address for half an hour, even from the right key" {
 
 test "a success clears earlier failures" {
     let g = Gate.new([9; 32])
-    for i in 0..4 { let _ = i; assert knock(mut g, rules(), LOCAL, "", 0) == "401 missing management key" }
+    for i in 0..4 { let _ = i; assert knock(mut g, rules(), LOCAL, "wrong", 0) == "401 invalid management key" }
     assert knock(mut g, rules(), LOCAL, "right", 0) == "in"
     for i in 0..4 { let _ = i; assert knock(mut g, rules(), LOCAL, "wrong", 0).starts_with("401") }
     assert knock(mut g, rules(), LOCAL, "right", 0) == "in"
+}
+
+test "a caller without a key is told so and never locked out" {
+    let g = Gate.new([9; 32])
+    for i in 0..100i64 { assert knock(mut g, rules(), LOCAL, "", i) == "401 missing management key" }
+    assert g.attempts.len() == 0 && knock(mut g, rules(), LOCAL, "right", 100) == "in"
+    // It doesn't help anybody who guesses either: only a right key clears the count.
+    for i in 0..4 { let _ = i; assert knock(mut g, rules(), LOCAL, "wrong", 200).starts_with("401"); assert knock(mut g, rules(), LOCAL, "", 200).starts_with("401 missing") }
+    assert knock(mut g, rules(), LOCAL, "wrong", 200).starts_with("401") && knock(mut g, rules(), LOCAL, "right", 200).starts_with("403")
+}
+
+test "addresses that went quiet are forgotten without anybody's asking" {
+    let g = Gate.new([9; 32])
+    for i in 0..200u64 { assert knock(mut g, GateRules { allow_remote: true, secret: "right" }, "10.0.0.$i", "wrong", SECOND).starts_with("401") }
+    assert g.attempts.len() == 200
+    assert knock(mut g, rules(), LOCAL, "right", 2 * SECOND + PURGE) == "in" && g.attempts.len() >= 200
+    assert knock(mut g, rules(), LOCAL, "right", 2 * SECOND + IDLE + PURGE) == "in" && g.attempts.len() == 0
 }
 
 test "who may ask at all" {
@@ -91,12 +108,23 @@ test "the gate follows its rules whatever happens" {
         let now: i64 = 0
         let fails: [u64; 2] = [0, 0]
         let until: [i64; 2] = [0, 0]
+        let last: [i64; 2] = [0, 0]
+        let swept: i64 = 0
         let good = true
         for i in 0..t.pick(40) {
             let _ = i
             now += [0i64, SECOND, 60 * SECOND, BAN][t.pick(4)]
-            if t.pick(10) == 0 { g.purge(now) }
+            let asked = t.pick(10) == 0
+            if asked { g.purge(now) }
+            // Once an hour, or when asked, whoever has been quiet for two hours and isn't banned starts afresh.
+            if asked || now - swept > PURGE { swept = now; for x in 0..2 { if until[x] <= now && now - last[x] > IDLE { fails[x] = 0 } } }
             let who = t.pick(2)
+            if t.pick(4) == 0 {
+                // Without a key nothing is counted, and nothing forgiven.
+                let said = knock(mut g, rules(), if who == 0 { LOCAL } else { "::1" }, "", now)
+                good = good && said.starts_with(if until[who] > now { "403 IP banned" } else { "401 missing" })
+                continue
+            }
             let right = t.pick(3) == 0
             let said = knock(mut g, rules(), if who == 0 { LOCAL } else { "::1" }, if right { "right" } else { "wrong" }, now)
             if until[who] > now { good = good && said.starts_with("403 IP banned") } else if right {
@@ -105,6 +133,7 @@ test "the gate follows its rules whatever happens" {
             } else {
                 good = good && said.starts_with("401")
                 fails[who] += 1
+                last[who] = now
                 if fails[who] == 5 { fails[who] = 0; until[who] = now + BAN }
             }
         }
