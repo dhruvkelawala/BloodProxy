@@ -1,5 +1,8 @@
 /// Every way a refresh can be interrupted, explored with `pkg/verify` on the code that ships.
 ///
+/// Time has three moments: the access token works, it has run out, and later still, when one that was renewed
+/// at the second moment has run out too.
+///
 /// Two callers, each a process of its own, race to refresh one account. At any step a disk write can
 /// fail, or land and be reported as failed; an answer can get lost before or after the provider acted on
 /// it; a process can die before or after what it was doing took effect; the tokens can run out; the owner
@@ -13,8 +16,16 @@ namespace accounts.model
 
 @derive(Copy, Eq, Hash, Show)
 pub enum Law {
-    /// A refresh token whose outcome nobody knows is never sent again.
+    /// A refresh token whose outcome nobody knows is never sent again, but for the one last try.
     NoReplay,
+    /// That one doesn't come while anything could still be lost by it: the access token still works, or
+    /// somebody has the answer to the first try, in a receipt or in memory.
+    NothingToLose,
+    /// And it comes once, crash or not.
+    LastIsLast,
+    /// So a passing error doesn't cost a sign-in: once the access token has run out, a token that the provider
+    /// never used gets the account going again.
+    SecondChance,
     /// Nor one the provider has already used up.
     NoReuse,
     /// Once a refresh reports success, the new token is in the file.
@@ -70,7 +81,7 @@ pub enum Caller {
 pub enum Memory { Nothing, JustHeard, Refused }
 
 @derive(Copy, Eq, Hash)
-pub struct Claim { pub key: u16 = NONE, pub receipt: u16 = NONE, pub sending: bool = false }
+pub struct Claim { pub key: u16 = NONE, pub receipt: u16 = NONE, pub sending: bool = false, pub last: bool = false }
 
 /// A new text on its way to being the file, or a file that was displaced.
 @derive(Copy, Eq, Hash)
@@ -91,7 +102,10 @@ pub struct World {
     pub tips: [u16; 3] = [NONE, NONE, NONE]
     pub spent: u32 = 0
     pub doubtful: u32 = 0
-    pub late: bool = false
+    /// The tokens that have had their last try, and the moment the latest answer was lost.
+    pub tried: u32 = 0
+    pub lost: u8 = 0
+    pub late: u8 = 0
     pub lock: Option<u64> = .None
     pub callers: [Caller; 2] = [.Away, .Away]
     pub arrivals: u8 = 0
@@ -107,7 +121,7 @@ pub struct World {
 }
 
 @derive(Copy)
-pub struct Bounds { pub arrivals: u8 = 3, pub deaths: u8 = 1, pub losses: u8 = 1, pub faults: u8 = 1, pub sign_ins: u64 = 1, pub expires: bool = true }
+pub struct Bounds { pub arrivals: u8 = 3, pub deaths: u8 = 1, pub losses: u8 = 1, pub faults: u8 = 1, pub sign_ins: u64 = 1, pub expires: u8 = 2 }
 
 /// What is explored. `apart` keeps the two callers apart, although they're alike, and `lets_both_in` is a
 /// lock that doesn't lock.
@@ -117,6 +131,7 @@ pub struct Plan { pub grant: accounts.Grant, pub slip: accounts.Slip = .None, pu
 pub struct Machine { pub plan: Plan, pub lore: Lore }
 
 const LATE: i64 = 36_000_000
+priv fn time_of(late: u8) -> i64 { late.to_i64() * LATE }
 
 const MAIN: str = "main"
 
@@ -132,6 +147,7 @@ priv fn file_for(g: accounts.Grant, token: str) -> str {
         accounts.put(mut doc, "siwc", s)
     }
     accounts.put_text(mut doc, "note", "kept")
+    accounts.put_text(mut doc, "expired", accounts.stamp(3_600_000))
     accounts.render(doc)
 }
 
@@ -161,18 +177,18 @@ pub enum TradeWord { Did, Failed, File(u16) }
 /// Something only the shipping code knows.
 @derive(Copy, Eq, Hash)
 pub enum Question {
-    Begin { held: u16 }, Hear { r: u16, word: Word, late: bool }, Resume { r: u16 },
+    Begin { held: u16 }, Hear { r: u16, word: Word, late: u8 }, Resume { r: u16 },
     Trade { r: u16 }, TradeHear { t: u16, word: TradeWord }, Mend { name: u16, spare: u16, file: u16 },
     /// The refresh token that a provider gives for one.
     Next { token: u16 },
 }
 @derive(Copy) pub struct Unlearned { q: Question }
 
-@derive(Copy, Eq) pub enum Kind { Read, Claim, Mark, Look, Ask, Note, Drop, Forget, Save, Rest, Stop }
+@derive(Copy, Eq) pub enum Kind { Read, Claim, Mark, Look, Last, Ask, Note, Drop, Unlast, Forget, Save, Rest, Stop }
 @derive(Copy, Eq) pub enum Ending { None, Fresh, Unsaved, Unknown, Other }
 /// What the model has to know of a rotation. `key` is the step's own and `about` the rotation's.
 @derive(Copy)
-pub struct Look { pub kind: Kind, pub key: u16 = NONE, pub about: u16 = NONE, pub token: u16 = NONE, pub receipt: u16 = NONE, pub origin: u16 = NONE, pub gets: u16 = NONE, pub ending: Ending = .None, pub may_ask: bool = false }
+pub struct Look { pub kind: Kind, pub key: u16 = NONE, pub about: u16 = NONE, pub token: u16 = NONE, pub receipt: u16 = NONE, pub origin: u16 = NONE, pub gets: u16 = NONE, pub ending: Ending = .None, pub may_ask: bool = false, pub last: bool = false }
 @derive(Copy)
 pub struct TradeLook { pub step: accounts.TradeStep, pub name: u16, pub spare: u16, pub mine: bool }
 
@@ -185,6 +201,9 @@ pub struct Lore {
     /// For each text, the token in it, and whether it's a whole account.
     tokens_in: Vec<u16> = []
     whole: Vec<bool> = []
+    /// The moment from which its access token is of no use, and the token that a receipt gives in its place.
+    ends: Vec<u8> = []
+    gives: Vec<u16> = []
     rotations: Vec<accounts.Rotation> = []
     rotation_numbers: Map<accounts.Rotation, u16> = Map.new()
     looks: Vec<Look> = []
@@ -194,13 +213,15 @@ pub struct Lore {
     answers: Map<Question, u16> = Map.new()
     /// The files the owner's sign-ins write, first to last.
     files: [u16; 3] = [NONE, NONE, NONE]
+    /// For each token, the key that a claim on it goes by.
+    keys: Vec<u16> = []
     pending: u16 = NONE
     unsent: u16 = NONE
 }
 
 priv fn Lore.token(mut l: Lore, t: str) -> u16 {
     if t == "" { return NONE }
-    match l.tokens.find_index({ x => x == t }) { .Some(i) => i.to_u16(), .None => { assert l.tokens.len() < 32; l.tokens.push(t.clone()); (l.tokens.len() - 1).to_u16() } }
+    match l.tokens.find_index({ x => x == t }) { .Some(i) => i.to_u16(), .None => { assert l.tokens.len() < 32; l.tokens.push(t.clone()); l.keys.push(NONE); (l.tokens.len() - 1).to_u16() } }
 }
 priv fn Lore.text(mut l: Lore, t: str) -> u16 {
     if l.numbers.lookup(t) is .Some(n) { return n }
@@ -211,18 +232,26 @@ priv fn Lore.text(mut l: Lore, t: str) -> u16 {
     let token = l.token(token_in(t))
     l.tokens_in.push(token)
     l.whole.push(is_whole(l.grant, t))
+    let doc = accounts.parse_doc(t) ?? accounts.empty_doc()
+    let end = accounts.stated_expiry(doc) ?? 0
+    let n_end: u8 = 0
+    while n_end < 9 && time_of(n_end) < end { n_end += 1 }
+    l.ends.push(n_end)
+    let next = l.token(accounts.field(accounts.section(doc, "value"), "refresh_token"))
+    l.gives.push(next)
     n
 }
 priv fn Lore.rotation(mut l: Lore, r: accounts.Rotation) -> u16 {
     if l.rotation_numbers.lookup(r) is .Some(n) { return n }
     assert l.rotations.len() < NONE.to_u64()
     let look = Look {
-        kind: match r.step { .Read => .Read, .Claim { .. } => .Claim, .Mark { .. } => .Mark, .Look { .. } => .Look, .Ask { .. } => .Ask, .Note { .. } => .Note, .Drop { .. } => .Drop, .Forget { .. } => .Forget, .Save { .. } => .Save, .Rest { .. } => .Rest, .Stop => .Stop },
+        kind: match r.step { .Read => .Read, .Claim { .. } => .Claim, .Mark { .. } => .Mark, .Look { .. } => .Look, .Ask { .. } => .Ask, .Note { .. } => .Note, .Drop { .. } => .Drop, .Last { .. } => .Last, .Unlast { .. } => .Unlast, .Forget { .. } => .Forget, .Save { .. } => .Save, .Rest { .. } => .Rest, .Stop => .Stop },
         ending: match r.end { .None => .None, .Some(.Fresh) => .Fresh, .Some(.Unsaved { .. }) => .Unsaved, .Some(.Failed(f)) => if f.kind is .Unknown { .Unknown } else { .Other }, _ => .Other },
-        about: l.text(r.key), origin: l.token(r.origin), gets: l.token(accounts.field(r.record(), "refresh_token")), may_ask: r.may_ask(),
+        about: l.text(r.key), origin: l.token(r.origin), gets: l.token(accounts.field(r.record(), "refresh_token")), may_ask: r.may_ask(), last: r.last,
     }
+    if look.origin != NONE && r.key == accounts.claim_key(accounts.claude.CLIENT, r.origin) { l.keys[look.origin.to_u64()] = look.about }
     match r.step {
-        .Claim { key } | .Mark { key } | .Look { key } | .Drop { key } | .Forget { key } => look.key = l.text(key),
+        .Claim { key } | .Mark { key } | .Look { key } | .Last { key } | .Drop { key } | .Unlast { key } | .Forget { key } => look.key = l.text(key),
         .Note { key, receipt } => { look.key = l.text(key); look.receipt = l.text(receipt) },
         .Ask { token } => look.token = l.token(token),
         _ => {},
@@ -265,7 +294,7 @@ priv fn Lore.learn(mut l: Lore, q: Question) {
                 .Done => .Done, .Taken => .Taken, .Overtaken => .Overtaken, .Failed => .Failed, .Unsure => .Unsure,
                 .Answer(told) => .Answer(l.response(told)), .NotSent => .Cut(.NotSent), .Unknown => .Cut(.Unknown),
             }
-            x.hear(heard, if late { LATE } else { 0 })
+            x.hear(heard, time_of(late))
             l.rotation(x)
         },
         .Trade { r } => match l.rotations[r.to_u64()].step.clone() { .Save { text, over } => { let slip = l.slip; l.trade(accounts.Trade.begin(.Some(std.bytes.of_str(over)), std.bytes.of_str(text), slip)) }, _ => NONE },
@@ -287,9 +316,13 @@ priv fn Lore.look(l: Lore, r: u16) -> Look { l.looks[r.to_u64()] }
 priv fn has(set: u32, token: u16) -> bool { token != NONE && set & (1u32 << token.to_u32()) != 0 }
 priv fn with(set: u32, token: u16) -> u32 { if token == NONE { set } else { set | (1u32 << token.to_u32()) } }
 
+priv fn without(set: u32, token: u16) -> u32 { if has(set, token) { set ^ (1u32 << token.to_u32()) } else { set } }
+
 priv fn World.token(w: World, l: Lore) -> u16 { l.tokens_in[w.file.to_u64()] }
 priv fn World.spare(w: World, name: u16) -> Option<u64> { for i in 0..3u64 { if name != NONE && w.spares[i].name == name { return .Some(i) } }; .None }
 priv fn World.find(w: World, key: u16) -> Option<u64> { for i in 0..5u64 { if key != NONE && w.claims[i].key == key { return .Some(i) } }; .None }
+/// The claim on a token. A rotation knows its key.
+priv fn World.find_claim(w: World, l: Lore, token: u16) -> Option<u64> { let key = l.keys[token.to_u64()]; if key == NONE { .None } else { w.find(key) } }
 priv fn World.breaks(mut w: World, law: Law) { if w.broken is .None { w.broken = .Some(law) } }
 
 /// Claims stay in the order of their keys, since nobody can tell in which order they were made.
@@ -308,9 +341,30 @@ priv fn World.drop_spare(mut w: World, at: u64) {
     w.spares[last] = Spare {}
 }
 
+/// What somebody could lose by the last try of a token: an access token that works, or the answer to the first
+/// try, whoever has it. A sign-in that the owner makes meanwhile is a grant of its own, and in no danger.
+priv fn World.may_lose(w: World, l: Lore, i: u64, token: u16) -> bool {
+    let there = w.token(l)
+    if l.tokens[there.to_u64()].byte(0) == l.tokens[token.to_u64()].byte(0) && (there != token || w.late < l.ends[w.file.to_u64()]) { return true }
+    for c in w.claims { if c.receipt != NONE { if l.gives[c.receipt.to_u64()] != NONE && c.key == w.key_of(l, i) { return true } } }
+    match w.callers[1 - i] { .Holding { r } => l.look(r).origin == token && l.look(r).gets != NONE, _ => false }
+}
+priv fn World.key_of(w: World, l: Lore, i: u64) -> u16 { match w.callers[i] { .Working { r, .. } => l.look(r).about, _ => NONE } }
+/// A token goes out. The first time is no news, and the last try has laws of its own.
+priv fn World.sends(mut w: World, l: Lore, i: u64, r: Look) {
+    let token = r.token
+    if r.last {
+        if has(w.tried, token) { w.breaks(.LastIsLast) } else if w.may_lose(l, i, token) { w.breaks(.NothingToLose) }
+        w.tried = with(w.tried, token)
+        return
+    }
+    if has(w.doubtful, token) { w.breaks(.NoReplay) }
+}
+
 /// The provider gets a refresh token.
-priv fn World.serve(mut w: World, l: Lore, token: u16, fate: Fate) -> Told fails { Unlearned } {
-    if has(w.spent, token) { w.breaks(.NoReuse) }
+priv fn World.serve(mut w: World, l: Lore, r: Look, fate: Fate) -> Told fails { Unlearned } {
+    let token = r.token
+    if has(w.spent, token) && !r.last { w.breaks(.NoReuse) }
     for i in 0..3u64 {
         if w.tips[i] != token { continue }
         if fate is .KeepsToken { return .Fresh(token) }
@@ -322,8 +376,11 @@ priv fn World.serve(mut w: World, l: Lore, token: u16, fate: Fate) -> Told fails
     .Refused
 }
 
+/// The answer to this token is lost.
+priv fn World.loses(mut w: World, token: u16) { w.doubtful = with(w.doubtful, token); w.in_doubt = true; w.lost = w.late }
+
 /// Does what the caller's rotation asks, to the extent `fate` allows, and says what it hears.
-priv fn World.perform(mut w: World, l: Lore, r: Look, fate: Fate) -> Word fails { Unlearned } {
+priv fn World.perform(mut w: World, l: Lore, i: u64, r: Look, fate: Fate) -> Word fails { Unlearned } {
     let lands = !(fate is .Fails)
     match r.kind {
         .Read => return if lands { .Text(w.file) } else { .Failed },
@@ -351,20 +408,34 @@ priv fn World.perform(mut w: World, l: Lore, r: Look, fate: Fate) -> Word fails 
         .Ask => {
             let token = r.token
             if fate is .Fails { return .NotSent }
-            if has(w.doubtful, token) { w.breaks(.NoReplay) }
+            // Turned away unread, it may come again, last try or not.
             if fate is .Limited { return .Answer(.Limited) }
+            w.sends(l, i, r)
             if fate is .TroubleBefore | .TroubleAfter {
-                if fate is .TroubleAfter { let _ = w.serve(l, token, fate)? }
-                w.doubtful = with(w.doubtful, token)
-                w.in_doubt = true
+                if fate is .TroubleAfter { let _ = w.serve(l, r, fate)? }
+                w.loses(token)
                 return .Answer(.Trouble)
             }
-            if fate is .LostGoing { w.doubtful = with(w.doubtful, token); w.in_doubt = true; return .Unknown }
-            let answer = w.serve(l, token, fate)?
-            if fate == .LostComing || fate == .DiesAfter { w.doubtful = with(w.doubtful, token); w.in_doubt = true; return .Unknown }
+            if fate is .LostGoing { w.loses(token); return .Unknown }
+            let answer = w.serve(l, r, fate)?
+            if fate == .LostComing || fate == .DiesAfter { w.loses(token); return .Unknown }
+            // The last try worked, or it showed that nothing would have.
+            if r.last { w.in_doubt = !(answer is .Fresh(_)) }
+            // Given back, a token has proved itself, and whatever was unclear about it is over.
+            if answer == .Fresh(token) { w.doubtful = without(w.doubtful, token); w.tried = without(w.tried, token) }
             return .Answer(answer)
         },
         .Note => if lands { if w.find(r.key) is .Some(i) { w.claims[i].receipt = r.receipt } },
+        .Last => {
+            // Whoever holds something is alive, and shows it.
+            if w.callers[1 - i] is .Holding { .. } { return .Overtaken }
+            let .Some(at) = w.find(r.key) else { return .Failed }
+            if w.claims[at].last { return .Taken }
+            if !lands { return .Failed }
+            w.claims[at].last = true
+            if fate is .Half { return .Unsure }
+        },
+        .Unlast => if lands { if w.find(r.key) is .Some(at) { w.claims[at].last = false } },
         .Drop => { if lands { if w.find(r.key) is .Some(i) { w.drop_claim(i) } } else { w.in_doubt = true } },
         .Forget => if lands { if w.find(r.key) is .Some(i) { w.drop_claim(i) } },
         .Save | .Rest | .Stop => {},
@@ -425,7 +496,7 @@ priv fn World.advance(mut w: World, l: Lore, i: u64, fate: Fate) fails { Unlearn
         if !saving { mends[n - 1] = NONE; w.callers[i] = .Working { r, trade: NONE, mends }; return }
         heard = match end { .Done => .Done, .Overtaken => .Overtaken, .Failed => .Failed }
     } else {
-        heard = w.perform(l, look, fate)?
+        heard = w.perform(l, i, look, fate)?
         let (asked, wrote) = (look.kind is .Ask, look.kind is .Note)
         if asked { w.memory = if heard is .Answer(_) { .JustHeard } else { .Nothing } }
         else if wrote && !(heard is .Done) && !(w.memory is .Nothing) { w.memory = .Refused }
@@ -445,10 +516,10 @@ priv fn World.at_work(w: World, r: u16) -> Caller { Caller.Working { r, trade: N
 /// sent it, or was about to say that it hadn't.
 priv fn World.die(mut w: World, l: Lore, i: u64) {
     let (key, origin, mid) = match w.callers[i] {
-        .Working { r, .. } => { let x = l.look(r); (x.about, x.origin, x.kind is .Mark || (x.kind is .Claim && !(l.grant is .Claude)) || x.kind is .Ask || x.kind is .Drop || !(w.memory is .Nothing)) },
+        .Working { r, .. } => { let x = l.look(r); (x.about, x.origin, x.kind is .Mark || (x.kind is .Claim && !(l.grant is .Claude)) || x.kind is .Ask || x.kind is .Drop || x.kind is .Last || x.kind is .Unlast || !(w.memory is .Nothing)) },
         .Holding { r } => { let x = l.look(r); (x.about, x.origin, true) }, _ => (NONE, NONE, false),
     }
-    let bare = match w.find(key) { .Some(at) => w.claims[at].receipt == NONE && w.claims[at].sending, .None => false }
+    let bare = match w.find(key) { .Some(at) => (w.claims[at].receipt == NONE || l.gives[w.claims[at].receipt.to_u64()] == NONE) && w.claims[at].sending, .None => false }
     if mid && bare && w.token(l) == origin { w.in_doubt = true }
     if w.lock == .Some(i) { w.lock = .None; w.memory = .Nothing }
     w.callers[i] = .Away
@@ -491,7 +562,7 @@ pub fn step(p: Plan, l: Lore, s: World, a: Act) -> Option<World> fails { Unlearn
             w.advance(l, i, fate)?
         },
         .Die(i) => { w.deaths += 1; w.die(l, i) },
-        .Expire => w.late = true,
+        .Expire => w.late += 1,
         // The owner's new tokens replace the file, and whatever the old ones were up to no longer matters.
         .SignIn => { let n: u64 = if w.tips[1] == NONE { 1 } else { 2 }; w.file = l.files[n]; w.tips[n] = w.token(l); w.in_doubt = false },
     }
@@ -525,7 +596,16 @@ priv fn World.finish(mut w: World, l: Lore, i: u64, r: u16) fails { Unlearned } 
 priv fn verdict(l: Lore, s: World) -> Option<Law> fails { Unlearned } {
     if s.broken is .Some(_) { return s.broken }
     if !l.whole[s.file.to_u64()] { return .Some(.FileWhole) }
-    if !(s.lock is .None) || s.in_doubt { return .None }
+    if !(s.lock is .None) { return .None }
+    if s.in_doubt {
+        // Only the last try can help, and it does if the first never got through and nobody else is about.
+        let token = s.token(l)
+        let key = s.find_claim(l, token)
+        let alone = !(s.callers[0] is .Holding { .. }) && !(s.callers[1] is .Holding { .. })
+        let open = match key { .Some(at) => !s.claims[at].last && (s.claims[at].receipt == NONE || s.lost < s.late), .None => false }
+        if !(l.grant is .Claude) || !alone || !open || s.late < l.ends[s.file.to_u64()] || has(s.spent, token) || has(s.tried, token) { return .None }
+        return match undisturbed(l, s, 0)? { .Some(law) => .Some(if law is .NoneLost { .SecondChance } else { law }), .None => .None }
+    }
     let law = undisturbed(l, s, 0)?
     if law is .None && s.callers[0] is .Holding { .. } && s.callers[1] is .Holding { .. } { undisturbed(l, s, 1)? } else { law }
 }
@@ -552,7 +632,7 @@ priv fn choices(p: Plan, l: Lore, s: World, mut out: Vec<Act>) {
             },
         }
     }
-    if b.expires && !s.late { out.push(.Expire) }
+    if s.late < b.expires { out.push(.Expire) }
     // Whoever signs in through this proxy takes the lock. Go's Claude sign-in doesn't.
     let sign_ins: u64 = 0
     for i in 1..3u64 { if s.tips[i] != NONE { sign_ins += 1 } }
@@ -617,7 +697,7 @@ test "claude: two callers, two crashes, a lost answer and a failing disk never r
     provide { std.sys.Host } { prove("claude", Plan { grant: .Claude, bounds: Bounds { deaths: 2 } }) }
 }
 test "claude: nor do two disk failures at once" { provide { std.sys.Host } { prove("claude, bad disk", Plan { grant: .Claude, bounds: Bounds { faults: 2, arrivals: 2 } }) } }
-test "claude: nor do two sign-ins that come while the file is replaced" { provide { std.sys.Host } { prove("claude, two sign-ins", Plan { grant: .Claude, bounds: Bounds { arrivals: 1, sign_ins: 2, losses: 0, expires: false } }) } }
+test "claude: nor do two sign-ins that come while the file is replaced" { provide { std.sys.Host } { prove("claude, two sign-ins", Plan { grant: .Claude, bounds: Bounds { arrivals: 1, sign_ins: 2, losses: 0, expires: 0 } }) } }
 test "codex: the same" { provide { std.sys.Host } { prove("codex", Plan { grant: .Codex, bounds: Bounds { deaths: 2 } }) } }
 test "codex's second sign-in: the same, and the main one is never touched" { provide { std.sys.Host } { prove("siwc", Plan { grant: .Siwc, bounds: Bounds { deaths: 2 } }) } }
 
@@ -626,7 +706,7 @@ test "codex's second sign-in: the same, and the main one is never touched" { pro
 test "the two callers are alike, so one state can stand for both" {
     provide { std.sys.Host } {
         for g in [accounts.Grant.Claude, .Codex] {
-            let p = Plan { grant: g, apart: true, bounds: Bounds { arrivals: 2, deaths: 0, sign_ins: 0 } }
+            let p = Plan { grant: g, apart: true, bounds: Bounds { arrivals: 2, deaths: 0, sign_ins: 0, expires: 1 } }
             let v = verify.spec<Machine, World, Act>(study(p)).fold().try_explore(.{ name: "alike", max_states: .Some(3_000_000) }).verdict
             if v is .Proved { stats: .Graph { states, folded, .. } } { std.sys.Stdio.eprintln("  alike: $states states, $folded folded"); assert folded > 0 }
             v.assert_proved()
@@ -648,6 +728,14 @@ test "every planted mistake about the token is caught" {
         caught(.SkipsMark, .NoReuse),
         caught(.SkipsReceipt, .NoneLost),
         caught(.UsesBeforeSaving, .SavedFirst),
+    ])
+}
+test "every planted mistake about the last try is caught" {
+    verify.assert_all_break([
+        // Before the access token has run out, twice at the end, and while another proxy has the answer.
+        caught(.TriesEarly, .NothingToLose),
+        caught(.TriesTwice, .LastIsLast),
+        caught(.IgnoresOthers, .NothingToLose, Bounds { faults: 2 }),
     ])
 }
 test "and so are the same ones about Codex's second sign-in" {

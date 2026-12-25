@@ -7,6 +7,10 @@
 /// this machine, and the next refresh takes it over. The answer is on disk before the account file
 /// changes, and the account file is on disk before anyone uses the new token. Whatever happens in between,
 /// the next refresh finds out from the disk how far this one got.
+///
+/// A token whose answer was lost isn't sent again while anything could still be lost by it: the access token
+/// that still works, or a result somebody has. When there's nothing left, a new sign-in is the only other way
+/// on, so an Anthropic token is then sent one last time. That too is on disk before it's sent.
 namespace accounts
 
 /// A sign-in that can be refreshed. A Codex account can hold two.
@@ -94,6 +98,11 @@ pub enum Step {
     Note { key: str, receipt: str },
     /// Take the claim back, mark and all: the token was not used.
     Drop { key: str },
+    /// Mark a claim whose outcome nobody knows, durably, as one whose token gets its last try, unless it has
+    /// had it. `Overtaken` if another proxy on this folder is alive: it may have the answer.
+    Last { key: str },
+    /// Take that mark back: the last try never got to the provider.
+    Unlast { key: str },
     /// Remove a claim whose token turned out to be good for more.
     Forget { key: str },
     /// Replace the account file, durably, if it still holds `over`.
@@ -120,7 +129,7 @@ pub enum Heard {
 }
 
 @derive(Copy, Eq, Hash)
-priv enum Phase { Open, Claim, Mark, Follow, Ask, Note, Reopen, Save, Forget, Settle, Release, Rest, Over }
+priv enum Phase { Open, Claim, Mark, Follow, Last, Ask, Note, Reopen, Save, Forget, Settle, Release, Undo, Rest, Over }
 
 @derive(Eq, Hash)
 pub enum End {
@@ -138,7 +147,7 @@ pub enum End {
 
 /// Ways to get it wrong, which the tests plant to show that they'd be noticed. Always `None` elsewhere.
 @derive(Copy, Eq, Hash, Show)
-pub enum Slip { None, ReplaysUnknown, SkipsClaim, SkipsReceipt, UsesBeforeSaving, SavesBlindly, RetriesTrouble, SwapsUnchecked, SkipsMark, GivesUpReading, StartsOver, DropsUnsaved, TrustsMemory }
+pub enum Slip { None, ReplaysUnknown, SkipsClaim, SkipsReceipt, UsesBeforeSaving, SavesBlindly, RetriesTrouble, SwapsUnchecked, SkipsMark, GivesUpReading, StartsOver, DropsUnsaved, TrustsMemory, TriesEarly, TriesTwice, IgnoresOthers }
 
 /// It has no `Show`: it holds tokens.
 @derive(Eq, Hash)
@@ -169,6 +178,11 @@ pub struct Rotation {
     /// The last thing that went wrong, which is how it ends if nothing goes right.
     pub verdict: Option<Failure> = .None
     priv again: bool = false
+    /// The provider has refused the access token that the caller has, so there's none left to lose, whatever
+    /// its date says.
+    pub access_refused: bool = false
+    /// This is the last try.
+    pub last: bool = false
     priv slip: Slip = .None
 }
 
@@ -202,6 +216,7 @@ priv fn Rotation.claim(mut r: Rotation, token: str) {
     r.key = claim_key(r.grant.client(r.doc()), token)
     r.trail = []
     r.same = false
+    r.last = false
     if !r.grant.single_use() || r.slip is .SkipsClaim { r.go(.Ask, .Ask { token: token.clone() }) } else { r.go(.Claim, .Claim { key: r.key.clone() }) }
 }
 
@@ -240,15 +255,25 @@ pub fn Rotation.hear(mut r: Rotation, h: Heard, now: i64) {
         },
         .Mark => match h {
             .Done => r.go(.Ask, .Ask { token: r.token.clone() }),
-            .Taken => r.fail(Failure.unknown("pending")),
+            .Taken => r.lost("pending", now, now),
             .Failed => r.retry(Failure.not_sent("claim"), true),
-            _ => r.fail(Failure.unknown("claim")),
+            _ => r.lost("claim", now, now),
         },
+        .Last => match h {
+            .Done => { r.last = true; r.go(.Ask, .Ask { token: r.token.clone() }) },
+            .Taken | .Overtaken if (h is .Taken && r.slip is .TriesTwice) || (h is .Overtaken && r.slip is .IgnoresOthers) => { r.last = true; r.go(.Ask, .Ask { token: r.token.clone() }) },
+            .Taken => r.fail(Failure.unknown(LAST)),
+            .Overtaken => r.fail(Failure.unknown("another proxy")),
+            .Failed => r.fail(Failure.not_sent("claim")),
+            // It may count as had or not. The next look will tell.
+            _ => r.lost("claim", now, now),
+        },
+        .Undo => if h is .Done { let f = r.verdict.clone() ?? Failure.not_sent("connect"); r.retry(f, r.again) } else { r.fail(Failure.unknown(LAST)) },
         .Follow => r.follow(h, now),
         .Ask => match h {
             .Answer(answer) => r.answered(answer, now),
             .Cut(.NotSent) => r.release(Failure.not_sent("connect"), true),
-            _ => r.settle(Failure.unknown("transport"), ""),
+            _ => r.settle(Failure.unknown("transport"), "", now),
         },
         .Note => { r.noted = h is .Done; r.go(.Reopen, .Read) },
         .Reopen => r.reopen(h, now),
@@ -263,7 +288,7 @@ pub fn Rotation.hear(mut r: Rotation, h: Heard, now: i64) {
         .Settle => { let f = r.verdict.clone() ?? Failure.unknown("transport"); r.fail(f) },
         .Release => {
             let f = r.verdict.clone() ?? Failure.not_sent("connect")
-            if h is .Done { r.retry(f, r.again) } else { r.fail(Failure.unknown("claim-release")) }
+            if h is .Done { r.retry(f, r.again) } else { r.lost("claim-release", now, now) }
         },
         .Rest => { let t = r.token.clone(); r.claim(t) },
         .Over => {},
@@ -284,11 +309,11 @@ priv fn Rotation.follow(mut r: Rotation, h: Heard, now: i64) {
         if r.value == "" { r.retry(Failure.not_sent("claim-released"), true) } else { r.noted = true; r.go(.Reopen, .Read) }
         return
     }
-    let .Some(doc) = parse_doc(receipt) else { r.fail(Failure.unknown("pending")); return }
+    let .Some(doc) = parse_doc(receipt) else { r.lost("pending", NEVER, now); return }
     let stage = field_raw(doc, "stage")
     // Claimed, and never sent: whoever claimed it has gone. Further on, it's still the newest token.
     if stage == "unsent" { if r.value == "" { r.mark() } else { r.noted = true; r.go(.Reopen, .Read) }; return }
-    if stage != "" { r.fail(Failure.unknown(if stage.len() <= 40 { stage } else { "other" })); return }
+    if stage != "" { r.lost(if stage.len() <= 40 { stage } else { "other" }, time_field(doc, ["at"]) ?? NEVER, now); return }
     let code = field_raw(doc, "rejected")
     if code != "" { r.fail(Failure.refused(if code.starts_with("401") { 401 } else { 0 }, code, "token refresh rejected: $code")); return }
     let value = section(doc, "value")
@@ -320,18 +345,49 @@ priv fn Rotation.answered(mut r: Rotation, answer: Response, now: i64) {
             } else { r.go(.Reopen, .Read) }
         },
         .No(no) => {
-            if no.failure.kind is .Unknown || no.rejected != "" { r.settle(no.failure, no.rejected) } else { r.release(no.failure, false) }
+            if no.failure.kind is .Unknown || no.rejected != "" { r.settle(no.failure, no.rejected, now) }
+            // Other times this may pass. Now it's the answer: the first try had used the token up.
+            else if r.last && says_invalid_grant(answer.body) { r.settle(if no.failure.is_on_hold(.Claude) { no.failure } else { Failure.unknown(LAST) }, "", now) }
+            else { r.release(no.failure, false) }
         },
     }
 }
 
+/// What a claim says whose token has had its last try.
+const LAST: str = "last try"
+/// How long after an answer was lost the last try may come. What lost it may still be going on.
+pub const LAST_WAIT: i64 = 5 * MINUTE
+
+/// Whether the access token in the file is of no more use.
+priv fn Rotation.has_run_out(r: Rotation, now: i64) -> bool {
+    let doc = r.doc()
+    let t = outer_token(doc)
+    if t == "" || r.access_refused { return true }
+    let end = token_expiry(t) ?? (stated_expiry(doc) ?? NEVER)
+    end != NEVER && end <= now
+}
+
+/// Nobody knows what became of the token since then, and no receipt has its successor. While the access token
+/// works, that's how things stay. Afterwards an Anthropic one gets its last try. Codex's are left as Go has it.
+priv fn Rotation.lost(mut r: Rotation, stage: str, since: i64, now: i64) {
+    let f = Failure.unknown(stage)
+    if !(r.grant is .Claude) || r.value != "" || stage == LAST { r.fail(f); return }
+    if r.slip is .TriesEarly || (r.has_run_out(now) && (since == NEVER || later(since, LAST_WAIT) <= now)) { r.go(.Last, .Last { key: r.key.clone() }); return }
+    f.again = true
+    r.fail(f)
+}
+
 /// Ends with `f` once the claim says so too.
-priv fn Rotation.settle(mut r: Rotation, f: Failure, rejected: str) {
+priv fn Rotation.settle(mut r: Rotation, given: Failure, rejected: str, now: i64) {
+    let f = given.clone()
     if !r.grant.single_use() { r.retry(f, false); return }
     if r.slip is .ReplaysUnknown { r.release(f, false); return }
-    r.verdict = .Some(f.clone())
     let out = empty_doc()
-    if rejected != "" { put_text(mut out, "rejected", rejected) } else { put_text(mut out, "stage", f.stage) }
+    if rejected != "" { put_text(mut out, "rejected", rejected) } else if r.last { if f.kind is .Unknown { f = Failure.unknown(LAST) }; put_text(mut out, "stage", LAST) } else {
+        put_text(mut out, "stage", f.stage)
+        if r.grant is .Claude { f.again = true; put_text(mut out, "at", stamp(now)) }
+    }
+    r.verdict = .Some(f.clone())
     r.go(.Settle, .Note { key: r.key.clone(), receipt: render(out) })
 }
 
@@ -340,6 +396,8 @@ priv fn Rotation.release(mut r: Rotation, f: Failure, again: bool) {
     if !r.grant.single_use() || r.slip is .SkipsClaim { r.retry(f, again); return }
     r.verdict = .Some(f.clone())
     r.again = again
+    // That says nothing about the first try, so the claim stays, and the last try is still to come.
+    if r.last { r.go(.Undo, .Unlast { key: r.key.clone() }); return }
     r.go(.Release, .Drop { key: r.key.clone() })
 }
 

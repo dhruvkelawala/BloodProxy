@@ -27,7 +27,8 @@ pub struct BadFile { pub id: str, pub trouble: Trouble, pub provider: str = "" }
 
 pub struct Scan { pub accounts: Vec<Account> = [], pub bad: Vec<BadFile> = [] }
 
-pub struct Folder { pub dir: str }
+/// `own` is the name under which this proxy shows the others that it's alive, or "" if it doesn't.
+pub struct Folder { pub dir: str, pub own: str = "" }
 
 pub fn Folder.at(dir: str) -> Folder { Folder { dir: dir.clone() } }
 pub fn Folder.path(f: Folder, id: str) -> str { std.path.join(f.dir, id) }
@@ -149,9 +150,9 @@ pub fn claim(dir: str, auth_dir: str, key: str) -> Heard needs { std.sys.Fs } {
 }
 
 /// Says in a claim, before it happens, that its token is being sent. Of any number who try, one succeeds.
-pub fn mark(dir: str, key: str) -> Heard needs { std.sys.Fs } {
+pub fn mark(dir: str, key: str, name: str = SENDING) -> Heard needs { std.sys.Fs } {
     let claimed = std.path.join(dir, key)
-    let path = std.path.join(claimed, SENDING)
+    let path = std.path.join(claimed, name)
     let made = make_once(path)
     if !(made is .Done) { return made }
     if (try { sync_dir(claimed)?; true } catch { std.sys.IoError { .. } => false }) { return .Done }
@@ -183,6 +184,50 @@ priv fn is_definite(code: i32) -> bool {
 const PENDING: str = "{\"stage\":\"pending\"}"
 const UNSENT: str = "{\"stage\":\"unsent\"}"
 const SENDING: str = "sending"
+const LAST_TRY: str = "last"
+
+/// Takes back the mark of a last try, durably.
+pub fn unmark(dir: str, key: str) -> Heard needs { std.sys.Fs } {
+    let claimed = std.path.join(dir, key)
+    try { std.sys.Fs.remove(std.path.join(claimed, LAST_TRY))?; sync_dir(claimed)?; Heard.Done } catch { std.sys.IoError { .. } => .Failed }
+}
+
+const ALIVE: str = ".alive-"
+/// More proxies than this on one folder don't see each other.
+const MOST_ALIVE: u64 = 32
+
+/// A lock on one of the files `.alive-1`, `.alive-2` and so on, which says that a proxy on this folder is alive
+/// and may have a token that the disk doesn't. The kernel lets go of it when the process dies.
+pub linear struct Presence { name: str, held: Vec<std.os.Fd> }
+pub fn Presence.none() -> Presence { Presence { name: "", held: Vec.new_linear<std.os.Fd>() } }
+pub fn Presence.end(move p: Presence) needs { std.sys.Fs } { let Presence { held, .. } = move p; Vec.drain_with(move held, { move fd: std.os.Fd => std.sys.Fs.close_quiet(move fd) }) }
+/// Takes the first free one, unless it has one. False when the disk won't have it.
+pub fn Presence.show(mut p: Presence, auth_dir: str) -> bool needs { std.sys.Fs } {
+    if p.name != "" { return true }
+    let dir = std.path.join(auth_dir, CLAUDE_CLAIMS)
+    try { std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR)? } catch { std.sys.IoError { kind, .. } => if !(kind is .Exists) { return false } }
+    for n in 1..=MOST_ALIVE {
+        let name = "$ALIVE$n"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(dir, name)), .ReadWriteCreateNoFollow, PRIVATE_FILE) catch { std.sys.IoError { .. } => return false }
+        if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Ok(_) { p.held.push_linear(move fd); p.name = name; return true }
+        std.sys.Fs.close_quiet(move fd)
+    }
+    false
+}
+/// Whether another proxy on this folder is alive, or may be.
+priv fn Folder.has_company(f: Folder) -> bool needs { std.sys.Fs } {
+    if f.own == "" { return true }
+    let dir = f.claims(.Claude)
+    let all = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return true }
+    for e in all {
+        if !e.name.starts_with(ALIVE) || e.name == f.own { continue }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(dir, e.name)), .ReadWriteCreateNoFollow, PRIVATE_FILE) catch { std.sys.IoError { .. } => return true }
+        let free = (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Ok(_)
+        std.sys.Fs.close_quiet(move fd)
+        if !free { return true }
+    }
+    false
+}
 
 /// What became of a claim: its receipt, `pending` if it has none yet, or `.None` if there's no claim.
 pub fn look(dir: str, key: str) -> Heard needs { std.sys.Fs } {
@@ -232,6 +277,8 @@ pub fn Folder.perform(f: Folder, path: str, g: Grant, r: Rotation) -> Heard need
         // A Codex claim says it already.
         .Mark { key } => if g is .Claude { mark(dir, key) } else { .Done },
         .Look { key } => look(dir, key),
+        .Last { key } => if f.has_company() { .Overtaken } else { mark(dir, key, LAST_TRY) },
+        .Unlast { key } => unmark(dir, key),
         .Ask { token } => try { Heard.Answer(Wire.send(g.request(r.doc(), token).by_way_of(r.doc()))?) } catch { e => .Cut(e) },
         .Note { key, receipt } => write_or_fail(std.path.join(std.path.join(dir, key), "receipt"), receipt),
         .Drop { key } => drop_claim(dir, key),

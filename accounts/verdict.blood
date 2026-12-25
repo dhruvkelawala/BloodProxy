@@ -31,6 +31,9 @@ pub struct Failure {
     pub tos: bool = false
     /// It's Codex's second sign-in that failed.
     pub siwc: bool = false
+    /// Nobody knows what became of the token, and it has one more try coming once nothing can be lost by it. So
+    /// it's too early to ask for a sign-in.
+    pub again: bool = false
 }
 
 pub fn Failure.not_sent(stage: str) -> Failure { Failure { kind: .NotSent, stage: stage.clone() } }
@@ -51,7 +54,7 @@ priv fn is_final_text(s: str) -> bool { let t = std.text.lower(s); for w in FINA
 pub fn says_invalid_grant(s: str) -> bool { std.text.lower(s).contains("invalid_grant") }
 
 /// The failure a stored fault stands for.
-pub fn Failure.of_fault(f: Fault) -> Failure { Failure { kind: .Refused, status: f.status, code: f.code.clone(), text: "${f.code}: ${f.message}" } }
+pub fn Failure.of_fault(f: Fault) -> Failure { Failure { kind: .Refused, status: f.status, code: f.code.clone(), text: "${f.code}: ${f.message}", again: f.code == OUTCOME_UNKNOWN && f.retryable } }
 
 priv fn Failure.known(f: Failure) -> bool { !(f.kind is .NotSent) && !(f.kind is .Deferred) }
 
@@ -69,14 +72,14 @@ pub fn Failure.is_on_hold(f: Failure, p: Provider) -> bool {
 
 /// Whether only signing in again (or the provider lifting a hold) can mend it.
 pub fn Failure.is_final(f: Failure, p: Provider) -> bool {
-    if !f.known() { return false }
+    if !f.known() || f.again { return false }
     if p is .Antigravity { return f.ended || f.status == 401 }
     f.is_on_hold(p) || is_final_text(f.code) || f.is_unauthorized() || is_final_text(f.text) || (p is .Codex && f.is_invalid_grant())
 }
 
 /// The failure as it may be shown and logged.
 pub fn Failure.fault(f: Failure, p: Provider) -> Fault {
-    let status = if f.status != 0 { f.status } else if f.is_unauthorized() { 401 } else if f.is_on_hold(p) || f.is_invalid_grant() || (f.known() && is_final_text(f.text)) { 400 } else { 0 }
+    let status = if f.again { 0u32 } else if f.status != 0 { f.status } else if f.is_unauthorized() { 401 } else if f.is_on_hold(p) || f.is_invalid_grant() || (f.known() && is_final_text(f.text)) { 400 } else { 0 }
     let code: str = "refresh_failed"
     if f.is_on_hold(p) { code = ON_HOLD } else if f.tos && status == 403 { code = "tos_violation" } else if f.ended { code = "antigravity_terminal_oauth_grant" }
     else {
@@ -88,7 +91,7 @@ pub fn Failure.fault(f: Failure, p: Provider) -> Fault {
     }
     let message = match f.kind {
         .NotSent => "the refresh was not sent (${f.stage})",
-        .Unknown => "$OUTCOME_UNKNOWN: ${f.stage}; sign in again if the account stops working",
+        .Unknown => if f.again { "$OUTCOME_UNKNOWN: ${f.stage}; it's tried once more when the access token has run out" } else { "$OUTCOME_UNKNOWN: ${f.stage}; sign in again if the account stops working" },
         .Refused => "token refresh failed with status $status: $code",
         .Deferred => "refresh put off: ${f.stage}",
         .Disk => "the account file could not be used (${f.stage})",

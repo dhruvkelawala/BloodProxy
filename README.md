@@ -30,7 +30,7 @@ Ctrl-C stops it once open streams have finished, for as long as `server.shutdown
 
 ## Where it means to differ from Go
 
-- **A 5xx to a Claude token refresh.** Go sends the token again. The token may be used up by then, and sending it twice can end the sign-in, so this proxy never does unless the answer proves the token unused. It asks the owner to sign in once the access token runs out.
+- **A 5xx to a Claude token refresh.** Go sends the token again at once. The token may be used up by then, and sending it twice can end the sign-in, so this proxy waits unless the answer proves the token unused. Only when the access token has run out too, and nothing is left to lose, does it send the token one last time. It asks the owner to sign in if that fails as well.
 - **No client keys.** With `access.api-keys` empty, missing or blank, Go lets everyone in. This proxy won't start like that, won't save such a config from the dashboard, and keeps the old one if the file is edited that way.
 - **The dashboard's lockout.** Go counts requests without a key as wrong ones, so a page opened without a key can lock its owner out for half an hour. Here only wrong keys count.
 - **What browsers may keep.** Answers of the management API that hold tokens, keys or config say `Cache-Control: no-store`, which most of Go's don't.
