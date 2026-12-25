@@ -99,14 +99,47 @@ test "a lost answer is never asked for again, not after a restart either" {
     }
 }
 
-test "a refresh that never left is tried again, and one Anthropic couldn't serve too" {
+test "a refresh that never left is tried again" {
     provide { std.sys.MemFs, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
         setup(.Claude, "r0", SOON)?
         let k = accounts.Keeper.open(DIR, accounts.Policy {})?
         defer accounts.Keeper.close(move k)
-        mishap(.NotSent); mishap(.Status(503))
+        mishap(.NotSent)
         let a = k.refresh(name(.Claude))?
-        assert a.refresh_token() == "r0+" && sent() == ["r0", "r0"] && accounts.now_ms() == NOON + 3000
+        assert a.refresh_token() == "r0+" && sent() == ["r0"] && accounts.now_ms() == NOON + 1000
+    }
+}
+
+test "claude: only an answer that proves the token unused lets it be sent again" {
+    let proof: Vec<(u32, str, bool)> = [
+        (429, "", true), (400, "{\"error\":\"invalid_request\"}", true), (401, "{\"error\":\"invalid_client\"}", true), (403, "{\"type\":\"error\",\"error\":{\"type\":\"permission_error\"}}", true), (404, "{\"error\":\"not_found\"}", true),
+        (400, "invalid_grant: token expired", true), (400, "<html>", false), (403, "blocked", false), (400, "{}", false), (400, "{\"error\":null}", false), (408, "{\"error\":\"timeout\"}", false), (409, "{\"error\":\"conflict\"}", false), (425, "{\"error\":\"early\"}", false),
+        (499, "{\"error\":\"closed\"}", false), (500, "{\"error\":\"server_error\"}", false), (502, "", false), (503, "{\"error\":\"temporarily_unavailable\"}", false), (529, "{\"error\":{\"type\":\"overloaded_error\"}}", false), (302, "", false), (204, "", false), (0, "", false),
+    ]
+    for (status, body, unused) in proof {
+        let r = accounts.Response { status, body: body.clone() }
+        assert accounts.claude.proves_unused(r) == unused
+        let .No(no) = accounts.claude.read_refresh(r, "r0", NOON) else { assert false; return }
+        assert (no.failure.kind is .Unknown) != unused
+    }
+    assert accounts.claude.proves_unused(accounts.Response { status: 403, headers: [accounts.head("CF-Mitigated", "challenge")], body: "<html>" })
+}
+
+test "a 5xx is an answer lost, whether or not the provider had acted" {
+    for p in [accounts.Provider.Claude, accounts.Provider.Codex] {
+        for m in [accounts.fakes.Mishap.Status(500), .Status(503), .Status(529), .StatusAfter(502)] {
+            provide { std.sys.MemFs, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+                setup(p, "r0", SOON)?
+                mishap(m)
+                for _again in 0..2 {
+                    let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+                    defer accounts.Keeper.close(move k)
+                    for _more in 0..2 { let r: Result<accounts.Account, accounts.Fault> = try k.force(name(p)); let .Err(f) = r else { assert false; return }; assert f.code == accounts.OUTCOME_UNKNOWN }
+                    Dial.turn(accounts.HOUR / 2)
+                }
+                assert sent() == ["r0"]
+            }
+        }
     }
 }
 
@@ -275,6 +308,8 @@ test "a refresh never undoes what was written while it was out" {
             let r = accounts.Rotation.begin(half, "", "")
             r.hear(.Text(.Some(accounts.render(doc))), NOON)
             r.hear(.Done, NOON)
+            assert r.step is .Mark { .. }
+            r.hear(.Done, NOON)
             assert r.step is .Ask { .. }
             r.hear(.Answer(accounts.Response { status: 200, body: "{\"access_token\":\"new\",\"refresh_token\":\"next\",\"expires_in\":3600,\"scope\":\"chatgpt.tokens.use.direct\"}" }), NOON)
             r.hear(.Done, NOON)
@@ -284,7 +319,7 @@ test "a refresh never undoes what was written while it was out" {
             else { let s = accounts.section(now, "siwc"); accounts.put_text(mut s, "refresh_token", "bound"); accounts.put(mut now, "siwc", s) }
             r.hear(.Text(.Some(accounts.render(now))), NOON)
             if half == replaced { assert r.end is .Some(.Adopted); continue }
-            let .Save { text } = r.step.clone() else { assert false; return }
+            let .Save { text, .. } = r.step.clone() else { assert false; return }
             let saved = accounts.parse_doc(text) ?? accounts.empty_doc()
             assert half.token(saved) == "next" && replaced.token(saved) == "bound" && accounts.field(saved, "note") == "written meanwhile"
         }

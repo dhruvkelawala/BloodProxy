@@ -84,14 +84,38 @@ pub fn retry_after(r: accounts.Response, now: i64) -> i64 {
 }
 priv fn hold(ms: i64) -> i64 { std.num.clamp(ms, 5 * accounts.SECOND, 5 * accounts.MINUTE) }
 
+/// Whether a refusal proves that no new token was made, so that the refresh token is still good.
+///
+/// - 429: a rate limit turns a request away before anyone reads what's in it.
+/// - Any other 4xx in the provider's own words: a JSON object with an `error`, or one of OAuth's names for
+///   a refusal. That's how a token endpoint says that it looked at the request and gave out nothing
+///   (RFC 6749, 5.2).
+/// - `cf-mitigated`: Cloudflare stopped the request to challenge the caller, and Anthropic never saw it.
+///
+/// The rest proves nothing. A 5xx, 503 and 529 too, can come from a gateway that lost Anthropic's answer
+/// after the token was exchanged. So can a 408 or a 499, where somebody gave up waiting. A 409 or a 425 may
+/// be about another request with the same token. A page in anyone else's words says nothing of Anthropic,
+/// and neither does a redirect or a 2xx that isn't a 200.
+pub fn proves_unused(r: accounts.Response) -> bool {
+    if r.status == 429 || r.header("cf-mitigated") != "" { return true }
+    if r.status < 400 || r.status > 499 || r.status == 408 || r.status == 409 || r.status == 425 || r.status == 499 { return false }
+    let .Some(doc) = accounts.parse_doc(r.body) else {
+        for w in ["invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type", "invalid_scope"] { if r.body.contains(w) { return true } }
+        return false
+    }
+    match doc.get_view("error") { .Some(e) => e.is_object() || (e.as_str() ?? "") != "", .None => false }
+}
+
+/// Go sends the same token again after any 5xx. This proxy doesn't, and that difference is meant.
 pub fn read_refresh(r: accounts.Response, sent: str, now: i64) -> accounts.Reply {
     if r.status == 200 {
         return match read_tokens(r.body, sent, now) { .Some(value) => .Fresh { value }, .None => .No(accounts.Refusal { failure: accounts.Failure.unknown("response-decode") }) }
     }
+    if !proves_unused(r) { return .No(accounts.Refusal { failure: accounts.Failure.unknown("response-status") }) }
     let code = if r.status == 400 && accounts.is_hold_body(r.body) { accounts.ON_HOLD } else { "" }
     let f = accounts.Failure.refused(r.status, code, "token refresh failed with status ${r.status}: ${r.body}")
     if r.status == 429 { f.retry_after = .Some(retry_after(r, now)) }
-    .No(accounts.Refusal { failure: f, again: r.status >= 500 })
+    .No(accounts.Refusal { failure: f })
 }
 
 /// Adds what the profile says to an account. Its word on the plan is final. `false` when it named nobody.

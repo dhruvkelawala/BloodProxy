@@ -309,7 +309,7 @@ pub fn Folder.save_login(f: Folder, fresh: Account) -> Saved needs { std.sys.Fs,
     }
     let predecessor: Option<Account> = if a.provider is .Claude { claude_predecessor(found.accounts, a) } else { .None }
     let path = f.real(a.id)
-    let outcome: Result<std.json.Value, str> = try { with_file_lock(path) { write_login(path, a, old, predecessor) }? } catch { std.sys.IoError { .. } => .Err("the account file can't be locked") }
+    let outcome: Result<std.json.Value, str> = try { with_account(path) { write_login(path, a, old, predecessor) }? } catch { std.sys.IoError { .. } => .Err("the account file can't be locked") }
     match outcome { .Ok(doc) => a.doc = doc, .Err(why) => fail .Disk(why) }
     let leftover: Option<str> = .None
     if predecessor is .Some(p) { if p.id != a.id { std.sys.Fs.remove(f.path(p.id)) catch { std.sys.IoError { .. } => leftover = .Some(p.id.clone()) } } }
@@ -320,22 +320,29 @@ pub fn Folder.save_login(f: Folder, fresh: Account) -> Saved needs { std.sys.Fs,
 
 /// Writes the sign-in over the file as it is now, provided that's still the account it was a moment ago.
 priv fn write_login(path: str, a: Account, old: Option<Account>, predecessor: Option<Account>) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    for _go in 0..EDITS {
+        let there: Option<str> = match read_whole(path) { .Text(t) => t, _ => return .Err("the account file can't be read") }
+        let doc = merge_login(there, a, old, predecessor)?
+        match replace(path, there, render(doc)) { .Done => return .Ok(doc), .Overtaken => {}, .Failed => return .Err("the account file can't be written") }
+    }
+    .Err("something else keeps writing the account file")
+}
+priv fn merge_login(there: Option<str>, a: Account, old: Option<Account>, predecessor: Option<Account>) -> Result<std.json.Value, str> {
     let doc = a.doc.clone()
-    match read_whole(path) {
-        .Text(.None) => {},
-        .Text(.Some(text)) => {
+    match there {
+        .None => {},
+        .Some(text) => {
             let .Some(now) = parse_doc(text) else { return .Err("the account file was damaged meanwhile") }
             if Provider.from_text(field(now, "type")) != .Some(a.provider) { return .Err("the file was given to another provider meanwhile") }
             if old is .Some(o) { if field(now, BINDING) != field(o.doc, BINDING) { return .Err("the account file changed meanwhile") } } else if a.provider is .Antigravity { return .Err("the account file appeared meanwhile") }
             canonical_keys(mut now)
             keep_settings(mut doc, now, a.provider)
         },
-        _ => return .Err("the account file can't be read"),
     }
     if predecessor is .Some(p) { keep_settings(mut doc, p.doc, a.provider) }
     if a.provider is .Antigravity && field(doc, "paid_tier") == "" { drop_key(mut doc, "paid_tier") }
     if !has_key(doc, "disabled") { put(mut doc, "disabled", flag_value(false)) }
-    try { write_private(path, render(doc))?; Result.Ok(doc) } catch { std.sys.IoError { .. } => .Err("the account file can't be written") }
+    .Ok(doc)
 }
 
 /// An earlier file of the same Claude account, named before its organization or account was known.

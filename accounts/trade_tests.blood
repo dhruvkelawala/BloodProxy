@@ -1,0 +1,105 @@
+/// Replacing an account file while somebody else, who takes no lock, writes it too.
+namespace accounts.trade_tests
+
+const PATH: str = "/auth/claude-me.json"
+priv fn file(token: str) -> str { accounts.fakes.file(.Claude, token, "2026-12-24T13:00:00Z") }
+priv fn token_now() -> str needs { std.sys.Fs } { match accounts.read_whole(PATH) { .Text(.Some(t)) => accounts.field(accounts.parse_doc(t) ?? accounts.empty_doc(), "refresh_token"), _ => "no file" } }
+priv fn names() -> Vec<str> needs { std.sys.Fs } { let out: Vec<str> = []; for e in std.sys.Fs.list("/auth") catch { std.sys.IoError { .. } => return ["?"] } { out.push(e.name.clone()) }; out }
+
+/// What the other program does: writes its file and moves it into place, as Go does.
+priv fn sign_in(token: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text("/auth/theirs", file(token))?; std.sys.Fs.rename("/auth/theirs", PATH)? }
+
+/// Replaces `old` with `new`. `theirs` arrives before step `at`, and a crash stops it before step `stop`.
+priv fn story(at: u64, stop: u64) -> (str, accounts.Trade) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/auth")?
+    std.sys.write_text(PATH, file("old"))?
+    let t = accounts.Trade.begin(.Some(std.bytes.of_str(file("old"))), std.bytes.of_str(file("new")))
+    let spare = "$PATH${t.name()}"
+    let n: u64 = 0
+    while !(t.step is .Over(_)) && n < stop {
+        if n == at { sign_in("theirs")? }
+        let h = t.perform(PATH, spare)
+        t.hear(h)
+        n += 1
+    }
+    (spare, t)
+}
+
+test "a sign-in written while a refresh is saved survives, whenever it comes" {
+    for at in 0..9u64 {
+        provide { std.sys.MemFs } {
+            let (_, t) = story(at, 100)?
+            // Up to the swap it's noticed. After that the new text is in place, and theirs replaces it.
+            assert t.step == .Over(if at > 2 { .Done } else { .Overtaken })
+            if at < 5 { assert token_now() == "theirs" } else { assert token_now() == "new" }
+            assert names() == ["claude-me.json"]
+        }
+    }
+}
+
+test "after a crash at any step, the next to hold the account finds the newest sign-in in the file" {
+    for at in 0..9u64 {
+        for stop in 0..9u64 {
+            provide { std.sys.MemFs } {
+                let _ = story(at, stop)?
+                accounts.with_account(PATH) { accounts.mend(PATH) }?
+                let now = token_now()
+                if at < stop && at < 5 { assert now == "theirs" } else { assert now == "old" || now == "new" }
+                assert names().len() <= 2 && !names().any({ n => n.contains(".swap-") })
+            }
+        }
+    }
+}
+
+test "when nobody can say which of two sign-ins is newer, the owner sees both" {
+    provide { std.sys.MemFs } {
+        // Displaced by ours, which was then replaced in its turn before anyone looked.
+        let _ = story(2, 3)?
+        sign_in("later")?
+        accounts.with_account(PATH) { accounts.mend(PATH) }?
+        assert token_now() == "later"
+        let k = accounts.Keeper.open("/auth", accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        let tokens: Vec<str> = [a.refresh_token() for a in k.all()]
+        assert tokens.len() == 2 && tokens.contains("theirs") && tokens.contains("later")
+    }
+}
+
+test "a file nobody has yet is never written over" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/auth")?
+        assert accounts.replace(PATH, .None, file("first")) == .Done && token_now() == "first"
+        assert accounts.replace(PATH, .None, file("second")) == .Overtaken && token_now() == "first"
+        assert accounts.replace(PATH, .Some("something else"), file("second")) == .Overtaken && token_now() == "first"
+        assert accounts.replace(PATH, .Some(file("first")), file("second")) == .Done && token_now() == "second"
+        assert names() == ["claude-me.json"]
+    }
+}
+
+test "a disk that can't trade files still gets a whole file" {
+    let t = accounts.Trade.begin(.Some([1]), [2])
+    for h in [accounts.TradeHeard.Did, .File(.Some([1])), .CantSwap] { t.hear(h.clone()) }
+    assert t.step == .Rename
+    t.hear(.Did)
+    assert t.step == .Over(.Done)
+}
+
+test "a refresh finds a sign-in that arrives after its last look, on the real disk too" {
+    provide { std.sys.Host, accounts.fakes.Control.Fake(accounts.fakes.Provider { live: ["r0"] }), accounts.fakes.Wired } {
+        let d = std.r#test.TempDir.with_prefix("trade")?
+        defer std.r#test.TempDir.close(move d)?
+        let path = "${d.path()}/claude-me.json"
+        std.sys.write_text(path, file("r0"))?
+        let f = accounts.Folder.at(d.path())
+        let r = accounts.Rotation.begin(.Claude, "", "")
+        while !(r.step is .Save { .. }) { let h = f.perform(path, .Claude, r); r.hear(h, 0) }
+        accounts.write_private(path, file("theirs"))?
+        f.run(path, mut r)
+        assert r.end is .Some(.Adopted) && std.sys.Fs.read_text(path)? == file("theirs")
+        // And an edit made with nobody about lands, in a file only the owner can read.
+        assert f.edit("claude-me.json", [("note", .Some(accounts.text_value("mine")))]) is .Ok(_)
+        assert std.sys.Fs.stat(path)?.mode & 511 == 384 && std.sys.Fs.read_text(path)?.contains("\"note\":\"mine\"")
+        let left = std.sys.Fs.list(d.path())?
+        assert !left.any({ e => e.name.contains(".swap-") })
+    }
+}

@@ -1,4 +1,7 @@
-"""Sums up a `go test -json` run: report.py TESTS.OUT WORK_FOLDER"""
+"""Sums up a `go test -json` run: report.py TESTS.OUT WORK_FOLDER
+
+Exits 1 if a test fails that `known_differences.txt` doesn't explain, or if Blood was never asked.
+"""
 import glob, json, os, sys
 
 out, work = sys.argv[1:3]
@@ -32,10 +35,24 @@ count = lambda names: {r: sum(1 for n in names if top[n] == r) for r in ("pass",
 print("all top-level tests:", count(top))
 print("tests on whose own goroutine Blood answered:", count(reached))
 print("functions Blood answered for:", len(functions))
+here = os.path.dirname(os.path.abspath(__file__))
+known = dict(line.rstrip("\n").split("\t", 1) for line in open(here + "/known_differences.txt") if "\t" in line and line[0] != "#")
+bad = 0
+if not functions:
+    print("FAILED: Go never asked Blood anything, so this proves nothing"); bad = 1
 for n in sorted(top):
     if top[n] == "fail":
+        # A test with parts fails because of its parts.
+        parts = [k for k in result if k.startswith(n + "/") and result[k] == "fail"]
+        leaves = [k for k in parts if not any(o.startswith(k + "/") for o in parts)] or [n]
+        reasons = [known.get(k[len(pkg[n]) + 1:]) for k in leaves]
+        if all(reasons):
+            for k, why in zip(leaves, reasons): print("meant:", k[len(pkg[n]) + 1:], "-", why)
+            continue
+        bad = 1
         print("FAILED", n, "(asked Blood)" if n in reached else "(did not ask Blood)")
         if os.environ.get("SHOW"):
             subs = [k for k in text if k == n or k.startswith(n + "/")]
             print("".join("".join(text[k]) for k in subs)[:1500])
 json.dump({"result": result, "asked": {k: sorted(v) for k, v in asked.items()}}, open(work + "/tests.json.sum", "w"), indent=1)
+sys.exit(bad)

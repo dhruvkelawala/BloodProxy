@@ -83,13 +83,20 @@ pub fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.
     std.sys.AtomicFile.commit_durable(move f, .Stable)?
 }
 
-/// Runs `work` while nobody else, in this process or another, refreshes the account at `path`. Go's
-/// proxy takes the same lock for Codex files. The kernel lets go of it if this process dies.
-@inline
-pub fn with_file_lock<R>(path: str, work: () -> R from { work }) -> R needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Waits for the lock beside a file. Go's proxy takes the same one for Codex accounts. The kernel lets go
+/// of it if this process dies.
+priv fn lock_beside(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$path.lock"), .ReadWriteCreateNoFollow, PRIVATE_FILE)?
     let bad: Option<std.sys.IoError> = try { std.sys.Fs.lock(fd, .Exclusive)?; .None } catch { std.sys.IoError { path, kind } => .Some(std.sys.IoError { path, kind }) }
     if bad is .Some(e) { std.sys.Fs.close_quiet(move fd); fail e }
+    move fd
+}
+
+/// Runs `work` while nobody else, in this process or another, holds the file at `path`. For an account
+/// there's `with_account`.
+@inline
+pub fn with_file_lock<R>(path: str, work: () -> R from { work }) -> R needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = lock_beside(path)?
     defer std.sys.Fs.close_quiet(move fd)
     defer { let _ = try std.sys.Fs.lock(fd, .Unlock) }
     work()
@@ -113,17 +120,46 @@ pub fn read_whole(path: str) -> Heard needs { std.sys.Fs } {
 priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? }
 
 /// Making a directory either works or finds one there, whoever else is trying, which is what makes it a
-/// claim. It has to be on disk before the token is sent.
+/// claim. An empty one says that the token may have been sent, and that's how Go claims Codex's.
+///
+/// Nobody but this proxy claims Anthropic's tokens, so there the directory comes into being with a receipt
+/// in it that says the token hasn't been sent, and goes on saying so until `mark`. A directory can't be
+/// renamed over one that holds something. It could over Go's empty ones, so Codex claims are made Go's way.
 pub fn claim(dir: str, auth_dir: str, key: str) -> Heard needs { std.sys.Fs } {
     let path = std.path.join(dir, key)
     try { std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR)? } catch { std.sys.IoError { kind, .. } => if !(kind is .Exists) { return .Failed } }
-    try { std.sys.Fs.create_dir_mode(path, PRIVATE_DIR)? } catch {
-        std.sys.IoError { kind, .. } => return match kind { .Exists => .Taken, .Other { code } => if is_definite(code) { .Failed } else { .Unsure }, .TimedOut => .Unsure, _ => .Failed },
-    }
-    let synced = try { sync_dir(path)?; sync_dir(dir)?; sync_dir(auth_dir)?; true } catch { std.sys.IoError { .. } => false }
-    if synced { return .Done }
+    let made = if dir.ends_with(CODEX_CLAIMS) { make_once(path) } else { appear(dir, key) }
+    if !(made is .Done) { return made }
+    if (try { sync_dir(path)?; sync_dir(dir)?; sync_dir(auth_dir)?; true } catch { std.sys.IoError { .. } => false }) { return .Done }
     // It might not survive a power cut, so it can't be relied on. Take it back.
-    try { std.sys.Fs.remove(path)?; sync_dir(dir)?; Heard.Failed } catch { std.sys.IoError { .. } => .Unsure }
+    try { std.sys.Fs.remove_tree(path)?; sync_dir(dir)?; Heard.Failed } catch { std.sys.IoError { .. } => .Unsure }
+}
+
+/// Says in a claim, before it happens, that its token is being sent. Of any number who try, one succeeds.
+pub fn mark(dir: str, key: str) -> Heard needs { std.sys.Fs } {
+    let claimed = std.path.join(dir, key)
+    let path = std.path.join(claimed, SENDING)
+    let made = make_once(path)
+    if !(made is .Done) { return made }
+    if (try { sync_dir(claimed)?; true } catch { std.sys.IoError { .. } => false }) { return .Done }
+    try { std.sys.Fs.remove(path)?; sync_dir(claimed)?; Heard.Failed } catch { std.sys.IoError { .. } => .Unsure }
+}
+
+priv fn appear(dir: str, key: str) -> Heard needs { std.sys.Fs } {
+    let (path, new) = (std.path.join(dir, key), std.path.join(dir, ".new-$key"))
+    try {
+        if std.sys.Fs.exists(path)? { return .Taken }
+        std.sys.Fs.remove_tree(new)?
+        std.sys.Fs.create_dir_mode(new, PRIVATE_DIR)?
+        write_private(std.path.join(new, "receipt"), UNSENT)?
+    } catch { std.sys.IoError { .. } => return .Failed }
+    try { std.sys.Fs.rename(new, path)?; .Done } catch { std.sys.IoError { .. } => if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } { .Taken } else { .Failed } }
+}
+
+priv fn make_once(path: str) -> Heard needs { std.sys.Fs } {
+    try { std.sys.Fs.create_dir_mode(path, PRIVATE_DIR)?; .Done } catch {
+        std.sys.IoError { kind, .. } => match kind { .Exists => .Taken, .Other { code } => if is_definite(code) { .Failed } else { .Unsure }, .TimedOut => .Unsure, _ => .Failed },
+    }
 }
 
 /// No space, a read-only disk, a path too long, or too many links: nothing was made.
@@ -132,6 +168,8 @@ priv fn is_definite(code: i32) -> bool {
 }
 
 const PENDING: str = "{\"stage\":\"pending\"}"
+const UNSENT: str = "{\"stage\":\"unsent\"}"
+const SENDING: str = "sending"
 
 /// What became of a claim: its receipt, `pending` if it has none yet, or `.None` if there's no claim.
 pub fn look(dir: str, key: str) -> Heard needs { std.sys.Fs } {
@@ -141,17 +179,22 @@ pub fn look(dir: str, key: str) -> Heard needs { std.sys.Fs } {
             let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return .Failed }
             if there { .Text(.Some(PENDING)) } else { .Text(.None) }
         },
+        .Text(.Some(text)) => {
+            if text != UNSENT { return .Text(.Some(text.clone())) }
+            let sending = std.sys.Fs.exists(std.path.join(path, SENDING)) catch { std.sys.IoError { .. } => return .Failed }
+            .Text(.Some(if sending { PENDING } else { UNSENT }))
+        },
         other => other,
     }
 }
 
-/// Takes a claim back, if nothing has been written in it.
+/// Takes a claim back, unless an outcome has been written in it.
 pub fn drop_claim(dir: str, key: str) -> Heard needs { std.sys.Fs } {
     let path = std.path.join(dir, key)
     try {
-        if std.sys.Fs.exists(std.path.join(path, "receipt"))? { return .Failed }
-        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)?; sync_dir(dir)? }
-        .Done
+        if !std.sys.Fs.exists(path)? { return .Done }
+        match read_whole(std.path.join(path, "receipt")) { .Text(.None) => {}, .Text(.Some(text)) => if text != UNSENT { return .Failed }, _ => return .Failed }
+        forget(dir, key)
     } catch { std.sys.IoError { .. } => .Failed }
 }
 
@@ -173,12 +216,14 @@ pub fn Folder.perform(f: Folder, path: str, g: Grant, r: Rotation) -> Heard need
     match r.step {
         .Read => read_whole(path),
         .Claim { key } => claim(dir, f.dir, key),
+        // A Codex claim says it already.
+        .Mark { key } => if g is .Claude { mark(dir, key) } else { .Done },
         .Look { key } => look(dir, key),
         .Ask { token } => try { Heard.Answer(Wire.send(g.request(r.doc(), token))?) } catch { e => .Cut(e) },
         .Note { key, receipt } => write_or_fail(std.path.join(std.path.join(dir, key), "receipt"), receipt),
         .Drop { key } => drop_claim(dir, key),
         .Forget { key } => forget(dir, key),
-        .Save { text } => write_or_fail(path, text),
+        .Save { text, over } => match replace(path, .Some(over.clone()), text) { .Done => .Done, .Overtaken => .Overtaken, .Failed => .Failed },
         .Rest { ms } => { std.sys.Clock.sleep(std.time.millis(ms)); .Done },
         .Stop => .Done,
     }
@@ -203,14 +248,20 @@ pub fn Folder.run(f: Folder, path: str, mut r: Rotation) needs { std.sys.Fs, Wir
 /// Answers the new document; a file that's gone or unusable is not touched.
 pub fn Folder.edit(f: Folder, id: str, changes: Vec<(str, Option<std.json.Value>)>) -> Result<std.json.Value, Trouble> needs { std.sys.Fs } {
     let path = f.real(id)
-    try { with_file_lock(path) { edit_locked(path, changes) }? } catch { std.sys.IoError { .. } => .Err(.Unreadable) }
+    try { with_account(path) { edit_locked(path, changes) }? } catch { std.sys.IoError { .. } => .Err(.Unreadable) }
 }
 
-/// The same for whoever holds the lock already.
+/// How often an edit starts over because somebody else wrote the file meanwhile.
+pub const EDITS: u64 = 10
+
+/// The same for whoever holds the account already.
 pub fn edit_locked(path: str, changes: Vec<(str, Option<std.json.Value>)>) -> Result<std.json.Value, Trouble> needs { std.sys.Fs } {
-    let .Text(.Some(text)) = read_whole(path) else { return .Err(.Unreadable) }
-    let .Some(doc) = parse_doc(text) else { return .Err(.Malformed) }
-    if Provider.from_text(field(doc, "type")) is .None { return .Err(.OtherProvider) }
-    for c in changes { match c.1 { .Some(v) => put(mut doc, c.0, v), .None => drop_key(mut doc, c.0) } }
-    if write_or_fail(path, render(doc)) is .Done { .Ok(doc) } else { .Err(.Unreadable) }
+    for _go in 0..EDITS {
+        let .Text(.Some(text)) = read_whole(path) else { return .Err(.Unreadable) }
+        let .Some(doc) = parse_doc(text) else { return .Err(.Malformed) }
+        if Provider.from_text(field(doc, "type")) is .None { return .Err(.OtherProvider) }
+        for c in changes { match c.1 { .Some(v) => put(mut doc, c.0, v), .None => drop_key(mut doc, c.0) } }
+        match replace(path, .Some(text.clone()), render(doc)) { .Done => return .Ok(doc), .Overtaken => {}, .Failed => return .Err(.Unreadable) }
+    }
+    .Err(.Unreadable)
 }

@@ -4,7 +4,8 @@
 #
 #   parity/accounts/run.sh [compare|tests]      both by default
 set -eu
-root=${0:A:h:h:h}; here=${0:A:h}; src=$root/build/go/src; work=$root/build/accounts; ws=$work/pws
+# Go looks for the files to swap under their real path, and build/go may be a link.
+root=${0:A:h:h:h}; here=${0:A:h}; src=${${:-$root/build/go/src}:A}; work=$root/build/accounts; ws=$work/pws
 mkdir -p $ws/accounts_parity
 rsync -a --delete --exclude .blood --exclude '*_tests.blood' $root/accounts/ $ws/accounts/
 cp $here/exports.blood.txt $ws/accounts_parity/exports.blood

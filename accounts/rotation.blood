@@ -2,8 +2,9 @@
 /// and is told how it went. `keeper.blood` carries the steps out on real files and a real wire, and
 /// `rotation_model_tests.blood` runs the same code against every possible interruption.
 ///
-/// The order is the point. A claim on the refresh token is on disk before the token is sent, the answer
-/// is on disk before the account file changes, and the account file is on disk before anyone uses the
+/// The order is the point. A claim on the refresh token is on disk, and then a mark that it's being sent,
+/// before the token is sent. So a crash before the mark costs nothing: the claim says that nothing left
+/// this machine, and the next refresh takes it over. The answer is on disk before the account file changes, and the account file is on disk before anyone uses the
 /// new token. Whatever happens in between, the next refresh finds out from the disk how far this one got.
 namespace accounts
 
@@ -19,9 +20,8 @@ priv fn Grant.tries(g: Grant) -> u32 { if g.single_use() { 3 } else { 1 } }
 
 /// An answer to a refresh, read.
 pub struct Refusal {
+    /// Its kind is `Unknown` unless the answer proves that the token wasn't used.
     pub failure: Failure
-    /// Ask again shortly: the provider said it had trouble, and nothing else.
-    pub again: bool = false
     /// The provider's name for a refusal that will never change, to be remembered.
     pub rejected: str = ""
 }
@@ -83,18 +83,20 @@ pub enum Step {
     Read,
     /// Create the claim, durably, unless there's one already.
     Claim { key: str },
+    /// Mark the claim, durably, as one whose token is being sent, unless it's marked already.
+    Mark { key: str },
     /// Read what became of an earlier claim.
     Look { key: str },
     /// Send the refresh. Never more than once for one claim.
     Ask { token: str },
     /// Write the outcome into the claim, durably.
     Note { key: str, receipt: str },
-    /// Take the claim back: the token was not used.
+    /// Take the claim back, mark and all: the token was not used.
     Drop { key: str },
     /// Remove a claim whose token turned out to be good for more.
     Forget { key: str },
-    /// Replace the account file, durably.
-    Save { text: str },
+    /// Replace the account file, durably, if it still holds `over`.
+    Save { text: str, over: str },
     Rest { ms: i64 },
     Stop,
 }
@@ -104,8 +106,10 @@ pub enum Heard {
     /// The file's or the receipt's text; `.None` when there's none.
     Text(Option<str>),
     Done,
-    /// The claim was there already.
+    /// The claim, or the mark on it, was there already.
     Taken,
+    /// Somebody else has written the account file since it was read.
+    Overtaken,
     /// It didn't happen, for certain.
     Failed,
     /// It may or may not have happened.
@@ -115,7 +119,7 @@ pub enum Heard {
 }
 
 @derive(Copy, Eq, Hash)
-priv enum Phase { Open, Claim, Follow, Ask, Note, Reopen, Save, Forget, Settle, Release, Rest, Over }
+priv enum Phase { Open, Claim, Mark, Follow, Ask, Note, Reopen, Save, Forget, Settle, Release, Rest, Over }
 
 @derive(Eq, Hash)
 pub enum End {
@@ -132,7 +136,7 @@ pub enum End {
 
 /// Ways to get it wrong, which the tests plant to show that they'd be noticed. Always `None` elsewhere.
 @derive(Copy, Eq, Hash, Show)
-pub enum Slip { None, ReplaysUnknown, SkipsClaim, SkipsReceipt, UsesBeforeSaving, SavesBlindly }
+pub enum Slip { None, ReplaysUnknown, SkipsClaim, SkipsReceipt, UsesBeforeSaving, SavesBlindly, RetriesTrouble, SwapsUnchecked, SkipsMark }
 
 /// It has no `Show`: it holds tokens.
 @derive(Eq, Hash)
@@ -157,6 +161,7 @@ pub struct Rotation {
     priv trail: Vec<str> = []
     priv tries: u32 = 0
     priv noted: bool = false
+    priv overtaken: u32 = 0
     /// The provider gave the same refresh token back, so it's good for more.
     priv same: bool = false
     /// The last thing that went wrong, which is how it ends if nothing goes right.
@@ -198,6 +203,8 @@ priv fn Rotation.claim(mut r: Rotation, token: str) {
     if !r.grant.single_use() || r.slip is .SkipsClaim { r.go(.Ask, .Ask { token: token.clone() }) } else { r.go(.Claim, .Claim { key: r.key.clone() }) }
 }
 
+priv fn Rotation.mark(mut r: Rotation) { if r.slip is .SkipsMark { r.go(.Ask, .Ask { token: r.token.clone() }) } else { r.go(.Mark, .Mark { key: r.key.clone() }) } }
+
 /// The account file as last read.
 pub fn Rotation.doc(r: Rotation) -> std.json.Value { parse_doc(r.text) ?? empty_doc() }
 /// The new tokens as the provider gave them, once it has.
@@ -224,8 +231,14 @@ pub fn Rotation.hear(mut r: Rotation, h: Heard, now: i64) {
             r.claim(token)
         },
         .Claim => match h {
-            .Done => r.go(.Ask, .Ask { token: r.token.clone() }),
+            .Done => r.mark(),
             .Taken => { r.trail = [r.key.clone()]; r.go(.Follow, .Look { key: r.key.clone() }) },
+            // It may be there or not. Either way it doesn't say that the token was sent.
+            _ => r.retry(Failure.not_sent("claim"), true),
+        },
+        .Mark => match h {
+            .Done => r.go(.Ask, .Ask { token: r.token.clone() }),
+            .Taken => r.fail(Failure.unknown("pending")),
             .Failed => r.retry(Failure.not_sent("claim"), true),
             _ => r.fail(Failure.unknown("claim")),
         },
@@ -238,6 +251,7 @@ pub fn Rotation.hear(mut r: Rotation, h: Heard, now: i64) {
         .Note => { r.noted = h is .Done; r.go(.Reopen, .Read) },
         .Reopen => r.reopen(h, now),
         .Save => {
+            if h is .Overtaken { r.overtaken += 1; if r.overtaken < 20 { r.go(.Reopen, .Read) } else { r.unsaved("busy") }; return }
             if !(h is .Done) { r.unsaved("save"); return }
             r.text = std.mem.take(mut r.after)
             r.saved(now)
@@ -264,6 +278,8 @@ priv fn Rotation.follow(mut r: Rotation, h: Heard, now: i64) {
     }
     let .Some(doc) = parse_doc(receipt) else { r.fail(Failure.unknown("pending")); return }
     let stage = field_raw(doc, "stage")
+    // Claimed, and never sent: whoever claimed it has gone. Further on, it's still the newest token.
+    if stage == "unsent" { if r.value == "" { r.mark() } else { r.noted = true; r.go(.Reopen, .Read) }; return }
     if stage != "" { r.fail(Failure.unknown(if stage.len() <= 40 { stage } else { "other" })); return }
     let code = field_raw(doc, "rejected")
     if code != "" { r.fail(Failure.refused(if code.starts_with("401") { 401 } else { 0 }, code, "token refresh rejected: $code")); return }
@@ -281,6 +297,7 @@ priv fn Rotation.follow(mut r: Rotation, h: Heard, now: i64) {
 }
 
 priv fn Rotation.answered(mut r: Rotation, answer: Response, now: i64) {
+    if r.slip is .RetriesTrouble && answer.status >= 500 { r.release(Failure.refused(answer.status, "", ""), true); return }
     match r.grant.read(r.doc(), answer, r.token, now) {
         .Fresh { value } => {
             r.value = render(value)
@@ -295,7 +312,7 @@ priv fn Rotation.answered(mut r: Rotation, answer: Response, now: i64) {
             } else { r.go(.Reopen, .Read) }
         },
         .No(no) => {
-            if no.failure.kind is .Unknown || no.rejected != "" { r.settle(no.failure, no.rejected) } else { r.release(no.failure, no.again) }
+            if no.failure.kind is .Unknown || no.rejected != "" { r.settle(no.failure, no.rejected) } else { r.release(no.failure, false) }
         },
     }
 }
@@ -310,7 +327,7 @@ priv fn Rotation.settle(mut r: Rotation, f: Failure, rejected: str) {
     r.go(.Settle, .Note { key: r.key.clone(), receipt: render(out) })
 }
 
-/// The token is unused and may be sent again, so the claim goes.
+/// The token is unused, so the claim goes. `again` is for a request that never left: try once more now.
 priv fn Rotation.release(mut r: Rotation, f: Failure, again: bool) {
     if !r.grant.single_use() || r.slip is .SkipsClaim { r.retry(f, again); return }
     r.verdict = .Some(f.clone())
@@ -333,7 +350,7 @@ priv fn Rotation.reopen(mut r: Rotation, h: Heard, now: i64) {
     if there != r.origin && there != field(r.record(), "refresh_token") { r.stop(.Adopted); return }
     r.grant.apply(mut doc, r.record(), now)
     r.after = render(doc)
-    r.go(.Save, .Save { text: r.after.clone() })
+    r.go(.Save, .Save { text: r.after.clone(), over: r.text.clone() })
 }
 
 priv fn Rotation.saved(mut r: Rotation, now: i64) {
