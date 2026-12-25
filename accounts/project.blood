@@ -38,7 +38,8 @@ pub fn load_request(access: str, project: str, unified: bool) -> Request {
     r
 }
 
-priv fn ask(req: Request) -> std.json.Value needs { Wire } fails { NoProject } {
+priv fn ask(move req: Request, proxy: str) -> std.json.Value needs { Wire } fails { NoProject } {
+    req.proxy = proxy.clone()
     let r = Wire.send(req) catch { e => fail .Wire(e) }
     if !r.ok() { fail .Status(r.status) }
     if r.body.len() > google.LARGEST { fail .Unclear("too long") }
@@ -120,22 +121,22 @@ priv fn is_known_denial(s: str) -> bool {
 }
 
 /// Finds the account's project, signing it up for one if it has none. A sign-in (`login`) insists on
-/// proof that the account is eligible; a later lookup takes what it can get.
-pub fn find_project(access: str, unified: bool, login: bool) -> Project needs { Wire, std.sys.Clock } fails { NoProject } {
-    let first = ask(load_request(access, "", unified))?
+/// proof that the account is eligible; a later lookup takes what it can get. `proxy` is the account's own.
+pub fn find_project(access: str, unified: bool, login: bool, proxy: str = "") -> Project needs { Wire, std.sys.Clock } fails { NoProject } {
+    let first = ask(load_request(access, "", unified), proxy)?
     let tier = if login { login_tier(first) } else { any_tier(first) }
     if login { let why = ineligible(first, tier); if why != "" { fail .Ineligible(why) } }
     let p = Project { id: project_in(first), current_tier: tier_in(first, ["currentTier", "current_tier"]), place: region_in(first), paid_tier: paid_tier(first, login) }
     if login && p.id != "" && !google.is_project(p.id) { fail .Unclear("project id") }
     if p.id == "" {
         if login && tier == "" { fail .Ineligible("no tier on offer") }
-        p.id = onboard(access, unified, tier, endpoint_in(first))?
+        p.id = onboard(access, unified, tier, endpoint_in(first), proxy)?
         if p.id == "" || (login && !google.is_project(p.id)) { fail .Unclear("project id") }
         return p
     }
     if p.paid_tier != "" { return p }
     // Asked again with the project, Google adds the paid tier.
-    let second = try { ask(load_request(access, p.id, unified))? } catch { e => {
+    let second = try { ask(load_request(access, p.id, unified), proxy)? } catch { e => {
         let soft = !login && !(e == NoProject.Status(401)) && !(e == NoProject.Status(403))
         if soft { return p }
         fail e
@@ -192,10 +193,10 @@ priv fn endpoint_in(doc: std.json.Value) -> str { for k in ["endpointUrl", "endp
 
 /// Asks for a project and waits up to half a minute for it. The question is put once: only an address
 /// that doesn't know it at all is followed by the usual one.
-priv fn onboard(access: str, unified: bool, tier: str, endpoint: str) -> str needs { Wire, std.sys.Clock } fails { NoProject } {
+priv fn onboard(access: str, unified: bool, tier: str, endpoint: str, proxy: str) -> str needs { Wire, std.sys.Clock } fails { NoProject } {
     let bases: Vec<str> = if endpoint != "" && endpoint != google.CLOUD_CODE { [endpoint.clone(), google.CLOUD_CODE] } else { [google.CLOUD_CODE] }
     for i in 0..bases.len() {
-        try { return onboard_at(bases[i], access, unified, tier)? } catch {
+        try { return onboard_at(bases[i], access, unified, tier, proxy)? } catch {
             NoProject.Status(s) => { if i + 1 == bases.len() || !(s == 404 || s == 405 || s == 501) { fail .Status(s) } },
             e => fail e,
         }
@@ -203,7 +204,7 @@ priv fn onboard(access: str, unified: bool, tier: str, endpoint: str) -> str nee
     ""
 }
 
-priv fn onboard_at(base: str, access: str, unified: bool, tier: str) -> str needs { Wire, std.sys.Clock } fails { NoProject } {
+priv fn onboard_at(base: str, access: str, unified: bool, tier: str, proxy: str) -> str needs { Wire, std.sys.Clock } fails { NoProject } {
     let req = cloud("$base$ONBOARD", access, unified)
     let body = empty_doc()
     put_text(mut body, "tierId", tier)
@@ -211,7 +212,7 @@ priv fn onboard_at(base: str, access: str, unified: bool, tier: str) -> str need
     put_text(mut meta, "ideType", "ANTIGRAVITY")
     put(mut body, "metadata", meta)
     req.body = render(body)
-    let op = ask(req)?
+    let op = ask(req, proxy)?
     let deadline = later(now_ms(), 30 * SECOND)
     let poll = poll_url(base, field_raw(op, "name"))
     for _n in 0..POLLS {
@@ -221,7 +222,7 @@ priv fn onboard_at(base: str, access: str, unified: bool, tier: str) -> str need
         std.sys.Clock.sleep(std.time.millis(SECOND))
         let again = cloud(poll, access, unified)
         again.method = "GET"
-        op = ask(again)?
+        op = ask(again, proxy)?
     }
     if is_true(op, "done") { let id = project_in(section(op, "response")); if id != "" { return id } }
     fail .Unclear("sign-up didn't finish")

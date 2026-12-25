@@ -163,11 +163,13 @@ def free_port():
 class Under:
     """One proxy under test, with a world of its own."""
 
-    def __init__(self, cmd, config="", logins=(("claude-a", "claude"), ("claude-b", "claude"), ("codex-a", "codex"), ("google-a", "antigravity")), lasts=36_000, lead="sk-ant-oat01-", before=None, swap=()):
+    def __init__(self, cmd, config="", logins=(("claude-a", "claude"), ("claude-b", "claude"), ("codex-a", "codex"), ("google-a", "antigravity")), lasts=36_000, lead="sk-ant-oat01-", before=None, swap=(), docs={}):
         self.dir = pathlib.Path(tempfile.mkdtemp(prefix="judge-"))
         (self.dir / "auth").mkdir()
         self.world, self.cmd = World(self.dir, lead), cmd
         self.docs = {a: self.world.login(self.dir / "auth", a, p, lasts) for a, p in logins}
+        for a, more in docs.items():   # changes to account files
+            f = self.dir / "auth" / f"{a}.json"; f.write_text(json.dumps(json.loads(f.read_text()) | more))
         if before: before(self.world)
         self.port = free_port()
         self.config = self.dir / "config.yaml"
@@ -547,6 +549,16 @@ def limits_outlast_a_restart(p):
     p.stop(); p.log.close(); p.start(); p.world.seen.clear()
     out += [claude(p, f"{i}" * 8 + "-2222-4333-8444-555555555555") for i in (4, 5, 6)]
     return out + [{"status": sorted({s["account"] for s in p.world.work()})}]
+# An account whose own proxy is dead: nothing about it may go out another way, refreshes included.
+@scene(logins=(("claude-a", "claude"), ("codex-a", "codex")), lasts=60, docs={"claude-a": {"proxy_url": "http://127.0.0.1:9"}}, only=("client",))
+def an_accounts_own_proxy(p):
+    out = [within(10, lambda: any("codex-a" in t for t in p.world.used))]; time.sleep(1)
+    return out + [{"status": [t for t in p.world.used if "claude-a" in t]}, {"status": claude(p)["status"]}, {"status": sorted({w["account"] for w in p.world.work()})}]
+# An account's own names for its models come before the config's.
+ALIASES = [{"name": "claude-opus-5-6", "alias": "mine", "fork": True, "display-name": "My own"}, {"Name": " claude-haiku-4-5-20251001 ", "ALIAS": "shared"}, {"name": "claude-opus-5-5", "alias": "SHARED"}, {"name": "claude-opus-4-8", "alias": "forced", "force-mapping": True}, {"name": "claude-sonnet-5-6", "alias": "claude-sonnet-5-6"}, {"alias": "nothing"}]
+@scene(logins=(("claude-a", "claude"), ("codex-a", "codex")), docs={"claude-a": {"model_aliases": ALIASES}}, swap=(("oauth:", "oauth:\n  model-alias:\n    claude:\n      - {name: claude-opus-5-6, alias: shared}\n      - {name: claude-opus-5-6, alias: theirs, fork: true}"),))
+def an_accounts_own_aliases(p):
+    return [p.call("GET", "/v1/models", headers=h) for h in (KEY, claude_code())] + [claude(p, model=m, stream=False) for m in ("mine", "shared", "forced", "theirs", "claude-opus-5-6", "nothing")]
 # The log of a failed request, by the id its client was given.
 @scene(logins=(("claude-a", "claude"),), only=("client",), swap=(("routing:", "observability:\n  logs:\n    logging-to-file: true\n    error-logs-max-files: 10\nrouting:"),))
 def a_failed_requests_log(p):
