@@ -2,8 +2,6 @@
 /// connection, follows no redirect and is never repeated.
 namespace pipe
 
-pub fn now_us() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000).to_u64() }
-
 /// An answer longer than this isn't one a sign-in server gives.
 const LONGEST_ANSWER: u64 = 4_194_304
 
@@ -33,12 +31,13 @@ pub fn send_once(req: accounts.Request, ca: str, proxy: str = "") -> accounts.Re
     heads.push("Expect:\n")
     let .Some(up) = Upstream.open(req.url, heads, req.body, ca) else { fail .NotSent }
     if Bridge.once(up.h, req.method) == 0 || Bridge.via(up.h, if is_direct(proxy) { "" } else { proxy.trim().clone() }, ca) == 0 { up.close(); fail .NotSent }
-    let end = now_us() + std.num.max(req.timeout, 1).to_u64() * 1_000
+    // By the clock that nobody can set: an answer that's given up because the time of day jumped is a lost one.
+    let end = std.sys.Clock.now() + std.num.clamp(req.timeout, 1, 3_600_000).to_u64() * 1_000_000
     let status: u32 = 0
     while status == 0 {
         match up.head(-1, 100) {
             .Status(s) => status = s,
-            .Waiting => if now_us() > end { let e = blame(up); up.close(); fail e },
+            .Waiting => if std.sys.Clock.now() > end { let e = blame(up); up.close(); fail e },
             .ClientGone | .Failed(_) => { let e = blame(up); up.close(); fail e },
         }
     }
@@ -48,7 +47,7 @@ pub fn send_once(req: accounts.Request, ca: str, proxy: str = "") -> accounts.Re
     loop {
         match up.pull(-1, 100, mut buf) {
             .Bytes(n) => { body.push_bytes(buf[0..n]); if body.len() > LONGEST_ANSWER { up.close(); fail .Unknown } },
-            .Waiting => if now_us() > end { up.close(); fail .Unknown },
+            .Waiting => if std.sys.Clock.now() > end { up.close(); fail .Unknown },
             .End => break,
             .ClientGone | .Failed(_) => { up.close(); fail .Unknown },
         }

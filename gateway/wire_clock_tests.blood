@@ -1,0 +1,43 @@
+/// The connection under sign-in and refresh, where the clock is concerned. It's here because only the gateway's tests
+/// can load the C part of `pipe`. `tools/wire.py` has the rest.
+namespace gateway.wire_clock
+
+/// A time of day that jumps a week ahead whenever somebody looks at it.
+pub shareable service Leaps { fn next() -> i64 }
+priv fn none() -> std.sync.Shared<std.sync.Mutex<i64>> { std.sync.Shared.new_mutex<i64>(0) }
+pub layer Leaps.New: Leaps { let n: std.sync.Shared<std.sync.Mutex<i64>> = none(); fn next() -> i64 { n.with_mutex({ mut x => { x += 1; x } }) } }
+pub layer Jumpy: std.sys.Clock needs { Leaps, std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_798_113_600_000_000_000 + Leaps.next() * 604_800_000_000_000 } }
+    ..
+}
+
+/// Takes one request and answers it in two parts, with a pause before each.
+priv fn serve(door: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    for _i in 0..300u64 {
+        let conn = std.sys.Net.accept_nonblocking(door) catch { std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(10)); continue } }
+        defer std.sys.Net.close_quiet(move conn)
+        try {
+            std.sys.Net.set_nonblocking(conn, false)?
+            for part in ["HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab", "cd"] { std.sys.Clock.sleep(std.time.millis(250)); std.sys.Net.send(conn, part)? }
+            std.sys.Net.shutdown_write(conn)?
+        } catch { std.sys.IoError { .. } => {} }
+        std.sys.Clock.sleep(std.time.millis(100))
+        return
+    }
+}
+
+test "a sign-in server's answer is waited for by the steady clock, whatever time of day it's said to be" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pipe.Bridge, Leaps.New } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move door)
+        std.sys.Net.set_nonblocking(door, true)?
+        let port = std.sys.Net.local_port(door)?
+        let got: Result<accounts.Response, accounts.WireError> = .Err(.NotSent)
+        scope {
+            let server = fork { serve(door) }
+            provide { Jumpy } { got = try pipe.send_once(accounts.Request { url: "http://127.0.0.1:$port/token", timeout: 5_000 }, "") }
+            std.tasks.Task.join(move server)
+        }
+        assert got is .Ok(r) && r.status == 200 && r.body == "abcd"
+    }
+}
