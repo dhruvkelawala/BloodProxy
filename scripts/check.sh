@@ -7,6 +7,8 @@
 # With a Go checkout from parity/setup.sh (macOS only) it also judges the proxy against CLIProxyAPI.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
+# Tests of callers that overlap need threads to overlap on, which a small CI runner has too few of.
+export BLOOD_THREADS=16
 bad=0
 step() { local name=$1; shift; echo "== $name"; "$@" || { echo "FAILED: $name"; bad=1; }; }
 # A failed link leaves the old binary in place, so that goes first.
@@ -19,7 +21,9 @@ step "types and ownership" blood check
 # Optimised, as the proxy ships: unoptimised, the router's proofs come too close to Blood's 30 s a test.
 # One of core's tests runs only without it.
 step "tests: core" blood test core
-for p in live flight accounts settings router upstream google dashboard pipe gateway cockpit; do step "tests: $p" blood test "$p" --release; done
+for p in live flight accounts settings router upstream google dashboard pipe gateway; do step "tests: $p" blood test "$p" --release; done
+# The demo's window is macOS only: Blood 0.0.21 can't compile its Linux one.
+[[ $(uname) != Darwin ]] || step "tests: cockpit" blood test cockpit --release
 step "build the proxy" build gateway.main blood-cliproxy
 step "build the quota demo" build proxy.main blood-proxy
 step "the connection under sign-in and refresh" python3 tools/wire.py
