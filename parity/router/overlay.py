@@ -1,9 +1,14 @@
 """Writes the overlay that puts Blood's answers in place of Go's functions.
 
-A Go file is never edited. A copy of it has the replaced functions renamed (`F` to `goF`), and a shim
-file beside it holds functions of the original names that ask Blood. Everything else stays Go's.
+For Go's own tests a copy of a Go file has the replaced functions renamed (`F` to `goF`), and a shim file
+beside it holds functions of the original names that ask Blood. Everything else stays Go's.
 
-    overlay.py SRC WORK PART...     PART is session, auth, authshim, client, executor or loop; prints the overlay file's path
+To compare the two, no Go file changes at all: a renamed `goF` still calls the other names, which would then be
+Blood's, and Blood would be compared with itself. There Blood answers as `bloodF`.
+
+    overlay.py SRC WORK PART...     prints the overlay file's path
+      session, authshim, client     Blood in place of Go
+      sessioncompare, auth, executor, loop     the two side by side
 """
 import json, pathlib, re, sys
 
@@ -51,6 +56,16 @@ if "session" in parts:
         [("type MerklePrefixMatcher struct {", "type MerklePrefixMatcher struct {\n\tbloodOps []bloodOp")])
     add(session, "session", "bridge.go.txt")
     add(session, "session", "session_shim.go.txt")
+if "sessioncompare" in parts:
+    add(session, "session", "bridge.go.txt")
+    # The shim's functions under names of their own. Its matcher methods stay out: the test plays whole histories.
+    shim = (here / "go/session_shim.go.txt").read_text()
+    kept = [b for b in re.split(r"(?m)^(?=func |type |const |var )", shim) if not b.startswith("func (m *MerklePrefixMatcher)")]
+    text = "".join(kept).replace("goExtractSessionInfo(", "ExtractSessionInfo(").replace("package PKG", "package session")
+    text = re.sub(r"(?m)^func (?!blood|trailOf|\()(\w+)\(", r"func blood\1(", text)
+    out = work / "session@compare_shim.go"
+    out.write_text(text)
+    replace[str(src / session / "blood_compare_shim.go")] = str(out)
     add(session, "session", "session_differential_test.go.txt")
 if "auth" in parts:
     add(auth, "auth", "bridge.go.txt")
@@ -88,6 +103,10 @@ if "loop" in parts:
 if "executor" in parts:
     add("internal/runtime/executor", "executor", "bridge.go.txt")
     add("internal/runtime/executor", "executor", "executor_failure_test.go.txt")
+# In a comparison every file that Go has must still be Go's. `loop` changes one, which only waits.
+if not {"session", "authshim", "client"} & set(parts):
+    changed = [f for f in replace if pathlib.Path(f).exists() and not f.endswith("conductor_selection.go")]
+    if changed: sys.exit(f"a comparison may not change Go's own files: {changed}")
 out = work / ("overlay-" + "-".join(parts) + ".json")
 out.write_text(json.dumps({"Replace": replace}, indent=1))
 print(out)

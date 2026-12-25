@@ -7,7 +7,7 @@
 # each function is compared with the original on BP_TRIALS (100000) random inputs. The Go checkout and the
 # module cache are only read. Go runs in a sandbox with no internet and no credentials.
 set -eu
-here=${0:A:h}; root=${here:h:h}; go=${${:-$root/build/go}:A}; src=$go/src; work=$root/build/settings; ws=$work/ws; shims=$work/shims
+here=${0:A:h}; root=${here:h:h}; go=$root/build/go; go=${go:A}; src=$go/src; work=$root/build/settings; ws=$work/ws; shims=$work/shims
 parts=($@)
 (( $#parts )) || parts=(schema yaml bcrypt config access management)
 mkdir -p $ws $shims $go/tmp
@@ -56,8 +56,9 @@ gorun() {
   env -i PATH=$PATH HOME=$go/home TMPDIR=$go/tmp GOTMPDIR=$go/tmp GOMODCACHE="$(go env GOMODCACHE)" GOCACHE="$(go env GOCACHE)" \
     GOFLAGS=-mod=mod GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local BP_TRIALS=${BP_TRIALS:-100000} BP_SEED=${BP_SEED:-0} BP_EXAMPLE=$src/config.example.yaml BP_SCHEMA=${BP_SCHEMA:-} \
     CGO_LDFLAGS="$work/settings.dylib -Wl,-rpath,$work" CGO_LDFLAGS_ALLOW='.*' \
-    sandbox-exec -f $go/nonet.sb go test -json -count=1 -p 2 -vet=off -timeout 90m "$@" | python3 -I $here/tally.py $work/failures.txt
+    sandbox-exec -f $go/nonet.sb go test -json -count=1 -p 2 -vet=off -timeout 90m "$@" | python3 $here/tally.py $work/failures.txt $here/known_failures.txt ${(M)@:#.*} || bad=1
 }
+bad=0
 cd $src
 
 # standalone NAME DIR...: a copy of a cached module as its own module, because Go refuses overlays there.
@@ -208,3 +209,5 @@ part_management() {
 }
 
 for p in $parts; do part_$p; done
+(( bad )) && echo "== something failed" || echo "== all as expected"
+exit $bad

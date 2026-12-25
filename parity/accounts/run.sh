@@ -3,9 +3,10 @@
 # two on random input. The Go checkout is never edited: `-overlay` swaps files for these runs only.
 #
 #   parity/accounts/run.sh [compare|tests]      both by default
-set -eu
-# Go looks for the files to swap under their real path, and build/go may be a link.
-root=${0:A:h:h:h}; here=${0:A:h}; src=${${:-$root/build/go/src}:A}; work=$root/build/accounts; ws=$work/pws
+set -euo pipefail
+bad=0
+# Go ignores an overlay whose paths go through a link, as build/go is in a worktree, so its real path is used.
+root=${0:A:h:h:h}; here=${0:A:h}; src=$root/build/go/src; src=${src:A}; work=$root/build/accounts; ws=$work/pws
 mkdir -p $ws/accounts_parity
 rsync -a --delete --exclude .blood --exclude '*_tests.blood' $root/accounts/ $ws/accounts/
 cp $here/exports.blood.txt $ws/accounts_parity/exports.blood
@@ -25,11 +26,18 @@ if [ "${1:-tests}" = tests ]; then
     echo "== Go's own tests, answered by Blood"
     python3 $here/overlay.py tests $src $work
     rm -f $work/calls.*(N)
-    BLOOD_CALLS=$work/calls gotest -json -overlay $work/tests.json ${=TESTS:-$(<$here/packages.txt) ./internal/auth ./internal/misc ./internal/runtime/executor} > $work/tests.out || true
-    python3 $here/report.py $work/tests.out $work
+    packages=(${=TESTS:-$(<$here/packages.txt) ./internal/auth ./internal/misc ./internal/runtime/executor})
+    BLOOD_CALLS=$work/calls gotest -json -overlay $work/tests.json $packages > $work/tests.out || bad=1
+    python3 $here/report.py $work/tests.out $work || bad=1
+    python3 $here/../ended.py $work/tests.out $packages || bad=1
 fi
 if [ "${1:-compare}" = compare ]; then
     echo "== random input, Go against Blood"
     python3 $here/overlay.py compare $src $work
-    gotest -overlay $work/compare.json -run TestBlood -v ${=COMPARE:-$(<$here/packages.txt)} 2>&1 | tee $work/compare.out | grep -E 'BLOOD-COMPARE|^(---|ok|FAIL|panic)|^ +zz_|^   (go|blood) ' || true
+    packages=(${=COMPARE:-$(<$here/packages.txt)})
+    gotest -overlay $work/compare.json -run TestBlood -v $packages > $work/compare.out 2>&1 || bad=1
+    grep -E 'BLOOD-COMPARE|^(---|ok|FAIL|panic)|^ +zz_|^   (go|blood) ' $work/compare.out || bad=1
+    python3 $here/../ended.py $work/compare.out $packages || bad=1
 fi
+(( bad )) && echo "NOT the same" || echo "All the same."
+exit $bad

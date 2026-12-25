@@ -16,7 +16,7 @@ import sys
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 WORK = ROOT / "build/upstream"
-SRC = ROOT / "build/go/src"
+SRC = (ROOT / "build/go/src").resolve()  # Go ignores an overlay whose paths go through a link
 
 
 def overlay():

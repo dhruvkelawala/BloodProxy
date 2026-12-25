@@ -46,6 +46,7 @@ echo "== random input, Go against Blood"
 for pkg in internal/util internal/signature sdk/api/handlers/gemini internal/runtime/executor sdk/cliproxy; do
   run compare $pkg -run 'TestBloodCompare' -v > $work/compare.log 2>&1
   code=$?
+  python3 $here/../ended.py $work/compare.log $pkg || bad=1
   sed -nE 's/^ +blood_compare_test.go:[0-9]+: (.*inputs.*)/\1/p' $work/compare.log
   if (( code )); then grep -A4 -E 'blood_compare_test.go:[0-9]+: ' $work/compare.log | cut -c1-900 | head -40; tail -3 $work/compare.log; bad=1; fi
 done

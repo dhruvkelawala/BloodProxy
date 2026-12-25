@@ -9,7 +9,7 @@
 set -eu
 setopt null_glob
 export LC_ALL=C
-root=${0:A:h:h:h}; here=$root/parity/upstream; work=$root/build/upstream; src=${${:-$root/build/go/src}:A}; inputs=${1:-100000}
+root=${0:A:h:h:h}; here=$root/parity/upstream; work=$root/build/upstream; src=$root/build/go/src; src=${src:A}; inputs=${1:-100000}
 mkdir -p $work/tmp $work/overlay
 failed=0
 
@@ -29,7 +29,8 @@ setopt extended_glob
 
 echo "== Blood's own tests"
 workspace $work/ws2 upstream
-(cd $work/ws2 && blood test upstream | tail -1) || failed=1
+(cd $work/ws2 && blood test upstream > $work/own-tests.txt 2>&1) || failed=1
+tail -1 $work/own-tests.txt
 
 echo "== random input, Go against Blood, $inputs each"
 workspace $work/ws upstream upstream_parity
@@ -53,6 +54,8 @@ gomods=$(cd $src && go env GOMODCACHE); gocache=$(cd $src && go env GOCACHE)
     sandbox-exec -f $root/build/go/nonet.sb go test -vet=off -p 2 -count=1 -timeout 120m -overlay $work/overlay.json -v -run '^(TestJSON|TestBlood)' \
     ./internal/buildinfo ./internal/runtime/executor/helps ./internal/runtime/executor ./sdk/api/handlers/claude ./sdk/api/handlers/openai) > $work/random.txt 2>&1 || failed=1
 grep -aE '^(--- |ok|FAIL|panic)|compared:' $work/random.txt | sed 's/ *blood_gen.go:[0-9]*: //'
+
+python3 $here/../ended.py $work/random.txt ./internal/buildinfo ./internal/runtime/executor/helps ./internal/runtime/executor ./sdk/api/handlers/claude ./sdk/api/handlers/openai || failed=1
 
 echo "== Go's own tests, answered by Blood"
 $here/own/own.py internal/translator/codex/openai/chat-completions internal/translator/claude/openai/chat-completions internal/translator/codex/claude \

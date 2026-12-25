@@ -1,4 +1,7 @@
-"""Sums up a `go test -json` run: report.py TESTS.OUT WORK_FOLDER GO_SOURCE"""
+"""Sums up a `go test -json` run: report.py TESTS.OUT WORK_FOLDER GO_SOURCE
+
+Exits 1 when a test failed, or is left out without a reason.
+"""
 import glob, json, os, re, sys
 
 out, work, src = sys.argv[1:4]
@@ -49,3 +52,4 @@ for n in sorted(top):
     if top[n] == "fail":
         print("FAILED", n, "(asked Blood)" if n in reached else "(did not ask Blood)")
         if os.environ.get("SHOW"): print("".join("".join(text[k]) for k in text if k == n or k.startswith(n + "/"))[:1500])
+sys.exit("fail" in top.values() or bool(bare) or not reached)

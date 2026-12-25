@@ -5,7 +5,7 @@
 #
 # Fails when a Go test fails that known_failures.txt doesn't name, or when any answer differs.
 set -u
-here=${0:A:h}; root=${here:h:h}; work=$root/build/router; go=$root/build/go
+here=${0:A:h}; root=${here:h:h}; work=$root/build/router; go=$root/build/go; go=${go:A}
 trials=${1:-100000}; (( $# )) && shift
 seeds=($@); (( $#seeds )) || seeds=(1 2 3)
 bad=0
@@ -31,8 +31,11 @@ chmod +x $work/gorun.sh
 
 print "== Go's own tests, on Blood's answers"
 gotests() {
-  python3 -I $here/gotests.py $work/gorun.sh "$1" $2 > $work/gotests.out 2>&1
+  python3 $here/gotests.py $work/gorun.sh "$1" $2 > $work/gotests.out 2>&1
+  local code=$?
   head -1 $work/gotests.out
+  # 0 and 1 are a run that ended, without and with failures; the failures are judged by name below.
+  if (( code > 1 )) || ! grep -qE '^[^ ]+: [1-9][0-9]* passed' $work/gotests.out; then print "   NOT RUN $2 (exit $code)"; tail -5 $work/gotests.out | cut -c1-300; bad=1; return; fi
   for t in $(awk '/^(FAIL|PANIC) /{print $2}' $work/gotests.out | grep -v / | sort -u); do
     why=$(awk -F'\t' -v t=$t '$1==t{print $2}' $here/known_failures.txt)
     if [[ -n $why ]]; then print "   known   $t: $why"; else print "   FAILED  $t"; bad=1; fi
@@ -46,14 +49,16 @@ gotests "session authshim client" ./sdk/api/handlers
 
 print "== Go and Blood on the same random inputs"
 compare() { # PARTS PACKAGE TEST TRIALS SEED
-  if BP_TRIALS=$4 BP_SEED=$5 $work/gorun.sh $1 $2 -run "^$3\$" -v > $work/compare.out 2>&1; then
+  if BP_TRIALS=$4 BP_SEED=$5 $work/gorun.sh $1 $2 -run "^$3\$" -v > $work/compare.out 2>&1 && grep -q "^--- PASS: $3 " $work/compare.out; then
     print "   same    $3 seed $5: $(grep -oE '_test.go:[0-9]+: .*' $work/compare.out | tail -1 | sed -E 's/_test.go:[0-9]+: //' | cut -c1-150)"
   else
     print "   DIFFERS $3 seed $5"; grep -vE 'duplicate -rpath|^# ' $work/compare.out | cut -c1-600 | head -30; bad=1
   fi
 }
-for t in $(grep -hoE '^func TestDifferential[A-Za-z]+' $here/go/session_differential_test.go.txt | cut -c6-); do compare session ./sdk/cliproxy/session $t $trials 0; done
-for t in $(grep -hoE '^func TestBlood[A-Za-z]+' $here/go/auth_*_test.go.txt | cut -c6-); do compare auth ./sdk/cliproxy/auth $t $trials 0; done
+count=0
+for t in $(grep -hoE '^func TestDifferential[A-Za-z]+' $here/go/session_differential_test.go.txt | cut -c6-); do compare sessioncompare ./sdk/cliproxy/session $t $trials 0; (( count++ )); done
+for t in $(grep -hoE '^func TestBlood[A-Za-z]+' $here/go/auth_*_test.go.txt | cut -c6-); do compare auth ./sdk/cliproxy/auth $t $trials 0; (( count++ )); done
+(( count > 5 )) || { print "   NOT RUN only $count comparisons were found"; bad=1 }
 compare executor ./internal/runtime/executor TestBloodFailure $trials 0
 for s in $seeds; do compare loop ./sdk/api/handlers/claude TestBloodStory $trials $s; done
 (( bad )) && print "NOT the same" || print "All the same."
