@@ -64,8 +64,15 @@ h = case("a normal answer", lambda c, h: (read(c, h), answer(c, b'{"a":1}', b"X-
 assert h[0].startswith(b"POST /token HTTP/1.1") and h[0].endswith(b'{"probe":true}') and b"User-Agent: blood-proxy" in h[0]
 case("a compressed answer", lambda c, h: (read(c, h), answer(c, gzip.compress(b'{"zip":1}'), b"Content-Encoding: gzip\r\n")), 'body {"zip":1}')
 case("a refusal keeps its body", lambda c, h: (read(c, h), answer(c, b'{"error":"invalid_grant"}', status=b"400 Bad Request")), 'status 400, 1 headers, body {"error":"invalid_grant"}')
-s, port, _ = serve(lambda c, h: None); s.close(); time.sleep(0.1)
-check("nothing is listening", f"http://127.0.0.1:{port}/token", "not sent")
+# Neither port ever listens. On Linux a closed listener still accepts while a thread waits in accept(), so closing
+# one wouldn't do. Linux refuses at a port that is only bound, and macOS never answers there.
+with socket.socket() as freed:
+    freed.bind(("127.0.0.1", 0))
+    port = freed.getsockname()[1]
+check("the connection is refused", f"http://127.0.0.1:{port}/token", "not sent")
+with socket.socket() as held:
+    held.bind(("127.0.0.1", 0))
+    check("the connection is never made", f"http://127.0.0.1:{held.getsockname()[1]}/token", "not sent", extra=("--ms", "1000"))
 check("no such host", "http://nowhere.invalid/token", "not sent")
 case("closed after reading the request", lambda c, h: read(c, h), "outcome unknown")
 case("closed in the middle of the answer", lambda c, h: (read(c, h), c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n{")), "outcome unknown")

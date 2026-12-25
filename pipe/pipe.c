@@ -344,22 +344,15 @@ int32_t bp_via(uint64_t h, const uint8_t *proxy, size_t proxy_n, const uint8_t *
     return ok;
 }
 
-// Whether any byte of the request may have reached the wire. Unsure counts as sent. A connection that was
-// never made, or whose certificate was turned down, carried nothing. Otherwise the clock that starts once
-// the connection and TLS are up decides: CURLINFO_REQUEST_SIZE stays 0 until the answer arrives, so it calls
-// a request that got no answer unsent. Some versions of libcurl start that clock on a refused connection too.
+// Whether any byte of the request may have reached the wire. Unsure counts as sent. The clock that
+// starts once the connection and TLS are up is the test: CURLINFO_REQUEST_SIZE stays 0 until the
+// answer arrives, so it calls a request that got no answer unsent.
 int32_t bp_sent(uint64_t h) {
     upstream *u = (upstream *)(uintptr_t)h;
-    if (u->have_head) return 1;
-    if (u->key) return u->wrote;   // a kept connection is watched as it writes
-    if (u->done) switch (u->result) {
-        case CURLE_COULDNT_RESOLVE_PROXY: case CURLE_COULDNT_RESOLVE_HOST: case CURLE_COULDNT_CONNECT:
-        case CURLE_PEER_FAILED_VERIFICATION: return 0;
-        default: break;
-    }
     curl_off_t ready_us = 0;
+    if (u->key) return u->wrote || u->have_head;
     if (curl_easy_getinfo(u->easy, CURLINFO_PRETRANSFER_TIME_T, &ready_us) != CURLE_OK) return 1;
-    return ready_us > 0;
+    return ready_us > 0 || u->have_head;
 }
 
 // The response's header lines, each ending in CRLF. Answers how long they are; when that's more than
