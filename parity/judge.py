@@ -8,7 +8,7 @@ CMD starts the other proxy; {config} stands for the config file. The default is 
 `--other go` judges Go against itself, which has to come out all the same, or the judge is wrong.
 Exits 0 when every scene matches, apart from the differences `meant` gives a reason for.
 """
-import argparse, concurrent.futures as cf, fnmatch, hashlib, http.client, json, os, pathlib, re, signal, socket, subprocess, sys, tempfile, threading, time
+import argparse, concurrent.futures as cf, fnmatch, hashlib, http.client, json, os, pathlib, random, re, signal, socket, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 from world import *
 
@@ -74,6 +74,16 @@ GEMINI = {"contents": [{"role": "user", "parts": [{"text": "hello"}]}]}
 GEN = "/v1beta/models/gemini-4-neon:"
 
 
+def free_port():
+    """A port nobody listens on, from below the ones the system gives to outgoing connections: one of those could
+    take it before the proxy does."""
+    while True:
+        port = random.SystemRandom().randrange(20_000, 45_000)
+        with socket.socket() as s:
+            try: s.bind(("127.0.0.1", port)); return port
+            except OSError: pass
+
+
 class Under:
     """One proxy under test, with a world of its own."""
 
@@ -83,8 +93,7 @@ class Under:
         self.world, self.cmd = World(self.dir, lead), cmd
         self.docs = {a: self.world.login(self.dir / "auth", a, p, lasts) for a, p in logins}
         if before: before(self.world)
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0)); self.port = s.getsockname()[1]
+        self.port = free_port()
         self.config = self.dir / "config.yaml"
         self.config.write_text(f"""config-version: 8
 server:
@@ -118,6 +127,7 @@ routing:
             time.sleep(0.05)
         else: raise RuntimeError(f"it never answered; see {self.dir}/log")
         time.sleep(1.0)  # both read their model lists in the background
+        if self.proc.poll() is not None: raise RuntimeError(f"it stopped, and something else answers on its port; see {self.dir}/log")
 
     def call(self, method, path, body=None, headers=None, note=True, leave_after=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=40)
