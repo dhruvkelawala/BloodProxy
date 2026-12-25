@@ -268,3 +268,38 @@ test "waits and lifetimes longer than time itself last forever instead of ending
     let (_r, step) = r.begin(ask("three"), NOW + SECOND)
     assert on(step) == "fail"
 }
+
+priv fn times(s: str, n: u64) -> str { let out: str = ""; for _i in 0..n { out.push(s) }; out }
+
+test "JSON nested deeper than a worker's stack is seen and survived" {
+    let deep: u64 = 60_000
+    let most = router.json.MOST_LEVELS
+    for (open, core, close) in [("[", "1", "]"), ("{\"content\":", "1", "}"), ("{\"parts\":[", "1", "]}"), ("{\"x\":", "\"a\"", "}"), ("{\"steps\":[", "1", "]}"), ("{\"error\":", "1", "}"), ("{\"functionResponse\":{\"parts\":[", "1", "]}}")] {
+        let levels: u64 = 0
+        for c in std.bytes.of_str(open) { if c == '[' || c == '{' { levels += 1 } }
+        let fits = std.bytes.of_str("${times(open, most / levels)}$core${times(close, most / levels)}")
+        assert !router.json.deeper(fits, most) && router.json.valid(fits)
+        assert router.json.deeper(std.bytes.of_str("${times(open, most / levels + 1)}$core"), most)
+        let nest = "${times(open, deep / levels)}$core${times(close, deep / levels)}"
+        let _v = router.json.valid(std.bytes.of_str(nest))
+        // Whole walks are quadratic in the depth, so what is walked is only just deeper than the stack holds.
+        let less = "${times(open, 8_000 / levels)}$core${times(close, 8_000 / levels)}"
+        assert router.json.compact(std.bytes.of_str(less)) is .None
+        let _m = router.fault.missing_in(less, "opus")
+        for (format, body) in [("claude", "{\"messages\":[{\"role\":\"user\",\"content\":$less}],\"system\":$less}"), ("openai-response", "{\"input\":$less}"), ("gemini", "{\"contents\":[{\"role\":\"user\",\"parts\":[$less]}]}"), ("interactions", "{\"input\":$less}"), ("openai", "{\"messages\":[{\"role\":\"user\",\"content\":$less}]}")] {
+            let request = router.session.Request { headers: [], body: std.bytes.of_str(body), format: format.clone(), caller_scope: "me", execution: "" }
+            let _i = router.session.implied(request)
+            let _t = router.turns.trail(router.turns.read(format, request.body))
+            let _s = router.signed.marks(format, request.body)
+        }
+    }
+    assert (try router.pattern.compile("${times("(", 100_000)}a")) is .Err(_)
+}
+
+test "brackets in text don't count as nesting, however the text is broken" {
+    let most = router.json.MOST_LEVELS
+    assert !router.json.deeper(std.bytes.of_str("{\"a\":\"${times("[", 2_000)}\",\"b\\\"${times("{", 2_000)}\":1}"), most)
+    assert !router.json.deeper(std.bytes.of_str(times("[1],{\"a\":[]},", 2_000)), most)
+    // A quote inside a bare word hides what follows from one way of reading, and not from the other.
+    assert router.json.deeper(std.bytes.of_str("{\"a\":1\",\"b\":${times("[", 2_000)}"), most)
+}
