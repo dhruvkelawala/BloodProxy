@@ -68,6 +68,8 @@ pub struct Trade {
     /// What the spare file holds, to go where the file is.
     pub spare: Vec<u8>
     priv end: Traded = .Failed
+    /// Somebody left the spare file behind, and nobody has another copy of it.
+    priv found: bool = false
     /// The last swap said that it worked.
     priv sure: bool = false
     priv turns: u32 = 0
@@ -82,15 +84,34 @@ pub fn Trade.begin(there: Option<Vec<u8>>, text: Vec<u8>, slip: Slip = .None) ->
 
 priv fn digest(b: Vec<u8>) -> str { std.enc.hex_32(std.crypto.sha256(b))[0..12].clone() }
 const SPARE: str = ".swap-"
+/// Stands for the digest of a file that isn't there.
+const NOTHING: str = "000000000000"
 /// The ending of the spare file's name.
-pub fn Trade.name(t: Trade) -> str { "$SPARE${digest(t.text)}-${match t.there { .Some(b) => digest(b), .None => "000000000000" }}" }
+pub fn Trade.name(t: Trade) -> str { "$SPARE${digest(t.text)}-${match t.there { .Some(b) => digest(b), .None => NOTHING.clone() }}" }
+
+/// Whether a file's name ends as `Trade.name` ends one. Anything else beside an account is the owner's own.
+priv fn is_spare(end: str) -> bool {
+    if end.len() != SPARE.len() + 25 || !end.starts_with(SPARE) { return false }
+    for i in SPARE.len()..end.len() {
+        let c = end.byte(i)
+        if if i == SPARE.len() + 12 { c != '-' } else { !std.text.is_ascii_digit(c) && !(c >= 'a' && c <= 'f') } { return false }
+    }
+    true
+}
+/// The account file that a spare one was to become, if there was none before it: a first sign-in.
+pub fn first_of(name: str) -> Option<str> {
+    let long = SPARE.len() + 25
+    if name.len() <= long || !name.is_char_boundary(name.len() - long) { return .None }
+    let (front, end) = (name[0..name.len() - long].clone(), name[name.len() - long..name.len()].clone())
+    if is_spare(end) && end.ends_with("-$NOTHING") { .Some(front) } else { .None }
+}
 
 /// What to do about a spare file somebody left behind, given the ending of its name and what it and the
 /// file hold now.
 pub fn Trade.mend(name: str, spare: Vec<u8>, file: Option<Vec<u8>>) -> Trade {
-    let t = Trade { step: .Drop, text: spare.clone(), there: file.clone(), spare: spare.clone(), end: .Done }
-    let (new, old) = if name.len() == SPARE.len() + 25 && is_ascii(name) { (name[SPARE.len()..SPARE.len() + 12].clone(), name[SPARE.len() + 13..name.len()].clone()) } else { ("", "") }
-    let (its, now) = (digest(spare), match file { .Some(b) => digest(b), .None => "000000000000" })
+    let t = Trade { step: .Drop, text: spare.clone(), there: file.clone(), spare: spare.clone(), end: .Done, found: true }
+    let (new, old) = if is_spare(name) { (name[SPARE.len()..SPARE.len() + 12].clone(), name[SPARE.len() + 13..name.len()].clone()) } else { ("", "") }
+    let (its, now) = (digest(spare), match file { .Some(b) => digest(b), .None => NOTHING.clone() })
     if its == new { if now == old && old != new { t.step = if file is .Some(_) { .Swap } else { .Link } } }
     else if its == old || its == now {}
     // Somebody's file was displaced by ours, and ours is still there. If ours was the same as the one
@@ -108,14 +129,16 @@ priv fn is_sign_in(b: Vec<u8>) -> bool {
 }
 
 priv fn Trade.quit(mut t: Trade, end: Traded) { t.end = end; t.step = .Drop }
+/// The spare file didn't get the account's name. Whoever staged it still has what's in it, and otherwise it stays.
+priv fn Trade.miss(mut t: Trade) { if t.found { t.step = .Over(.Failed) } else { t.quit(.Failed) } }
 
 pub fn Trade.hear(mut t: Trade, h: TradeHeard) {
     match t.step {
         .Stage => if h is .Did { t.step = if t.there is .None { .Link } else if t.slip is .SavesBlindly { .Swap } else { .Look } } else { t.quit(.Failed) },
         .Look => match h { .File(now) => if now == t.there { t.step = .Swap } else { t.quit(.Overtaken) }, _ => t.quit(.Failed) },
-        .Link => if h is .CantSwap { t.step = .Rename } else { t.quit(match h { .Did => .Done, .Exists => .Overtaken, _ => .Failed }) },
+        .Link => if h is .CantSwap { t.step = .Rename } else if h is .Did { t.quit(.Done) } else if h is .Exists { t.quit(.Overtaken) } else { t.miss() },
         .Swap => { if h is .CantSwap { t.step = .Rename } else { t.sure = h is .Did; t.step = .Check } },
-        .Rename => if h is .Did { t.step = .Over(.Done) } else { t.quit(.Failed) },
+        .Rename => if h is .Did { t.step = .Over(.Done) } else { t.miss() },
         .Check => t.check(h),
         .Keep => t.step = .Over(.Done),
         .Drop => t.step = .Over(t.end),
@@ -193,14 +216,14 @@ pub fn replace(path: str, there: Option<str>, text: str) -> Traded needs { std.s
 pub fn mend(path: str) needs { std.sys.Fs } {
     let dir = std.path.parent(path) ?? "."
     let parts = path.split("/")
-    let leaf = "${parts[parts.len() - 1]}$SPARE"
+    let leaf = parts[parts.len() - 1].clone()
     let all = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
     for e in all {
-        if !e.name.starts_with(leaf) { continue }
+        if !e.name.starts_with(leaf) || !is_spare(e.name[leaf.len()..e.name.len()]) { continue }
         let spare = std.path.join(dir, e.name)
         let .File(.Some(held)) = read_bytes(spare) else { continue }
         let .File(now) = read_bytes(path) else { continue }
-        let t = Trade.mend(e.name[leaf.len() - SPARE.len()..e.name.len()].clone(), held, now)
+        let t = Trade.mend(e.name[leaf.len()..e.name.len()].clone(), held, now)
         let _ = t.run(path, spare)
     }
 }

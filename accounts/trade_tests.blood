@@ -123,3 +123,77 @@ test "a refresh finds a sign-in that arrives after its last look, on the real di
         assert !left.any({ e => e.name.contains(".swap-") })
     }
 }
+
+test "only a file with a name that this package gives is taken for a spare" {
+    let ours = accounts.Trade.begin(.Some(std.bytes.of_str(file("old"))), std.bytes.of_str(file("new"))).name()
+    let account = file("somebody's")
+    for (end, held) in [(".swap-copy.json", account.clone()), (".swap-old.json", "{"), (".swap-", ""), ("$ours.json", account.clone()), ("$ours~", "x"), (std.text.upper(ours), account.clone()), (".swap-${ours[6..18]}_${ours[19..31]}", account.clone()), (".swap-zzzzzzzzzzzz-000000000000", "{")] {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/auth")?
+            std.sys.write_text(PATH, file("old"))?
+            std.sys.write_text("$PATH$end", held)?
+            assert accounts.Folder.at("/auth").edit("claude-me.json", [("note", .Some(accounts.text_value("mine")))]) is .Ok(_)
+            assert std.sys.Fs.read_text("$PATH$end")? == held
+            let k = accounts.Keeper.open("/auth", accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            assert std.sys.Fs.read_text("$PATH$end")? == held && token_now() == "old"
+        }
+    }
+}
+
+test "a first sign-in that a crash cut off is there at the next start" {
+    for stop in 0..4u64 {
+        for running in [false, true] {
+            provide { std.sys.MemFs } {
+                std.sys.Fs.make_dir_all("/auth")?
+                let early = accounts.Keeper.open("/auth", accounts.Policy {})?
+                defer accounts.Keeper.close(move early)
+                let t = accounts.Trade.begin(.None, std.bytes.of_str(file("first")))
+                let spare = "$PATH${t.name()}"
+                for _i in 0..stop { let h = t.perform(PATH, spare); t.hear(h) }
+                let late = accounts.Keeper.open(if running { "/nowhere" } else { "/auth" }, accounts.Policy {}) catch { std.sys.IoError { .. } => { early.reload()?; assert early.all().len() == (if stop == 0 { 0u64 } else { 1 }); continue } }
+                defer accounts.Keeper.close(move late)
+                assert late.all().len() == (if stop == 0 { 0u64 } else { 1 }) && !names().any({ n => n.contains(".swap-") })
+                if stop > 0 { assert token_now() == "first" }
+            }
+        }
+    }
+    // Half of one is no sign-in, and an account that the owner has removed doesn't come back.
+    for (there, held) in [("", file("first")[0..40].clone()), ("old", file("new"))] {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/auth")?
+            let t = accounts.Trade.begin(if there == "" { .None } else { .Some(std.bytes.of_str(file(there))) }, std.bytes.of_str(file(if there == "" { "first" } else { "new" })))
+            std.sys.write_text("$PATH${t.name()}", held)?
+            let k = accounts.Keeper.open("/auth", accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            assert k.all().len() == 0 && !std.sys.Fs.exists(PATH)?
+        }
+    }
+}
+
+/// A disk that won't give a file its name just now.
+pub layer Stiff: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(_a: std.path.OsPath, _b: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EIO, "") }
+    ..
+}
+test "a first sign-in that was cut off survives a disk that fails while it's put in its place" {
+    // Nobody else has it: its code is used up, and whoever staged it is gone.
+    let fine = std.sim.SimFsFaults { eio_at: 0, space: 0 }
+    for at in 0..12u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/auth")?
+            let t = accounts.Trade.begin(.None, std.bytes.of_str(file("first")))
+            assert t.perform(PATH, "$PATH${t.name()}") is .Did
+            if at == 0 { provide { Stiff } { let k = accounts.Keeper.open("/auth", accounts.Policy {})?; assert k.all().len() == 0; accounts.Keeper.close(move k) } }
+            else {
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, ..fine })
+                let k = accounts.Keeper.open("/auth", accounts.Policy {})?
+                accounts.Keeper.close(move k)
+                std.sim.Disk.faults(fine)
+            }
+            let k = accounts.Keeper.open("/auth", accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            assert k.all().len() == 1 && token_now() == "first"
+        }
+    }
+}
