@@ -8,7 +8,7 @@ CMD starts the other proxy; {config} stands for the config file. The default is 
 `--other go` judges Go against itself, which has to come out all the same, or the judge is wrong.
 Exits 0 when every scene matches, apart from the differences `meant` gives a reason for.
 """
-import argparse, concurrent.futures as cf, fnmatch, hashlib, http.client, json, os, pathlib, random, re, signal, socket, subprocess, sys, tempfile, threading, time
+import argparse, concurrent.futures as cf, fcntl, fnmatch, gzip, hashlib, http.client, json, os, pathlib, random, re, signal, socket, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 from world import *
 
@@ -164,11 +164,16 @@ GEMINI = {"contents": [{"role": "user", "parts": [{"text": "hello"}]}]}
 GEN = "/v1beta/models/gemini-4-neon:"
 
 
+PORTS = []
 def free_port():
     """A port nobody listens on, from below the ones the system gives to outgoing connections: one of those could
-    take it before the proxy does."""
+    take it before the proxy does. Two judges may run at once, so a lock keeps it for this one."""
     while True:
         port = random.SystemRandom().randrange(20_000, 45_000)
+        lock = open(pathlib.Path(tempfile.gettempdir()) / f"judge-port-{port}", "w")
+        try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError: lock.close(); continue
+        PORTS.append(lock)
         with socket.socket() as s:
             try: s.bind(("127.0.0.1", port)); return port
             except OSError: pass
@@ -685,6 +690,14 @@ def google_pauses_twice(p):
             p.world.script.clear(); p.world.push_google(*[("status", 200, x) if whole else events_of(x) for x in parts])
             r = gemini_chat(p, not whole); out.append({"status": [r["status"], [w.decode() for w in (b"FIRST", b"SECOND", b"LAST", b"error", b"[DONE]") if w in r["body"]]]})
     return out
+# The owner tests an account and puts another login in its file before the answer comes.
+@scene(logins=(("claude-a", "claude"),), only=("client",))
+def an_account_is_replaced_while_it_is_tested(p):
+    held = p.world.hangs["/v1/messages"] = threading.Event()
+    with cf.ThreadPoolExecutor(1) as pool:
+        r = pool.submit(p.call, "POST", "/v8/management/credentials/verify", {"name": "claude-a.json", "model": "claude-opus-5-6"}, ADMIN)
+        within(3, lambda: p.world.work()); put_login(p, "claude-a", "claude-c", "claude"); time.sleep(0.8); held.set()
+        return [{"status": r.result()["status"]}, account_state(p, "inference_verified")]
 # A limit met just before the stop is still known after the next start.
 @scene(logins=(("claude-a", "claude"), ("claude-b", "claude")), swap=(("routing:", "routing:\n  cooldown:\n    save-cooldown-status: true"),), only=("client",))
 def limits_outlast_a_restart(p):
@@ -735,6 +748,19 @@ def rules(kind, protocol, params): return dict(swap=(("requests:", "requests:\n 
 def defaults_give_way_to_what_was_asked(p): return [p.call("POST", "/v1/chat/completions", {**CHAT, "model": "claude-opus-5-6", "max_completion_tokens": 42}), p.call("POST", "/v1/messages", {"model": "claude-opus-5-6", "max_tokens": 50, "top_k": 3, "messages": [{"role": "user", "content": "hello"}]}, {**KEY, "anthropic-version": "2023-06-01"})]
 @scene(**rules("override", "claude", {"betas": ["made-up-beta"]}))
 def a_rule_puts_betas_in_the_body(p): return [claude(p, stream=False)]
+@scene(**rules("override", "claude", {"speed": "fast"}))
+def a_rule_needs_a_beta(p): return [claude(p), claude(p, stream=False)]
+def as_stream(events): return b"".join(f"event: {k}\ndata: {json.dumps(v)}\n\n".encode() for k, v in events)
+@scene(logins=(("claude-a", "claude"),), only=("client",))
+def claude_packed_without_a_word(p):
+    p.world.push(CLAUDE, ("raw", gzip.compress(as_stream(claude_events("claude-opus-5-6"))), "text/event-stream")); return [claude(p)]
+# Who started a thread before a restart has to start it over.
+@scene(logins=(("claude-a", "claude"),), only=("client",))
+def a_thread_outlives_the_proxy(p):
+    ask = lambda t: p.call("POST", "/v1/messages", message(stream=False, thread=t), {**claude_code(), "anthropic-beta": claude_code()["anthropic-beta"] + ",message-threads-2026-08-12"})
+    first = ask({"type": "create"}); on = {"type": "continue", "previous_message_id": json.loads(first["body"]).get("id", "")}
+    out = [first, ask(on)]; p.stop(); p.log.close(); p.start()
+    return out + [ask(on)]
 @scene(swap=(("requests:", "upstream:\n  claude:\n    disable-cloaking-model-list: true\nrequests:"),))
 def other_models_by_their_own_names(p): return [p.call("GET", path, headers={**KEY, "anthropic-version": "2023-06-01"}) for path in ("/v1/models", "/v1/models/gpt-6.1-sol", "/v1/models/claude-opus-5-6")]
 @scene()

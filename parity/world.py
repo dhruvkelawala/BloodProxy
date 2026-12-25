@@ -153,6 +153,8 @@ class World:
             if kind == "hangup": h.close_connection = True; h.connection.close(); return
             if kind == "cut": return self.stream(h, act[1], cut=True)
             if kind == "events": return self.stream(h, act[1])
+            if kind == "torn":   # the connection breaks after these bytes, in the middle of an event perhaps
+                h.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n" % (len(act[1]), act[1])); h.wfile.flush(); time.sleep(0.2); h.close_connection = True; h.connection.close(); return
             if kind == "raw": return self.reply(h, 200, act[1], act[2])
             if kind == "twice":  # an answer, and the same again right behind its last byte, before the connection is used again
                 body = json.dumps(act[1]).encode(); head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body)
