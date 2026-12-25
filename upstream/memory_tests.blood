@@ -169,7 +169,44 @@ test "a thread keeps the betas of its first turn" {
     }
     let strict = thread_request("message-threads-2026-08-12", on.replace("@", ""))
     assert (try join_thread(mut strict, "m1", .Some(p.clone()), "", Shape { strip: ["effort-2025-11-24"] })) is .Err(_)
-    // Claude Code says everything each time, so a restart of the proxy doesn't cost it the thread.
+    // Claude Code may have declared a beta in the first turn's body alone, so it has to start over too, as in Go.
     let own = thread_request("message-threads-2026-08-12", on.replace("@", ""))
-    assert (try join_thread(mut own, "m1", .None, "", Shape { caller: Caller { native: true } })) is .Ok(_)
+    assert (try join_thread(mut own, "m1", .None, "", Shape { caller: Caller { native: true } })) is .Err(r) && r.status == 409
+}
+
+test "an answer that comes only at the very end of a GPT model's stream reaches a Claude client" {
+    let body: str = "data: $START\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"final-words\"}]}]}}\n\n"
+    let r = run_through(5, body, [])
+    assert r.failure == "" && r.text.contains("message_stop")
+    assert r.text.contains("final-words")
+}
+
+test "one source cited in two parts of an answer is cited twice" {
+    let n = note("0", "2", "https://a")
+    let item: str = "{\"type\":\"message\",\"id\":\"t\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ab\",\"annotations\":[$n]},{\"type\":\"output_text\",\"text\":\"cd\",\"annotations\":[$n]}]}"
+    let out = chat_of([START.clone(), "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"t\",\"type\":\"message\"}}", "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":$item}", "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[$item]}}"])
+    let ok = cited(out, false) == [("https://a", "ab"), ("https://a", "cd")]
+    assert ok
+}
+
+test "a thread of Claude Code's doesn't lose a beta that it declared once, not after a restart either" {
+    let h: Vec<(str,str)> = [("User-Agent","claude-cli/2.1.354 (external, cli)"),("X-App","cli"),("Anthropic-Beta","claude-code-20250219,message-threads-2026-08-12")]
+    let base: str = "{\"model\":\"claude-opus-5-6\",\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\\",\\\"account_uuid\\\":\\\"\\\",\\\"session_id\\\":\\\"aaaaaaaa-0000-4000-8000-000000000001\\\"}\"},\"stream\":true,\"max_tokens\":32000,\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],"
+    let a: str = "$base\"thread\":{\"type\":\"create\"},\"betas\":[\"effort-2025-11-24\"]}"
+    let b: str = "$base\"thread\":{\"type\":\"continue\",\"previous_message_id\":\"m1\"}}"
+    let shape = Shape { caller: claude_caller(h, a, false), stream: true }
+    assert shape.caller.native && claude_caller(h, b, false).native
+    let first = claude_native(h, a, "claude-opus-5-6", account("", ""), shape) catch { Refused { .. } => { assert false; return } }
+    let next = claude_native(h, b, "claude-opus-5-6", account("", ""), shape) catch { Refused { .. } => { assert false; return } }
+    let p = join_thread(mut first, "", .None, "", shape) catch { Refused { .. } => { assert false; return } }
+    assert p.betas.contains("effort-2025-11-24")
+    match try join_thread(mut next, "m1", .None, "", shape) { .Err(r) => { assert r.status == 409 }, .Ok(q) => { assert q.betas.contains("effort-2025-11-24") } }
+}
+
+test "a request on a login has a login's beta, whatever its token looks like" {
+    let who = account("synthetic", "")
+    who.login = true
+    let h = claude_headers([], json("{}"), [], who, Shape { caller: Caller { native: true } })
+    let ok = header(h,"anthropic-beta").contains(OAUTH_BETA)
+    assert ok
 }

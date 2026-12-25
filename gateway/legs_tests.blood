@@ -1,0 +1,38 @@
+/// Answers in parts and in packages.
+namespace gateway
+
+test "a pause is noticed in an event of several lines" {
+    let s: str = "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"words\"}]},\ndata: \"finishReason\":\"CONTINUATION\",\"continuationToken\":\"next\"}]}}\n\n"
+    let f = google.response.Relay.new(.OpenAi,google.names.Names {},"","s")
+    let step = f.push(s)
+    assert step.broken is .None && f.continuation() == "next"
+    let got = pause_of(payloads(s,true))
+    assert got.1 && got.0 == "next"
+}
+
+test "tokens are counted in events of several lines" {
+    let f = Flow.of_google(google.response.Relay.new(.OpenAi,google.names.Names {},"","s"),true)
+    let out = std.bytes.Bytes.new()
+    let _ = f.feed("data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"one\"}]},\"finishReason\":\"CONTINUATION\",\"continuationToken\":\"next\"}],\ndata: \"usageMetadata\":{\"promptTokenCount\":9,\"candidatesTokenCount\":4,\"totalTokenCount\":13}}}\n\n", 0, mut out)
+    f.next_part(mut out)
+    assert f.continuation() == "next"
+    let _ = f.feed("data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"two\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":9,\"candidatesTokenCount\":4,\"totalTokenCount\":13}}}\n\n", 0, mut out)
+    f.next_part(mut out)
+    f.finish(.None,0,mut out)
+    assert f.broken is .None && upstream.text_of(out).contains("two")
+    assert upstream.text_of(out).contains("\"completion_tokens\":8")
+}
+
+test "gzip that nobody announced is unpacked, wherever it's cut, and anything else goes through as it is" {
+    let plain: Vec<u8> = std.bytes.of_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+    let packed = std.compress.gzip.compress(plain)
+    for size in [1u64, 2, 7, 4096] {
+        for (given, broken) in [(plain.clone(), false), (packed.clone(), false), (packed.slice(0, packed.len() - 9), true), ([0x1fu8], false), ([0x1f, 'x'], false)] {
+            let u = Unpacker {}
+            let got: Vec<u8> = []
+            let at: u64 = 0
+            while at < given.len() { let end = std.num.min(at + size, given.len()); got.append_cloned(u.take(given.view_of()[at..end]) catch { Garbled {} => { assert false; return } }); at = end }
+            match try u.finish() { .Ok(rest) => { got.append_cloned(rest); assert !broken && got == (if given == packed { plain } else { given }) }, .Err(_) => { assert broken } }
+        }
+    }
+}

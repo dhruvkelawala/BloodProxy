@@ -16,17 +16,16 @@ pub struct Flow {
     /// What ended Google's answer badly.
     pub broken: Option<google.response.Broken> = .None
     priv spoke: bool = false
-    /// For a chat answer that may come in parts: the tokens of the parts before this one, the last count in
-    /// this one, and the start of a line whose end hasn't come.
+    /// For a chat answer that may come in parts: the tokens of the parts before this one, and the last count in
+    /// this one.
     priv sums: bool = false
     priv before: Spent = Spent {}
     priv count: str = ""
-    priv held: std.bytes.Bytes
     pub recalled: Recalled = Recalled {}
 }
 
 pub fn Flow.new(lane: Lane, headers: Vec<(str, str)>, body: [u8], asked: str) -> Flow {
-    let f = Flow { lane, held: std.bytes.Bytes.new() }
+    let f = Flow { lane }
     match lane {
         .Claude => f.claude.push(if upstream.thread_from(body) is .Some(_) { upstream.ClaudeStream.of_thread() } else { upstream.ClaudeStream.new() }),
         .ClaudeChat => f.claude_chat.push(upstream.ClaudeChatStream.new(body, asked)),
@@ -39,7 +38,7 @@ pub fn Flow.new(lane: Lane, headers: Vec<(str, str)>, body: [u8], asked: str) ->
     f
 }
 /// `in_parts` when this proxy itself asks on for what Google paused.
-pub fn Flow.of_google(relay: google.response.Relay, in_parts: bool = false) -> Flow { let f = Flow { lane: .Google, held: std.bytes.Bytes.new(), sums: in_parts }; f.google.push(relay.clone()); f }
+pub fn Flow.of_google(relay: google.response.Relay, in_parts: bool = false) -> Flow { let f = Flow { lane: .Google, sums: in_parts }; f.google.push(relay.clone()); f }
 
 priv fn take(mut f: Flow, step: google.response.Step, mut out: std.bytes.Bytes) -> bool {
     for s in step.send { out.push_str(s); f.spoke = true }
@@ -47,41 +46,23 @@ priv fn take(mut f: Flow, step: google.response.Step, mut out: std.bytes.Bytes) 
     true
 }
 
-/// The lines that end in this chunk, with each count of tokens raised by those of the parts before. A line
-/// ends with CR, LF or both, as in `google`'s frames; after a CR, the LF counts as a line with nothing in it.
-/// Each byte is looked at once, however long its line is.
-priv fn Flow.counted_on(mut f: Flow, chunk: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = []
-    let from: u64 = 0
-    for i in 0..chunk.len {
-        if chunk[i] != '\n' && chunk[i] != '\r' { continue }
-        if f.held.len() == 0 { out.append_cloned(f.counted_line(chunk[from..i])) } else {
-            f.held.push_bytes(chunk[from..i])
-            let line = std.bytes.Bytes.into_vec(std.mem.replace(mut f.held, std.bytes.Bytes.new()))
-            out.append_cloned(f.counted_line(line))
-        }
-        out.push(chunk[i])
-        from = i + 1
-    }
-    f.held.push_bytes(chunk[from..chunk.len])
-    out
-}
-priv fn Flow.counted_line(mut f: Flow, line: [u8]) -> Vec<u8> {
-    let text = upstream.text_of(line)
-    if !text.starts_with("data:") || !text.contains("sage") { return line.to_vec() }
-    let payload = text[5..text.len()].trim().clone()
+/// The payloads that this chunk completes, with each count of tokens raised by those of the parts before.
+priv fn Flow.counted_on(mut f: Flow, chunk: [u8]) -> Vec<str> { let out: Vec<str> = []; for p in f.google[0].split(chunk) { out.push(f.counted(p)) }; out }
+priv fn Flow.counted(mut f: Flow, payload: str) -> str {
+    if !payload.contains("sage") { return payload.clone() }
     let u = usage_text(payload)
-    if u == "" { return line.to_vec() }
+    if u == "" { return payload.clone() }
     f.count = payload.clone()
-    if !f.before.any { return line.to_vec() }
+    if !f.before.any { return payload.clone() }
     let sum = f.before
     sum.add([payload.clone()])
-    std.bytes.of_str("data: ${sum.onto(payload)}")
+    sum.onto(payload)
 }
 /// This part is over. What it used counts towards the next one's.
 pub fn Flow.next_part(mut f: Flow, mut out: std.bytes.Bytes) {
     if !f.sums { return }
-    if f.held.len() > 0 { let step = f.google[0].push(f.counted_on("\n")); let _ = take(mut f, step, mut out) }
+    let last = f.counted_on("\n")
+    if last.len() > 0 { let step = f.google[0].run(last); let _ = take(mut f, step, mut out) }
     if f.count != "" { f.before.add([f.count.clone()]); f.count = "" }
 }
 
@@ -109,7 +90,7 @@ pub fn Flow.feed(mut f: Flow, chunk: [u8], now_s: i64, mut out: std.bytes.Bytes)
         .CodexChat => f.codex_chat[0].feed(chunk, now_s, mut out),
         .CodexMessages => f.codex_messages[0].feed(chunk, now_s, mut out),
         .Google => {
-            let step = if f.sums { let whole = f.counted_on(chunk); f.google[0].push(whole) } else { f.google[0].push(chunk) }
+            let step = if f.sums { let all = f.counted_on(chunk); f.google[0].run(all) } else { f.google[0].push(chunk) }
             if step.broken is .Some(b) { let whole = b.clone(); whole.message = as_sent(chunk, b.message); step.broken = .Some(whole) }
             take(mut f, step, mut out)
         },

@@ -234,6 +234,33 @@ test "limits that the disk wouldn't take are written down as soon as it does" {
     }
 }
 
+test "threads go on after a restart, with their betas and on their account" {
+    let of = std.bytes.of_str("config-version: 8\nserver: {port: 1}\naccess: {api-keys: [k]}\n")
+    let .Ok(s) = gateway.read_config(of) else { assert false; return }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/auth")?
+        let now: i64 = 1_790_000_000_000_000_000
+        provide { gateway.Desk.Live(of, s, ""), gateway.Log.Live } {
+            let f = gateway.ThreadFile { path: "/auth/threads" }
+            f.save()
+            assert !std.sys.Fs.exists("/auth/threads")?
+            gateway.Desk.keep_profile("scope", "m1", upstream.Profile { betas: "a,b", policy: "p" }, now / 1_000_000_000)
+            gateway.Desk.own_thread("me", "m1", "claude-a.json", now)
+            f.save()
+            assert !std.sys.Fs.read_text("/auth/threads")?.contains("scope\0")
+        }
+        let text = std.sys.Fs.read_text("/auth/threads")?
+        for (at, there) in [(now + 60_000_000_000, true), (now + 90_000_000_000_000, false), (now - 60_000_000_000, false)] {
+            provide { gateway.Desk.Live(of, s, "") } {
+                assert gateway.Desk.restore_threads(text, at)
+                assert (gateway.Desk.profile("scope", "m1", at / 1_000_000_000) == .Some(upstream.Profile { betas: "a,b", policy: "p" })) == there
+                assert gateway.Desk.saved_threads().contains("claude-a.json") == there
+                assert !gateway.Desk.restore_threads("nonsense", at)
+            }
+        }
+    }
+}
+
 test "usage records wait as long as the config says, whether or not more come in" {
     let of = { "config-version: 8\nserver: {port: 1}\naccess: {api-keys: [k]}\nobservability: {usage: {usage-statistics-enabled: true, redis-usage-queue-retention-seconds: 5}}\n" }
     let .Ok(s) = gateway.read_config(std.bytes.of_str(of)) else { assert false; return }

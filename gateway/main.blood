@@ -288,6 +288,9 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
     let s = r.settings
     let state = "${r.auth_dir}/blood-cooldowns.state"
     if s.routing.save_cooldown_status { let old: Option<str> = try std.sys.Fs.read_text(state); if old is .Some(text) { if !Desk.restore(text, gateway.seam.now_ns()) { Log.say("warn", "", "the saved cooldowns couldn't be read") } } }
+    let threads = "${r.auth_dir}/blood-threads.state"
+    let before: Option<str> = try std.sys.Fs.read_text(threads)
+    if before is .Some(text) { if !Desk.restore_threads(text, gateway.seam.now_ns()) { Log.say("warn", "", "the saved threads couldn't be read; clients have to start theirs over") } }
     // The host may allow fewer threads than asked for.
     let workers = std.num.max(std.num.min(WORKERS, std.num.min(std.tasks.Tasks.width(), std.tasks.Tasks.carrier_limit()).saturating_sub(24)), 4)
     let visits: std.sync.Channel<Parcel> = std.sync.Channel.unbounded<Parcel>()
@@ -301,7 +304,7 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
     // Whatever may wait for somebody else has a place of its own, so that it keeps nothing but itself waiting.
     std.tasks.for_n_unordered(crews + PLACES, crews + PLACES) { i =>
         match i {
-            0 => watch(r, d, k, state, crews, ends),
+            0 => watch(r, d, k, state, threads, crews, ends),
             1 => { nurse(k, .Claude, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
             2 => { nurse(k, .Codex, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
             3 => { nurse(k, .Antigravity, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
@@ -430,6 +433,18 @@ pub fn Cooldowns.save(mut c: Cooldowns) needs { Desk, Log, std.sys.Fs, std.sys.C
     c.failed = true
 }
 
+/// What the proxy knows of Claude's threads, in a file, so that they go on after a restart. Go keeps the same in
+/// its `kv.db`.
+pub struct ThreadFile { path: str, turn: u64 = 0, failed: bool = false }
+/// Writes it down if there's more of it.
+pub fn ThreadFile.save(mut f: ThreadFile) needs { Desk, Log, std.sys.Fs, std.sys.Clock } {
+    let turn = Desk.thread_turn()
+    if turn == f.turn { return }
+    if (try accounts.write_private(f.path, Desk.saved_threads())) is .Ok(_) { f.turn = turn; f.failed = false; return }
+    if !f.failed { Log.say("warn", "", "what's known of threads couldn't be saved") }
+    f.failed = true
+}
+
 @derive(Copy, Eq, Show)
 pub enum Parting { Stay, Leave, GiveUp }
 /// Whether a proxy that was told to stop may go, `past` milliseconds after its grace time, which is negative
@@ -443,17 +458,18 @@ pub fn parting(past: i64, done: bool, at_stake: bool) -> Parting {
 }
 
 /// Follows the config and the account folder, and hears the signals until the very end.
-priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, crews: u64, ends: Ends) needs { Around } {
+priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, threads: str, crews: u64, ends: Ends) needs { Around } {
     let told: u32 = 0
     let config = Follower {}
     let folder = look_at(r.auth_dir)
     let looked = accounts.steady_ms()
     let limits = Cooldowns { path: state.clone() }
+    let notes = ThreadFile { path: threads.clone(), turn: Desk.thread_turn() }
     let end = 0i64
     loop {
         let now_told = pipe.Bridge.told_to_stop()
         let heard = now_told > told
-        if (heard && Front.stopping()) || now_told > told + 1 { limits.save(); Log.say("warn", "", "told twice: stopping now"); pipe.Bridge.quit(130) }
+        if (heard && Front.stopping()) || now_told > told + 1 { limits.save(); notes.save(); Log.say("warn", "", "told twice: stopping now"); pipe.Bridge.quit(130) }
         told = now_told
         if heard {
             let grace = std.num.clamp(Desk.plan().drain_s, 0, 1_000_000_000)
@@ -469,6 +485,7 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, 
             if how is .Stay { std.sys.Clock.sleep(std.time.millis(20)); continue }
             // Every answer is over, and what the last ones taught counts too.
             limits.save()
+            notes.save()
             if how is .GiveUp { Log.say("warn", "", "a sign-in's token never came; leaving without it") }
             Log.say("info", "", "stopped")
             // Whoever is waiting for a download or a list has nothing to lose, and isn't waited for.
@@ -484,6 +501,7 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, 
                 match try k.reload() { .Ok(_) => { seat_everyone(k); Log.say("info", "", "accounts read again: ${k.all().len()}") }, .Err(_) => Log.say("warn", "", "the account folder can't be read; the accounts stay as they were") }
             }
             limits.save()
+            notes.save()
         }
         std.sys.Clock.sleep(std.time.millis(50))
     }

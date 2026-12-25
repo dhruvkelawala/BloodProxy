@@ -8,9 +8,9 @@ namespace upstream
 /// A login or key to send with. It has no `Show`, so it can't end up in a log by accident.
 pub struct Account {
     priv token: str
-    /// A Claude login rather than an API key, by the look of its token. It decides the login's beta.
+    /// A Claude login rather than an API key, by the look of its token.
     pub oauth: bool
-    /// The token came from a sign-in, whatever it looks like, so it's sent as one.
+    /// The token came from a sign-in, whatever it looks like, so it's sent as one, with a login's beta.
     pub login: bool = false
     pub base_url: str
 }
@@ -20,6 +20,8 @@ pub struct Sending {
     pub url: str
     pub headers: Vec<(str, str)>
     pub body: std.bytes.Bytes
+    /// The betas that were in Claude's body and are in the header now, for `claude_again`.
+    pub lifted: Vec<str> = []
 }
 
 /// What a client request turned out to be.
@@ -332,7 +334,7 @@ pub fn claude_headers(client: Vec<(str, str)>, b: Json, lifted: Vec<str>, who: A
     if header(out, "Accept") == "" { out.push(("Accept", accept)) }
     if header(out, "Accept-Encoding") == "" { out.push(("Accept-Encoding", packed)) }
     if header(out, "User-Agent") == "" && shape.agent != "" { out.push(("User-Agent", shape.agent.clone())) }
-    let betas = claude_betas(client, b, lifted, who.oauth, shape)
+    let betas = claude_betas(client, b, lifted, who.oauth || who.login, shape)
     if betas != "" { out.push(("anthropic-beta", betas)) }
     out
 }
@@ -381,7 +383,7 @@ pub fn claude_body(mut d: Doc, source: [u8], from: str, model: str, headers: Vec
         else if ours {
             let (five_now, hour_now) = named_ttls(d.view())
             if !((five || five_now) && !hour_now && !hour) {
-                if who.oauth { hour_ttls(mut d, true) } else if hour_now { hour_ttls(mut d, false) }
+                if who.oauth || who.login { hour_ttls(mut d, true) } else if hour_now { hour_ttls(mut d, false) }
             }
         }
         if !explicit { order_ttls(mut d) }
@@ -413,10 +415,18 @@ priv fn clean_history(mut d: Doc, model: str) {
 /// edits the body on the operator's behalf goes between `claude_body` and this.
 pub fn claude_send(move d: Doc, client: Vec<(str, str)>, who: Account, shape: Shape) -> Sending {
     let lifted = lift_betas(mut d)
+    let own = lifted.clone()
     if shape.counting { lifted.push(COUNT_BETA.clone()) }
     let headers = claude_headers(client, d.view(), lifted, who, shape)
     let path: str = if shape.counting { "/v1/messages/count_tokens?beta=true" } else { "/v1/messages?beta=true" }
-    Sending { url: "${who.base_url}$path", headers, body: Doc.take(move d) }
+    Sending { url: "${who.base_url}$path", headers, body: Doc.take(move d), lifted: own }
+}
+
+/// A request that is ready to send, with its betas back in the body, for the owner's rules to change.
+pub fn claude_open(s: Sending) -> std.bytes.Bytes {
+    let d = doc(s.body)
+    if s.lifted.len() > 0 { let all: Vec<str> = []; for b in s.lifted { all.push(quoted(b, true)) }; let _ = d.put_raw("betas", "[${std.text.join(all, ",")}]") }
+    Doc.take(move d)
 }
 
 /// What Claude Code's own `/v1/messages` or `count_tokens` request becomes.

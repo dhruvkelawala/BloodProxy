@@ -86,6 +86,9 @@ priv struct Flying { id: str, provider: str, since_ms: i64 }
 priv struct Catalogue { id: str, catalog: Option<google.Catalog>, at_ms: i64, tried_ms: i64 }
 
 priv struct Book { router: router.Router, seats: Vec<Seat>, tallies: Map<str, Tally>, affinity: str }
+@derive(std.Json)
+priv struct Threads { version: u32 = 1, profiles: Vec<upstream.ThreadNote> = [], owners: Vec<router.Owner> = [] }
+
 priv struct Rest {
     flying: Vec<Flying> = []
     usage: Vec<(i64, str)> = []
@@ -94,6 +97,7 @@ priv struct Rest {
     catalogues: Vec<Catalogue> = []
     questions: Vec<Question> = []
     used: Vec<str> = []
+    thread_turn: u64 = 0
     accounts_changed: bool = false
     config_changed: bool = false
 }
@@ -191,6 +195,11 @@ pub shareable service Desk {
     fn release_account(id: str, now: i64) -> dashboard.Released
     fn saved(now: i64) -> str
     fn restore(text: str, now: i64) -> bool
+    /// What's known of Claude's threads, for the next start: with which betas each began, and on which account.
+    /// `thread_turn` goes up when there's more of it.
+    fn thread_turn() -> u64
+    fn saved_threads() -> str
+    fn restore_threads(text: str, now: i64) -> bool
 
     fn enter(id: str, provider: str, now_ms: i64)
     fn leave(id: str)
@@ -463,7 +472,7 @@ pub layer Desk.Live(file: Vec<u8>, first: settings.Settings, ca: str): Desk {
     fn resume(mut run: router.Run, now: i64) -> router.Step { book.with_mutex({ mut b => b.router.resume(mut run, now) }) }
     fn due_checks(now: i64) -> Vec<router.Probe> { book.with_mutex({ mut b => b.router.due_checks(now) }) }
     fn checked_one(c: router.Checked, now: i64) { book.with_mutex({ mut b => let _ = b.router.checked_one(c, now) }) }
-    fn own_thread(scope: str, message: str, id: str, now: i64) { book.with_mutex({ mut b => b.router.own_thread(scope, message, id, now) }) }
+    fn own_thread(scope: str, message: str, id: str, now: i64) { book.with_mutex({ mut b => b.router.own_thread(scope, message, id, now) }); rest.with_mutex({ mut r => r.thread_turn += 1 }) }
     fn own_continuation(scope: str, token: str, id: str, now: i64) { book.with_mutex({ mut b => b.router.own_continuation(scope, token, id, now) }) }
     fn count(id: str, ok: bool, asked: bool, now: i64) { book.with_mutex({ mut b => count_in(mut b, id, ok, asked, now) }) }
     fn begin_test() -> u64 { book.with_mutex({ mut b => b.router.begin_test() }) }
@@ -474,6 +483,15 @@ pub layer Desk.Live(file: Vec<u8>, first: settings.Settings, ca: str): Desk {
     fn release_account(id: str, now: i64) -> dashboard.Released { book.with_mutex({ mut b => let_go(mut b, "", id, now) }) }
     fn saved(now: i64) -> str { book.with_mutex({ mut b => b.router.saved(now) }) }
     fn restore(text: str, now: i64) -> bool { book.with_mutex({ mut b => b.router.restore(text, now) }) }
+    fn thread_turn() -> u64 { rest.with_mutex({ mut r => r.thread_turn }) }
+    fn saved_threads() -> str { std.json.encode(Threads { profiles: memory.with_mutex({ mut m => m.thread_notes() }), owners: book.with_mutex({ mut b => b.router.thread_owners() }) }) }
+    fn restore_threads(text: str, now: i64) -> bool {
+        let t: Threads = std.json.decode(text) catch { std.json.Bad { .. } => return false }
+        if t.version != 1 { return false }
+        memory.with_mutex({ mut m => m.take_notes(t.profiles, gateway.seam.seconds(now)) })
+        book.with_mutex({ mut b => b.router.take_owners(t.owners, now) })
+        true
+    }
 
     fn enter(id: str, provider: str, now_ms: i64) { rest.with_mutex({ mut r => r.flying.push(Flying { id: id.clone(), provider: provider.clone(), since_ms: now_ms }) }) }
     fn leave(id: str) { rest.with_mutex({ mut r => r.flying.retain({ f => f.id != id }) }) }
@@ -492,7 +510,7 @@ pub layer Desk.Live(file: Vec<u8>, first: settings.Settings, ca: str): Desk {
     fn keep_turn(key: str, turn: Vec<str>, now_s: i64) { memory.with_mutex({ mut m => m.keep_turn(key, turn, now_s) }) }
     fn forget_turns(key: str) { memory.with_mutex({ mut m => m.forget_turns(key) }) }
     fn profile(scope: str, message: str, now_s: i64) -> Option<upstream.Profile> { memory.with_mutex({ mut m => m.profile(scope, message, now_s) }) }
-    fn keep_profile(scope: str, message: str, p: upstream.Profile, now_s: i64) { memory.with_mutex({ mut m => m.keep_profile(scope, message, p, now_s) }) }
+    fn keep_profile(scope: str, message: str, p: upstream.Profile, now_s: i64) { memory.with_mutex({ mut m => m.keep_profile(scope, message, p, now_s) }); rest.with_mutex({ mut r => r.thread_turn += 1 }) }
 
     fn ask_first(p: router.Probe) -> u64 { rest.with_mutex({ mut r => first_to_ask(mut r.questions, p.account, p.number) }) }
     fn asked(p: router.Probe, answer: Told) { rest.with_mutex({ mut r => answered(mut r.questions, p.account, p.number, answer) }) }

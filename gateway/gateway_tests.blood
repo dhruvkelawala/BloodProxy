@@ -300,3 +300,25 @@ test "models of a Gemini API key are listed only where they're served" {
     let left = gateway.listed_for_others(all)
     assert left.len() == 2 && upstream.json(left[0].entry).get("id").is("b")
 }
+
+test "no rule names a model deep inside a request to Google" {
+    let p = payload("    override:\n      - models: [{name: \"gemini-*\"}]\n        params: {\"generationConfig.routingConfig.manualMode.modelName\": \"claude-opus-5\", \"generationConfig.topK\": 3}\n")?
+    let g = gateway.Job { kind: .Gemini, model: "gemini-4-neon", ..job("{}") }
+    let sent = google.request.through_antigravity("gemini-4-neon",google.json.known("{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}"),.Gemini,.Generate,"",google.Catalog {},google.request.Account { token: "synthetic", project: "p" },google.request.Ids { request: "r" },[])?.1
+    let body = upstream.json(gateway.apply_rules(p, std.bytes.of_str(sent.body), "antigravity", g, "gemini-4-neon"))
+    assert body.get("model").is("gemini-4-neon") && body.get("request.generationConfig.topK").int() == 3
+    assert !body.get("request.generationConfig.routingConfig.manualMode.modelName").exists()
+}
+
+test "a rule that makes a beta necessary or asks for one gets it into the header" {
+    for (rule, beta) in [("{speed: fast}", "fast-mode-2026-02-01"), ("{betas: [owner-beta-2026-01-01]}", "owner-beta-2026-01-01")] {
+        let p = payload("    override:\n      - models: [{name: \"claude-*\"}]\n        params: $rule\n")?
+        let body = "{\"model\":\"claude-opus-5-6\",\"max_tokens\":9,\"betas\":[\"mine-2026-01-01\"],\"messages\":[{\"role\":\"user\",\"content\":\"a\"}]}"
+        let who = upstream.account("", "")
+        let shape = upstream.Shape { stream: true }
+        let s = upstream.claude_native([], body, "claude-opus-5-6", who, shape)?
+        let out = gateway.ruled(s, .Some(p), job(body), "claude-opus-5-6", who, shape)
+        let betas = gateway.value_of(out.headers, "anthropic-beta")
+        assert betas.contains(beta) && betas.contains("mine-2026-01-01") == (rule == "{speed: fast}") && !upstream.json(out.body).get("betas").exists()
+    }
+}

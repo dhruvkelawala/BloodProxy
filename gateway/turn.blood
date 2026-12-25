@@ -229,7 +229,15 @@ priv fn from_sending(s: upstream.Sending, lane: Lane) -> Made { Made { url: s.ur
 
 priv fn refused(status: u32, message: str) -> router.failure.Failure { router.failure.Failure { status, text: message.clone(), request: true, sent: false } }
 
-fn make(job: Job, send: router.Send, seat: Seat, token: str) -> Made needs { Desk, std.sys.Clock, std.sys.Random } fails { router.failure.Failure } {
+/// The owner's rules on a request to Claude. They come before its betas move from the body to the header, so
+/// that a rule can ask for one, and one that a rule makes necessary is there.
+pub fn ruled(s: upstream.Sending, rules: Option<settings.Payload>, job: Job, model: str, who: upstream.Account, shape: upstream.Shape) -> upstream.Sending {
+    let .Some(p) = rules else { return s.clone() }
+    let body = apply_rules(p, upstream.claude_open(s).view_of().to_vec(), "claude", job, model)
+    upstream.claude_send(upstream.doc(body), job.headers, who, shape)
+}
+
+fn make(job: Job, send: router.Send, seat: Seat, token: str, rules: Option<settings.Payload> = .None) -> Made needs { Desk, std.sys.Clock, std.sys.Random } fails { router.failure.Failure } {
     if seat.provider == "claude" {
         let who = upstream.account(token, seat.base_url)
         who.login = seat.key == ""
@@ -237,10 +245,10 @@ fn make(job: Job, send: router.Send, seat: Seat, token: str) -> Made needs { Des
         let caller = if job.kind is .Messages | .Count { upstream.claude_caller(job.headers, job.body, counting) } else { upstream.Caller {} }
         let shape = upstream.Shape { caller, counting, stream: job.stream || !(job.kind is .Messages | .Count), agent: AGENT }
         return match job.kind {
-            .Chat => from_sending(upstream.claude_chat(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, .ClaudeChat),
-            .Responses => from_sending(upstream.claude_responses(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, .ClaudeResponses),
+            .Chat => from_sending(ruled(upstream.claude_chat(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, rules, job, send.model, who, shape), .ClaudeChat),
+            .Responses => from_sending(ruled(upstream.claude_responses(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, rules, job, send.model, who, shape), .ClaudeResponses),
             _ => {
-                let s = upstream.claude_native(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }
+                let s = ruled(upstream.claude_native(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, rules, job, send.model, who, shape)
                 let r = if counting { Recalled {} } else { recall_thread(job, seat, shape, mut s)? }
                 Made { recalled: r, ..from_sending(s, .Claude) }
             },
@@ -453,8 +461,8 @@ priv fn attempt(job: Job, send: router.Send, mut run: router.Run, mut out: Out, 
     }
     out.trace = "${local_stamp(gateway.seam.now_ns(), true)}-${seat.index}-${job.id}"
     if job.kind is .Count && seat.provider == "codex" { return count_here(job, send, mut out) }
-    let made = make(job, send, seat, token) catch { e => return failed(e) }
-    if plan.has_payload { made.body = apply_rules(Desk.settings().requests.payload, made.body, seat.provider, job, send.model) }
+    let made = make(job, send, seat, token, if plan.has_payload { .Some(Desk.settings().requests.payload) } else { .None }) catch { e => return failed(e) }
+    if plan.has_payload && seat.provider != "claude" { made.body = apply_rules(Desk.settings().requests.payload, made.body, seat.provider, job, send.model) }
     let mine = if job.kind is .Search { search_made(job, send, seat, token) } else { made }
     let t: u64 = 0
     loop {
@@ -496,7 +504,7 @@ priv fn carry(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made:
     }
     let headers = up.headers()
     if status < 200 || status > 299 {
-        let body = match read_all(up, job, mut out, plan, mut told) { .All(b) => b.clone(), .Gone => { out.cut(); return left() }, .Cut { had, .. } => had.clone() }
+        let body = match read_all(up, job, mut out, plan, mut told) { .All(b) => b.clone(), .Gone => { out.cut(); return left() }, .Cut { code: QUIET, .. } => return failed(went_quiet(false)), .Cut { had, .. } => had.clone() }
         made.recalled.refused(status, upstream.text_of(body))
         return failed(read_refusal(seat.provider, status, headers, body, gateway.seam.now_ns()))
     }
@@ -525,6 +533,7 @@ priv fn whole(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made:
     let body = given.clone()
     // Claude has been seen to send gzip without saying so.
     if body.len() > 2 && body[0] == 0x1f && body[1] == 0x8b { body = std.compress.gzip.decompress(body, LONGEST_WHOLE) catch { _ => given.clone() } }
+    else if body.len() > 4 && body[0] == 0x28 && body[1] == 0xb5 && body[2] == 0x2f && body[3] == 0xfd { body = std.compress.zstd.decompress(body, LONGEST_WHOLE) catch { _ => given.clone() } }
     let done: Vec<u8> = []
     let ran = made.ran_as.clone()
     let why: Option<upstream.Failure> = .None
@@ -710,8 +719,9 @@ priv enum Legs { Whole(Vec<u8>), Left, Failed(router.failure.Failure) }
 /// The payloads of one part: the body itself, or the events of one that came as a stream.
 priv fn payloads(body: [u8], events: bool) -> Vec<str> {
     if !events { return [upstream.text_of(body)] }
+    // One on several lines goes on as one line, which JSON doesn't mind.
     let out: Vec<str> = []
-    for l in upstream.text_of(body).lines() { if l.starts_with("data:") { out.push(l[5..l.len()].trim().clone()) } }
+    for p in google.response.payloads(body) { out.push(p.replace("\n", " ")) }
     out
 }
 /// Where a part paused: the last token in it, and whether Google said that it goes on.
@@ -799,17 +809,47 @@ priv fn Spent.payload(s: Spent) -> str {
 /// How one connection of a stream ended.
 pub enum Ending { Over, Left, Broke(i32) }
 
+pub struct Garbled {}
+/// Claude has been seen to send gzip without saying so, which shows only in the first two bytes.
+pub struct Unpacker { pub plain: bool = false, priv first: Vec<u8> = [], priv gzip: Vec<std.compress.gzip.Decoder> = [] }
+/// What these bytes come to, as far as that can be told by now.
+pub fn Unpacker.take(mut u: Unpacker, chunk: [u8]) -> Vec<u8> fails { Garbled } {
+    if u.plain { return chunk.to_vec() }
+    let all = chunk.to_vec()
+    if u.gzip.len() == 0 {
+        all = std.mem.take(mut u.first)
+        all.append_cloned(chunk.to_vec())
+        if all.len() == 0 || (all.len() == 1 && all[0] == 0x1f) { u.first = all; return [] }
+        if all[0] != 0x1f || all[1] != 0x8b { u.plain = true; return all }
+        u.gzip.push(std.compress.gzip.Decoder.new())
+    }
+    let out: Vec<u8> = []
+    let _ = u.gzip[0].push_bounded(all, 0, mut out) catch { _ => fail Garbled {} }
+    out
+}
+/// What was still to come when the bytes are over.
+pub fn Unpacker.finish(mut u: Unpacker) -> Vec<u8> fails { Garbled } {
+    if u.gzip.len() == 0 { return std.mem.take(mut u.first) }
+    let out: Vec<u8> = []
+    let _ = u.gzip[0].finish(mut out) catch { _ => fail Garbled {} }
+    out
+}
+
 /// Passes on what comes until the answer or the connection is over.
 fn pump(up: pipe.Upstream, mut flow: Flow, job: Job, headers: Vec<(str, str)>, shown: str, mut out: Out, plan: Plan, mut told: u64) -> Ending needs { Listening, Desk } {
     let heard = std.sys.Clock.now()
     let buf: [u8; 65_536] = [0; 65_536]
     let text = std.bytes.Bytes.new()
+    let un = Unpacker {}
     loop {
         match up.pull(out.fd, 250, mut buf) {
             .Bytes(n) => {
                 heard = std.sys.Clock.now()
                 text.clear()
-                let more = flow.feed(buf[0..n], gateway.seam.seconds(gateway.seam.now_ns()), mut text)
+                let more = if un.plain { flow.feed(buf[0..n], gateway.seam.seconds(gateway.seam.now_ns()), mut text) } else {
+                    let got = un.take(buf[0..n]) catch { Garbled {} => return .Broke(18) }
+                    got.len() == 0 || flow.feed(got, gateway.seam.seconds(gateway.seam.now_ns()), mut text)
+                }
                 flow.settle()
                 if text.len() > 0 { if !give(job, headers, shown, text, mut out, plan) { return .Left }; told = std.sys.Clock.now() }
                 if !more { finish_reading(up); return .Over }
@@ -819,7 +859,16 @@ fn pump(up: pipe.Upstream, mut flow: Flow, job: Job, headers: Vec<(str, str)>, s
                 keep_alive(job, mut out, plan, mut told)
                 if out.gone { return .Left }
             },
-            .End => return .Over,
+            .End => {
+                let got = un.finish() catch { Garbled {} => return .Broke(18) }
+                if got.len() > 0 {
+                    text.clear()
+                    let _ = flow.feed(got, gateway.seam.seconds(gateway.seam.now_ns()), mut text)
+                    flow.settle()
+                    if text.len() > 0 { if !give(job, headers, shown, text, mut out, plan) { return .Left } }
+                }
+                return .Over
+            },
             .ClientGone => return .Left,
             .Failed(code) => return .Broke(code),
         }
