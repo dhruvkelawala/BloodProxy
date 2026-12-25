@@ -145,6 +145,35 @@ test "the owner's payload rules change what goes out, and never where it goes" {
     }
 }
 
+test "only this proxy's own logs are ever counted or removed, and only while it writes there" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("logs")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        let big: Vec<u8> = []
+        for _i in 0..1_100_000 { big.push(120) }
+        let failed = gateway.failure_name("/v1/messages", "abcdef0123456", 1_700_000_000_000_000_000)
+        let ours = ["main-2020-01-01T00-00-00.000.log", failed.clone()]
+        let others = ["audit.log", "main-backup.log", "error-app.log", "error-2020-01-01.log", "error-x-2020-01-01T000000-somebody-elses.log", "main-2020-01-01T00-00-00.000.log.gz", "main.log"]
+        for f in ours { std.sys.Fs.write("$dir/$f", big)? }
+        for f in others { std.sys.Fs.write("$dir/$f", big)? }
+        provide { gateway.Log.Live } {
+            // The log goes to the terminal, so the folder isn't this proxy's to clean.
+            gateway.Log.configure(false, dir, 1, false)
+            gateway.Log.adjust(false, 1, true)
+            for f in ours { assert std.sys.Fs.exists("$dir/$f")? }
+            gateway.Log.adjust(true, 1, false)
+            for f in ours { assert !std.sys.Fs.exists("$dir/$f")? }
+            for f in others { assert std.sys.Fs.exists("$dir/$f")? }
+            // Nor does a failed request's file push out anything but its like.
+            std.sys.Fs.write("$dir/$failed", big)?
+            gateway.Log.failure(gateway.failure_name("/v1/messages", "123456789", 1_800_000_000_000_000_000), "x", 1)
+            assert !std.sys.Fs.exists("$dir/$failed")?
+            for f in others { assert std.sys.Fs.exists("$dir/$f")? }
+        }
+    }
+}
+
 test "a failed request's file is named so that it stays in its folder" {
     provide { std.sys.Clock.Fixed } {
         let n = gateway.failure_name("/v1/../../etc/passwd", "abcdef0123456", 0)
