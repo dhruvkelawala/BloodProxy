@@ -173,6 +173,44 @@ test "the log follows the config at once" {
     }
 }
 
+test "a proxy that was told to stop goes when the last answer is over, and waits only for tokens after its time" {
+    for at_stake in [false, true] {
+        for past in [-60_000i64, 0, 999, 20_000] { assert gateway.parting(past, true, at_stake) is .Leave }
+        for past in [-60_000i64, -1, 0, 999] { assert gateway.parting(past, false, at_stake) is .Stay }
+    }
+    // Then nothing holds it but a token that works once, and that not for ever.
+    assert gateway.parting(1_000, false, false) is .Leave
+    assert gateway.parting(1_000, false, true) is .Stay && gateway.parting(9_999, false, true) is .Stay && gateway.parting(10_000, false, true) is .GiveUp
+}
+
+test "limits that the disk wouldn't take are written down as soon as it does" {
+    let of = std.bytes.of_str("config-version: 8\nserver: {port: 1}\nrouting: {cooldown: {save-cooldown-status: true}}\n")
+    let .Ok(s) = gateway.read_config(of) else { assert false; return }
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, gateway.Desk.Live(of, s, ""), gateway.Log.Live } {
+        std.sys.Fs.make_dir_all("/auth")?
+        std.sys.write_text("/auth/ballast", "0123456789")?
+        let c = gateway.Cooldowns { path: "/auth/state" }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 11 })
+        c.save(); c.save()
+        assert !std.sys.Fs.exists("/auth/state")?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        c.save()
+        let first = std.sys.Fs.read_text("/auth/state")?
+        assert first != ""
+        // What hasn't changed isn't written again.
+        std.sys.write_text("/auth/state", "untouched")?
+        c.save()
+        assert std.sys.Fs.read_text("/auth/state")? == "untouched"
+        // Nor is anything while the owner doesn't want it.
+        let off = s.clone()
+        off.routing.save_cooldown_status = false
+        Desk_use([1], off)
+        let other = gateway.Cooldowns { path: "/auth/other" }
+        other.save()
+        assert !std.sys.Fs.exists("/auth/other")?
+    }
+}
+
 test "usage records wait as long as the config says, whether or not more come in" {
     let of = { "config-version: 8\nserver: {port: 1}\nobservability: {usage: {usage-statistics-enabled: true, redis-usage-queue-retention-seconds: 5}}\n" }
     let .Ok(s) = gateway.read_config(std.bytes.of_str(of)) else { assert false; return }

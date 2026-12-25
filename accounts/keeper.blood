@@ -53,6 +53,8 @@ priv struct Book {
     behind: bool = false
     /// Since when nobody could say whether the machine is awake.
     unsure_since: Option<i64> = .None
+    /// How often the folder has been read.
+    reads: u64 = 0
     /// How far the wall clock is ahead of the steady one.
     ahead: Option<i64> = .None
 }
@@ -77,6 +79,8 @@ pub linear struct Keeper {
     /// Held by whoever adds, replaces or removes an account file, apart from a refresh. `save_login` takes
     /// it by itself.
     pub filing: std.sync.Shared<std.sync.Mutex<u64>>
+    /// Refreshes between their claim and the last word on their file.
+    priv sending: std.sync.Atomic<u64>
 }
 
 /// Loads every account in `dir`. Files that aren't usable accounts are listed by `bad_files`.
@@ -84,11 +88,12 @@ pub fn Keeper.open(dir: str, policy: Policy) -> Keeper needs { std.sys.Fs } fail
     let folder = Folder.at(dir)
     let found = folder.scan()?
     let Scan { accounts, bad } = move found
-    Keeper { folder, book: std.sync.Shared.new_mutex(Book { accounts, bad, policy }), flights: std.sync.SingleFlight.new(), filing: std.sync.Shared.new_mutex<u64>(0) }
+    Keeper { folder, book: std.sync.Shared.new_mutex(Book { accounts, bad, policy }), flights: std.sync.SingleFlight.new(), filing: std.sync.Shared.new_mutex<u64>(0), sending: std.sync.Atomic.new<u64>(0) }
 }
 
 pub fn Keeper.close(move k: Keeper) {
-    let Keeper { book, flights, filing, .. } = move k
+    let Keeper { book, flights, filing, sending, .. } = move k
+    let _ = sending
     std.sync.Shared.release_mutex(move filing)
     std.sync.Shared.release_mutex(move book)
     std.sync.SingleFlight.release(move flights)
@@ -125,6 +130,11 @@ fn Keeper.put(k: Keeper, a: Account, mut seen: u64) {
     })
 }
 
+/// Goes up whenever the folder has been read, after which something may be due that wasn't before.
+pub fn Keeper.reads(k: Keeper) -> u64 { k.book.with_mutex({ mut b => b.reads }) }
+/// Whether a token is on its way that would be lost if the process ended now.
+pub fn Keeper.at_stake(k: Keeper) -> bool { k.sending.load(.SeqCst) > 0 }
+
 /// Whether the folder should be read again although nothing in it has changed since.
 pub fn Keeper.is_behind(k: Keeper) -> bool { k.book.with_mutex({ mut b => b.behind }) }
 
@@ -160,6 +170,7 @@ priv fn Book.take(mut b: Book, found: Scan, began: u64, last: bool) -> bool {
     b.accounts = next
     b.bad = found.bad.clone()
     b.behind = crossed
+    b.reads += 1
     for id in changed { let _ = b.count(id) }
     true
 }
@@ -332,7 +343,9 @@ priv fn Keeper.refresh_locked(k: Keeper, mut a: Account, path: str, spurned: str
             continue
         } }
         if unsaved is .Some(_) { r.resume() }
+        let _ = k.sending.fetch_add(1, .SeqCst)
         k.folder.run(path, mut r)
+        let _ = k.sending.fetch_sub(1, .SeqCst)
         // Whatever happened, the file as last seen is the truth about this account.
         if parse_doc(r.text) is .Some(doc) { canonical_keys(mut doc); a.doc = doc }
         if !(r.end is .Some(.Unsaved { .. })) { k.forget_unsaved(id, g) }
@@ -425,14 +438,15 @@ priv fn is_same_login(a: Account, b: Account) -> bool {
 /// mustn't come back. For whoever holds `filing`.
 pub fn Keeper.superseded(k: Keeper, id: str) { k.book.with_mutex({ mut b => b.homeless.forget({ old => std.text.eq_ignore_ascii_case(old.id, id) }) }) }
 
-priv fn Keeper.house_logins(k: Keeper) needs { std.sys.Fs, Wire, std.sys.Clock } {
+priv fn Keeper.house_logins(k: Keeper, only: Option<Provider>) needs { std.sys.Fs, Wire, std.sys.Clock } {
     let now = steady_ms()
     let due = k.book.with_mutex({ mut b => b.homeless.due(now) })
-    for n in due { k.filing.with_mutex({ mut turn => turn += 1; k.house_one(n) }) }
+    for n in due { k.filing.with_mutex({ mut turn => turn += 1; k.house_one(n, only) }) }
 }
 /// Another go at a sign-in that waits, unless a newer one has taken its place since it came due.
-priv fn Keeper.house_one(k: Keeper, number: u64) needs { std.sys.Fs, Wire, std.sys.Clock } {
+priv fn Keeper.house_one(k: Keeper, number: u64, only: Option<Provider>) needs { std.sys.Fs, Wire, std.sys.Clock } {
     let .Some(a) = k.book.with_mutex({ mut b => b.homeless.held(number) }) else { return }
+    if !is_of(a.provider, only) { return }
     let done = try k.folder.save_login(a)
     // Google may have to be asked whose an old file is, and it can be out of reach.
     let waits = done is .Err(.Disk(_)) || done is .Err(.Wire(_))
@@ -440,11 +454,14 @@ priv fn Keeper.house_one(k: Keeper, number: u64) needs { std.sys.Fs, Wire, std.s
     k.book.with_mutex({ mut b => b.homeless.written(number, !waits, now); if !waits { b.behind = true } })
 }
 
-/// The accounts, or sign-ins not yet accounts, of which this process alone has a token.
-pub fn Keeper.only_here(k: Keeper) -> Vec<str> {
+priv fn is_of(p: Provider, only: Option<Provider>) -> bool { match only { .Some(x) => x == p, .None => true } }
+
+/// The accounts, or sign-ins not yet accounts, of which this process alone has a token. `only` leaves out
+/// those of other providers.
+pub fn Keeper.only_here(k: Keeper, only: Option<Provider> = .None) -> Vec<str> {
     k.book.with_mutex({ mut b =>
-        let out: Vec<str> = [a.id.clone() for a in b.homeless.all()]
-        for u in b.unsaved { if u.r.end is .Some(.Unsaved { noted: false, .. }) { out.push(u.id.clone()) } }
+        let out: Vec<str> = [a.id.clone() for a in b.homeless.all() if is_of(a.provider, only)]
+        for u in b.unsaved { if is_of(u.r.grant.provider(), only) && u.r.end is .Some(.Unsaved { noted: false, .. }) { out.push(u.id.clone()) } }
         out
     })
 }
@@ -471,43 +488,44 @@ priv fn Keeper.look_up(k: Keeper, mut a: Account, path: str) needs { std.sys.Fs,
 }
 
 /// The accounts due for a refresh now.
-pub fn Keeper.due(k: Keeper, now: i64) -> Vec<str> {
+pub fn Keeper.due(k: Keeper, now: i64, only: Option<Provider> = .None) -> Vec<str> {
     let policy = k.policy()
     let out: Vec<str> = []
-    for a in k.all() { if a.is_due(now, policy) { out.push(a.id.clone()) } }
+    for a in k.all() { if is_of(a.provider, only) && a.is_due(now, policy) { out.push(a.id.clone()) } }
     out
 }
 
 /// One round of keeping tokens fresh: refreshes what's due, each account on its own thread, tries again to
 /// save what the disk wouldn't take, and answers how many milliseconds to wait before the next round.
-/// Failures are in the accounts' standing.
-pub fn Keeper.tend(k: Keeper) -> i64 needs { std.sys.Fs, Wire, std.sys.Clock, Power, std.tasks.Tasks } {
+/// Failures are in the accounts' standing. It takes as long as the slowest of them, so with `only` it sees
+/// to one provider's accounts and leaves the others to whoever else calls it.
+pub fn Keeper.tend(k: Keeper, only: Option<Provider> = .None) -> i64 needs { std.sys.Fs, Wire, std.sys.Clock, Power, std.tasks.Tasks } {
     let before = steady_ms()
     k.mind_the_clock(before, now_ms())
-    let ids = k.due(now_ms())
-    for id in k.book.with_mutex({ mut b => let out: Vec<str> = [u.id.clone() for u in b.unsaved if u.next <= before]; out }) { if !ids.contains(id) { ids.push(id.clone()) } }
+    let ids = k.due(now_ms(), only)
+    for id in k.book.with_mutex({ mut b => let out: Vec<str> = [u.id.clone() for u in b.unsaved if u.next <= before && is_of(u.r.grant.provider(), only)]; out }) { if !ids.contains(id) { ids.push(id.clone()) } }
     std.tasks.par_for(ids) { id => let _ = k.refresh(id, "", false, true) catch { Fault { .. } => return } }
-    k.house_logins()
+    k.house_logins(only)
     let now = steady_ms()
     // An account with something unsaved keeps the disk's times and not the provider's.
-    let rest: Vec<Account> = k.book.with_mutex({ mut b => let out: Vec<Account> = [a.clone() for a in b.accounts if !b.unsaved.any({ u => u.id == a.id })]; out })
+    let rest: Vec<Account> = k.book.with_mutex({ mut b => let out: Vec<Account> = [a.clone() for a in b.accounts if is_of(a.provider, only) && !b.unsaved.any({ u => u.id == a.id })]; out })
     let wait = next_wait(rest, now_ms(), k.policy())
     k.book.with_mutex({ mut b =>
         let out = wait
         // One whose file is gone waits for it to come back.
-        for u in b.unsaved { if b.at(u.id) is .Some(_) { out = std.num.min(out, std.num.max(u.next - now, 0)) } }
+        for u in b.unsaved { if is_of(u.r.grant.provider(), only) && b.at(u.id) is .Some(_) { out = std.num.min(out, std.num.max(u.next - now, 0)) } }
         std.num.min(out, b.homeless.wait(now) ?? out)
     })
 }
 
 /// Only the part of a round that's about saving, without waiting for its time, for a proxy that's about to
 /// stop. Answers how long to wait before another go.
-pub fn Keeper.tend_disk(k: Keeper) -> i64 needs { std.sys.Fs, Wire, std.sys.Clock, Power } {
+pub fn Keeper.tend_disk(k: Keeper, only: Option<Provider> = .None) -> i64 needs { std.sys.Fs, Wire, std.sys.Clock, Power } {
     let now = steady_ms()
     k.book.with_mutex({ mut b => { for i in 0..b.unsaved.len() { b.unsaved[i].next = now }; b.homeless.hurry(now) } })
-    for id in k.only_here() { let _ = try k.refresh(id, "", false, true) }
-    k.house_logins()
-    if k.only_here().len() == 0 { 0 } else { SECOND }
+    for id in k.only_here(only) { let _ = try k.refresh(id, "", false, true) }
+    k.house_logins(only)
+    if k.only_here(only).len() == 0 { 0 } else { SECOND }
 }
 
 /// When the wall clock is set back, moves the waits after a failure back with it. Otherwise a wait of five

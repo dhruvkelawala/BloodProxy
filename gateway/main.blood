@@ -62,7 +62,7 @@ pub fn main() -> u8 {
         let serves = asked.words.len() == 0 && !asked.check
         // A worker may block in libcurl and keeps its thread meanwhile, and only a fresh start can ask for
         // more threads. So this comes before anything else.
-        if serves { pipe.Bridge.threads((WORKERS + 32).to_u32()) }
+        if serves { pipe.Bridge.threads((WORKERS + 48).to_u32()) }
         pipe.Bridge.ready()
         let path = if asked.config == "" { "config.yaml" } else { asked.config.clone() }
         let ready = match load(path) { .Ok(r) => r, .Err(why) => return complain(why) }
@@ -231,69 +231,106 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
     // The host may allow fewer threads than asked for.
     let workers = std.num.max(std.num.min(WORKERS, std.num.min(std.tasks.Tasks.width(), std.tasks.Tasks.carrier_limit()).saturating_sub(24)), 4)
     let visits: std.sync.Channel<Parcel> = std.sync.Channel.unbounded<Parcel>()
-    let served = std.sync.Atomic.new<u64>(0)
-    let nursed = std.sync.Atomic.new<u64>(0)
     let door = listener.borrow().raw_fd()
     Log.say("info", "", "blood-proxy $VERSION on ${if s.server.host == "" { "every address" } else { s.server.host.clone() }} port ${s.server.port}: ${k.all().len()} account(s) in ${r.auth_dir}, $workers workers")
     for w in warnings(s) { Log.say("warn", "", w) }
     for b in k.bad_files() { Log.say("warn", "", "${b.id} isn't a usable account") }
     pipe.Bridge.listen_for_stop()
     let crews = (workers + CREW - 1) / CREW
-    std.tasks.for_n_unordered(crews + 4, crews + 4) { i =>
-        if i == 0 { watch(r, k, state, served, crews, nursed) }
-        else if i == 1 { lobby(door, visits) }
-        else if i == 2 { nurse(k); nursed.store(1, .SeqCst) }
-        else if i == 3 { clerk(d, k) }
-        else { crew(std.num.min(CREW, workers - (i - 4) * CREW), visits, d, k); let _ = served.fetch_add(1, .SeqCst) }
+    let ends = Ends { crews: std.sync.Atomic.new<u64>(0), keepers: std.sync.Atomic.new<u64>(0), others: std.sync.Atomic.new<u64>(0) }
+    // Whatever may wait for somebody else has a place of its own, so that it keeps nothing but itself waiting.
+    std.tasks.for_n_unordered(crews + PLACES, crews + PLACES) { i =>
+        match i {
+            0 => watch(r, d, k, state, crews, ends),
+            1 => { nurse(k, .Claude, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
+            2 => { nurse(k, .Codex, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
+            3 => { nurse(k, .Antigravity, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
+            4 | 5 | 6 => { finish_sign_ins(d, k); let _ = ends.keepers.fetch_add(1, .SeqCst) },
+            7 => { lobby(door, visits); let _ = ends.others.fetch_add(1, .SeqCst) },
+            8 => { clerk(d, k); let _ = ends.others.fetch_add(1, .SeqCst) },
+            9 => { list_models(k); let _ = ends.others.fetch_add(1, .SeqCst) },
+            10 => { ask_for_news(k); let _ = ends.others.fetch_add(1, .SeqCst) },
+            11 => { keep_page(d); let _ = ends.others.fetch_add(1, .SeqCst) },
+            _ => { crew(std.num.min(CREW, workers - (i - PLACES) * CREW), visits, d, k); let _ = ends.crews.fetch_add(1, .SeqCst) },
+        }
     }
     std.sync.Channel.release(move visits)
-    Log.say("info", "", "stopped")
     0
 }
+/// The places in `serve_all` besides the crews', and how many of them the end does and doesn't wait for.
+const PLACES: u64 = 12
+const KEEPERS: u64 = 6
+const OTHERS: u64 = 5
 
-/// Sign-ins under way, and the dashboard's other slow business.
+/// How many of each have gone home: the crews, those who may have a token in hand, and the rest.
+struct Ends { crews: std.sync.Atomic<u64>, keepers: std.sync.Atomic<u64>, others: std.sync.Atomic<u64> }
+
+/// Sign-ins under way, as far as nobody else has to be asked, and changes to take up.
 priv fn clerk(d: dashboard.Dashboard, k: accounts.Keeper) needs { Around, dashboard.Needs } {
-    let updated: Option<i64> = .None
+    while !Front.stopping() { let ms = d.mind(); take_up(k); std.sys.Clock.sleep(std.time.millis(std.num.clamp(ms, 5, 50))) }
+}
+/// Trades codes for tokens. A code that has come when the end begins isn't taken up any more.
+priv fn finish_sign_ins(d: dashboard.Dashboard, k: accounts.Keeper) needs { Around, dashboard.Needs } {
+    while !Front.stopping() { if d.finish_next(k) { take_up(k) } else { std.sys.Clock.sleep(std.time.millis(50)) } }
+}
+/// Keeps the dashboard's page up to date.
+priv fn keep_page(d: dashboard.Dashboard) needs { Around, dashboard.Needs } {
+    let next = accounts.steady_ms()
     while !Front.stopping() {
-        let ms = d.tend(k)
-        let now = accounts.steady_ms()
-        if now - (updated ?? now - 4 * accounts.HOUR) > 3 * accounts.HOUR { updated = .Some(now); d.update_panel() }
-        take_up(k)
-        std.sys.Clock.sleep(std.time.millis(std.num.clamp(ms, 5, 50)))
+        if accounts.steady_ms() >= next { d.update_panel(); next = accounts.steady_ms() + 3 * accounts.HOUR }
+        std.sys.Clock.sleep(std.time.millis(200))
     }
 }
-
-/// Keeps tokens, Google's model lists and the news on spent accounts fresh.
-priv fn nurse(k: accounts.Keeper) needs { Around, std.tasks.Tasks } {
-    // Steady times, so that setting the clock back doesn't put everything off.
-    let next = accounts.steady_ms()
-    let asked = next - 61_000
-    let warned = false
+/// Keeps Google's model lists fresh.
+priv fn list_models(k: accounts.Keeper) needs { Around } {
     while !Front.stopping() {
-        let now = accounts.steady_ms()
-        if now >= next {
-            let wait = k.tend()
-            tell_tokens(k)
-            let homeless = k.only_here()
-            if homeless.len() > 0 && !warned { Log.say("error", "", "the disk won't take new tokens. They're kept in memory and saved when it does, so make room and don't stop the proxy: ${std.text.join(homeless, ", ")}") }
-            warned = homeless.len() > 0
-            next = accounts.steady_ms() + std.num.clamp(wait, 250, 5_000)
-        }
         wake_google(k)
         if refresh_catalogs(k, false) { seat_everyone(k) }
-        if now - asked > 60_000 {
-            asked = now
-            for id in Desk.due_checks(gateway.seam.now_ns()) { Desk.checked_one(usage_again(id, k), gateway.seam.now_ns()) }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}
+/// Asks once a minute whether spent accounts have usage again.
+priv fn ask_for_news(k: accounts.Keeper) needs { Around } {
+    let next = accounts.steady_ms()
+    while !Front.stopping() {
+        if accounts.steady_ms() >= next {
+            next = accounts.steady_ms() + 60_000
+            for id in Desk.due_checks(gateway.seam.now_ns()) { if !Front.stopping() { Desk.checked_one(usage_again(id, k), gateway.seam.now_ns()) } }
         }
         pipe.Bridge.tidy()
         std.sys.Clock.sleep(std.time.millis(200))
     }
-    // A token that only this process has dies with it, so the disk gets a few more chances.
-    for go in 0..5u64 {
-        let left = k.only_here()
-        if left.len() == 0 { return }
-        if go == 4 { Log.say("error", "", "the disk wouldn't take new tokens, so sign in again: ${std.text.join(left, ", ")}"); return }
-        std.sys.Clock.sleep(std.time.millis(k.tend_disk()))
+}
+
+/// Keeps one provider's tokens fresh.
+priv fn nurse(k: accounts.Keeper, p: accounts.Provider, crews: u64, ends: Ends) needs { Around, std.tasks.Tasks } {
+    // Steady times, so that setting the clock back doesn't put everything off.
+    let next = accounts.steady_ms()
+    let warned = false
+    let seen = k.reads()
+    while !Front.stopping() {
+        // After a sign-in or an edit something may be due that wasn't a moment ago.
+        if accounts.steady_ms() >= next || k.reads() != seen {
+            seen = k.reads()
+            let wait = k.tend(.Some(p))
+            tell_tokens(k)
+            let homeless = k.only_here(.Some(p))
+            if homeless.len() > 0 && !warned { Log.say("error", "", "the disk won't take new tokens. They're kept in memory and saved when it does, so make room and don't stop the proxy: ${std.text.join(homeless, ", ")}") }
+            warned = homeless.len() > 0
+            next = accounts.steady_ms() + std.num.clamp(wait, 250, 5_000)
+        }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    // A token that only this process has dies with it, so the disk gets a few more chances. A request that is
+    // still open may bring another one.
+    let tries: u64 = 0
+    loop {
+        let left = k.only_here(.Some(p))
+        let over = ends.crews.load(.SeqCst) == crews || Front.overtime(std.sys.Clock.now())
+        if left.len() == 0 { if over { return }; std.sys.Clock.sleep(std.time.millis(20)); continue }
+        if over { tries += 1 }
+        if tries == 5 { Log.say("error", "", "the disk wouldn't take new tokens, so sign in again: ${std.text.join(left, ", ")}"); return }
+        std.sys.Clock.sleep(std.time.millis(k.tend_disk(.Some(p))))
     }
 }
 
@@ -319,35 +356,63 @@ priv fn look_at(dir: str) -> str needs { std.sys.Fs } {
 }
 priv fn stamp_of(path: str) -> str needs { std.sys.Fs } { let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return "gone" }; "${s.modified.ns} ${s.len} ${s.inode}" }
 
-/// Follows the config and the account folder, and hears the signals.
-priv fn watch(r: Ready, k: accounts.Keeper, state: str, served: std.sync.Atomic<u64>, crews: u64, nursed: std.sync.Atomic<u64>) needs { Around } {
+/// What the router has learned of limits, in a file, for the next start.
+pub struct Cooldowns { path: str, kept: str = "", failed: bool = false }
+/// Writes it down if it has changed. What couldn't be written is tried again the next time.
+pub fn Cooldowns.save(mut c: Cooldowns) needs { Desk, Log, std.sys.Fs, std.sys.Clock } {
+    if !Desk.settings().routing.save_cooldown_status { return }
+    let text = Desk.saved(gateway.seam.now_ns())
+    if text == c.kept { return }
+    if (try accounts.write_private(c.path, text)) is .Ok(_) { c.kept = text; c.failed = false; return }
+    if !c.failed { Log.say("warn", "", "the cooldowns couldn't be saved") }
+    c.failed = true
+}
+
+@derive(Copy, Eq, Show)
+pub enum Parting { Stay, Leave, GiveUp }
+/// Whether a proxy that was told to stop may go, `past` milliseconds after its grace time, which is negative
+/// until then. `done` says that everybody who matters has finished, and `at_stake` that a token or a code
+/// is on its way that works only once.
+pub fn parting(past: i64, done: bool, at_stake: bool) -> Parting {
+    if done { return .Leave }
+    // Whoever has just been cut off needs a moment to say so.
+    if past < 1_000 { return .Stay }
+    if !at_stake { .Leave } else if past < 10_000 { .Stay } else { .GiveUp }
+}
+
+/// Follows the config and the account folder, and hears the signals until the very end.
+priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, crews: u64, ends: Ends) needs { Around } {
     let told: u32 = 0
     let config = Follower {}
     let folder = look_at(r.auth_dir)
     let looked = accounts.steady_ms()
-    let kept = ""
-    let end: u64 = 0
+    let limits = Cooldowns { path: state.clone() }
+    let end = 0i64
     loop {
         let now_told = pipe.Bridge.told_to_stop()
         let heard = now_told > told
-        if (heard && Front.stopping()) || now_told > told + 1 { Log.say("warn", "", "told twice: stopping now"); pipe.Bridge.quit(130) }
+        if (heard && Front.stopping()) || now_told > told + 1 { limits.save(); Log.say("warn", "", "told twice: stopping now"); pipe.Bridge.quit(130) }
         told = now_told
         if heard {
-            let grace = std.num.clamp(Desk.plan().drain_s, 0, 1_000_000_000).to_u64()
-            end = std.sys.Clock.now() + grace * 1_000_000_000
+            let grace = std.num.clamp(Desk.plan().drain_s, 0, 1_000_000_000)
+            end = accounts.steady_ms() + grace * 1_000
             Log.say("info", "", if grace > 0 { "stopping: open answers have $grace s to finish" } else { "stopping" })
-            Front.stop(end)
+            Front.stop(end.to_u64() * 1_000_000)
             pipe.Bridge.ring()
         }
-        if Front.stopping() {
-            if served.load(.SeqCst) == crews && nursed.load(.SeqCst) == 1 { break }
-            if std.sys.Clock.now() >= end { pipe.Bridge.end_all() }
-            // A token being renewed is worth waiting for; anything else had its time.
-            if std.sys.Clock.now() > end + 10_000_000_000 { Log.say("warn", "", "something didn't stop; leaving it"); pipe.Bridge.quit(0) }
-            std.sys.Clock.sleep(std.time.millis(20))
-            continue
-        }
         let now = accounts.steady_ms()
+        if Front.stopping() {
+            if now >= end { pipe.Bridge.end_all() }
+            let how = parting(now - end, ends.crews.load(.SeqCst) == crews && ends.keepers.load(.SeqCst) == KEEPERS, k.at_stake() || d.at_stake())
+            if how is .Stay { std.sys.Clock.sleep(std.time.millis(20)); continue }
+            // Every answer is over, and what the last ones taught counts too.
+            limits.save()
+            if how is .GiveUp { Log.say("warn", "", "a sign-in's token never came; leaving without it") }
+            Log.say("info", "", "stopped")
+            // Whoever is waiting for a download or a list has nothing to lose, and isn't waited for.
+            for _n in 0..15u64 { if ends.others.load(.SeqCst) == OTHERS && how is .Leave && ends.crews.load(.SeqCst) == crews && ends.keepers.load(.SeqCst) == KEEPERS { return }; std.sys.Clock.sleep(std.time.millis(20)) }
+            pipe.Bridge.quit(0)
+        }
         if now - looked >= 500 {
             looked = now
             if config.look(r.path) is .Some(file) { follow_config(file) }
@@ -356,10 +421,7 @@ priv fn watch(r: Ready, k: accounts.Keeper, state: str, served: std.sync.Atomic<
                 folder = there
                 match try k.reload() { .Ok(_) => { seat_everyone(k); Log.say("info", "", "accounts read again: ${k.all().len()}") }, .Err(_) => Log.say("warn", "", "the account folder can't be read; the accounts stay as they were") }
             }
-            if Desk.settings().routing.save_cooldown_status {
-                let text = Desk.saved(gateway.seam.now_ns())
-                if text != kept { kept = text.clone(); if (try accounts.write_private(state, text)) is .Err(_) { Log.say("warn", "", "the cooldowns couldn't be saved") } }
-            }
+            limits.save()
         }
         std.sys.Clock.sleep(std.time.millis(50))
     }

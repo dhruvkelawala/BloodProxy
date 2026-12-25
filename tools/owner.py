@@ -151,6 +151,42 @@ def saved_with_a_warning():
         check("and an emptied key list to let everybody in", p.put("access/api-keys", []) == 200 and until(lambda: p.log().count("ANYONE WHO CAN REACH THIS PROXY") == 1))
 
 
+def told_twice():
+    """A second signal ends it at once, open answers and all, and what it learned of limits is kept."""
+    seen = []
+
+    class Claude(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length") or 0))
+            spent = "spent" in (self.headers.get("x-api-key") or self.headers.get("authorization") or "")
+            seen.append(spent)
+            self.send_response(429 if spent else 200)
+            if spent: self.send_header("Retry-After", "600"); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"{}"); return
+            self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+            try:
+                for _ in range(100): self.wfile.write(b'event: message_start\ndata: {"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"claude-opus-5-6","content":[],"usage":{"input_tokens":1,"output_tokens":1}}}\n\n'); self.wfile.flush(); time.sleep(0.1)
+            except OSError: self.close_connection = True
+        def log_message(self, *a): pass
+
+    up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Claude)
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    keys = "".join(f"\n    - {{name: {n}, base-url: 'http://127.0.0.1:{up.server_port}', priority: {i}, keys: [{{api-key: {n}}}]}}" for i, n in ((2, "spent"), (1, "fine")))
+    with proxy(more=f"api-keys:\n  claude:{keys}\nrouting: {{cooldown: {{save-cooldown-status: true}}}}\n") as p:
+        p.config.write_text(p.config.read_text().replace(f"port: {p.port}", f"port: {p.port}, shutdown-timeout: 60")); until(lambda: "config read again" in p.log())
+        c = http.client.HTTPConnection("127.0.0.1", p.port, timeout=10)
+        c.request("POST", "/v1/messages", json.dumps({"model": "claude-opus-5-6", "max_tokens": 9, "stream": True, "messages": [{"role": "user", "content": "hi"}]}), {"authorization": "Bearer client-key", "content-type": "application/json"})
+        r = c.getresponse(); r.read1(10)
+        p.proc.send_signal(signal.SIGTERM); time.sleep(0.3)
+        check("told once, it lets an open answer go on", seen == [True, False] and r.status == 200 and p.proc.poll() is None and r.read1(10), (seen, r.status))
+        t = time.time(); p.proc.send_signal(signal.SIGTERM); p.proc.wait(5)
+        check("told twice, it's gone at once", time.time() - t < 0.5 and p.proc.returncode == 130, (time.time() - t, p.proc.returncode))
+        state = p.dir / "auth/blood-cooldowns.state"
+        check("and has written down which account is spent", state.exists() and "claude-opus-5-6" in state.read_text(), state.read_text() if state.exists() else "no file")
+        c.close()
+    up.shutdown()
+
+
 def raw(p, head, body=b"", wait=5):
     """Sends a head and maybe a body, and answers what came back and whether all of the body was taken."""
     with socket.create_connection(("127.0.0.1", p.port), timeout=wait) as s:
@@ -223,7 +259,7 @@ def redirects():
     for s in (one, two): s.shutdown()
 
 
-SCENES = [long_bodies, redirects, encodings, edited_while_starting, read_only, links, saved_and_put_back, unusable, no_keys, saved_with_a_warning]
+SCENES = [long_bodies, redirects, encodings, edited_while_starting, read_only, links, saved_and_put_back, unusable, no_keys, saved_with_a_warning, told_twice]
 
 if __name__ == "__main__":
     wanted = [f for f in SCENES if len(sys.argv) < 2 or f.__name__ in sys.argv[1:]]

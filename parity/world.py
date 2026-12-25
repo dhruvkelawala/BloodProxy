@@ -40,7 +40,7 @@ class Tcp(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
 
 class World:
-    lead = ""   # for a world put together without `__init__`, as in gateway/stress.py
+    lead, hangs = "", {}   # for a world put together without `__init__`, as in gateway/stress.py
 
     def __init__(self, folder, lead=""):
         """`lead` is what Claude's access tokens start with. Both proxies ask about an account's usage only when
@@ -55,6 +55,7 @@ class World:
         self.usage = (200, {"five_hour": {"utilization": 10, "resets_at": None}, "seven_day": {"utilization": 10, "resets_at": None}}, {})
         self.minted = collections.Counter()
         self.gap = 0.0
+        self.hangs = {}             # part of an address -> seconds before anything there answers
         self.certs()
         world = self
 
@@ -141,7 +142,9 @@ class World:
         with self.lock:
             self.seen.append({"host": host, "method": h.command, "path": path, "query": query, "account": self.tokens.get(token, ""), "headers": head, "raw": raw, "at": time.time()})
             work = self.is_work(host, path)
+            wait = next((s for part, s in self.hangs.items() if part in host + path), 0)
             act = self.script[host].popleft() if self.script[host] and (work or "login" in str(self.script[host][0])) else None
+        time.sleep(wait)
         if act:
             kind = act[0]
             if kind == "status": return self.reply(h, act[1], json.dumps(act[2]).encode(), extra=act[3] if len(act) > 3 else {})

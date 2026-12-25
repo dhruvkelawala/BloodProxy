@@ -622,6 +622,9 @@ int32_t bp_accept(int32_t listener) {
     return fd;
 }
 
+// Stops listening: whoever comes from now on is refused. The number stays taken until its owner closes it.
+void bp_shut_door(int32_t listener) { int n = open("/dev/null", O_RDONLY | O_CLOEXEC); if (n >= 0) { dup2(n, listener); close(n); } }
+
 // Bytes read; 0 at the end, -1 when there are none yet, -2 when the connection broke.
 int64_t bp_take(int32_t fd, uint8_t *out, size_t cap) {
     ssize_t n;

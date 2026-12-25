@@ -161,3 +161,47 @@ test "forced callers who joined a refresh that was put off send one between them
         assert accounts.fakes.Control.look().sent == ["r0"]
     }
 }
+
+/// Anthropic's login server takes the question and says nothing until it's let go.
+pub shareable service Gate { fn open() -> bool; fn let_go(); fn asked() -> bool; fn ask() }
+priv fn shut() -> std.sync.Shared<std.sync.Mutex<(bool, bool)>> { std.sync.Shared.new_mutex<(bool, bool)>((false, false)) }
+pub layer Gate.Shut: Gate {
+    let at: std.sync.Shared<std.sync.Mutex<(bool, bool)>> = shut()
+    fn open() -> bool { at.with_mutex({ mut g => g.0 }) }
+    fn let_go() { at.with_mutex({ mut g => g.0 = true }) }
+    fn asked() -> bool { at.with_mutex({ mut g => g.1 }) }
+    fn ask() { at.with_mutex({ mut g => g.1 = true }) }
+}
+pub layer Hanging: accounts.Wire needs { Gate, accounts.fakes.Control, std.sys.Clock } {
+    fn send(req: accounts.Request) -> accounts.Response fails { accounts.WireError } {
+        if req.url == accounts.claude.TOKEN { Gate.ask(); while !Gate.open() { std.sys.Clock.sleep(std.time.millis(2)) } }
+        accounts.fakes.Control.answer(req)?
+    }
+}
+
+test "a login server that hangs holds up its own accounts and nobody else's" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Gate.Shut, accounts.fakes.Control.Fake(accounts.fakes.Provider { live: ["c0", "x0"] }), Hanging, accounts.Power.Always } {
+        let t = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        std.sys.write_text("$dir/claude-me.json", accounts.fakes.file(.Claude, "c0", "2020-01-01T00:00:00Z"))?
+        std.sys.write_text("$dir/codex-me.json", accounts.fakes.file(.Codex, "x0", "2020-01-01T00:00:00Z"))?
+        let k = accounts.Keeper.open(dir, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        assert !k.at_stake()
+        let good = std.sync.Atomic.new(0u64)
+        std.tasks.for_n_unordered(2, 2) { i =>
+            if i == 0 { let _ = k.tend(.Some(.Claude)); return }
+            for _n in 0..5_000u64 { if Gate.asked() { break }; std.sys.Clock.sleep(std.time.millis(2)) }
+            // The token is out, and only its answer can tell what became of it.
+            if k.at_stake() { let _ = good.fetch_add(1, .SeqCst) }
+            let _ = k.tend(.Some(.Codex))
+            if k.get("codex-me.json") is .Some(a) { if a.refresh_token() == "x0+" { let _ = good.fetch_add(1, .SeqCst) } }
+            // A sign-in for another account gets through too.
+            if accounts.read_account("codex-new.json", accounts.fakes.file(.Codex, "n0", "2030-01-01T00:00:00Z")) is .Ok(a) { if (try k.save_login(a)) is .Ok(_) { let _ = good.fetch_add(1, .SeqCst) } }
+            if k.get("claude-me.json") is .Some(a) { if a.refresh_token() == "c0" { let _ = good.fetch_add(1, .SeqCst) } }
+            Gate.let_go()
+        }
+        assert good.load(.SeqCst) == 4 && !k.at_stake() && k.get("claude-me.json") is .Some(a) && a.refresh_token() == "c0+"
+    }
+}

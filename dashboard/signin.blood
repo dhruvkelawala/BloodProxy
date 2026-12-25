@@ -282,28 +282,39 @@ priv fn settle_session(d: Dashboard, state: str, now: i64, status: str, outcome:
 }
 
 /// Carries on with the sign-ins under way, and answers how many milliseconds to wait before calling it
-/// again. One thread should call it over and over for as long as the proxy runs.
-pub fn Dashboard.tend(d: Dashboard, k: accounts.Keeper) -> i64 needs { Needs } {
+/// again. One thread should call it over and over for as long as the proxy runs, or `mind` in one and
+/// `finish_next` in others.
+pub fn Dashboard.tend(d: Dashboard, k: accounts.Keeper) -> i64 needs { Needs } { let ms = d.mind(); if d.finish_next(k) { 0 } else { ms } }
+
+/// The next sign-in whose code has come, marked as taken.
+priv fn take_ready(d: Dashboard) -> Option<Session> {
+    d.logins.with_mutex({ mut all => match all.find_index({ s => s.waits() && !s.working && s.came is .Some(_) }) { .Some(i) => { all[i].working = true; Option<Session>.Some(all[i].clone()) }, .None => Option<Session>.None } })
+}
+/// Trades one code for tokens and saves the account, if a code has come. The provider may take long, so
+/// several threads may do this, each with a sign-in of its own.
+pub fn Dashboard.finish_next(d: Dashboard, k: accounts.Keeper) -> bool needs { Needs } { match take_ready(d) { .Some(s) => { finish_sign_in(d, k, s); true }, .None => false } }
+/// Whether a sign-in's code is being traded, which works only once.
+pub fn Dashboard.at_stake(d: Dashboard) -> bool { d.logins.with_mutex({ mut all => all.any({ s => s.working && s.waits() }) }) }
+
+/// The part of `tend` that never waits for a provider: open ports, and sign-ins whose time is up.
+pub fn Dashboard.mind(d: Dashboard) -> i64 needs { Ports, std.sys.Clock } {
     let now = accounts.now_ms()
-    let (next, late, open, any) = d.logins.with_mutex({ mut all =>
+    let (late, open, any) = d.logins.with_mutex({ mut all =>
         let before = all.clone()
         forget_old(mut all, now)
         let closing: Vec<(str, accounts.Provider, u32)> = []
         for s in before { if s.port != 0 && !all.any({ x => x.login.state == s.login.state }) { closing.push(("", s.login.provider, s.port)) } }
-        let ready: Option<Session> = .None
         for i in 0..all.len() {
-            if !all[i].waits() || all[i].working { continue }
-            if all[i].came is .Some(_) { if ready is .None { all[i].working = true; ready = .Some(all[i].clone()) } }
-            else if now - all[i].since > CODE_WAIT { closing.push((all[i].login.state.clone(), all[i].login.provider, all[i].port)) }
+            if !all[i].waits() || all[i].working || all[i].came is .Some(_) { continue }
+            if now - all[i].since > CODE_WAIT { closing.push((all[i].login.state.clone(), all[i].login.provider, all[i].port)) }
         }
-        (ready, closing, all.any({ s => s.port != 0 }), all.any({ s => s.waits() }))
+        (closing, all.any({ s => s.port != 0 }), all.any({ s => s.waits() }))
     })
     for x in late {
         if x.0 != "" { let _ = settle_session(d, x.0, now, if x.1 is .Antigravity { "OAuth flow timed out" } else { "Timeout waiting for OAuth callback" }, .None) }
         if x.2 != 0 { Ports.close(x.2) }
     }
     if open { Ports.serve() }
-    if next is .Some(s) { finish_sign_in(d, k, s); return 0 }
     if open { 25 } else if any { 100 } else { 500 }
 }
 

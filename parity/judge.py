@@ -163,7 +163,7 @@ def free_port():
 class Under:
     """One proxy under test, with a world of its own."""
 
-    def __init__(self, cmd, config="", logins=(("claude-a", "claude"), ("claude-b", "claude"), ("codex-a", "codex"), ("google-a", "antigravity")), lasts=36_000, lead="sk-ant-oat01-", before=None):
+    def __init__(self, cmd, config="", logins=(("claude-a", "claude"), ("claude-b", "claude"), ("codex-a", "codex"), ("google-a", "antigravity")), lasts=36_000, lead="sk-ant-oat01-", before=None, swap=()):
         self.dir = pathlib.Path(tempfile.mkdtemp(prefix="judge-"))
         (self.dir / "auth").mkdir()
         self.world, self.cmd = World(self.dir, lead), cmd
@@ -191,6 +191,8 @@ routing:
     request-retry: 1
     max-retry-interval: 2
 """)
+        for old, new in swap:   # changes to the config above
+            text = self.config.read_text(); assert old in text; self.config.write_text(text.replace(old, new))
         self.start()
 
     def start(self):
@@ -491,6 +493,60 @@ def new_key_without_restart(p):
     return [p.call("POST", "/v1/messages", message(), {**claude_code(), "authorization": "Bearer fresh-key"})]
 @scene()
 def dashboard(p): return [p.call("GET", "/v8/management/" + x, headers=h) for x, h in [("credentials", {"authorization": "Bearer admin-key"}), ("config", {"authorization": "Bearer admin-key"}), ("client-profiles", {"authorization": "Bearer admin-key"}), ("observability/usage/api-keys", {"authorization": "Bearer admin-key"}), ("credentials", {}), ("credentials", {"authorization": "Bearer client-key"})]]
+def within(secs, f):
+    """Whether `f` comes true in time, as an answer to compare. How long it took differs from run to run."""
+    end = time.time() + secs
+    while time.time() < end:
+        if f(): return {"status": "in time"}
+        time.sleep(0.05)
+    return {"status": "too late"}
+
+
+def sign_in(p, name):
+    """Starts a dashboard sign-in, brings its code, and answers how to ask what became of it."""
+    admin = {"authorization": "Bearer admin-key", "content-type": "application/json"}
+    state = json.loads(p.call("GET", f"/v8/management/oauth/auth-url?provider={name}", headers=admin)["body"])["state"]
+    p.call("POST", "/v8/management/oauth/callback", {"provider": name, "state": state, "code": "abc"}, admin)
+    return lambda: json.loads(p.call("GET", f"/v8/management/oauth/status?state={state}", headers=admin)["body"])["status"] != "wait"
+
+
+def gone(p): return lambda: p.proc.poll() is not None
+
+
+# A provider that hangs delays only what is asked of it. The hang is far longer than what is waited for.
+@scene(logins=(("google-a", "antigravity"),), before=lambda w: w.hangs.update(fetchAvailableModels=20), only=("client",))
+def google_hangs_and_a_new_account_is_renewed(p):
+    p.world.login(p.dir / "auth", "claude-new", "claude", -3600)
+    return [within(8, lambda: claude(p)["status"] == 200)]
+@scene(logins=(("claude-a", "claude"),), before=lambda w: w.hangs.update({"api.github.com": 40}), swap=(("disable-auto-update-panel: true", "disable-auto-update-panel: false"),), only=("client",))
+def github_hangs_during_a_sign_in_and_a_stop(p):
+    saw(within(5, lambda: any("github" in s["host"] for s in p.world.seen))["status"] == "in time", "a question to GitHub")
+    out = [within(5, sign_in(p, "claude"))]
+    p.proc.send_signal(signal.SIGTERM)
+    return out + [within(5, gone(p))]
+@scene(logins=(("codex-a", "codex"),), before=lambda w: w.hangs.update({CLAUDE_LOGIN: 20}), only=("client",))
+def a_login_server_hangs_and_others_go_on(p):
+    stuck, other = sign_in(p, "claude"), sign_in(p, "codex")
+    out = [within(5, other), {"status": stuck()}]
+    p.world.login(p.dir / "auth", "claude-new", "claude", -3600); p.world.login(p.dir / "auth", "codex-new", "codex", -3600)
+    return out + [within(8, lambda: any("codex-new" in t for t in p.world.used))]
+# While it stops, whoever is new is refused at once, and an open answer still comes to its end.
+@scene(logins=(("claude-a", "claude"),), swap=(("  host: 127.0.0.1", "  shutdown-timeout: 10\n  host: 127.0.0.1"),), only=("client",))
+def nobody_new_while_it_stops(p):
+    p.world.gap = 0.4
+    with cf.ThreadPoolExecutor(1) as pool:
+        r = pool.submit(claude, p); time.sleep(0.8); p.proc.send_signal(signal.SIGTERM)
+        def refused():
+            try: socket.create_connection(("127.0.0.1", p.port), 1).close(); return False
+            except OSError: return p.proc.poll() is None
+        return [within(1, refused), r.result(), within(3, gone(p))]
+# A limit met just before the stop is still known after the next start.
+@scene(logins=(("claude-a", "claude"), ("claude-b", "claude")), swap=(("routing:", "routing:\n  cooldown:\n    save-cooldown-status: true"),), only=("client",))
+def limits_outlast_a_restart(p):
+    p.world.push(CLAUDE, limit(300)); out = [claude(p)]
+    p.stop(); p.log.close(); p.start(); p.world.seen.clear()
+    out += [claude(p, f"{i}" * 8 + "-2222-4333-8444-555555555555") for i in (4, 5, 6)]
+    return out + [{"status": sorted({s["account"] for s in p.world.work()})}]
 @scene()
 def stops_cleanly(p):
     p.world.gap = 0.3
