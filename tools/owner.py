@@ -309,12 +309,17 @@ def wrapped_bodies():
             check(f"{path.decode()} stops reading chunks that are all wrapping", sent < 20 << 20 and memory(p) - before < 30, (sent >> 20, memory(p) - before))
         head = b"GET /healthz HTTP/1.1\nHost: x\n"
         check("a page without a body still answers a client that sends one", all(raw(p, head + more, body).startswith(b"HTTP/1.1 200") for more, body in ((b"Content-Length: 5\n\n", b"hello"), (b"Transfer-Encoding: chunked\n\n", b"5\r\nhello\r\n0\r\n\r\n"))))
-        before = memory(p)
-        body = b"".join(b"3e8\r\n" + b"x" * 1000 + b"\r\n" for _ in range(60_000))
-        with socket.create_connection(("127.0.0.1", p.port), timeout=5) as s:
-            s.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer client-key\r\nTransfer-Encoding: chunked\r\n\r\n" + body); time.sleep(0.5)
-            # Room for it is made as it grows, and the system takes a moment to have the old room back.
-            check("a chunked body is kept once, not as it came and as it is", until(lambda: memory(p) - before < 100, 3), memory(p) - before)
+    # What the lobby holds has a test of its own. This looks at the whole process, where the numbers are steady
+    # enough for it: on macOS they differ by tens of MB from run to run. Growing the room for a body leaves about
+    # 30 MB behind however long the body is, so what counts is how much more a longer one takes.
+    if sys.platform != "linux": return
+    took = []
+    for size in (60_000, 120_000):
+        with proxy() as p, socket.create_connection(("127.0.0.1", p.port), timeout=5) as s:
+            before = memory(p)
+            s.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer client-key\r\nTransfer-Encoding: chunked\r\n\r\n" + b"3e8\r\n%s\r\n" % (b"x" * 1000) * size); time.sleep(0.5)
+            took.append(memory(p) - before)
+    check("a chunked body is kept once, not as it came and as it is", 40 < took[1] - took[0] < 85, took)
 
 
 def redirects():
