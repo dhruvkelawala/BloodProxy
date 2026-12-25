@@ -1,0 +1,59 @@
+/// A chat answer from Google on its way through: when each piece goes on, and what that costs.
+namespace gateway.flow_tests
+
+priv fn part(text: str, more: str) -> str { "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"$text\"}]}$more}],\"usageMetadata\":{\"promptTokenCount\":9,\"candidatesTokenCount\":4,\"totalTokenCount\":13}}}" }
+priv fn flow() -> gateway.Flow { gateway.Flow.of_google(google.response.Relay.new(.OpenAi, google.names.Names {}, "", "s"), true) }
+
+/// Two parts of an answer, each cut into pieces of `size` bytes, and what the client has after each piece.
+priv fn sent(eol: str, size: u64) -> Vec<str> {
+    let f = flow()
+    let out = std.bytes.Bytes.new()
+    let after: Vec<str> = []
+    for body in ["${part("one", "")}$eol$eol${part(" two", ",\"finishReason\":\"CONTINUATION\",\"continuationToken\":\"t\"")}$eol$eol", "${part(" three", ",\"finishReason\":\"STOP\"")}$eol$eol"] {
+        let b: Vec<u8> = std.bytes.of_str(body)
+        let at: u64 = 0
+        while at < b.len() {
+            let end = std.num.min(at + size, b.len())
+            let _ = f.feed(b.view_of()[at..end], 0, mut out)
+            after.push(upstream.text_of(out))
+            at = end
+        }
+        f.next_part(mut out)
+    }
+    f.finish(.None, 0, mut out)
+    after.push(upstream.text_of(out))
+    after
+}
+
+test "each event of a chat goes on as soon as it is whole, however its lines end and wherever they're cut" {
+    let whole = sent("\n", 100_000)
+    let want = whole[whole.len() - 1].clone()
+    // What was asked counts once, what was made in every part.
+    assert want.contains("one") && want.contains("\"completion_tokens\":8") && want.contains("\"prompt_tokens\":9")
+    for eol in ["\n", "\r\n", "\r"] {
+        assert sent(eol, 100_000)[0].contains("one")
+        for size in [1u64, 2, 3, 7, 64, 211] { let got = sent(eol, size); assert got[got.len() - 1] == want }
+        // The first event is with the client before the second has come.
+        let first = (part("one", "").len() + 2 * eol.len())
+        assert sent(eol, first)[0].contains("one") && !sent(eol, first)[0].contains("two")
+    }
+}
+
+priv fn seconds_for(length: u64) -> f64 needs { std.sys.Clock } {
+    let f = flow()
+    let piece: Vec<u8> = []
+    for _i in 0..1_024 { piece.push('x') }
+    let out = std.bytes.Bytes.new()
+    let from = std.sys.Clock.now()
+    for _n in 0..length / 1_024 { let _ = f.feed(piece, 0, mut out) }
+    (std.sys.Clock.now() - from).to_f64() / 1.0e9
+}
+test "a long line that comes in many pieces is read once, not again with every piece" {
+    provide { std.sys.Host } {
+        // Sixteen times the length: reading it all again each time would take 256 times as long.
+        let (small, large): (f64, f64) = (1.0e9, 1.0e9)
+        for _ in 0..3 { small = std.num.min(small, seconds_for(1_048_576)); large = std.num.min(large, seconds_for(16_777_216)) }
+        std.sys.Stdio.eprintln("1 MB in $small s, 16 MB in $large s")
+        assert large < small * 64.0 + 0.05
+    }
+}
