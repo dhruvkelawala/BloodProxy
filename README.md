@@ -21,6 +21,10 @@ Ctrl-C stops it once open streams have finished, for as long as `server.shutdown
 - Plugins, images, audio, video, live sessions, Responses over WebSocket, and providers other than Claude, Codex, Antigravity and Gemini API keys.
 - A crash can't be kept to one request. It ends the process and cuts every open stream, so run it under something that restarts it.
 - About 230 requests can be active at once; more wait in a queue.
+- JSON that nests more than 500 levels deep is refused with a 400. Go takes 10,000, but here each level costs stack, and running out of it ends the process.
+- A provider that sends nothing at all for an hour is given up, because it holds one of those places. Go waits for ever.
+- `requests.payload` rules can't change a request's model. In Go they can, except for Antigravity.
+- Only HTTP/2 connections to providers are kept for the next request, so a provider or proxy that speaks HTTP/1.1 costs a new connection each time.
 - It doesn't disguise clients, as the Go proxy does. Whether every provider accepts that is what the trial is for.
 
 ## Where it means to differ from Go
@@ -49,7 +53,7 @@ Ctrl-C stops it once open streams have finished, for as long as `server.shutdown
 ```sh
 scripts/check.sh              # everything CI and the push hook run
 parity/setup.sh               # once: builds the Go proxy to compare with (macOS)
-python3 parity/judge.py       # 39 scenes against the Go proxy
+python3 parity/judge.py       # 62 scenes against the Go proxy
 parity/gateway/run.sh         # the judge, then load, fuzzing and a soak; about half an hour
 parity/router/run.sh          # Go's own tests answered by Blood; each piece has one
 ```

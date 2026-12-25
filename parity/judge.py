@@ -301,6 +301,8 @@ def google_quota_inside_moves_on(p): p.world.push_google(("status", 200, google_
 @scene(logins=(("google-a", "antigravity"),))
 def google_parts(p): p.world.push_google(("status", 200, google_part("part one, ", "CONTINUATION", "more")), ("status", 200, google_part("part two, ", "CONTINUATION", "yet more"))); return [gemini_chat(p)]
 @scene(logins=(("google-a", "antigravity"),))
+def google_streamed_parts(p): p.world.push_google(events_of(google_part("part one, ", "CONTINUATION", "more")), events_of(google_part("part two, ", "CONTINUATION", "yet more"))); return [gemini_chat(p, True)]
+@scene(logins=(("google-a", "antigravity"),))
 def google_part_fails(p): p.world.push_google(("status", 200, google_part("part one", "CONTINUATION", "more")), ("status", 429, google_error())); return [gemini_chat(p), gemini_chat(p)]
 @scene(logins=(("google-a", "antigravity"),))
 def google_part_is_empty(p): p.world.push_google(("status", 200, google_part("part one", "CONTINUATION", "more")), ("status", 200, {"response": {}})); return [gemini_chat(p)]

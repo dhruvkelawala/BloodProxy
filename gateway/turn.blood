@@ -700,9 +700,9 @@ priv fn more_legs(job: Job, seat: Seat, made: Made, first: Vec<u8>, mut out: Out
 }
 
 /// Tokens over the parts of one answer: what was asked is the same each time, what was made adds up.
-priv struct Spent { any: bool = false, prompt: i64 = 0, cached: i64 = 0, tools: i64 = 0, made: i64 = 0, thought: i64 = 0 }
+@derive(Copy) struct Spent { any: bool = false, prompt: i64 = 0, cached: i64 = 0, tools: i64 = 0, made: i64 = 0, thought: i64 = 0 }
 /// Google's count in a payload, as JSON, or nothing.
-priv fn usage_text(payload: str) -> str {
+fn usage_text(payload: str) -> str {
     let p = upstream.json(payload)
     for at in ["response.usageMetadata", "response.usage_metadata", "usageMetadata", "usage_metadata"] { let u = p.get(at); if u.is_object() { return upstream.text_of(u.raw) } }
     ""
@@ -712,7 +712,7 @@ priv fn counted(u: str, camel: str, snake: str) -> Option<i64> {
     if j.get(camel).has() { .Some(j.get(camel).int()) } else if j.get(snake).has() { .Some(j.get(snake).int()) } else { .None }
 }
 /// Adds one part, whose last count holds.
-priv fn Spent.add(mut s: Spent, part: Vec<str>) {
+fn Spent.add(mut s: Spent, part: Vec<str>) {
     let n: str = ""
     for p in part { let u = usage_text(p); if u != "" { n = u } }
     if n == "" { return }
@@ -723,6 +723,18 @@ priv fn Spent.add(mut s: Spent, part: Vec<str>) {
     s.made = s.made.saturating_add(counted(n, "candidatesTokenCount", "candidates_token_count") ?? 0)
     s.thought = s.thought.saturating_add(counted(n, "thoughtsTokenCount", "thoughts_token_count") ?? 0)
 }
+/// A payload with the sum in place of its own count.
+fn Spent.onto(s: Spent, payload: str) -> str {
+    let d = upstream.doc(payload)
+    let home: str = if d.get("response").is_object() { "response.usageMetadata" } else { "usageMetadata" }
+    let _ = d.put_raw(home, usage_text(payload))
+    let _ = d.delete(home.replace("usageMetadata", "usage_metadata"))
+    let all = upstream.json(s.payload()).get("response.usageMetadata")
+    for m in all.members() { let _ = d.delete("$home.${snake(m.name())}"); let _ = d.put_int("$home.${m.name()}", m.value.int()) }
+    d.str()
+}
+priv fn snake(name: str) -> str { let out: str = ""; for c in std.bytes.of_str(name) { if c >= 'A' && c <= 'Z' { out.push("_") }; std.text.push_byte(mut out, std.text.ascii_lower(c)) }; out }
+
 /// The sum as a last payload with nothing else in it.
 priv fn Spent.payload(s: Spent) -> str {
     let d = upstream.doc("{\"response\":{\"usageMetadata\":{}}}")
@@ -782,7 +794,7 @@ priv fn feed_end(mut flow: Flow, job: Job, headers: Vec<(str, str)>, shown: str,
 /// Streams an answer to the client.
 priv fn stream(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made: Made, up: pipe.Upstream, headers: Vec<(str, str)>, mut out: Out, plan: Plan, mut note: Note, mut told: u64) -> Tried needs { Around } {
     let flow = if made.lane is .Google {
-        Flow.of_google(if seat.provider == "gemini" { google.response.Relay.with_key(job.alt) } else { google.response.Relay.new(if job.kind is .Chat { .OpenAi } else { .Gemini }, made.names, job.alt, job.id) })
+        Flow.of_google(if seat.provider == "gemini" { google.response.Relay.with_key(job.alt) } else { google.response.Relay.new(if job.kind is .Chat { .OpenAi } else { .Gemini }, made.names, job.alt, job.id) }, job.kind is .Chat)
     } else { Flow.new(made.lane, job.headers, job.body, job.model) }
     let how = pump(up, mut flow, job, headers, send.shown, mut out, plan, mut told)
     let token: str = ""
@@ -791,6 +803,9 @@ priv fn stream(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made
     let missing: Option<router.failure.Failure> = .None
     // A chat client can't go on from a pause itself.
     while how is .Over && job.kind is .Chat && flow.broken is .None {
+        let rest = std.bytes.Bytes.new()
+        flow.next_part(mut rest)
+        if rest.len() > 0 { if !give(job, headers, send.shown, rest, mut out, plan) { how = .Left; break } }
         let next = flow.continuation()
         if next == "" || next == token { break }
         token = next

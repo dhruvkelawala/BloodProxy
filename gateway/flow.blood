@@ -16,10 +16,16 @@ pub struct Flow {
     /// What ended Google's answer badly.
     pub broken: Option<google.response.Broken> = .None
     priv spoke: bool = false
+    /// For a chat answer that may come in parts: the tokens of the parts before this one, the last count in
+    /// this one, and the start of a line whose end hasn't come.
+    priv sums: bool = false
+    priv before: Spent = Spent {}
+    priv count: str = ""
+    priv held: std.bytes.Bytes
 }
 
 pub fn Flow.new(lane: Lane, headers: Vec<(str, str)>, body: [u8], asked: str) -> Flow {
-    let f = Flow { lane }
+    let f = Flow { lane, held: std.bytes.Bytes.new() }
     match lane {
         .Claude => f.claude.push(upstream.ClaudeStream.new()),
         .ClaudeChat => f.claude_chat.push(upstream.ClaudeChatStream.new(body, asked)),
@@ -31,12 +37,50 @@ pub fn Flow.new(lane: Lane, headers: Vec<(str, str)>, body: [u8], asked: str) ->
     }
     f
 }
-pub fn Flow.of_google(relay: google.response.Relay) -> Flow { let f = Flow { lane: .Google }; f.google.push(relay.clone()); f }
+/// `in_parts` when this proxy itself asks on for what Google paused.
+pub fn Flow.of_google(relay: google.response.Relay, in_parts: bool = false) -> Flow { let f = Flow { lane: .Google, held: std.bytes.Bytes.new(), sums: in_parts }; f.google.push(relay.clone()); f }
 
 priv fn take(mut f: Flow, step: google.response.Step, mut out: std.bytes.Bytes) -> bool {
     for s in step.send { out.push_str(s); f.spoke = true }
     if step.broken is .Some(b) { f.broken = .Some(b.clone()); return false }
     true
+}
+
+/// The whole lines there are now, with each count of tokens raised by those of the parts before.
+priv fn Flow.counted_on(mut f: Flow, chunk: [u8]) -> Vec<u8> {
+    f.held.push_bytes(chunk)
+    let all = std.bytes.Bytes.into_vec(std.mem.replace(mut f.held, std.bytes.Bytes.new()))
+    let end = all.len()
+    while end > 0 && all[end - 1] != '\n' { end -= 1 }
+    f.held.push_bytes(all.view_of()[end..all.len()])
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < end {
+        let stop = std.bytes.find_byte(all, at, end, '\n')
+        let line = all.view_of()[at..stop]
+        out.append_cloned(f.counted_line(line))
+        out.push('\n')
+        at = stop + 1
+    }
+    out
+}
+priv fn Flow.counted_line(mut f: Flow, line: [u8]) -> Vec<u8> {
+    let text = upstream.text_of(line)
+    if !text.starts_with("data:") || !text.contains("sage") { return line.to_vec() }
+    let payload = text[5..text.len()].trim().clone()
+    let u = usage_text(payload)
+    if u == "" { return line.to_vec() }
+    f.count = payload.clone()
+    if !f.before.any { return line.to_vec() }
+    let sum = f.before
+    sum.add([payload.clone()])
+    std.bytes.of_str("data: ${sum.onto(payload)}")
+}
+/// This part is over. What it used counts towards the next one's.
+pub fn Flow.next_part(mut f: Flow, mut out: std.bytes.Bytes) {
+    if !f.sums { return }
+    if f.held.len() > 0 { let step = f.google[0].push(f.counted_on("\n")); let _ = take(mut f, step, mut out) }
+    if f.count != "" { f.before.add([f.count.clone()]); f.count = "" }
 }
 
 /// Google's error as Google wrote it, from the bytes that `error` was read from. Go passes on the original,
@@ -63,7 +107,7 @@ pub fn Flow.feed(mut f: Flow, chunk: [u8], now_s: i64, mut out: std.bytes.Bytes)
         .CodexChat => f.codex_chat[0].feed(chunk, now_s, mut out),
         .CodexMessages => f.codex_messages[0].feed(chunk, now_s, mut out),
         .Google => {
-            let step = f.google[0].push(chunk)
+            let step = if f.sums { let whole = f.counted_on(chunk); f.google[0].push(whole) } else { f.google[0].push(chunk) }
             if step.broken is .Some(b) { let whole = b.clone(); whole.message = as_sent(chunk, b.message); step.broken = .Some(whole) }
             take(mut f, step, mut out)
         },
@@ -79,7 +123,11 @@ pub fn Flow.finish(mut f: Flow, broken: Option<str>, now_s: i64, mut out: std.by
         .Codex => f.codex[0].finish(now_s, mut out),
         .CodexChat => f.codex_chat[0].finish(now_s, mut out),
         .CodexMessages => f.codex_messages[0].finish(now_s, mut out),
-        .Google => { let step = f.google[0].finish(broken is .None); let _ = take(mut f, step, mut out) },
+        .Google => {
+            f.next_part(mut out)
+            let step = f.google[0].finish(broken is .None)
+            let _ = take(mut f, step, mut out)
+        },
     }
 }
 
