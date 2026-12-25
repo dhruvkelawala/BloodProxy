@@ -145,6 +145,12 @@ def no_keys():
         check("and again whenever the config is read", until(lambda: said() == 2))
 
 
+def saved_with_a_warning():
+    with proxy() as p:
+        check("a port saved from the dashboard is said to need a restart", p.put("server/port", 1 + p.port % 60000) == 200 and until(lambda: "needs a restart" in p.log()))
+        check("and an emptied key list to let everybody in", p.put("access/api-keys", []) == 200 and until(lambda: p.log().count("ANYONE WHO CAN REACH THIS PROXY") == 1))
+
+
 def raw(p, head, body=b"", wait=5):
     """Sends a head and maybe a body, and answers what came back and whether all of the body was taken."""
     with socket.create_connection(("127.0.0.1", p.port), timeout=wait) as s:
@@ -217,7 +223,7 @@ def redirects():
     for s in (one, two): s.shutdown()
 
 
-SCENES = [long_bodies, redirects, encodings, edited_while_starting, read_only, links, saved_and_put_back, unusable, no_keys]
+SCENES = [long_bodies, redirects, encodings, edited_while_starting, read_only, links, saved_and_put_back, unusable, no_keys, saved_with_a_warning]
 
 if __name__ == "__main__":
     wanted = [f for f in SCENES if len(sys.argv) < 2 or f.__name__ in sys.argv[1:]]
