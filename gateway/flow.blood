@@ -39,6 +39,20 @@ priv fn take(mut f: Flow, step: google.response.Step, mut out: std.bytes.Bytes) 
     true
 }
 
+/// Google's error as Google wrote it, from the bytes that `error` was read from. Go passes on the original,
+/// spaces and all, and cuts it by its length.
+pub fn as_sent(bytes: [u8], error: str) -> str {
+    if !upstream.is_json(error) { return error.clone() }
+    let text = upstream.text_of(bytes)
+    let places: Vec<str> = [text.trim().clone()]
+    for l in text.lines() { if l.starts_with("data:") { places.push(l[5..l.len()].trim().clone()) } }
+    for p in places {
+        let j = google.json.parse(p) catch { google.json.NotJson { .. } => continue }
+        if google.errors.in_band(j) is .Some(e) { if e.body == error && !p.starts_with("[") { return google.errors.hushed(p) } }
+    }
+    error.clone()
+}
+
 /// Adds bytes from the provider and appends what the client gets. False once nothing more needs reading.
 pub fn Flow.feed(mut f: Flow, chunk: [u8], now_s: i64, mut out: std.bytes.Bytes) -> bool {
     match f.lane {
@@ -48,7 +62,11 @@ pub fn Flow.feed(mut f: Flow, chunk: [u8], now_s: i64, mut out: std.bytes.Bytes)
         .Codex => f.codex[0].feed(chunk, now_s, mut out),
         .CodexChat => f.codex_chat[0].feed(chunk, now_s, mut out),
         .CodexMessages => f.codex_messages[0].feed(chunk, now_s, mut out),
-        .Google => { let step = f.google[0].push(chunk); take(mut f, step, mut out) },
+        .Google => {
+            let step = f.google[0].push(chunk)
+            if step.broken is .Some(b) { let whole = b.clone(); whole.message = as_sent(chunk, b.message); step.broken = .Some(whole) }
+            take(mut f, step, mut out)
+        },
     }
 }
 

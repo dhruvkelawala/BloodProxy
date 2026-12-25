@@ -1,0 +1,74 @@
+/// What happens when a provider keeps its connection open and says nothing, on a real connection to this
+/// machine and a clock that moves four minutes at each look.
+namespace gateway.silence
+
+const MINUTE: u64 = 60_000_000_000
+
+priv fn job() -> gateway.Job { gateway.Job { id: "", kind: .Messages, model: "claude-opus-5-6", stream: true, body: [], headers: [] } }
+priv fn ask(port: u16) -> Option<pipe.Upstream> needs { pipe.Bridge } { pipe.Upstream.ask("POST", "http://127.0.0.1:$port/v1/messages", [], std.bytes.of_str("{}"), pipe.Way {}) }
+
+/// The provider's side: takes the request and begins an answer of 100 bytes with only a few of them.
+priv fn begin_answer(up: pipe.Upstream, listener: i32) -> i32 needs { pipe.Bridge } {
+    for _n in 0..200u64 {
+        let _h = up.head(-1, 20)
+        let fd = pipe.Bridge.accept(listener)
+        if fd >= 0 { let _p = pipe.Bridge.put(fd, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nevent: ping\n", 1_000); return fd }
+    }
+    -1
+}
+
+test "a provider that never answers is given up after an hour, and not before" {
+    provide { std.sys.Net.Live, pipe.Bridge, gateway.Front.Live, std.sys.Clock.Test } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move door)
+        std.sys.Net.set_nonblocking(door, true)?
+        let .Some(up) = ask(std.sys.Net.local_port(door)?) else { assert false; return }
+        defer pipe.Upstream.close(move up)
+        std.sys.Clock.Test.set_step(std.time.millis(240_000))
+        let began = std.sys.Clock.now()
+        let out = gateway.Out.to(-1)
+        let told = began
+        assert gateway.await_head(up, job(), mut out, gateway.Plan {}, mut told) is .Broke(1_000)
+        let waited = std.sys.Clock.now() - began
+        assert waited >= 60 * MINUTE && waited < 90 * MINUTE
+        assert !out.started
+    }
+}
+test "an answer that stops half way is given up an hour after its last byte, with what came" {
+    provide { std.sys.Net.Live, pipe.Bridge, gateway.Front.Live, std.sys.Clock.Test } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move door)
+        std.sys.Net.set_nonblocking(door, true)?
+        let .Some(up) = ask(std.sys.Net.local_port(door)?) else { assert false; return }
+        defer pipe.Upstream.close(move up)
+        let fd = begin_answer(up, door.borrow().raw_fd())
+        defer pipe.Bridge.hang_up(fd)
+        std.sys.Clock.Test.set_step(std.time.millis(240_000))
+        let began = std.sys.Clock.now()
+        let out = gateway.Out.to(-1)
+        let told = began
+        match gateway.read_all(up, job(), mut out, gateway.Plan {}, mut told) { .Cut { code, had } => { assert code == 1_000 && upstream.text_of(had) == "event: ping\n" }, _ => assert false }
+        assert std.sys.Clock.now() - began >= 60 * MINUTE
+    }
+}
+test "a stream that goes silent is given up too" {
+    provide { std.sys.Net.Live, pipe.Bridge, gateway.Front.Live, std.sys.Clock.Test } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move door)
+        std.sys.Net.set_nonblocking(door, true)?
+        let .Some(up) = ask(std.sys.Net.local_port(door)?) else { assert false; return }
+        defer pipe.Upstream.close(move up)
+        let fd = begin_answer(up, door.borrow().raw_fd())
+        defer pipe.Bridge.hang_up(fd)
+        std.sys.Clock.Test.set_step(std.time.millis(240_000))
+        let began = std.sys.Clock.now()
+        let out = gateway.Out.to(-1)
+        let told = began
+        let flow = gateway.Flow.new(.Claude, [], [], "claude-opus-5-6")
+        assert gateway.pump(up, mut flow, job(), [], "", mut out, gateway.Plan {}, mut told) is .Broke(1_000)
+        assert std.sys.Clock.now() - began >= 60 * MINUTE
+    }
+}
+test "a silence ends the request, before and after the client has seen something" {
+    for begun in [false, true] { let f = gateway.went_quiet(begun); assert f.stop && f.status == 504 && f.inside == !begun }
+}

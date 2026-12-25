@@ -77,11 +77,12 @@ GEN = "/v1beta/models/gemini-4-neon:"
 class Under:
     """One proxy under test, with a world of its own."""
 
-    def __init__(self, cmd, config="", logins=(("claude-a", "claude"), ("claude-b", "claude"), ("codex-a", "codex"), ("google-a", "antigravity")), lasts=36_000):
+    def __init__(self, cmd, config="", logins=(("claude-a", "claude"), ("claude-b", "claude"), ("codex-a", "codex"), ("google-a", "antigravity")), lasts=36_000, lead="", before=None):
         self.dir = pathlib.Path(tempfile.mkdtemp(prefix="judge-"))
         (self.dir / "auth").mkdir()
-        self.world, self.cmd = World(self.dir), cmd
+        self.world, self.cmd = World(self.dir, lead), cmd
         self.docs = {a: self.world.login(self.dir / "auth", a, p, lasts) for a, p in logins}
+        if before: before(self.world)
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0)); self.port = s.getsockname()[1]
         self.config = self.dir / "config.yaml"
@@ -205,11 +206,11 @@ SCENES["claude refuses the request"] = (refusals(CLAUDE, claude), {})
 SCENES["codex refuses the request"] = (refusals(CODEX, codex), {})
 
 
-@scene()
+@scene(claude_limits=True)
 def claude_limit_moves_on(p): p.world.push(CLAUDE, limit(120)); return [claude(p), claude(p), claude(p, "22222222-2222-4333-8444-555555555555")]
-@scene()
+@scene(claude_limits=True)
 def claude_limit_on_both(p): p.world.push(CLAUDE, limit(120), limit(240)); return [claude(p), claude(p)]
-@scene()
+@scene(claude_limits=True)
 def claude_unified_limit(p):
     reset = str(int(time.time()) + 7200)
     p.world.push(CLAUDE, limit(7200, **{"anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-reset": reset, "anthropic-ratelimit-unified-representative-claim": "five_hour"})); return [claude(p), claude(p, model="claude-haiku-5-5")]
@@ -247,9 +248,105 @@ def expired_tokens(p): return [claude(p), codex(p), p.call("POST", GEN + "genera
 @scene(lasts=-600, crowd=True)
 def expired_tokens_and_a_crowd(p):
     with cf.ThreadPoolExecutor(20) as pool: return list(pool.map(lambda _i: {k: v for k, v in claude(p).items() if k == "status"}, range(20)))
-@scene(lasts=-600)
-def refresh_refused(p): p.world.refresh.clear(); return [codex(p)]
-@scene(config="""  client-profiles:
+def saw(what, name):
+    """A scene that never comes to what it is about proves nothing, so it fails."""
+    if not what: raise RuntimeError(f"the scene never came to {name}")
+
+
+def refuse_refreshes(w):
+    """The refusal leaves out its description, as OAuth allows. Go would repeat one to the client, and this
+    proxy never repeats what a login server says."""
+    w.refresh.clear(); w.refusal = {"error": "invalid_grant"}
+
+
+# Refused from the start: both proxies renew an expired token as soon as they run.
+@scene(lasts=-600, logins=(("codex-a", "codex"),), before=refuse_refreshes)
+def refresh_refused(p): out = [codex(p), codex(p)]; saw(p.world.denied, "a refused refresh"); return out
+@scene(logins=(("codex-a", "codex"), ("codex-b", "codex")))
+def refresh_refused_mid_request(p):
+    p.world.tokens.clear(); refuse_refreshes(p.world); out = [codex(p), codex(p)]; saw(p.world.denied, "a refused refresh"); return out
+
+
+# ---- answers that end badly, or not where they seem to
+codex_whole_answer = lambda p: codex(p, stream=False)
+spent_codex = [("response.failed", {"response": {"id": "resp_01", "status": "failed", "error": {"code": "usage_limit_reached", "message": "Usage limit reached", "resets_in_seconds": 3600}}})]
+@scene(logins=(("codex-a", "codex"),))
+def codex_whole_cut_after_its_end(p): p.world.push(CODEX, ("cut", codex_events("gpt-6.1-sol"))); return [codex_whole_answer(p), codex_whole_answer(p)]
+@scene(logins=(("codex-a", "codex"),))
+def codex_whole_cut_short(p): p.world.push(CODEX, ("cut", codex_events("gpt-6.1-sol")[:3])); return [codex_whole_answer(p), codex_whole_answer(p)]
+@scene(logins=(("codex-a", "codex"),))
+def codex_limit_and_then_a_cut(p): p.world.push(CODEX, ("cut", spent_codex)); return [codex_whole_answer(p), codex_whole_answer(p)]
+@scene(logins=(("codex-a", "codex"),))
+def codex_chat_cut_after_its_end(p): p.world.push(CODEX, ("cut", codex_events("gpt-6.1-sol"))); return [p.call("POST", "/v1/chat/completions", {**CHAT, "model": "gpt-6.1-sol"})]
+
+GOOGLES = (("google-a", "antigravity"), ("google-b", "antigravity"))
+def google_part(text, why="STOP", token=None, snake=False, **more):
+    c = {"content": {"role": "model", "parts": [{"text": text}]}, ("finish_reason" if snake else "finishReason"): why}
+    if token: c["continuation_token" if snake else "continuationToken"] = token
+    return {"response": {"candidates": [c], "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 4, "totalTokenCount": 13}, "modelVersion": "gemini-4-neon", "responseId": "g1", **more}}
+def google_error(reason="QUOTA_EXHAUSTED", code=429, status="RESOURCE_EXHAUSTED", wait="3600s", message="Quota exhausted"):
+    return {"error": {"code": code, "status": status, "message": message, "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": reason, "domain": "aicode.googleapis.com"}, {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": wait}]}}
+events_of = lambda *payloads: ("raw", b"".join(b"data: " + json.dumps(x).encode() + b"\n\n" for x in payloads), "text/event-stream")
+gemini_whole, gemini_stream = lambda p, **k: p.call("POST", GEN + "generateContent", {**GEMINI, **k}), lambda p, **k: p.call("POST", GEN + "streamGenerateContent?alt=sse", {**GEMINI, **k})
+gemini_chat = lambda p, stream=False: p.call("POST", "/v1/chat/completions", {**CHAT, "model": "gemini-4-neon", "stream": stream})
+
+@scene(logins=(("google-a", "antigravity"),))
+def google_quota(p): p.world.push_google(("status", 429, google_error())); return [gemini_whole(p), gemini_whole(p)]
+@scene(logins=(("google-a", "antigravity"),))
+def google_quota_inside_an_answer(p): p.world.push_google(("status", 200, google_error())); return [gemini_whole(p), gemini_whole(p)]
+@scene(logins=(("google-a", "antigravity"),))
+def google_quota_inside_a_stream(p): p.world.push_google(events_of(google_error())); return [gemini_stream(p), gemini_stream(p)]
+@scene(logins=GOOGLES)
+def google_quota_inside_moves_on(p): p.world.push_google(("status", 200, google_error())); return [gemini_whole(p), gemini_whole(p)]
+@scene(logins=(("google-a", "antigravity"),))
+def google_parts(p): p.world.push_google(("status", 200, google_part("part one, ", "CONTINUATION", "more")), ("status", 200, google_part("part two, ", "CONTINUATION", "yet more"))); return [gemini_chat(p)]
+@scene(logins=(("google-a", "antigravity"),))
+def google_part_fails(p): p.world.push_google(("status", 200, google_part("part one", "CONTINUATION", "more")), ("status", 429, google_error())); return [gemini_chat(p), gemini_chat(p)]
+@scene(logins=(("google-a", "antigravity"),))
+def google_part_is_empty(p): p.world.push_google(("status", 200, google_part("part one", "CONTINUATION", "more")), ("status", 200, {"response": {}})); return [gemini_chat(p)]
+@scene(logins=(("google-a", "antigravity"),))
+def google_part_stumbles(p): p.world.push_google(("status", 200, google_part("part one, ", "CONTINUATION", "more")), ("status", 503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "try again"}})); return [gemini_chat(p)]
+@scene(logins=(("google-a", "antigravity"),))
+def google_part_out_of_room(p): p.world.push_google(("status", 200, google_part("part one", "CONTINUATION", "more")), ("status", 400, {"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "max_output_tokens of 9 has already been exhausted"}})); return [gemini_chat(p)]
+@scene(logins=(("google-a", "antigravity"),))
+def google_streamed_part_fails(p): p.world.push_google(events_of(google_part("part one", "CONTINUATION", "more")), ("status", 429, google_error())); return [gemini_chat(p, True), gemini_chat(p, True)]
+@scene(logins=GOOGLES)
+def google_pause_in_snake_case(p):
+    out = []
+    for token, ask in (("one", gemini_whole), ("two", gemini_whole)):
+        p.world.push_google(("status", 200, google_part("part one", "CONTINUATION", token, snake=True))); out += [ask(p), ask(p, continuationToken=token)]
+    return out
+@scene(logins=(("google-a", "antigravity"),))
+def google_parts_in_snake_case(p): p.world.push_google(("status", 200, google_part("part one, ", "CONTINUATION", "more", snake=True))); return [gemini_chat(p)]
+
+
+# ---- usage that comes back before its time. With tokens like a real login's Go also passes Claude's clients
+# off as others, which is no part of these scenes: they compare what clients got and what was asked about usage.
+def out_of_usage(secs=3600): return limit(secs, **{"anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-reset": str(int(time.time()) + secs)})
+def checked(p, *usage):
+    p.world.usage = usage; p.world.push(CLAUDE, out_of_usage()); out = [claude(p), claude(p), claude(p, "22222222-2222-4333-8444-555555555555")]; saw(p.world.asked_usage(), "a usage check"); return out
+REAL = dict(logins=(("claude-a", "claude"),), lead="sk-ant-oat01-", only=("client", "usage"), claude_limits=True)
+WINDOW = lambda n: {"utilization": n, "resets_at": None}
+@scene(**REAL)
+def usage_comes_back_early(p): return checked(p, 200, {"five_hour": WINDOW(10), "seven_day": WINDOW(10)}, {})
+@scene(**REAL)
+def usage_is_still_out(p): return checked(p, 200, {"five_hour": WINDOW(100), "seven_day": WINDOW(10)}, {})
+@scene(**REAL)
+def usage_check_fails(p): return checked(p, 429, {"error": "later"}, {"retry-after": "1798216000000"})
+@scene(**{**REAL, "logins": (("claude-a", "claude"), ("claude-b", "claude"))})
+def usage_comes_back_for_both(p):
+    p.world.push(CLAUDE, out_of_usage(), out_of_usage(7200)); out = [claude(p), claude(p), claude(p, "22222222-2222-4333-8444-555555555555")]; saw(p.world.asked_usage(), "a usage check"); return out
+
+
+@scene(logins=(("claude-a", "claude"),))
+def an_answer_sent_twice(p):
+    say = lambda who: {**claude_events("claude-opus-5-6")[0][1]["message"], "content": [{"type": "text", "text": f"for {who}"}], "stop_reason": "end_turn"}
+    p.world.push(CLAUDE, ("twice", say("alice")), ("twice", say("bob")), ("twice", say("carol"))); out = []
+    for i, who in enumerate(("alice", "bob", "carol")):
+        out.append(claude(p, KNOWN[i], text=who, stream=False)); time.sleep(0.2)
+        if f"for {who}".encode() not in out[-1]["body"]: raise RuntimeError(f"{who} got {out[-1]['body'][:200]}")
+    return out
+@scene(claude_limits=True, config="""  client-profiles:
     - {profile_ref: aaaaaaaa-1111-4111-8111-111111111111, label: pinned, revision: 1, policies: {claude: {mode: only, account_ref: REF-B}, codex: {mode: automatic}}}
   client-profile-keys:
     - {key_ref: bbbbbbbb-1111-4111-8111-111111111111, label: pinned, profile_ref: aaaaaaaa-1111-4111-8111-111111111111, fingerprint: %s, revision: 1}
@@ -341,35 +438,48 @@ def left(p):
     return {"files": files, "refreshes": sorted(p.world.used), "sent twice": sorted({t for t in p.world.used if t and p.world.used.count(t) > 1 and "google" not in t})}
 
 
-def view(p, got, crowd):
+def view(p, got, crowd, only=()):
     client = {f"{i}": {k: (heads(v.items(), SKIP_IN) if k == "headers" else shape(v) if k == "body" else v) for k, v in r.items()} for i, r in enumerate(got)}
-    return {"client": client, "provider": seen(p, crowd), "left": left(p)}
+    all = {"client": client, "provider": seen(p, crowd), "left": left(p), "usage": p.world.asked_usage()}
+    return {k: v for k, v in all.items() if not only or k in only}
 
 
-def near(at, a, b):
-    """Go adds up to 30 random seconds to a Claude limit, so waits only have to agree to within that."""
+DRIFT = 2     # seconds: the two proxies don't run in step
+JITTER = 29   # Go adds 1 to 30 random seconds to a Claude limit, so two waits may be that far apart
+SPAN = re.compile(r"(?:\d+[hms])+")
+WAIT = re.compile(r"(?<=retry after )" + SPAN.pattern)
+
+
+def seconds(span): return sum(int(n) * {"h": 3600, "m": 60, "s": 1}[u] for n, u in re.findall(r"(\d+)([hms])", span))
+
+
+def near(at, a, b, claude_limits=False):
+    """Whether two waits are the same but for the time that passed, and in a scene about Claude's limits for
+    what Go adds at random."""
+    most = DRIFT + (JITTER if claude_limits else 0)
     if at.endswith("headers.retry-after"):
-        try: return abs(int(a) - int(b)) <= 31
+        try: return abs(int(a) - int(b)) <= most
         except (TypeError, ValueError): return False
     if isinstance(a, str) and isinstance(b, str):
-        wait = re.compile(r"(?<=retry after )[\dhms]+|(?<=reset_time\": \")[\dhms]+")
-        return bool(wait.search(a)) and wait.sub("<wait>", a) == wait.sub("<wait>", b)
-    return (at.endswith("reset_seconds") and isinstance(a, int) and isinstance(b, int) and abs(a - b) <= 31) or False
+        if at.endswith("reset_time"): return bool(SPAN.fullmatch(a) and SPAN.fullmatch(b)) and abs(seconds(a) - seconds(b)) <= most
+        x, y = WAIT.findall(a), WAIT.findall(b)
+        return bool(x) and len(x) == len(y) and WAIT.sub("<wait>", a) == WAIT.sub("<wait>", b) and all(abs(seconds(i) - seconds(k)) <= most for i, k in zip(x, y))
+    return at.endswith("reset_seconds") and type(a) is int and type(b) is int and abs(a - b) <= most
 
 
-def differences(a, b, at=""):
+def differences(a, b, at="", claude_limits=False):
     if isinstance(a, dict) and isinstance(b, dict):
-        for k in sorted(set(a) | set(b)): yield from differences(a.get(k, "(absent)"), b.get(k, "(absent)"), f"{at}.{k}" if at else str(k))
+        for k in sorted(set(a) | set(b)): yield from differences(a.get(k, "(absent)"), b.get(k, "(absent)"), f"{at}.{k}" if at else str(k), claude_limits)
     elif isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
-        for i, (x, y) in enumerate(zip(a, b)): yield from differences(x, y, f"{at}[{i}]")
-    elif a != b and not near(at, a, b): yield at, a, b
+        for i, (x, y) in enumerate(zip(a, b)): yield from differences(x, y, f"{at}[{i}]", claude_limits)
+    elif a != b and not near(at, a, b, claude_limits): yield at, a, b
 
 
 def run(cmd, name):
     f, setup = SCENES[name]
     crowd = setup.get("crowd", False)
-    p = Under(cmd, **{k: v for k, v in setup.items() if k != "crowd"})
-    try: return view(p, f(p), crowd), p.dir
+    p = Under(cmd, **{k: v for k, v in setup.items() if k not in ("crowd", "only", "claude_limits")})
+    try: return view(p, f(p), crowd, setup.get("only", ())), p.dir
     finally:
         p.stop(); p.world.server.shutdown()
 
@@ -381,7 +491,7 @@ def judge(name, other):
             (go, gd), (it, od) = a.result(), b.result()
     except Exception as e: return name, [("(running it)", "", f"{type(e).__name__}: {e}", "")], ""
     out = []
-    for at, x, y in differences(go, it):
+    for at, x, y in differences(go, it, "", SCENES[name][1].get("claude_limits", False)):
         out.append((at, x, y, meant(at, x, y)))
     return name, out, f"{gd} {od}"
 

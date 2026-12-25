@@ -39,12 +39,19 @@ class Tcp(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
 
 class World:
-    def __init__(self, folder):
-        self.dir = pathlib.Path(folder)
+    lead = ""   # for a world put together without `__init__`, as in gateway/stress.py
+
+    def __init__(self, folder, lead=""):
+        """`lead` is what Claude's access tokens start with. Both proxies ask about an account's usage only when
+        that is `sk-ant-oat01-`, as in a real login."""
+        self.dir, self.lead = pathlib.Path(folder), lead
         self.seen, self.script, self.lock = [], collections.defaultdict(collections.deque), threading.Lock()
         self.tokens = {}            # access token -> account
         self.refresh = {}           # live refresh token -> account
         self.used = []              # refresh tokens presented, in order
+        self.denied = []            # the ones that were refused
+        self.refusal = {"error": "invalid_grant", "error_description": "Refresh token not found or invalid"}
+        self.usage = (200, {"five_hour": {"utilization": 10, "resets_at": None}, "seven_day": {"utilization": 10, "resets_at": None}}, {})
         self.minted = collections.Counter()
         self.gap = 0.0
         self.certs()
@@ -90,7 +97,7 @@ class World:
     # ---- accounts
     def mint(self, account):
         self.minted[account] += 1
-        a, r = f"access-{account}-{self.minted[account]}", f"refresh-{account}-{self.minted[account]}"
+        a, r = f"{self.lead if account.startswith('claude') else ''}access-{account}-{self.minted[account]}", f"refresh-{account}-{self.minted[account]}"
         self.tokens[a], self.refresh[r] = account, account
         return a, r
 
@@ -115,6 +122,12 @@ class World:
     # ---- answers
     def push(self, host, *answers): self.script[host].extend(answers)
 
+    def push_google(self, *answers):
+        """The next answers of Google, whichever of its addresses is asked."""
+        line = collections.deque(answers)
+        for h in HOSTS:
+            if "cloudcode-pa" in h: self.script[h] = line
+
     def answer(self, h, host, raw):
         path, _, query = h.path.partition("?")
         if path.startswith("http://"): host, path = path[7:].partition("/")[0], "/" + path[7:].partition("/")[2]
@@ -131,6 +144,10 @@ class World:
             if kind == "hangup": h.close_connection = True; h.connection.close(); return
             if kind == "cut": return self.stream(h, act[1], cut=True)
             if kind == "events": return self.stream(h, act[1])
+            if kind == "raw": return self.reply(h, 200, act[1], act[2])
+            if kind == "twice":  # an answer, and the same again right behind its last byte, before the connection is used again
+                body = json.dumps(act[1]).encode(); head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body)
+                h.wfile.write(head); time.sleep(0.05); h.wfile.write(body + head + body); return
             if kind == "slow": time.sleep(act[1])
         if host in (CLAUDE_LOGIN, CODEX_LOGIN, GOOGLE_LOGIN) and "token" in path: return self.login_server(h, host, raw)
         if work and token not in self.tokens:
@@ -145,7 +162,7 @@ class World:
                 m = claude_events(model)[0][1]["message"]
                 return self.reply(h, 200, json.dumps({**m, "content": [{"type": "text", "text": "hello there"}], "stop_reason": "end_turn"}).encode(), extra={"request-id": "req_01"})
             if path == "/api/oauth/profile": return self.reply(h, 200, json.dumps({"account": {"uuid": "u", "email": "x@example.com"}, "organization": {"uuid": "o", "name": "n"}}).encode())
-            if path == "/api/oauth/usage": return self.reply(h, 200, b'{"five_hour":{"utilization":10,"resets_at":null},"seven_day":{"utilization":10,"resets_at":null}}')
+            if path == "/api/oauth/usage": return self.reply(h, self.usage[0], json.dumps(self.usage[1]).encode(), extra=self.usage[2])
         if host == CODEX and path.endswith("/responses"): return self.stream(h, codex_events(model))
         if host == CODEX and path.endswith("/responses/compact"): return self.reply(h, 200, json.dumps({"id": "resp_c", "object": "response.compaction", "output": []}).encode())
         if "cloudcode-pa" in host:
@@ -167,7 +184,7 @@ class World:
         with self.lock:
             self.used.append(old)
             account = self.refresh.get(old) if host == GOOGLE_LOGIN else self.refresh.pop(old, None)
-            if not account: status, out = 400, {"error": "invalid_grant", "error_description": "Refresh token not found or invalid"}
+            if not account: self.denied.append(old); status, out = 400, self.refusal
             else:
                 a, r = self.mint(account)
                 status, out = 200, {"access_token": a, "expires_in": 28800, "token_type": "Bearer", "scope": "user:inference"}
@@ -188,6 +205,8 @@ class World:
             if self.gap: time.sleep(self.gap)
         if cut: h.close_connection = True; h.connection.close(); return
         h.wfile.write(b"0\r\n\r\n")
+
+    def asked_usage(self): return sorted(f"{s['account']} {s['query']}" for s in self.seen if s["path"] == "/api/oauth/usage")  # Go asks about its accounts in no order
 
     def work(self): return [s for s in self.seen if self.is_work(s["host"], s["path"])]
 

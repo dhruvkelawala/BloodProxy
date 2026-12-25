@@ -6,7 +6,7 @@ the process looked like from outside.
 
 One proxy runs at a time, in the sandbox that lets nothing past 127.0.0.1. Exits 0 when every check holds.
 """
-import argparse, concurrent.futures as cf, http.client, json, multiprocessing as mp, os, pathlib, random, re, select, shutil, signal, socket, statistics, struct, subprocess, sys, tempfile, threading, time, ssl, urllib.parse, urllib.request
+import argparse, concurrent.futures as cf, gzip, http.client, json, multiprocessing as mp, os, pathlib, random, re, select, shutil, signal, socket, statistics, struct, subprocess, sys, tempfile, threading, time, ssl, urllib.parse, urllib.request
 from compression import zstd
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
@@ -216,6 +216,29 @@ def rude(a):
         c = rig.counters()
         check(c["open"] == 0, "and when they all leave, nothing goes on at the provider", c["open"])
         check(rig.alive(), "it is still up")
+    finally: rig.close()
+
+
+@scene
+def nested(a):
+    """Bodies nested deeper than a worker's stack could follow."""
+    rig = Rig()
+    try:
+        lists, inside = lambda n: b"[" * n + b"]" * n, lambda k, n: b'{"%s":' % k * n + b"1" + b"}" * n
+        claude = lambda c: b'{"model":"claude-opus-5-6","max_tokens":5,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":' + c + b"}]}]}"
+        ways = [("/v1/messages", claude), ("/v1/messages/count_tokens", claude), ("/v1/responses", lambda c: b'{"model":"gpt-6.1-sol","input":' + c + b"}"), ("/v1/chat/completions", lambda c: b'{"model":"gpt-6.1-sol","messages":[{"role":"user","content":' + c + b"}]}"),
+                ("/v1beta/models/gemini-4-neon:generateContent", lambda c: b'{"contents":[{"role":"user","parts":[' + c + b"]}]}")]
+        def post(path, body, **more):
+            c = rig.conn(20)
+            try: c.request("POST", path, body, {**w_key, **more}); r = c.getresponse(); r.read(); return r.status
+            except (OSError, http.client.HTTPException) as e: return type(e).__name__
+            finally: c.close()
+        w_key = {"authorization": "Bearer client-key", "content-type": "application/json"}
+        got = [post(path, body(shape(n))) for path, body in ways for n in (600, 7_000, 200_000) for shape in (lists, lambda n: inside(b"content", n), lambda n: inside(b"parts", n), lambda n: inside(b"x", n))]
+        check(set(got) == {400}, f"{len(got)} bodies nested 600 to 200000 deep are refused", sorted(set(map(str, got))))
+        check(post("/v1/messages", gzip.compress(claude(lists(7_000))), **{"content-encoding": "gzip"}) == 400, "and so is a packed one")
+        check(post("/v1/messages", claude(lists(400))) == 200, "400 levels are served")
+        check(rig.alive() and "trap" not in rig.log(), "it is still up")
     finally: rig.close()
 
 

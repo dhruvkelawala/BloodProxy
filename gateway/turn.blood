@@ -46,7 +46,8 @@ priv fn random(n: u64) -> u64 needs { std.sys.Random } {
 pub fn new_id() -> str needs { std.sys.Random } { let u = std.Uuid.v4() catch { std.os.Errno { .. } => return "00000000-0000-4000-8000-000000000000" }; u.text() }
 
 /// How one try ended. `left` is a client that has gone, or a proxy that is closing: nothing more to do.
-priv struct Tried { report: router.Report = router.Report {}, left: bool = false }
+/// `last` is a failure after which the same account isn't asked again, however passing it looks.
+priv struct Tried { report: router.Report = router.Report {}, left: bool = false, last: bool = false }
 priv fn failed(f: router.failure.Failure, begun: bool = false) -> Tried { Tried { report: router.Report { failure: .Some(f.clone()), begun } } }
 priv fn left() -> Tried { Tried { left: true } }
 
@@ -277,6 +278,7 @@ pub fn wire_words(code: i32, mid: bool, said: str) -> str {
         42 | 52 => "EOF",
         55 | 56 => if mid { "unexpected EOF" } else { "read: connection reset by peer" },
         16 | 92 => if mid { "unexpected EOF" } else { "http2: server closed the stream" },
+        QUIET => "the provider said nothing for an hour",
         _ => "transport error $code: $said",
     }
 }
@@ -302,12 +304,31 @@ priv fn stream_headers(job: Job, more: Vec<(str, str)>) -> Vec<(str, str)> {
 /// The provider's headers the client may see, when the owner lets them through.
 priv fn passed(plan: Plan, headers: Vec<(str, str)>) -> Vec<(str, str)> { if plan.passthrough { upstream.visible_headers(headers) } else { [] } }
 
-priv enum Heard { Status(u32), Left, Broke(i32) }
-priv fn await_head(up: pipe.Upstream, job: Job, mut out: Out, plan: Plan, mut told: u64) -> Heard needs { Around } {
+/// How long a provider may keep a connection open without a single byte before it's given up. Go waits for
+/// ever, which costs it next to nothing; here it holds a worker, of which there are a few hundred. Long
+/// thinking has been seen to take half an hour in silence, so this is only for connections that are dead.
+const LONGEST_SILENCE: u64 = 3_600_000_000_000
+/// The code for that, next to libcurl's own.
+const QUIET: i32 = 1_000
+/// Nobody else is asked after such a silence: the provider may be at work still, and has had its hour.
+fn went_quiet(begun: bool) -> router.failure.Failure { router.failure.Failure { status: 504, text: wire_words(QUIET, true, ""), stop: true, inside: !begun } }
+
+/// What waiting for a provider needs.
+pub bundle Listening = { Front, pipe.Bridge, std.sys.Clock }
+
+pub enum Heard { Status(u32), Left, Broke(i32) }
+fn await_head(up: pipe.Upstream, job: Job, mut out: Out, plan: Plan, mut told: u64) -> Heard needs { Listening } {
+    let began = std.sys.Clock.now()
     loop {
         match up.head(out.fd, 250) {
             .Status(s) => return .Status(s),
-            .Waiting => { if Front.overtime(std.sys.Clock.now()) { return .Left }; keep_alive(job, mut out, plan, mut told); if out.gone { return .Left } },
+            .Waiting => {
+                let now = std.sys.Clock.now()
+                if Front.overtime(now) { return .Left }
+                if now.saturating_sub(began) >= LONGEST_SILENCE { return .Broke(QUIET) }
+                keep_alive(job, mut out, plan, mut told)
+                if out.gone { return .Left }
+            },
             .ClientGone => return .Left,
             .Failed(code) => return .Broke(code),
         }
@@ -315,21 +336,30 @@ priv fn await_head(up: pipe.Upstream, job: Job, mut out: Out, plan: Plan, mut to
 }
 
 const LONGEST_WHOLE: u64 = 268_435_456
-priv enum Read { All(Vec<u8>), Gone, Cut(i32) }
-/// The whole body of an answer.
-priv fn read_all(up: pipe.Upstream, job: Job, mut out: Out, plan: Plan, mut told: u64) -> Read needs { Around } {
+pub enum Read { All(Vec<u8>), Gone, Cut { code: i32, had: Vec<u8> } }
+/// The whole body of an answer, or as much of it as came before its connection broke.
+fn read_all(up: pipe.Upstream, job: Job, mut out: Out, plan: Plan, mut told: u64) -> Read needs { Listening } {
+    let heard = std.sys.Clock.now()
     let buf: [u8; 65_536] = [0; 65_536]
     let all = std.bytes.Bytes.new()
     loop {
         match up.pull(out.fd, 250, mut buf) {
-            .Bytes(n) => { all.push_bytes(buf[0..n]); if all.len() > LONGEST_WHOLE { return .Cut(27) } },
-            .Waiting => { if Front.overtime(std.sys.Clock.now()) { return .Gone }; keep_alive(job, mut out, plan, mut told); if out.gone { return .Gone } },
+            .Bytes(n) => { all.push_bytes(buf[0..n]); heard = std.sys.Clock.now(); if all.len() > LONGEST_WHOLE { return .Cut { code: TOO_LONG, had: [] } } },
+            .Waiting => {
+                let now = std.sys.Clock.now()
+                if Front.overtime(now) { return .Gone }
+                if now.saturating_sub(heard) >= LONGEST_SILENCE { return .Cut { code: QUIET, had: std.bytes.Bytes.into_vec(move all) } }
+                keep_alive(job, mut out, plan, mut told)
+                if out.gone { return .Gone }
+            },
             .End => return .All(std.bytes.Bytes.into_vec(move all)),
             .ClientGone => return .Gone,
-            .Failed(code) => return .Cut(code),
+            .Failed(code) => return .Cut { code, had: std.bytes.Bytes.into_vec(move all) },
         }
     }
 }
+/// The code of an answer too long to hold, which is libcurl's for running out of memory.
+const TOO_LONG: i32 = 27
 
 const HOP: [str; 6] = ["connection", "accept-encoding", "content-length", "host", "transfer-encoding", "expect"]
 /// Headers for libcurl, which writes the ones about the connection itself.
@@ -380,7 +410,7 @@ priv fn attempt(job: Job, send: router.Send, mut run: router.Run, mut out: Out, 
     loop {
         t += 1
         let r = carry(job, send, k, seat, mine, mut out, plan, mut note)
-        if r.left || r.report.begun || seat.provider != "antigravity" || t >= google.errors.MOST_TRIES { return r }
+        if r.left || r.last || r.report.begun || seat.provider != "antigravity" || t >= google.errors.MOST_TRIES { return r }
         // Google often fails for a moment. The same account may ask again.
         let again = match r.report.failure { .Some(f) => hiccup(f), .None => Option<i64>.None }
         let .Some(asked) = again else { return r }
@@ -411,11 +441,12 @@ priv fn carry(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made:
     match await_head(up, job, mut out, plan, mut told) {
         .Status(s) => status = s,
         .Left => { out.cut(); return left() },
+        .Broke(QUIET) => return failed(went_quiet(false)),
         .Broke(code) => return failed(router.failure.Failure { text: "Post \"${made.url.split("?")[0]}\": ${wire_words(code, false, up.error())}" }),
     }
     let headers = up.headers()
     if status < 200 || status > 299 {
-        let body = match read_all(up, job, mut out, plan, mut told) { .All(b) => b.clone(), .Gone => { out.cut(); return left() }, .Cut(_) => [] }
+        let body = match read_all(up, job, mut out, plan, mut told) { .All(b) => b.clone(), .Gone => { out.cut(); return left() }, .Cut { had, .. } => had.clone() }
         return failed(read_refusal(seat.provider, status, headers, body, gateway.seam.now_ns()))
     }
     note.first_ns = gateway.seam.now_ns()
@@ -424,16 +455,20 @@ priv fn carry(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made:
     match read_all(up, job, mut out, plan, mut told) {
         .All(b) => body = b.clone(),
         .Gone => { out.cut(); return left() },
-        .Cut(code) => {
-            // Codex and the translated answers come as streams, which may still hold a reason.
-            if made.lane is .Claude | .Google { return failed(router.failure.Failure { text: wire_words(code, true, up.error()), headers: gateway.seam.to_router(headers), inside: true }) }
+        .Cut { code, had } => {
+            // Codex answers in events, and one that says the answer is over makes it whole however the
+            // connection ended. Everything else is only whole when all of it came.
+            let ended = made.lane is .Codex | .CodexChat | .CodexMessages && !(job.kind is .Search | .Compact) && code != TOO_LONG
+            body = had.clone()
+            if code == QUIET && !ended { return failed(went_quiet(false)) }
+            if !ended { return failed(router.failure.Failure { text: wire_words(code, true, up.error()), headers: gateway.seam.to_router(headers), inside: true }) }
         },
     }
-    whole(job, send, k, seat, made, headers, body, mut out, plan, mut note)
+    whole(job, send, k, seat, made, headers, body, mut out, plan, mut note, mut told)
 }
 
 /// Turns a whole answer into the client's.
-priv fn whole(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made: Made, headers: Vec<(str, str)>, given: Vec<u8>, mut out: Out, plan: Plan, mut note: Note) -> Tried needs { Around } {
+priv fn whole(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made: Made, headers: Vec<(str, str)>, given: Vec<u8>, mut out: Out, plan: Plan, mut note: Note, mut told: u64) -> Tried needs { Around } {
     let now = gateway.seam.now_ns()
     let s = gateway.seam.seconds(now)
     let body = given.clone()
@@ -459,12 +494,19 @@ priv fn whole(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made:
                 done = std.bytes.of_str(n)
             } else {
                 let dialect: google.think.Dialect = if job.kind is .Chat { .OpenAi } else { .Gemini }
-                let legs = if dialect == .OpenAi { more_legs(job, seat, made, body) } else { body.clone() }
+                let legs = body.clone()
+                if dialect == .OpenAi {
+                    match more_legs(job, seat, made, body, mut out, plan, mut told) {
+                        .Whole(b) => legs = b.clone(),
+                        .Left => { out.cut(); return left() },
+                        .Failed(f) => return Tried { report: router.Report { failure: .Some(f.clone()) }, last: true },
+                    }
+                }
                 let joined = legs != body
                 let r = if seat.provider == "gemini" { try google.response.answer_with_key(body) } else { try google.response.answer(legs, dialect, made.names, job.id, made.gather || joined) }
                 match r {
                     .Ok(w) => { note.used = use_of_google(w.spent); Desk.remember(seat.id, w.signatures, pairs_of(w.kept)); done = std.bytes.of_str(w.body); own_pause(job, seat, body, now) },
-                    .Err(b) => return failed(broken_google(b, headers, true)),
+                    .Err(b) => { let whole = b.clone(); whole.message = as_sent(body, b.message); return failed(broken_google(seat.provider, whole, headers, true, now)) },
                 }
             }
         },
@@ -481,18 +523,41 @@ priv fn whole(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made:
     Tried { report: router.Report { ran_as: ran } }
 }
 
-priv fn broken_google(b: google.response.Broken, headers: Vec<(str, str)>, inside: bool) -> router.failure.Failure {
+/// What was wrong with an answer that came with status 200. An error Google put inside it is read like any
+/// other of Google's; the rest was found here and is told in our own words.
+fn broken_google(provider: str, b: google.response.Broken, headers: Vec<(str, str)>, inside: bool, now: i64) -> router.failure.Failure needs { std.sys.Random } {
+    if upstream.is_json(b.message) {
+        let f = read_refusal(provider, b.status.to_u32(), headers, std.bytes.of_str(b.message), now)
+        f.inside = inside
+        return f
+    }
     router.failure.Failure { status: b.status.to_u32(), text: b.message.clone(), headers: gateway.seam.to_router(headers), inside, request: b.status == 400 }
 }
 
-/// Google's token for a paused answer works on this account alone.
-priv fn own_pause(job: Job, seat: Seat, body: [u8], now: i64) needs { Desk } {
-    let c = upstream.json(body)
-    for home in ["response.candidates.0", "candidates.0"] { let t = c.get("$home.continuationToken").text(); if t != "" { Desk.own_continuation(job.scope, t, seat.id, now) } }
+/// The token to go on from a payload with, and whether Google paused there. Google spells its fields in two
+/// ways, and the camelCase one is believed first.
+pub fn pause_in(payload: upstream.Json) -> (str, bool) {
+    let token: str = ""
+    let why: str = ""
+    for home in ["response.candidates.0", "candidates.0"] {
+        let c = payload.get(home)
+        if !c.is_object() { continue }
+        for name in ["finishReason", "finish_reason"] { if why == "" { why = std.text.upper(c.get(name).text().trim()) } }
+        for name in ["continuationToken", "continuation_token"] { if token == "" { token = c.get(name).text().trim().clone() } }
+    }
+    if why == "CONTINUATION" { return (token, true) }
+    if why != "" && why != "0" && why != "FINISH_REASON_UNSPECIFIED" { return ("", false) }
+    (token, false)
 }
+
+/// Google's token for a paused answer works on this account alone.
+priv fn own_pause(job: Job, seat: Seat, body: [u8], now: i64) needs { Desk } { let t = pause_in(upstream.json(body)).0; if t != "" { Desk.own_continuation(job.scope, t, seat.id, now) } }
 
 /// Go stops a paused answer here too.
 const MOST_LEGS: u64 = 32
+/// How often one part may be asked for again, and the longest Google may ask to wait before that.
+const LEG_TRIES: u64 = 3
+const LEG_PATIENCE: i64 = 60_000_000_000
 
 /// The same request, going on from where Google paused.
 priv fn next_leg(made: Made, token: str) -> Vec<u8> needs { std.sys.Random } {
@@ -504,55 +569,189 @@ priv fn next_leg(made: Made, token: str) -> Vec<u8> needs { std.sys.Random } {
     d.bytes().to_vec()
 }
 
-/// Asks on until a paused answer is complete, and gives all of its parts as one finished stream. An
-/// answer that wasn't paused comes back as it was.
-priv fn more_legs(job: Job, seat: Seat, made: Made, first: Vec<u8>) -> Vec<u8> needs { Around } {
-    let token = paused_at(first)
-    if token == "" { return first.clone() }
-    let all: str = if made.gather { upstream.text_of(first) } else { "data: ${upstream.text_of(first)}\n\n" }
-    for _n in 1..MOST_LEGS {
-        let .Some(r) = fetch("POST", made.url, for_wire(made.headers, seat.headers), next_leg(made, token), seat.proxy, 600_000) else { break }
-        if r.status != 200 { break }
-        all.push(if made.gather { upstream.text_of(r.body) } else { "data: ${upstream.text_of(r.body)}\n\n" })
-        token = paused_at(r.body)
-        if token == "" { break }
-    }
-    let _ = job
-    std.bytes.of_str(all)
+/// Whether a part that failed may be asked for again from the same account, which alone can go on, and how
+/// long Google wants to be left alone first.
+pub fn may_go_on(status: u32, headers: Vec<(str, str)>, body: [u8], now_s: i64) -> Option<i64> {
+    let f = google.errors.read(status.to_u16(), headers, body, now_s)
+    if f.stop || f.account || f.request || f.terms || f.validation || (f.retry_ns ?? 0) > LEG_PATIENCE { return .None }
+    // Going too fast is a limit here, although a first try may be repeated after a short one.
+    let fast = f.limit is .Again || f.reason == "RATE_LIMIT_EXCEEDED"
+    if status == 429 { return if f.reason == "MODEL_CAPACITY_EXHAUSTED" || (f.hiccup && !fast) { .Some(0) } else { .None } }
+    if status == 503 || f.hiccup { .Some(f.retry_ns ?? 0) } else { .None }
 }
-/// The token of an answer that Google paused, or nothing.
-priv fn paused_at(body: [u8]) -> str {
-    let texts: Vec<str> = []
-    if upstream.is_json(body) { texts.push(upstream.text_of(body)) } else { for l in upstream.text_of(body).lines() { if l.starts_with("data:") { texts.push(l[5..l.len()].trim().clone()) } } }
-    let token: str = ""
-    for t in texts {
-        let j = upstream.json(t)
-        for home in ["response.candidates.0", "candidates.0"] {
-            let c = j.get(home)
-            if !c.exists() { continue }
-            let why = std.text.upper(c.get("finishReason").text().trim())
-            if why == "CONTINUATION" { token = c.get("continuationToken").text().trim().clone() } else if why != "" { token = "" }
+/// Google won't go on because the answer has used up its room: that is its end, not a failure.
+pub fn out_of_room(status: u32, body: [u8]) -> bool {
+    if status != 400 { return false }
+    let e = upstream.json(body)
+    let error = if e.get("error").is_object() { e.get("error") } else { e.get("response.error") }
+    let (code, name) = (error.get("code"), std.text.upper(error.get("status").text().trim()))
+    if code.exists() && code.int() != 3 && code.int() != 11 && code.int() != 400 { return false }
+    if (name != "" && name != "INVALID_ARGUMENT" && name != "OUT_OF_RANGE") || google.errors.read(400, [], body, 0).reason != "" { return false }
+    let said = std.text.lower(if error.get("message").text().trim() == "" { upstream.text_of(body) } else { error.get("message").text() })
+    (said.contains("max_output_tokens") && said.contains("has already been exhausted")) || said.contains("the input token count exceeds the maximum number of tokens allowed") || said.contains("more than the max tokens limit allowed")
+}
+/// The end of an answer that ran out of room or of parts, after its last payload.
+priv fn full_stop(last: upstream.Json) -> str {
+    let r = if last.get("response").is_object() { last.get("response") } else { last }
+    let d = upstream.doc("{\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\"},\"finishReason\":\"MAX_TOKENS\"}]}}")
+    for (to, names) in [("modelVersion", ["modelVersion", "model_version"]), ("responseId", ["responseId", "response_id"])] { for n in names { if !d.get("response.$to").exists() && r.get(n).text() != "" { let _ = d.put("response.$to", r.get(n).text()) } } }
+    for n in ["usageMetadata", "usage_metadata"] { if !d.get("response.usageMetadata").exists() && r.get(n).is_object() { let _ = d.put_raw("response.usageMetadata", r.get(n).raw) } }
+    d.str()
+}
+
+priv enum Leg { Body(Vec<u8>), Full, Left, Failed(router.failure.Failure) }
+/// Asks for one more part, again when Google only stumbles.
+priv fn one_leg(job: Job, seat: Seat, made: Made, token: str, mut out: Out, plan: Plan, mut told: u64) -> Leg needs { Around } {
+    let body = next_leg(made, token)
+    let tries: u64 = 0
+    loop {
+        let .Some(up) = pipe.Upstream.ask("POST", made.url, for_wire(made.headers, seat.headers), body, way_for(seat.proxy)) else { return .Failed(router.failure.Failure { text: "the request couldn't be made", sent: false }) }
+        defer pipe.Upstream.close(move up)
+        let status: u32 = 0
+        match await_head(up, job, mut out, plan, mut told) {
+            .Status(s) => status = s,
+            .Left => return .Left,
+            .Broke(QUIET) => return .Failed(went_quiet(false)),
+            .Broke(code) => return .Failed(router.failure.Failure { text: "Post \"${made.url.split("?")[0]}\": ${wire_words(code, false, up.error())}" }),
         }
+        let headers = up.headers()
+        let fine = status >= 200 && status <= 299
+        let got: Vec<u8> = []
+        match read_all(up, job, mut out, plan, mut told) {
+            .All(b) => got = b.clone(),
+            .Gone => return .Left,
+            .Cut { code, had } => { if code == QUIET { return .Failed(went_quiet(false)) }; if fine { return .Failed(router.failure.Failure { text: wire_words(code, true, up.error()), headers: gateway.seam.to_router(headers), inside: true }) }; got = had.clone() },
+        }
+        if fine {
+            let .Some(e) = google.errors.in_band(google.json.parse(upstream.text_of(got)) catch { google.json.NotJson { .. } => return .Body(got) }) else { return .Body(got) }
+            status = e.status.to_u32()
+            got = std.bytes.of_str(as_sent(got, e.body))
+        }
+        if out_of_room(status, got) { return .Full }
+        let now = gateway.seam.now_ns()
+        let pause = if tries < LEG_TRIES { may_go_on(status, headers, got, gateway.seam.seconds(now)) } else { Option<i64>.None }
+        let .Some(asked) = pause else { let f = read_refusal(seat.provider, status, headers, got, now); f.inside = fine; return .Failed(f) }
+        if !wait_until(now + std.num.max(asked, leg_pause(tries)), job, mut out, plan) { return .Left }
+        tries += 1
     }
-    token
+}
+/// A tenth of a second, doubling, less up to half of it at random.
+priv fn leg_pause(tries: u64) -> i64 needs { std.sys.Random } { let whole: i64 = 100_000_000 << std.num.min(tries, 5).to_i64(); whole / 2 + random((whole / 2).to_u64()).to_i64() }
+
+/// Why a part that came with status 200 can't be one, or nothing.
+pub fn no_leg(body: [u8]) -> str {
+    if upstream.text_of(body).trim() == "" { return "upstream returned empty body on continuation leg" }
+    if !upstream.is_json(body) { return "upstream returned malformed JSON on continuation leg" }
+    let j = upstream.json(body)
+    if !j.is_object() { return "upstream returned invalid response structure on continuation leg" }
+    let list = if j.get("response.candidates").is_array() { j.get("response.candidates") } else { j.get("candidates") }
+    if !list.is_array() || list.count() == 0 { return "upstream returned missing candidates on continuation leg" }
+    let c = list.get("0")
+    for name in ["finishReason", "finish_reason"] { let why = std.text.upper(c.get(name).text().trim()); if c.get(name).is_text() && why != "" && why != "0" && why != "FINISH_REASON_UNSPECIFIED" && why != "CONTINUATION" { return "" } }
+    if c.get("content.parts").is_array() && c.get("content.parts").count() > 0 { "" } else { "upstream returned empty candidate on continuation leg" }
+}
+priv fn bad_leg(why: str) -> router.failure.Failure { router.failure.Failure { status: 502, text: why.clone() } }
+
+priv enum Legs { Whole(Vec<u8>), Left, Failed(router.failure.Failure) }
+/// The payloads of one part: the body itself, or the events of one that came as a stream.
+priv fn payloads(body: [u8], events: bool) -> Vec<str> {
+    if !events { return [upstream.text_of(body)] }
+    let out: Vec<str> = []
+    for l in upstream.text_of(body).lines() { if l.starts_with("data:") { out.push(l[5..l.len()].trim().clone()) } }
+    out
+}
+/// Where a part paused: the last token in it, and whether Google said that it goes on.
+priv fn pause_of(all: Vec<str>) -> (str, bool) {
+    let (token, paused): (str, bool) = ("", false)
+    for p in all { let (t, more) = pause_in(upstream.json(p)); if t != "" { token = t }; if more { paused = true } }
+    (token, paused)
+}
+
+/// Asks on until a paused answer is complete, and gives all of its parts as one finished stream. An
+/// answer that wasn't paused comes back as it was, and one that can't be completed isn't an answer.
+priv fn more_legs(job: Job, seat: Seat, made: Made, first: Vec<u8>, mut out: Out, plan: Plan, mut told: u64) -> Legs needs { Around } {
+    let part = payloads(first, made.gather)
+    let (token, paused) = pause_of(part)
+    // Without a token there's no going on, which `google.response.answer` says.
+    if !paused || token == "" { return .Whole(first.clone()) }
+    let all: str = ""
+    let spent = Spent {}
+    let last: str = ""
+    let legs: u64 = 0
+    loop {
+        for p in part { all.push("data: $p\n\n"); if p != "[DONE]" { last = p.clone() } }
+        spent.add(part)
+        legs += 1
+        if !paused { break }
+        if token == "" { return .Failed(bad_leg("upstream returned CONTINUATION finishReason without continuationToken")) }
+        if legs >= MOST_LEGS { all.push("data: ${full_stop(upstream.json(last))}\n\n"); break }
+        match one_leg(job, seat, made, token, mut out, plan, mut told) {
+            .Body(b) => { let why = if made.gather { "" } else { no_leg(b) }; if why != "" { return .Failed(bad_leg(why)) }; part = payloads(b, made.gather) },
+            .Full => { all.push("data: ${full_stop(upstream.json(last))}\n\n"); break },
+            .Left => return .Left,
+            .Failed(f) => return .Failed(f.clone()),
+        }
+        let next = pause_of(part)
+        token = next.0.clone()
+        paused = next.1
+    }
+    if spent.any { all.push("data: ${spent.payload()}\n\n") }
+    .Whole(std.bytes.of_str(all))
+}
+
+/// Tokens over the parts of one answer: what was asked is the same each time, what was made adds up.
+priv struct Spent { any: bool = false, prompt: i64 = 0, cached: i64 = 0, tools: i64 = 0, made: i64 = 0, thought: i64 = 0 }
+/// Google's count in a payload, as JSON, or nothing.
+priv fn usage_text(payload: str) -> str {
+    let p = upstream.json(payload)
+    for at in ["response.usageMetadata", "response.usage_metadata", "usageMetadata", "usage_metadata"] { let u = p.get(at); if u.is_object() { return upstream.text_of(u.raw) } }
+    ""
+}
+priv fn counted(u: str, camel: str, snake: str) -> Option<i64> {
+    let j = upstream.json(u)
+    if j.get(camel).has() { .Some(j.get(camel).int()) } else if j.get(snake).has() { .Some(j.get(snake).int()) } else { .None }
+}
+/// Adds one part, whose last count holds.
+priv fn Spent.add(mut s: Spent, part: Vec<str>) {
+    let n: str = ""
+    for p in part { let u = usage_text(p); if u != "" { n = u } }
+    if n == "" { return }
+    s.any = true
+    s.prompt = counted(n, "promptTokenCount", "prompt_token_count") ?? s.prompt
+    s.cached = counted(n, "cachedContentTokenCount", "cached_content_token_count") ?? s.cached
+    s.tools = counted(n, "toolUsePromptTokenCount", "tool_use_prompt_token_count") ?? s.tools
+    s.made = s.made.saturating_add(counted(n, "candidatesTokenCount", "candidates_token_count") ?? 0)
+    s.thought = s.thought.saturating_add(counted(n, "thoughtsTokenCount", "thoughts_token_count") ?? 0)
+}
+/// The sum as a last payload with nothing else in it.
+priv fn Spent.payload(s: Spent) -> str {
+    let d = upstream.doc("{\"response\":{\"usageMetadata\":{}}}")
+    for (name, n, always) in [("promptTokenCount", s.prompt, true), ("cachedContentTokenCount", s.cached, false), ("toolUsePromptTokenCount", s.tools, false), ("candidatesTokenCount", s.made, true), ("thoughtsTokenCount", s.thought, false), ("totalTokenCount", s.prompt.saturating_add(s.tools).saturating_add(s.made).saturating_add(s.thought), true)] { if always || n > 0 { let _ = d.put_int("response.usageMetadata.$name", n) } }
+    d.str()
 }
 
 /// How one connection of a stream ended.
-priv enum Ending { Over, Left, Broke(i32) }
+pub enum Ending { Over, Left, Broke(i32) }
 
 /// Passes on what comes until the answer or the connection is over.
-priv fn pump(up: pipe.Upstream, mut flow: Flow, job: Job, headers: Vec<(str, str)>, shown: str, mut out: Out, plan: Plan, mut told: u64) -> Ending needs { Around } {
+fn pump(up: pipe.Upstream, mut flow: Flow, job: Job, headers: Vec<(str, str)>, shown: str, mut out: Out, plan: Plan, mut told: u64) -> Ending needs { Listening } {
+    let heard = std.sys.Clock.now()
     let buf: [u8; 65_536] = [0; 65_536]
     let text = std.bytes.Bytes.new()
     loop {
         match up.pull(out.fd, 250, mut buf) {
             .Bytes(n) => {
+                heard = std.sys.Clock.now()
                 text.clear()
                 let more = flow.feed(buf[0..n], gateway.seam.seconds(gateway.seam.now_ns()), mut text)
                 if text.len() > 0 { if !give(job, headers, shown, text, mut out, plan) { return .Left }; told = std.sys.Clock.now() }
                 if !more { finish_reading(up); return .Over }
             },
-            .Waiting => { keep_alive(job, mut out, plan, mut told); if out.gone { return .Left } },
+            .Waiting => {
+                if std.sys.Clock.now().saturating_sub(heard) >= LONGEST_SILENCE { return .Broke(QUIET) }
+                keep_alive(job, mut out, plan, mut told)
+                if out.gone { return .Left }
+            },
             .End => return .Over,
             .ClientGone => return .Left,
             .Failed(code) => return .Broke(code),
@@ -573,6 +772,13 @@ priv fn give(job: Job, headers: Vec<(str, str)>, shown: str, text: std.bytes.Byt
     if shown != "" { out.write(shown_in_events(text, shown)) } else { out.write(text) }
 }
 
+/// Ends a chat answer that Google paused and won't go on with.
+priv fn feed_end(mut flow: Flow, job: Job, headers: Vec<(str, str)>, shown: str, mut out: Out, plan: Plan) needs { pipe.Bridge, std.sys.Clock } {
+    let text = std.bytes.Bytes.new()
+    let _ = flow.feed(std.bytes.of_str("data: ${full_stop(upstream.json("{}"))}\n\n"), gateway.seam.seconds(gateway.seam.now_ns()), mut text)
+    if text.len() > 0 { let _ = give(job, headers, shown, text, mut out, plan) }
+}
+
 /// Streams an answer to the client.
 priv fn stream(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made: Made, up: pipe.Upstream, headers: Vec<(str, str)>, mut out: Out, plan: Plan, mut note: Note, mut told: u64) -> Tried needs { Around } {
     let flow = if made.lane is .Google {
@@ -581,34 +787,56 @@ priv fn stream(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made
     let how = pump(up, mut flow, job, headers, send.shown, mut out, plan, mut told)
     let token: str = ""
     let legs: u64 = 1
+    // Why a later part didn't come.
+    let missing: Option<router.failure.Failure> = .None
     // A chat client can't go on from a pause itself.
-    while how is .Over && job.kind is .Chat && legs < MOST_LEGS && flow.broken is .None {
+    while how is .Over && job.kind is .Chat && flow.broken is .None {
         let next = flow.continuation()
         if next == "" || next == token { break }
         token = next
         legs += 1
-        let .Some(more) = pipe.Upstream.ask("POST", made.url, for_wire(made.headers, seat.headers), next_leg(made, token), way_for(seat.proxy)) else { break }
-        defer pipe.Upstream.close(move more)
-        match await_head(more, job, mut out, plan, mut told) {
-            .Status(s) => { if s != 200 { how = .Broke(56); break }; how = pump(more, mut flow, job, headers, send.shown, mut out, plan, mut told) },
-            .Left => how = .Left,
-            .Broke(code) => how = .Broke(code),
+        if legs > MOST_LEGS { feed_end(mut flow, job, headers, send.shown, mut out, plan); break }
+        let tries: u64 = 0
+        loop {
+            let .Some(more) = pipe.Upstream.ask("POST", made.url, for_wire(made.headers, seat.headers), next_leg(made, token), way_for(seat.proxy)) else { missing = .Some(router.failure.Failure { text: "the request couldn't be made", sent: false }); break }
+            defer pipe.Upstream.close(move more)
+            let status: u32 = 0
+            match await_head(more, job, mut out, plan, mut told) {
+                .Status(s) => status = s,
+                .Left => { how = .Left; break },
+                .Broke(QUIET) => { how = .Broke(QUIET); break },
+                .Broke(code) => { missing = .Some(router.failure.Failure { text: "Post \"${made.url.split("?")[0]}\": ${wire_words(code, false, more.error())}" }); break },
+            }
+            if status >= 200 && status <= 299 { how = pump(more, mut flow, job, headers, send.shown, mut out, plan, mut told); break }
+            let refusal = more.headers()
+            let body: Vec<u8> = []
+            match read_all(more, job, mut out, plan, mut told) { .All(b) => body = b.clone(), .Cut { had, .. } => body = had.clone(), .Gone => { how = .Left; break } }
+            if out_of_room(status, body) { feed_end(mut flow, job, headers, send.shown, mut out, plan); break }
+            let now = gateway.seam.now_ns()
+            let pause = if tries < LEG_TRIES { may_go_on(status, refusal, body, gateway.seam.seconds(now)) } else { Option<i64>.None }
+            let .Some(asked) = pause else { let f = read_refusal(seat.provider, status, refusal, body, now); f.inside = !flow.started(); missing = .Some(f); break }
+            if !wait_until(now + std.num.max(asked, leg_pause(tries)), job, mut out, plan) { how = .Left; break }
+            tries += 1
         }
+        if missing is .Some(_) { break }
     }
     if how is .Left { out.cut(); return left() }
     let broke: Option<str> = match how { .Broke(code) => .Some(wire_words(code, true, up.error())), _ => .None }
     let text = std.bytes.Bytes.new()
     let now = gateway.seam.now_ns()
-    flow.finish(broke, gateway.seam.seconds(now), mut text)
+    if missing is .None { flow.finish(broke, gateway.seam.seconds(now), mut text) }
     note.used = flow.used()
-    let google_failure: Option<router.failure.Failure> = match flow.broken { .Some(b) => .Some(broken_google(b, headers, !flow.started())), .None => .None }
+    let google_failure: Option<router.failure.Failure> = if missing is .Some(_) { missing.clone() } else { match flow.broken { .Some(b) => .Some(broken_google(seat.provider, b, headers, !flow.started(), now)), .None => .None } }
+    if how is .Broke(QUIET) && google_failure is .Some(_) { google_failure = .Some(went_quiet(flow.started())) }
     if google_failure is .Some(f) { if flow.started() { text.push_str(if job.kind is .Chat { "data: ${upstream.openai_error(f.status.to_u16(), f.text)}\n\n" } else { google.api.error_frame(f.status.to_u16(), f.text, job.alt) }) } }
     let begun = flow.started()
     if text.len() > 0 && begun { if !give(job, headers, send.shown, text, mut out, plan) { return left() } }
     if begun { settle_file(k, seat.id); out.end(); if out.gone { return left() } }
     Desk.remember(seat.id, flow.signatures(), flow.kept())
     if flow.continuation() != "" && job.kind is .Gemini { Desk.own_continuation(job.scope, flow.continuation(), seat.id, now) }
-    if google_failure is .Some(f) { return failed(f, begun) }
+    // Go asks for a later part again itself, and never for the ones the client may have seen.
+    if google_failure is .Some(f) { let t = failed(f, begun); t.last = legs > 1; return t }
+    if how is .Broke(QUIET) && !begun { return failed(went_quiet(false)) }
     if flow.failure() is .Some(f) {
         let r = gateway.seam.from_stream(seat.provider, f, headers, begun, now)
         // A connection that broke says nothing about the account, whatever the client was told.

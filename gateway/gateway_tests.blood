@@ -171,3 +171,43 @@ test "answers that end with their head are known" {
     for x in [101u32, 204, 304] { assert gateway.bodiless(x) }
     for x in [200u32, 206, 404, 599, 999] { assert !gateway.bodiless(x) }
 }
+
+priv fn sent(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+test "where Google paused is read in either spelling, inside its envelope or out of it" {
+    for (payload, want) in [
+        ("{\"response\":{\"candidates\":[{\"finishReason\":\"CONTINUATION\",\"continuationToken\":\" T \"}]}}", ("T", true)), ("{\"candidates\":[{\"finish_reason\":\"continuation\",\"continuation_token\":\"T\"}]}", ("T", true)),
+        ("{\"candidates\":[{\"finishReason\":\"CONTINUATION\",\"continuationToken\":\"A\",\"continuation_token\":\"B\"}]}", ("A", true)), ("{\"candidates\":[{\"finishReason\":\"CONTINUATION\"}]}", ("", true)),
+        ("{\"candidates\":[{\"finishReason\":\"STOP\",\"continuationToken\":\"T\"}]}", ("", false)), ("{\"candidates\":[{\"continuation_token\":\"T\"}]}", ("T", false)), ("[]", ("", false)), ("", ("", false)),
+    ] { assert gateway.pause_in(upstream.json(payload)) == want }
+}
+
+priv fn google_said(code: i32, reason: str, wait: str) -> Vec<u8> { sent("{\"error\":{\"code\":$code,\"message\":\"x\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"$reason\",\"domain\":\"aicode.googleapis.com\"},{\"@type\":\"type.googleapis.com/google.rpc.RetryInfo\",\"retryDelay\":\"$wait\"}]}}") }
+test "a later part is asked for again only when Google stumbled" {
+    assert gateway.may_go_on(503, [], sent("{\"error\":{\"code\":503,\"message\":\"x\"}}"), 0) == .Some(0)
+    assert gateway.may_go_on(429, [], google_said(429, "MODEL_CAPACITY_EXHAUSTED", "1s"), 0) is .Some(_)
+    for (status, reason, wait) in [(429i32, "QUOTA_EXHAUSTED", "1s"), (429i32, "RATE_LIMIT_EXCEEDED", "1s"), (503i32, "X", "3600s"), (403i32, "TOS_VIOLATION", "0s"), (400i32, "X", "0s")] { assert gateway.may_go_on(status.to_u32(), [], google_said(status, reason, wait), 0) is .None }
+}
+
+priv fn room_said(code: i32, text: str) -> Vec<u8> { sent("{\"error\":{\"code\":$code,\"status\":\"INVALID_ARGUMENT\",\"message\":\"$text\"}}") }
+test "an answer that used up its room ends there, and other refusals don't end it" {
+    assert gateway.out_of_room(400, room_said(400, "max_output_tokens of 9 has already been exhausted"))
+    assert gateway.out_of_room(400, room_said(3, "The input token count exceeds the maximum number of tokens allowed (9)"))
+    assert !gateway.out_of_room(429, room_said(429, "max_output_tokens of 9 has already been exhausted"))
+    assert !gateway.out_of_room(400, room_said(9, "max_output_tokens of 9 has already been exhausted"))
+    assert !gateway.out_of_room(400, room_said(400, "bad schema")) && !gateway.out_of_room(400, [])
+}
+
+test "a part that says nothing isn't one" {
+    for (body, fine) in [("", false), ("{", false), ("[]", false), ("{\"response\":{}}", false), ("{\"candidates\":[{}]}", false), ("{\"candidates\":[{\"finishReason\":\"CONTINUATION\"}]}", false),
+        ("{\"candidates\":[{\"finishReason\":\"STOP\"}]}", true), ("{\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\"}]}}]}}", true)] { assert (gateway.no_leg(sent(body)) == "") == fine }
+}
+
+test "Google's error is passed on as it was written, without its tokens" {
+    let raw = "{ \"error\": { \"code\": 401, \"message\": \"ya29.SECRETSECRET\" } }"
+    let short = match google.errors.in_band(google.json.known(raw)) { .Some(e) => e.body, .None => "" }
+    for bytes in [raw.clone(), "data: $raw\n\n", "data: {}\n\ndata: $raw\n"] {
+        let out = gateway.as_sent(sent(bytes), short)
+        assert out.starts_with("{ \"error\": { \"code\"") && !out.contains("SECRET")
+    }
+    assert gateway.as_sent(sent("data: {}"), short) == short && gateway.as_sent(sent(raw), "plain words") == "plain words"
+}

@@ -12,7 +12,7 @@ rm -f build/blood-cliproxy   # a failed link would leave the old one in place
 blood build gateway.main -o build/blood-cliproxy || exit 1
 print "sha256 $(shasum -a 256 build/blood-cliproxy | cut -c1-64)"
 for i in 1 2 3; do python3 parity/judge.py || bad=1; done
-scenes=(streams rude hostages leaving packed reload stopping signing_in logs two)
+scenes=(streams rude nested hostages leaving packed reload stopping signing_in logs two)
 [[ ${1:-} == quick ]] || scenes+=(fuzz soak)
 python3 $here/stress.py $scenes --fuzz 240000 --soak 300 || bad=1
 (( bad )) && print FAIL || print "PASS"
