@@ -1164,3 +1164,25 @@ test "claude: the wait for the last try belongs to the token that was sent" {
         assert sent().len() == 2
     }
 }
+
+test "claude: a backup doesn't take a later token's last try before its time" {
+    provide { std.sys.MemFs, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+        setup(.Claude, "r0", GONE)?
+        std.sys.write_text("$DIR/backup.json", std.sys.Fs.read_text(path(.Claude))?)?
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        // The account goes on to the second token, and the answer to its refresh is lost while the access token works.
+        let _ = k.refresh(name(.Claude))?
+        mishap(.Status(503))
+        assert (try k.force(name(.Claude))).is_err() && sent() == ["r0", "r0+"]
+        // Only the clock on the wall goes on.
+        Dial.set(9 * accounts.HOUR)
+        for _i in 0..3 { let _ = try k.force("backup.json"); assert sent().len() == 2 }
+        // Once the time has really passed, one of the two files has the last try.
+        Dial.turn(9 * accounts.HOUR)
+        for _i in 0..3 { let _ = try k.force("backup.json"); let _ = try k.force(name(.Claude)) }
+        let p = accounts.fakes.Control.look()
+        assert p.sent.slice(0, 3) == ["r0", "r0+", "r0+"] && p.used.len() == p.sent.len() - 1
+        for a in k.all() { assert !a.standing.needs_sign_in && p.live.contains(a.refresh_token()) }
+    }
+}
