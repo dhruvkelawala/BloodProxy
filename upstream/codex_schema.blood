@@ -65,7 +65,8 @@ priv fn is_huge(v: Json) -> bool {
 
 /// Writes a value with its keys sorted, as Go does after decoding it, leaving out what the backend
 /// can't take. `schema` says this value is itself a schema. Answers whether anything was left out.
-priv fn scrub(v: Json, schema: bool, mut out: std.bytes.Bytes) -> bool {
+priv fn scrub(v: Json, schema: bool, mut out: std.bytes.Bytes, depth: u64 = 0) -> bool {
+    if depth > DEEPEST { out.push_bytes(v.raw); return false }
     let changed = false
     if v.is_text() { push_string(mut out, decoded(contents(v), true), false); return false }
     if v.is_array() {
@@ -73,7 +74,7 @@ priv fn scrub(v: Json, schema: bool, mut out: std.bytes.Bytes) -> bool {
         let items = v.items()
         for i in 0..items.len() {
             if i > 0 { out.push_byte(',') }
-            if scrub(items[i], schema, mut out) { changed = true }
+            if scrub(items[i], schema, mut out, depth + 1) { changed = true }
         }
         out.push_byte(']')
         return changed
@@ -95,15 +96,15 @@ priv fn scrub(v: Json, schema: bool, mut out: std.bytes.Bytes) -> bool {
         push_string(mut out, name, false)
         out.push_byte(':')
         if schema && x.is_object() && (name == "patternProperties" || SCHEMA_MAPS.contains(" $name ")) {
-            if scrub_map(x, name == "patternProperties", mut out) { changed = true }
-        } else if scrub(x, schema && (x.is_object() || x.is_array()) && SCHEMA_VALUES.contains(" $name "), mut out) { changed = true }
+            if scrub_map(x, name == "patternProperties", mut out, depth + 1) { changed = true }
+        } else if scrub(x, schema && (x.is_object() || x.is_array()) && SCHEMA_VALUES.contains(" $name "), mut out, depth + 1) { changed = true }
     }
     out.push_byte('}')
     changed
 }
 
 /// A map from names, or from patterns, to schemas.
-priv fn scrub_map(v: Json, patterns: bool, mut out: std.bytes.Bytes) -> bool {
+priv fn scrub_map(v: Json, patterns: bool, mut out: std.bytes.Bytes, depth: u64) -> bool {
     let changed = false
     let names: Vec<str> = []
     for m in v.members() { let n = decoded(m.key, true); if !names.contains(n) { names.push(n) } }
@@ -116,7 +117,7 @@ priv fn scrub_map(v: Json, patterns: bool, mut out: std.bytes.Bytes) -> bool {
         n += 1
         push_string(mut out, name, false)
         out.push_byte(':')
-        if scrub(v.last(name), true, mut out) { changed = true }
+        if scrub(v.last(name), true, mut out, depth) { changed = true }
     }
     out.push_byte('}')
     changed
@@ -167,12 +168,13 @@ priv fn may_need_scrub(raw: [u8]) -> bool {
 }
 
 /// Applies the repairs to every function in a tool list, and in the namespaces inside it.
-priv fn fix_schemas(mut d: Doc, path: str) {
+priv fn fix_schemas(mut d: Doc, path: str, depth: u64 = 0) {
+    if depth > DEEPEST { return }
     let n = d.get(path).count()
     if !d.get(path).is_array() { return }
     for i in 0..n {
         let kind = d.get("$path.$i.type").text()
-        if kind == "namespace" { fix_schemas(mut d, "$path.$i.tools"); continue }
+        if kind == "namespace" { fix_schemas(mut d, "$path.$i.tools", depth + 1); continue }
         let at: str = "$path.$i.parameters"
         if !(kind == "function" || kind == "custom") || !d.get(at).is_object() { continue }
         if may_need_scrub(d.get(at).raw) {

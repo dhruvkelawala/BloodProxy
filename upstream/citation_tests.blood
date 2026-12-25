@@ -1,0 +1,108 @@
+/// Citations in a translated answer have to point at the words they were given for, and nothing a
+/// provider writes in them may stop the process.
+namespace upstream
+
+/// The words each citation in a chat stream or body points at, with its address.
+priv fn cited(out: str, whole: bool) -> Vec<(str, str)> {
+    let text: str = ""
+    let notes: Vec<(i64, i64, str)> = []
+    let chunks: Vec<str> = if whole { [out.clone()] } else { out.split("\n\n") }
+    for l in chunks {
+        let c = json(if whole { l } else { l.replace("data: ", "") }).get("choices.0")
+        let d = if whole { c.get("message") } else { c.get("delta") }
+        text.push(d.get("content").text())
+        for n in d.get("annotations").items() { notes.push((n.get("start_index").int(), n.get("end_index").int(), n.get("url").text())) }
+    }
+    let all: Vec<str> = []
+    for c in text.chars() { let one_char: str = ""; std.text.push_scalar(mut one_char, c); all.push(one_char) }
+    let found: Vec<(str, str)> = []
+    for n in notes {
+        let s: str = ""
+        for i in n.0..n.1 { if i >= 0 && i.to_u64() < all.len() { s.push(all[i.to_u64()]) } else { s.push("<past the end>") } }
+        found.push((n.2.clone(), s))
+    }
+    found
+}
+
+priv fn note(from: str, to: str, url: str) -> str { "{\"type\":\"url_citation\",\"url\":\"$url\",\"title\":\"t\",\"start_index\":$from,\"end_index\":$to}" }
+
+priv fn chat_of(events: Vec<str>) -> str {
+    let s: str = ""
+    for e in events { s.push("data: $e\n\n") }
+    run_through(4, s, []).text
+}
+
+test "a citation sent after its text points at its text" {
+    let out = chat_of([
+        "{\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}",
+        "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"t\",\"type\":\"message\"}}",
+        "{\"type\":\"response.output_text.delta\",\"item_id\":\"t\",\"output_index\":0,\"content_index\":0,\"delta\":\"hello\"}",
+        "{\"type\":\"response.output_text.annotation.added\",\"item_id\":\"t\",\"output_index\":0,\"content_index\":0,\"annotation\":${note("0", "2", "https://a")}}",
+        "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}",
+    ])
+    assert cited(out, false) == [("https://a", "he")]
+}
+
+/// Messages of one or more parts, each part citing words of its own.
+@derive(Eq)
+priv struct Piece { text: str, from: u64, to: u64, url: str }
+
+priv fn slice_chars(s: str, from: u64, to: u64) -> str { let out: str = ""; let i: u64 = 0; for c in s.chars() { if i >= from && i < to { std.text.push_scalar(mut out, c) }; i += 1 }; out }
+
+test "every citation points at the words it was given for, streamed or whole" {
+    verify.property(name: "citations", seed: 31u64, trials: 3000u64) { mut t =>
+        let events: Vec<str> = ["{\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"created_at\":1}}"]
+        let output: Vec<str> = []
+        let want: Vec<(str, str)> = []
+        for m in 0..1 + t.pick(3) {
+            events.push("{\"type\":\"response.output_item.added\",\"output_index\":$m,\"item\":{\"id\":\"m$m\",\"type\":\"message\"}}")
+            let parts: Vec<str> = []
+            // A message whose text only comes with its end, or a citation with its text's end, is as good.
+            let silent = t.pick(4) == 0
+            let late = t.pick(3) == 0
+            for p in 0..1 + t.pick(3) {
+                let words: str = ""
+                let at: str = "\"item_id\":\"m$m\",\"output_index\":$m,\"content_index\":$p"
+                for _ in 0..1 + t.pick(3) {
+                    let w = one(mut t, ["hello ", "漢字", "🙂 ", "x"])
+                    words.push(w)
+                    if !silent { events.push("{\"type\":\"response.output_text.delta\",$at,\"delta\":\"$w\"}") }
+                }
+                let n = words.char_count()
+                let from = t.pick(n)
+                let to = from + 1 + t.pick(n - from)
+                let url: str = "https://$m.$p"
+                want.push((url.clone(), slice_chars(words, from, to)))
+                let own = note("$from", "$to", url)
+                if !silent && !late { events.push(match t.pick(3) {
+                    0 => "{\"type\":\"response.output_text.annotation.added\",$at,\"annotation\":$own}",
+                    1 => "{\"type\":\"response.output_text.done\",$at,\"annotations\":[$own]}",
+                    _ => "{\"type\":\"response.content_part.done\",$at,\"part\":{\"type\":\"output_text\",\"annotations\":[$own]}}",
+                }) }
+                parts.push("{\"type\":\"output_text\",\"text\":\"$words\",\"annotations\":[$own]}")
+            }
+            let item: str = "{\"type\":\"message\",\"id\":\"m$m\",\"content\":${joined(parts)}}"
+            events.push("{\"type\":\"response.output_item.done\",\"output_index\":$m,\"item\":$item}")
+            output.push(item)
+        }
+        events.push("{\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":${joined(output)}}}")
+        let s: str = ""
+        for e in events { s.push("data: $e\n\n") }
+        let w = codex_chat_whole(s, "{}", NOW) catch { Failure { .. } => return false }
+        cited(chat_of(events), false) == want && cited(text_of(w.body), true) == want
+    }
+}
+
+test "a citation no text could match is left out, and never stops the process" {
+    for n in NUMBERS { for m in NUMBERS {
+        let own = note(n, m, "https://a")
+        let out = chat_of([
+            "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"t\",\"type\":\"message\"}}", "{\"type\":\"response.output_text.delta\",\"item_id\":\"t\",\"output_index\":0,\"delta\":\"hello\"}",
+            "{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"u\",\"type\":\"message\"}}", "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"t\",\"type\":\"message\",\"content\":[]}}",
+            "{\"type\":\"response.output_text.delta\",\"item_id\":\"u\",\"output_index\":1,\"delta\":\"world\"}", "{\"type\":\"response.output_text.annotation.added\",\"item_id\":\"u\",\"output_index\":1,\"annotation\":$own}",
+            "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}",
+        ])
+        assert out.ends_with("data: [DONE]\n\n")
+        for l in out.split("\n\n") { for a in json(l.replace("data: ", "")).get("choices.0.delta.annotations").items() { assert a.get("start_index").int() >= 7 && a.get("end_index").int() >= a.get("start_index").int() } }
+    } }
+}

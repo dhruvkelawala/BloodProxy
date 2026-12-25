@@ -32,8 +32,16 @@ priv fn is_patch_call(t: ChatTools, item: Json) -> bool { item.get("type").is("c
 priv struct Said {
     id: str, index: Option<i64>,
     added: bool = false, known: bool = false, aside: bool = false, spoke: bool = false, done: bool = false, begun: bool = false, queued: bool = false,
-    text: str = "", notes: Vec<std.bytes.Bytes>,
+    text: str = "", notes: Vec<Note>, starts: Vec<Start>,
 }
+
+/// An annotation, and which part of the message's content it is about, when that's known.
+priv struct Note { raw: std.bytes.Bytes, part: Option<i64> }
+
+/// Where a part of a message begins, in characters: in the text the client got, or while `held` in the
+/// text still kept back. Codex counts a citation's place from the start of its part.
+@derive(Copy)
+priv struct Start { part: i64, at: i64, held: bool }
 
 @derive(Copy)
 priv struct Call { index: i64, sent: bool = false, patch: bool, begun: bool = false, closed: bool = false, done: bool = false }
@@ -99,26 +107,42 @@ priv fn put_chat_usage(mut d: Doc, u: Json) {
 
 priv fn list_of(v: Json) -> Vec<Json> from { v } { if v.is_array() { v.items() } else if v.exists() { [v] } else { [] } }
 
-priv fn keep_notes(mut out: Vec<std.bytes.Bytes>, v: Json) { for n in list_of(v) { let own = std.bytes.Bytes.new(); own.push_bytes(n.raw); out.push(own) } }
+priv fn keep_notes(mut out: Vec<Note>, v: Json, part: Option<i64>) { for n in list_of(v) { let own = std.bytes.Bytes.new(); own.push_bytes(n.raw); out.push(Note { raw: own, part }) } }
 
-priv fn notes_in(e: Json) -> Vec<std.bytes.Bytes> {
-    let out: Vec<std.bytes.Bytes> = []
-    for p in ["annotation", "annotations", "part.annotations"] { keep_notes(mut out, e.get(p)) }
-    keep_notes(mut out, e.get("item.annotations"))
+/// Which part of a message an event is about.
+priv fn part_of(e: Json) -> Option<i64> { let i = e.get("content_index"); if i.is_number() { .Some(i.int()) } else { .None } }
+
+priv fn notes_in(e: Json) -> Vec<Note> {
+    let out: Vec<Note> = []
+    for p in ["annotation", "annotations", "part.annotations"] { keep_notes(mut out, e.get(p), part_of(e)) }
+    keep_notes(mut out, e.get("item.annotations"), .None)
     let c = e.get("item.content")
-    if c.is_array() { for p in c.items() { keep_notes(mut out, p.get("annotations")) } }
+    if c.is_array() { let parts = c.items(); for i in 0..parts.len() { keep_notes(mut out, parts[i].get("annotations"), .Some(i.to_i64())) } }
     out
 }
 
-/// Link citations, moved to where their text ended up, each only once.
-priv fn citations(notes: Vec<std.bytes.Bytes>, offset: i64, mut seen: Set<str>) -> Vec<str> {
+/// Notes that `part` begins at `at`, unless it began before.
+priv fn begin_part(mut m: Said, part: i64, at: i64, held: bool) { if !m.starts.any({ x => x.part == part }) { m.starts.push(Start { part, at, held }) } }
+
+/// Where the part a note is about begins in what the client got. A note that doesn't say is about the
+/// latest part.
+priv fn start_of(starts: Vec<Start>, part: Option<i64>) -> i64 {
+    let at: i64 = 0
+    for s in starts { at = s.at; if part is .Some(p) && s.part == p { return s.at } }
+    at
+}
+
+/// Link citations, moved to where their text ended up, each only once. One that no text could match is
+/// left out.
+priv fn citations(notes: Vec<Note>, starts: Vec<Start>, mut seen: Set<str>) -> Vec<str> {
     let out: Vec<str> = []
-    for raw in notes {
-        let n = json(raw)
+    for note in notes {
+        let n = json(note.raw)
+        let offset = start_of(starts, note.part)
         if !n.get("type").is("url_citation") { continue }
         let from = n.get("start_index").int()
         let to = n.get("end_index").int()
-        if from + offset < 0 || to < from { continue }
+        if from < 0 || to < from || to > std.i64.MAX - offset { continue }
         let url = n.get("url").text()
         let id = n.get("id").text()
         let key: str = "${if url == "" { id } else { url }}\0$from"
@@ -154,7 +178,7 @@ priv fn reasoned(mut s: ChatFromCodex, text: str, from: Option<u64>) -> str {
 }
 
 priv fn add_said(mut s: ChatFromCodex, id: str, index: Option<i64>) -> u64 {
-    s.said.push(Said { id: id.clone(), index, notes: [] })
+    s.said.push(Said { id: id.clone(), index, notes: [], starts: [] })
     s.said.len() - 1
 }
 
@@ -244,16 +268,17 @@ priv fn said_for_notes(mut s: ChatFromCodex, e: Json) -> Option<u64> {
 /// The text and notes a message was holding back, as a chunk.
 priv fn show_held(mut s: ChatFromCodex, at: u64, e: Json) -> Option<str> {
     let text = std.mem.replace(mut s.said[at].text, "")
-    let notes: Vec<std.bytes.Bytes> = std.mem.replace(mut s.said[at].notes, [])
+    let notes: Vec<Note> = std.mem.replace(mut s.said[at].notes, [])
     if text == "" && notes.len() == 0 { return .None }
-    let offset = s.runes
     if text != "" {
+        let offset = s.runes
         if !s.said[at].begun && s.shown { text = "$GAP$text"; offset += 2 }
+        for i in 0..s.said[at].starts.len() { if s.said[at].starts[i].held { s.said[at].starts[i].at += offset; s.said[at].starts[i].held = false } }
         s.said[at].begun = true
         s.shown = true
         s.runes += text.char_count().to_i64()
     }
-    let links = citations(notes, offset, mut s.cited)
+    let links = citations(notes, s.said[at].starts, mut s.cited)
     if text == "" && links.len() == 0 { return .None }
     let d = new_chunk(s, e)
     let _ = d.put("choices.0.delta.role", "assistant")
@@ -393,9 +418,10 @@ priv fn is_said_part(p: Json) -> bool { p.get("type").is("output_text") || p.get
 
 priv fn finish_message(mut s: ChatFromCodex, e: Json, item: Json, mut out: Vec<str>) {
     let (at, spoke) = end_message(mut s, e, item)
-    if !spoke { for p in item.get("content").items() { if is_said_part(p) { s.said[at].text.push(refusal_of(p)) } } }
+    let parts = item.get("content").items()
+    if !spoke { for i in 0..parts.len() { if is_said_part(parts[i]) { hold_text(mut s.said[at], .Some(i.to_i64()), refusal_of(parts[i])) } } }
     if s.said[at].aside { if show_aside(mut s, at, e) is .Some(c) { out.push(c) }; return }
-    for n in notes_in(e) { let own = std.bytes.Bytes.new(); own.push_bytes(n); s.said[at].notes.push(own) }
+    for n in notes_in(e) { s.said[at].notes.push(n.clone()) }
     if other_active(s, at) { if s.said[at].text != "" || s.said[at].notes.len() > 0 { enqueue(mut s, at) }; return }
     if show_held(mut s, at, e) is .Some(c) { out.push(c) }
     if is_active(s, at) { s.active = .None }
@@ -477,6 +503,9 @@ priv fn delta_chunk(s: ChatFromCodex, e: Json, name: str, text: str) -> Doc {
     d
 }
 
+/// Keeps text back until its message may be shown.
+priv fn hold_text(mut m: Said, part: Option<i64>, text: str) { begin_part(mut m, part ?? 0, m.text.char_count().to_i64(), true); m.text.push(text) }
+
 priv fn text_delta(mut s: ChatFromCodex, e: Json, mut out: Vec<str>) {
     if !e.get("delta").exists() { out.push(new_chunk(s, e).str()); return }
     let text = e.get("delta").text()
@@ -486,23 +515,24 @@ priv fn text_delta(mut s: ChatFromCodex, e: Json, mut out: Vec<str>) {
         if text != "" { s.shown = true }
         return
     }
-    if !s.said[at].known { s.said[at].text.push(text); return }
+    if !s.said[at].known { hold_text(mut s.said[at], part_of(e), text); return }
     if s.said[at].aside {
         let shown = if text == "" { "" } else { reasoned(mut s, text, .Some(at)) }
         out.push(delta_chunk(s, e, "reasoning_content", shown).str())
         return
     }
-    if other_active(s, at) { if text != "" { s.said[at].text.push(text); enqueue(mut s, at) }; return }
+    if other_active(s, at) { if text != "" { hold_text(mut s.said[at], part_of(e), text); enqueue(mut s, at) }; return }
     if text == "" { out.push(delta_chunk(s, e, "content", "").str()); return }
     s.active = .Some(at)
     let offset = s.runes
     if !s.said[at].begun && s.shown { text = "$GAP$text"; offset += 2 }
+    begin_part(mut s.said[at], part_of(e) ?? 0, offset, false)
     s.said[at].begun = true
     s.shown = true
     s.runes += text.char_count().to_i64()
     let d = delta_chunk(s, e, "content", text)
-    let notes: Vec<std.bytes.Bytes> = std.mem.replace(mut s.said[at].notes, [])
-    let links = citations(notes, offset, mut s.cited)
+    let notes: Vec<Note> = std.mem.replace(mut s.said[at].notes, [])
+    let links = citations(notes, s.said[at].starts, mut s.cited)
     if links.len() > 0 { let _ = d.put_raw("choices.0.delta.annotations", joined(links)) }
     out.push(d.str())
 }
@@ -510,14 +540,16 @@ priv fn text_delta(mut s: ChatFromCodex, e: Json, mut out: Vec<str>) {
 priv fn show_notes(mut s: ChatFromCodex, e: Json, mut out: Vec<str>) {
     let notes = notes_in(e)
     if notes.len() == 0 { return }
+    let starts: Vec<Start> = []
     if said_for_notes(mut s, e) is .Some(at) {
         if s.said[at].known && s.said[at].aside { return }
         if !s.said[at].known || !s.said[at].begun || other_active(s, at) {
-            for n in notes { let own = std.bytes.Bytes.new(); own.push_bytes(n); s.said[at].notes.push(own) }
+            for n in notes { s.said[at].notes.push(n.clone()) }
             return
         }
+        starts = s.said[at].starts.clone()
     }
-    let links = citations(notes, s.runes, mut s.cited)
+    let links = citations(notes, starts, mut s.cited)
     if links.len() == 0 { return }
     let d = new_chunk(s, e)
     let _ = d.put("choices.0.delta.role", "assistant")
@@ -727,9 +759,9 @@ pub fn codex_chat_whole(data: [u8], request: [u8], now: i64) -> Whole fails { Fa
                     let said = refusal_of(p)
                     if said != "" && !begun { if text != "" { text.push(GAP); runes += 2 }; begun = true }
                     text.push(said)
-                    let notes: Vec<std.bytes.Bytes> = []
-                    keep_notes(mut notes, p.get("annotations"))
-                    for l in citations(notes, runes, mut seen) { links.push(l.clone()) }
+                    let notes: Vec<Note> = []
+                    keep_notes(mut notes, p.get("annotations"), .None)
+                    for l in citations(notes, [Start { part: 0, at: runes, held: false }], mut seen) { links.push(l.clone()) }
                     runes += said.char_count().to_i64()
                 }
             } else if is_call(it) {

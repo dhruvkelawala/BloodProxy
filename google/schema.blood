@@ -343,7 +343,7 @@ priv fn merge(target: google.json.J, beside: google.json.J) -> google.json.J {
 }
 
 /// What is left of a reference that can't be followed: its type and a hint.
-priv fn give_up(root: google.json.J, node: google.json.J, target: google.json.J, r: str, mut active: Vec<str>, mut left: u64) -> google.json.J {
+priv fn give_up(root: google.json.J, node: google.json.J, target: google.json.J, r: str, mut active: Vec<str>, mut left: u64, depth: u64) -> google.json.J {
     let out = google.json.object()
     if target.is_object() {
         for key in ["type", "nullable", "description"] {
@@ -370,7 +370,7 @@ priv fn give_up(root: google.json.J, node: google.json.J, target: google.json.J,
             let _ = out.drop_all(key)
             continue
         }
-        out.put(key, entry(root, key, node.items[i], mut active, mut left))
+        out.put(key, entry(root, key, node.items[i], mut active, mut left, depth + 1))
     }
     out
 }
@@ -383,39 +383,41 @@ priv fn in_order(j: google.json.J) -> Vec<u64> {
     out
 }
 
-priv fn entry(root: google.json.J, key: str, item: google.json.J, mut active: Vec<str>, mut left: u64) -> google.json.J {
+priv fn entry(root: google.json.J, key: str, item: google.json.J, mut active: Vec<str>, mut left: u64, depth: u64) -> google.json.J {
     if is_data(key) { return item.clone() }
     if names_inside(key) && item.is_object() {
         let out = google.json.object()
-        for i in in_order(item) { out.put(item.keys[i].name, follow(root, item.items[i], mut active, mut left)) }
+        for i in in_order(item) { out.put(item.keys[i].name, follow(root, item.items[i], mut active, mut left, depth + 1)) }
         return out
     }
-    follow(root, item, mut active, mut left)
+    follow(root, item, mut active, mut left, depth)
 }
 
 /// A copy of `node` with every local reference replaced by what it points at, as long as the budget
 /// lasts and it doesn't point at itself.
-priv fn follow(root: google.json.J, node: google.json.J, mut active: Vec<str>, mut left: u64) -> google.json.J {
+priv fn follow(root: google.json.J, node: google.json.J, mut active: Vec<str>, mut left: u64, depth: u64) -> google.json.J {
+    // References that lead on to one another add up. What lies this deep may be anything.
+    if depth > google.json.MAX_DEPTH { return google.json.object() }
     if node.is_list() {
         let out: Vec<google.json.J> = []
-        for x in node.items { out.push(follow(root, x, mut active, mut left)) }
+        for x in node.items { out.push(follow(root, x, mut active, mut left, depth + 1)) }
         return google.json.list(move out)
     }
     if !node.is_object() { return node.clone() }
     if node.member("$$ref") is .Some(link) && link.is_text() && link.show().starts_with("#/") {
         let r = link.show()
         if pointer(root, r) is .Some(target) {
-            if active.contains(r) || size_of(target, false, false) > left { return give_up(root, node, target, r, mut active, mut left) }
+            if active.contains(r) || size_of(target, false, false) > left { return give_up(root, node, target, r, mut active, mut left, depth) }
             left -= size_of(target, false, false)
             active.push(r.clone())
-            let whole = follow(root, target, mut active, mut left)
+            let whole = follow(root, target, mut active, mut left, depth + 1)
             let _ = active.try_pop()
             if whole.is_object() {
                 let beside = google.json.object()
                 for i in in_order(node) {
                     let key = node.keys[i].name
                     if key == "$$ref" || key == "$$defs" || key == "definitions" { continue }
-                    beside.put(key, entry(root, key, node.items[i], mut active, mut left))
+                    beside.put(key, entry(root, key, node.items[i], mut active, mut left, depth + 1))
                 }
                 return merge(whole, beside)
             }
@@ -425,7 +427,7 @@ priv fn follow(root: google.json.J, node: google.json.J, mut active: Vec<str>, m
     for i in in_order(node) {
         let key = node.keys[i].name
         if key == "$$defs" || key == "definitions" { continue }
-        out.put(key, entry(root, key, node.items[i], mut active, mut left))
+        out.put(key, entry(root, key, node.items[i], mut active, mut left, depth + 1))
     }
     out
 }
@@ -433,12 +435,12 @@ priv fn follow(root: google.json.J, node: google.json.J, mut active: Vec<str>, m
 priv fn inline_root(root: google.json.J) -> google.json.J {
     let left = BUDGET
     let active: Vec<str> = []
-    if !root.is_object() { return follow(root, root, mut active, mut left) }
+    if !root.is_object() { return follow(root, root, mut active, mut left, 0) }
     let out = google.json.object()
     for i in in_order(root) {
         let key = root.keys[i].name
         if key == "$$defs" || key == "definitions" { continue }
-        if key == "$$ref" { out.put(key, root.items[i].clone()) } else { out.put(key, entry(root, key, root.items[i], mut active, mut left)) }
+        if key == "$$ref" { out.put(key, root.items[i].clone()) } else { out.put(key, entry(root, key, root.items[i], mut active, mut left, 0)) }
     }
     if root.member("$$ref") is .Some(link) && link.is_text() && link.show().starts_with("#/") {
         let r = link.show()
@@ -448,7 +450,7 @@ priv fn inline_root(root: google.json.J) -> google.json.J {
             if cost <= left {
                 left -= cost
                 let inside: Vec<str> = [r.clone()]
-                let whole = follow(root, target, mut inside, mut left)
+                let whole = follow(root, target, mut inside, mut left, 0)
                 if whole.is_object() {
                     for key in ["$$ref", "$$schema"] { let _ = out.drop_all(key) }
                     out = merge(whole, out)
@@ -456,7 +458,7 @@ priv fn inline_root(root: google.json.J) -> google.json.J {
                     done = true
                 }
             }
-            if !done { out = give_up(root, out, target, r, mut active, mut left) }
+            if !done { out = give_up(root, out, target, r, mut active, mut left, 0) }
             let _ = out.drop_all("$$ref")
         }
     }

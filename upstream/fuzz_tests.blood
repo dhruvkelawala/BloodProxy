@@ -1,0 +1,346 @@
+/// What the fuzz tests feed in: the shapes both sides really send, with anything at all in the places
+/// where outside text and numbers go. A trap ends the process, so coming back is the whole claim.
+namespace upstream
+
+const PIECES: [str; 64] = [
+    "", "", "a", "é", "漢", "🙂", "\u{FFFD}", "\u{A0}", "\u{2028}", "\0", "data:", "data:,", "data:image/png;base64,", ";", ",", ":", "=", "(", ")", "[", "]", "{", "}", "-", "_", ".", "/", "#", "\\", "\"", "\n", " ", "+", "0", "9",
+    "-1", "99999999999999999999", "1e999", "Mon, 21 Sep 2026 14:13:21 GMT", "2026-12-24T01:02:03Z", "2026-12-24T01:02:03.5+01:00", "GMT", "claude#", "gpt#", "gemini#", "rs_", "msg_", "ws_", "srvtoolu_", "fc_", "tsc_", "ts_", "ctc_", "mcp__a__b", "mcp_a-1a2b3c4d_",
+    "claude-opus-5-6", "gpt-6-luna", "(high)", "https://", "_session_", "{\"input\":\"", "*** Begin Patch\n", "x-openai", "ephemeral",
+]
+
+/// Text made to sit across the places where code cuts.
+priv fn odd_text(mut t: std.Tape) -> str {
+    let s: str = ""
+    for _ in 0..t.pick(6) { s.push(PIECES[t.pick(64)]) }
+    if t.pick(12) == 0 { for _ in 0..t.pick(80) { s.push("漢") } }
+    if t.pick(12) == 0 { for _ in 0..t.pick(140) { s.push("x") } }
+    s
+}
+
+const NUMBERS: [str; 20] = [
+    "0", "1", "-1", "2", "5", "9223372036854775807", "9223372036854775806", "-9223372036854775808", "9223372036854775808", "18446744073709551616", "1e309", "-1e309", "1e-400", "0.5", "-0", "1e15", "4294967296", "2.5e18", "99999999999999999999999999999999999999999", "1e9223372036854775807",
+]
+const PLAIN: [str; 12] = ["\"function\"", "\"text\"", "\"message\"", "\"output_text\"", "\"custom\"", "\"apply_patch\"", "\"shell\"", "\"commentary\"", "\"completed\"", "\"user\"", "\"assistant\"", "\"url_citation\""]
+
+priv fn odd_value(mut t: std.Tape, depth: u64) -> str {
+    match t.pick(if depth > 2 { 9 } else { 13 }) {
+        0 | 1 | 2 | 3 => quoted(odd_text(mut t), t.bool()),
+        4 | 5 | 6 => NUMBERS[t.pick(20)].clone(),
+        7 => PLAIN[t.pick(12)].clone(),
+        8 => one(mut t, ["true", "false", "null", "\"\\ud800\"", "\"\\u00e9\\\\\"", "{}", "[]"]),
+        9 | 10 => { let l: Vec<str> = []; for _ in 0..t.pick(4) { l.push(odd_value(mut t, depth + 1)) }; joined(l) }
+        _ => { let l: Vec<str> = []; for _ in 0..t.pick(4) { l.push("${quoted(one(mut t, ["type", "text", "name", "id", "error", "message", "code", "input", "content", "properties", "anyOf", "allOf", "enum", "maximum", "pattern", "url", "é.*", ""]), true)}:${odd_value(mut t, depth + 1)}") }; "{${std.text.join(l, ",")}}" }
+    }
+}
+
+/// The template with every `@` filled in. Most of them keep to something sensible, so that the text
+/// gets past the first check.
+priv fn filled(mut t: std.Tape, template: str) -> str {
+    let parts = template.split("@")
+    let out = parts[0].clone()
+    for i in 1..parts.len() { out.push(if t.pick(3) == 0 { PLAIN[t.pick(12)].clone() } else { odd_value(mut t, 0) }); out.push(parts[i]) }
+    out
+}
+
+/// Now and then cut short, or with a few bytes that belong nowhere.
+priv fn mangled(mut t: std.Tape, s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    if t.pick(5) == 0 { b.truncate(t.pick(b.len() + 1)) }
+    if t.pick(5) == 0 { for _ in 0..1 + t.pick(4) { if b.len() > 0 { let at = t.pick(b.len()); b[at] = t.pick(256).to_u8() } } }
+    b
+}
+
+priv fn odd_headers(mut t: std.Tape) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for _ in 0..t.pick(5) {
+        let name = one(mut t, [
+            "Retry-After", "Anthropic-Ratelimit-Unified-Reset", "Anthropic-Ratelimit-Unified-5h-Reset", "Anthropic-Ratelimit-Unified-5h-Status", "Anthropic-Ratelimit-Unified-Status", "Anthropic-Ratelimit-Unified-5h-Utilization", "User-Agent", "Anthropic-Beta", "Connection", "X-App",
+            "x-codex-primary-reset-at", "X-Codex-Turn-Metadata", "Session_id", "X-Claude-Code-Session-Id", "Originator", "X-Stainless-Helper-Method",
+        ])
+        out.push((name, match t.pick(4) { 0 => NUMBERS[t.pick(20)].clone(), 1 => "claude-cli/2.1.${odd_text(mut t)} (external, cli${odd_text(mut t)})", 2 => "rejected", _ => odd_text(mut t) }))
+    }
+    out
+}
+
+const CODEX_EVENTS: [str; 25] = [
+    r#"{"type":"response.created","response":{"id":@,"model":@,"created_at":@,"service_tier":@}}"#,
+    r#"{"type":"response.output_text.delta","item_id":@,"output_index":@,"delta":@}"#,
+    r#"{"type":"response.output_text.delta","item_id":"m","output_index":0,"delta":@}"#,
+    r#"{"type":"response.output_text.annotation.added","item_id":"m","output_index":0,"annotation":{"type":"url_citation","url":@,"title":@,"start_index":@,"end_index":@}}"#,
+    r#"{"type":"response.output_text.annotation.added","annotation":{"type":"url_citation","start_index":@,"end_index":@}}"#,
+    r#"{"type":"response.output_text.done","item_id":"m","output_index":0,"annotations":[{"type":"url_citation","start_index":@,"end_index":@}]}"#,
+    r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"m","phase":@,"content":[]}}"#,
+    r#"{"type":"response.output_item.added","output_index":@,"item":{"type":"function_call","id":@,"call_id":@,"name":@,"arguments":@}}"#,
+    r#"{"type":"response.output_item.added","output_index":@,"item":{"type":"custom_tool_call","id":@,"call_id":@,"name":"apply_patch","input":@}}"#,
+    r#"{"type":"response.output_item.done","output_index":@,"item":{"type":"message","id":"m","phase":@,"content":[{"type":"output_text","text":@,"annotations":[{"type":"url_citation","start_index":@,"end_index":@}]}]}}"#,
+    r#"{"type":"response.output_item.done","output_index":@,"item":{"type":"function_call","id":@,"call_id":@,"name":@,"arguments":@}}"#,
+    r#"{"type":"response.output_item.done","output_index":@,"item":{"type":"reasoning","id":@,"encrypted_content":@,"summary":[{"type":"summary_text","text":@}]}}"#,
+    r#"{"type":"response.output_item.done","output_index":@,"item":{"type":"web_search_call","id":@,"action":{"query":@,"sources":[{"url":@,"title":@}]}}}"#,
+    r#"{"type":"response.output_item.done","output_index":@,"item":{"type":"image_generation_call","id":@,"output_format":@,"result":@}}"#,
+    r#"{"type":"response.function_call_arguments.delta","item_id":@,"output_index":@,"delta":@}"#,
+    r#"{"type":"response.function_call_arguments.done","item_id":@,"output_index":@,"arguments":@}"#,
+    r#"{"type":"response.custom_tool_call_input.delta","item_id":@,"output_index":@,"delta":@}"#,
+    r#"{"type":"response.reasoning_summary_text.delta","item_id":@,"output_index":@,"delta":@}"#,
+    r#"{"type":"response.image_generation_call.partial_image","item_id":@,"output_format":@,"partial_image_b64":@}"#,
+    r#"{"type":"response.completed","response":{"id":@,"model":@,"status":"completed","output":[{"type":"message","id":@,"content":[{"type":"output_text","text":@,"annotations":[{"type":"url_citation","start_index":@,"end_index":@},{"type":"url_citation","start_index":@,"end_index":@}]}]},{"type":"message","content":[{"type":"output_text","text":@,"annotations":[{"type":"url_citation","start_index":@,"end_index":@}]}]},{"type":"function_call","call_id":@,"name":@,"arguments":@}],"usage":{"input_tokens":@,"output_tokens":@,"total_tokens":@,"input_tokens_details":{"cached_tokens":@,"cache_write_tokens":@},"output_tokens_details":{"reasoning_tokens":@}}}}"#,
+    r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":@},"output":@,"usage":@}}"#,
+    r#"{"type":"response.failed","sequence_number":@,"response":{"id":@,"error":{"type":@,"code":@,"message":@,"resets_at":@,"resets_in_seconds":@,"headers":{"Retry-After":@}}}}"#,
+    r#"{"type":"error","status":@,"headers":{"retry-after":@,"x":@},"error":{"type":@,"code":"usage_limit_reached","message":@,"resets_in_seconds":@}}"#,
+    r#"{"type":"error","code":@,"message":@,"param":@,"status_code":@}"#,
+    r#"{"type":@,"item":@,"delta":@}"#,
+]
+
+const CLAUDE_EVENTS: [str; 16] = [
+    r#"{"type":"message_start","message":{"id":"m","model":"claude-opus-5-6","usage":{"input_tokens":@,"cache_read_input_tokens":@,"cache_creation_input_tokens":@,"output_tokens":@}}}"#,
+    r#"{"type":"message_start","message":{"id":@,"model":@,"usage":@}}"#,
+    r#"{"type":"content_block_start","index":@,"content_block":{"type":"text","text":@}}"#,
+    r#"{"type":"content_block_start","index":@,"content_block":{"type":"tool_use","id":@,"name":@,"input":@}}"#,
+    r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t","name":"apply_patch","input":@}}"#,
+    r#"{"type":"content_block_start","index":@,"content_block":{"type":"server_tool_use","id":@,"name":"web_search"}}"#,
+    r#"{"type":"content_block_start","index":@,"content_block":{"type":"web_search_tool_result","tool_use_id":@,"content":[{"type":"web_search_result","url":@,"title":@}]}}"#,
+    r#"{"type":"content_block_start","index":@,"content_block":{"type":"thinking","thinking":@,"signature":@}}"#,
+    r#"{"type":"content_block_start","index":@,"content_block":{"type":"fallback","from":{"model":@},"to":{"model":@}}}"#,
+    r#"{"type":"content_block_delta","index":@,"delta":{"type":"text_delta","text":@}}"#,
+    r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":@}}"#,
+    r#"{"type":"content_block_delta","index":@,"delta":{"type":"citations_delta","citation":@}}"#,
+    r#"{"type":"content_block_stop","index":@}"#,
+    r#"{"type":"message_delta","delta":{"stop_reason":@,"stop_details":{"type":@,"category":@,"explanation":@}},"usage":{"output_tokens":@,"iterations":[{"type":"fallback_message","model":@}]}}"#,
+    r#"{"type":"message_stop"}"#,
+    r#"{"type":"error","error":{"type":@,"message":@}}"#,
+]
+
+const REQUESTS: [str; 8] = [
+    // Responses
+    r#"{"model":@,"instructions":@,"input":[{"type":"message","role":@,"content":[{"type":"input_text","text":@},{"type":"input_image","image_url":@},{"type":"input_file","filename":@,"file_data":@},{"type":"input_audio","input_audio":{"data":@,"format":@}}]},{"type":"function_call","id":@,"call_id":@,"name":@,"arguments":@,"namespace":@},{"type":"function_call_output","call_id":@,"output":@},{"type":"reasoning","id":@,"encrypted_content":@,"summary":@},{"type":"web_search_call","id":@,"action":@,"results":@}],"tools":[{"type":"function","name":@,"parameters":@},{"type":"custom","name":"apply_patch","format":@},{"type":"web_search","user_location":@}],"tool_choice":@,"reasoning":{"effort":@,"summary":@},"max_output_tokens":@,"text":{"format":@,"verbosity":@}}"#,
+    r#"{"model":@,"input":@,"tools":@,"prompt_cache_key":@,"user":@,"metadata":{"user_id":@},"previous_response_id":@,"include":@,"service_tier":@,"client_metadata":@}"#,
+    r#"{"model":"gpt-6-luna","input":[{"type":"input_audio","audio_url":@},{"type":@,"id":@,"status":@,"content":@},{"type":"custom_tool_call","call_id":@,"name":@,"input":@},{"type":"custom_tool_call_output","call_id":@,"output":[{"type":"input_text","text":@}]},{"type":"additional_tools","tools":@}],"tools":[{"type":"namespace","name":@,"tools":[{"name":@,"parameters":{"type":"object","properties":{"a":{"type":"integer","maximum":@,"minimum":@,"pattern":@,"enum":[@,@]}},"required":@}}]}]}"#,
+    // Chat
+    r#"{"model":@,"messages":[{"role":"system","content":@},{"role":"user","content":[{"type":"text","text":@},{"type":"image_url","image_url":{"url":@}},{"type":"file","file":{"filename":@,"file_data":@}},{"type":"input_audio","input_audio":{"data":@,"format":@}}]},{"role":"assistant","content":@,"reasoning_content":@,"tool_calls":[{"id":@,"type":"function","function":{"name":@,"arguments":@}}]},{"role":"tool","tool_call_id":@,"content":@}],"tools":[{"type":"function","function":{"name":@,"description":@,"parameters":@}},{"type":"custom","custom":{"name":@,"format":@}}],"tool_choice":@,"reasoning_effort":@,"max_tokens":@,"stop":@,"response_format":@,"user":@,"temperature":@}"#,
+    // Messages
+    r#"{"model":@,"max_tokens":@,"system":[{"type":"text","text":@,"cache_control":@}],"messages":[{"role":"user","content":[{"type":"text","text":@},{"type":"image","source":{"type":"base64","media_type":@,"data":@}},{"type":"image","source":{"type":"url","url":@}},{"type":"document","title":@,"source":{"type":@,"media_type":@,"data":@,"url":@,"content":@}}]},{"role":"assistant","content":[{"type":"thinking","thinking":@,"signature":@},{"type":"tool_use","id":@,"name":@,"input":@},{"type":"redacted_thinking","data":@}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":@,"content":@}]}],"tools":[{"name":@,"description":@,"input_schema":{"type":@,"anyOf":[@,@],"properties":{"a":{"maximum":@,"const":@}}}},{"type":"web_search_20250305","name":"web_search","allowed_domains":@}],"tool_choice":@,"thinking":{"type":@,"budget_tokens":@},"output_config":{"effort":@,"format":@},"metadata":{"user_id":@},"betas":@,"thread":@}"#,
+    r#"{"messages":@,"system":@,"tools":@,"thinking":@,"metadata":@,"stop_sequences":@}"#,
+    r#"{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"a","signature":@},{"type":"text","text":@,"citations":@},{"type":"server_tool_use","id":@,"name":"web_search","input":@},{"type":"web_search_tool_result","tool_use_id":@,"content":@}]}],"context_management":@}"#,
+    "@",
+]
+
+priv fn odd_request(mut t: std.Tape) -> Vec<u8> { let at = t.pick(8); let s = filled(mut t, REQUESTS[at]); mangled(mut t, s) }
+
+priv fn odd_stream(mut t: std.Tape, claude: bool) -> Vec<u8> {
+    let s: str = ""
+    let end = one(mut t, ["\n", "\r\n", "\r"])
+    for _ in 0..1 + t.pick(8) {
+        let at = t.pick(if claude { 16 } else { 25 })
+        let e = filled(mut t, if claude { CLAUDE_EVENTS[at] } else { CODEX_EVENTS[at] })
+        if t.pick(5) == 0 { s.push("event: ${odd_text(mut t)}$end") }
+        s.push("data: $e$end$end")
+    }
+    mangled(mut t, s)
+}
+
+priv fn odd_model(mut t: std.Tape) -> str { if t.pick(4) == 0 { odd_text(mut t) } else { one(mut t, ["claude-opus-5-6", "claude-sonnet-5-6(high)", "gpt-6-luna(99999999999)", "gpt-6.1-sol", "claude-haiku-5-5-20260101", "gpt-6-astra(é)", "claude-opus-5-6-high-20260101[漢]"]) } }
+
+test "no answer stream can stop the process" {
+    verify.property(name: "streams", seed: 21u64, trials: 6000u64) { mut t =>
+        let which = t.pick(6)
+        let b = odd_stream(mut t, which < 3)
+        let cuts: Vec<u64> = []
+        for _ in 0..t.pick(4) { cuts.push(t.pick(b.len() + 1)) }
+        cuts.sort()
+        let _ = run_through(which, b, cuts)
+        true
+    }
+}
+
+test "no whole answer can stop the process" {
+    verify.property(name: "whole answers", seed: 22u64, trials: 6000u64) { mut t =>
+        let which = t.pick(7)
+        let b = odd_stream(mut t, which < 2)
+        let r = odd_request(mut t)
+        let now: i64 = one_now(mut t)
+        try {
+            match which {
+                0 => { let _ = claude_chat_whole(b, r, "m", now)? }
+                1 => { let _ = claude_responses_whole(b, r, "m", now)? }
+                2 => { let _ = codex_chat_whole(b, r, now)? }
+                3 => { let _ = codex_messages_whole(b, r, now)? }
+                4 => { let _ = codex_whole(b, now)? }
+                5 => { let _ = codex_compact(r) }
+                _ => { let _ = claude_message_usage(r); let _ = claude_refusal(json(r)) }
+            }
+        } catch { Failure { .. } => {} }
+        true
+    }
+}
+
+priv fn one_now(mut t: std.Tape) -> i64 { let all: [i64; 4] = [0, NOW, 253402300799, 1]; all[t.pick(4)] }
+
+test "no error answer can stop the process" {
+    verify.property(name: "errors", seed: 23u64, trials: 6000u64) { mut t =>
+        let at = t.pick(8)
+        let templates: [str; 8] = [
+            "@", "{\"error\":@}", "{\"error\":{\"type\":@,\"code\":@,\"message\":@}}", "{\"error\":{\"type\":\"usage_limit_reached\",\"resets_at\":@,\"resets_in_seconds\":@,\"message\":@}}",
+            "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":@}}", "{\"message\":@,\"code\":@,\"sequence_number\":@}", "{\"body\":{\"error\":{\"type\":@,\"message\":@}},\"response\":{\"error\":@}}", "{\"error\":{\"message\":\"input token count (@) exceeds the maximum @\"}}",
+        ]
+        let text = filled(mut t, templates[at])
+        let b = if t.pick(4) == 0 { std.bytes.of_str(odd_text(mut t)) } else { mangled(mut t, text) }
+        let statuses: [u16; 10] = [0, 200, 400, 401, 403, 404, 408, 429, 500, 529]
+        let status = statuses[t.pick(10)]
+        let h = odd_headers(mut t)
+        let now = one_now(mut t)
+        for f in [claude_failure(status, h, b, now), codex_failure(status, h, b, now)] {
+            let _ = retry_after(f, now)
+            let _ = claude_error(f.status, f.text)
+            let _ = openai_error(f.status, f.text)
+            let _ = safe_error(f.status, f.text)
+        }
+        let _ = codex_event_failure(b, now)
+        let _ = visible_headers(h)
+        true
+    }
+}
+
+test "no request can stop the process" {
+    verify.property(name: "requests", seed: 24u64, trials: 6000u64) { mut t =>
+        let b = odd_request(mut t)
+        let h = odd_headers(mut t)
+        let model = odd_model(mut t)
+        let who = account(one(mut t, ["sk-ant-oat01-x", "key", ""]), if t.pick(4) == 0 { odd_text(mut t) } else { "" })
+        let gpt = codex_account("token", odd_text(mut t), one(mut t, ["free", "pro", ""]))
+        if t.pick(4) == 0 { gpt.base_url = odd_text(mut t) }
+        let counting = t.pick(4) == 0
+        let shape = Shape { caller: claude_caller(h, b, counting), counting, stream: t.bool(), agent: "test/1" }
+        let as_codex = CodexShape { stream: t.bool(), compact: t.pick(4) == 0, session: odd_text(mut t), agent: "test/1" }
+        try {
+            match t.pick(7) {
+                0 => { let _ = claude_native(h, b, model, who, shape)? }
+                1 => { let _ = claude_chat(h, b, model, who, shape)? }
+                2 => { let _ = claude_responses(h, b, model, who, shape)? }
+                3 => { let _ = codex_native(h, b, model, gpt, as_codex)? }
+                4 => { let _ = codex_chat(h, b, model, gpt, as_codex)? }
+                5 => { let _ = codex_messages(h, b, model, gpt, as_codex)? }
+                _ => { let _ = codex_count_tokens(b, model)? }
+            }
+        } catch { Refused { .. } => {} }
+        true
+    }
+}
+
+test "no text can stop the small readers" {
+    verify.property(name: "texts", seed: 25u64, trials: 20000u64) { mut t =>
+        let s = odd_text(mut t)
+        let _ = moment(s)
+        let _ = http_date(s)
+        let _ = http_date("Mon, $s Sep 2026 ${odd_text(mut t)} GMT")
+        let _ = claude_signature(s)
+        let _ = is_gpt_signature(s)
+        let _ = split_model(s)
+        let _ = trim(s)
+        let _ = is_anthropic(s)
+        let _ = from_claude_menu(claude_menu_id(s))
+        let _ = from_claude_menu("claude-fable-5-dd-$s")
+        let _ = count_tokens(s)
+        let _ = claude_tokens(std.bytes.of_str(s))
+        let _ = chat_session(s)
+        let _ = codex_session(s, s)
+        let _ = is_codex_client([("User-Agent", s.clone()), ("Originator", s.clone())])
+        for p in ["claude", "codex", s.clone()] { let _ = find(p, s); let _ = find_for_plan(p, s); let _ = served(p) }
+        let _ = model_of(json(s), s)
+        let _ = short_name(s)
+        let _ = cut_name("mcp__$s")
+        true
+    }
+}
+
+test "no JSON path or value can stop the editor" {
+    verify.property(name: "json", seed: 26u64, trials: 20000u64) { mut t =>
+        let text = odd_value(mut t, 0)
+        let b = mangled(mut t, text)
+        let path = one(mut t, ["a", "0", "type", "text.0", "-1", "a.-1", "content.3.text", "", ".", "a..b", "\\", "error\\.x", "é", "id.é"])
+        let v = json(b)
+        for x in [v, v.get(path), v.member(path), v.last(path), v.at(t.pick(3))] { let _ = x.text(); let _ = x.int(); let _ = x.bool(); let _ = x.number(); let _ = x.count(); let _ = x.items(); let _ = x.members(); let _ = x.is(path) }
+        let d = doc(b)
+        let _ = d.put(path, odd_text(mut t))
+        let _ = d.put_raw(path, odd_value(mut t, 0))
+        let _ = d.put_number(path, v.number())
+        let _ = d.delete(path)
+        let _ = path_key(odd_text(mut t))
+        let _ = is_json(d.bytes())
+        true
+    }
+}
+
+test "no model list can stop the process" {
+    verify.property(name: "models", seed: 27u64, trials: 1500u64) { mut t =>
+        let list: Vec<Served> = []
+        for _ in 0..t.pick(4) { list.push(Served { entry: filled(mut t, "{\"id\":@,\"created\":@,\"display_name\":@,\"context_length\":@,\"max_completion_tokens\":@,\"thinking\":@}"), by: [one(mut t, ["claude", "codex", "antigravity", "é"])], like: odd_text(mut t) }) }
+        let _ = openai_models(list)
+        let _ = claude_models(list, t.bool())
+        let _ = codex_models(list, odd_text(mut t))
+        true
+    }
+}
+
+const DEEP: u64 = 10000
+
+/// A value nested far beyond any limit, along each of the paths some function here follows down.
+priv fn deep_value(kind: u64) -> str {
+    let (open, close): (str, str) = match kind {
+        0 => ("[", "]"),
+        1 => ("{\"a\":", "}"),
+        2 => ("{\"type\":\"object\",\"properties\":{\"a\":", "}}"),
+        3 => ("{\"type\":\"array\",\"items\":", "}"),
+        4 => ("{\"anyOf\":[", "]}"),
+        5 => ("{\"type\":\"tool_result\",\"content\":[", "]}"),
+        6 => ("{\"type\":\"namespace\",\"name\":\"n\",\"tools\":[", "]}"),
+        7 => ("{\"patternProperties\":{\"minimum\\\\u\":", "}}"),
+        8 => ("{\"error\":{\"message\":", "}}"),
+        9 => ("{\"const\":", "}"),
+        _ => ("{\"content\":[", ""),
+    }
+    let out = std.bytes.Bytes.new()
+    for _ in 0..DEEP { out.push_str(open) }
+    out.push_str("{}")
+    for _ in 0..DEEP { out.push_str(close) }
+    text_of(out)
+}
+
+/// The template with the deep value in one of its places.
+priv fn deepened(template: str, at: u64, deep: str) -> Vec<u8> {
+    let parts = template.split("@")
+    let out = std.bytes.Bytes.new()
+    out.push_str(parts[0])
+    for i in 1..parts.len() { out.push_str(if i == at { deep } else { PLAIN[i % 12] }); out.push_str(parts[i]) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Sends one deep body through everything that would read it.
+priv fn sink(request: [u8], which: u64) {
+    let shape = Shape { caller: claude_caller([], request, false), agent: "test/1" }
+    let who = account("key", "")
+    let gpt = codex_account("token", "", "pro")
+    try {
+        match which {
+            0 => { let _ = claude_native([], request, "claude-opus-5-6", who, shape)? }
+            1 => { let _ = claude_chat([], request, "claude-opus-5-6", who, shape)? }
+            2 => { let _ = claude_responses([], request, "claude-opus-5-6", who, shape)? }
+            3 => { let _ = codex_native([], request, "gpt-6-luna", gpt, CodexShape {})? }
+            4 => { let _ = codex_chat([], request, "gpt-6-luna", gpt, CodexShape {})? }
+            5 => { let _ = codex_messages([], request, "gpt-6-luna", gpt, CodexShape {})? }
+            _ => { let _ = codex_count_tokens(request, "gpt-6-luna")?; let _ = claude_tokens(request) }
+        }
+    } catch { Refused { .. } => {} }
+}
+
+test "a request nested far beyond any limit can't use up a worker's stack" {
+    provide { std.tasks.PoolTasks } {
+        // Every place in every template, each with one of the ways to nest, so that all are met.
+        let jobs: Vec<(u64, u64)> = []
+        let deep: Vec<str> = []
+        for k in 0..11u64 { deep.push(deep_value(k)) }
+        for r in 0..8u64 { for at in 1..REQUESTS[r].split("@").len() { jobs.push((r, at)) } }
+        std.tasks.for_n_unordered(jobs.len() * 11, 8) { i =>
+            let (r, at) = jobs[i / 11]
+            if (at + i) % 5 == 0 || r == 7 { let body = deepened(REQUESTS[r], at, deep[i % 11]); sink(body, (i / 11 + i) % 7) }
+        }
+    }
+}

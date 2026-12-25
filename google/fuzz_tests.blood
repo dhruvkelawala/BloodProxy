@@ -1,0 +1,276 @@
+/// Anything at all where outside text and numbers go, in the shapes both sides really send. A trap ends
+/// the process, so coming back is the whole claim.
+namespace google.fuzz_tests
+
+const PIECES: [str; 56] = [
+    "", "", "a", "é", "漢", "🙂", "\u{FFFD}", "\u{A0}", "\u{2028}", "\0", "data:", "data:,", "data:image/png;base64,", ";", ",", ":", "=", "(", ")", "[", "]", "{", "}", "-", "_", ".", "/", "#", "\\", "\"", "\n", " ", "+", "0", "9",
+    "-1", "99999999999999999999", "1e999", "Sun, 06 Nov 9999 08:49:37 GMT", "2026-12-24T01:02:03Z", "retry in ", "after 5s", "daily", "Daily", ".googleapis.com", "plt=", "\"retryDelay\":\"", "daily-cloudcode-pa", "ya29.", "AIza", "gemini#", "THINKING_LEVEL_", "models/", "gemini-", "#/$$defs/a", "image/png; a=\"b\\",
+]
+priv fn one(mut t: std.Tape, all: Vec<str>) -> str { all[t.pick(all.len())].clone() }
+priv fn odd_text(mut t: std.Tape) -> str {
+    let s: str = ""
+    for _ in 0..t.pick(6) { s.push(PIECES[t.pick(56)]) }
+    if t.pick(10) == 0 { for _ in 0..t.pick(80) { s.push("漢") } }
+    if t.pick(10) == 0 { for _ in 0..t.pick(80) { s.push("a") }; s.push("€"); for _ in 0..t.pick(30) { s.push("a") } }
+    s
+}
+const NUMBERS: [str; 16] = ["0", "1", "-1", "8", "9223372036854775807", "-9223372036854775808", "9223372036854775808", "18446744073709551616", "1e309", "-1e309", "1e-400", "0.5", "-0", "2.5e18", "99999999999999999999999999999999999999999", "1e9223372036854775807"]
+const PLAIN: [str; 12] = ["\"function\"", "\"text\"", "\"user\"", "\"model\"", "\"object\"", "\"array\"", "\"string\"", "\"STOP\"", "\"high\"", "\"shell\"", "\"1024x1024\"", "\"RATE_LIMIT_EXCEEDED\""]
+const KEYS: [str; 34] = [
+    "type", "text", "name", "id", "error", "message", "code", "status", "details", "properties", "items", "anyOf", "allOf", "oneOf", "enum", "const", "required", "maximum", "minimum", "$$ref", "$$defs", "definitions", "parts", "functionCall", "args", "thoughtSignature", "inlineData", "data", "mimeType", "a.b", "é_é", "", "description", "pattern",
+]
+priv fn odd_value(mut t: std.Tape, depth: u64) -> str {
+    match t.pick(if depth > 3 { 9 } else { 14 }) {
+        0 | 1 | 2 | 3 => google.json.quote(odd_text(mut t)),
+        4 | 5 | 6 => NUMBERS[t.pick(16)].clone(),
+        7 => PLAIN[t.pick(12)].clone(),
+        8 => one(mut t, ["true", "false", "null", "\"\\ud800\"", "\"\\u00e9\\\\\"", "{}", "[]"]),
+        9 | 10 => { let l: Vec<str> = []; for _ in 0..t.pick(4) { l.push(odd_value(mut t, depth + 1)) }; "[${std.text.join(l, ",")}]" }
+        _ => { let l: Vec<str> = []; for _ in 0..t.pick(5) { l.push("${google.json.quote(KEYS[t.pick(34)])}:${odd_value(mut t, depth + 1)}") }; "{${std.text.join(l, ",")}}" }
+    }
+}
+priv fn filled(mut t: std.Tape, template: str) -> str {
+    let parts = template.split("@")
+    let out = parts[0].clone()
+    for i in 1..parts.len() { out.push(if t.pick(3) == 0 { PLAIN[t.pick(12)].clone() } else { odd_value(mut t, 0) }); out.push(parts[i]) }
+    out
+}
+priv fn mangled(mut t: std.Tape, s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    if t.pick(5) == 0 { b.truncate(t.pick(b.len() + 1)) }
+    if t.pick(5) == 0 { for _ in 0..1 + t.pick(4) { if b.len() > 0 { let at = t.pick(b.len()); b[at] = t.pick(256).to_u8() } } }
+    b
+}
+
+const ANSWERS: [str; 9] = [
+    r#"{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":@,"thought":@,"thoughtSignature":@},{"inlineData":{"mimeType":@,"data":@}},{"functionCall":{"name":@,"id":@,"args":@,"willContinue":@}}]},"finishReason":@,"index":@}],"usageMetadata":{"promptTokenCount":@,"candidatesTokenCount":@,"thoughtsTokenCount":@,"totalTokenCount":@,"cachedContentTokenCount":@,"toolUsePromptTokenCount":@},"modelVersion":@,"responseId":@,"createTime":@},"traceId":@}"#,
+    r#"{"response":{"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"data":@}}]}}]}}"#,
+    r#"{"response":{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"","args":@,"willContinue":false}}]},"finishReason":"STOP"}]}}"#,
+    r#"{"candidates":[{"content":{"parts":[{"text":@}]},"finishReason":@,"citationMetadata":@,"groundingMetadata":@,"safetyRatings":@}],"usageMetadata":@,"promptFeedback":{"blockReason":@,"blockReasonMessage":@}}"#,
+    r#"{"response":{"candidates":[{"finishReason":"CONTINUATION","continuationToken":@}]}}"#,
+    r#"{"error":{"code":@,"status":@,"message":@,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":@,"domain":@,"metadata":{"quotaResetDelay":@}},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":@}]}}"#,
+    r#"{"response":@,"candidates":@}"#,
+    r#"{"totalTokens":@}"#,
+    "@",
+]
+priv fn odd_answer(mut t: std.Tape) -> str { let at = t.pick(9); filled(mut t, ANSWERS[at].replace("\"@type\"", "\"\\u0040type\"")) }
+
+const SCHEMA: str = r##"{"type":"object","properties":{"a":{"type":@,"enum":@,"description":@,"maximum":@,"minimum":@},"b":{"$ref":"#/$defs/a"}},"required":@,"$defs":{"a":{"type":"array","items":{"$ref":@},"anyOf":@}},"allOf":[{"properties":@},@]}"##
+
+const REQUESTS: [str; 5] = [
+    r#"{"model":@,"contents":[{"role":@,"parts":[{"text":@},{"inlineData":{"mimeType":@,"data":@}},{"fileData":{"mimeType":@,"fileUri":@}}]},{"role":"model","parts":[{"functionCall":{"id":@,"name":"f","args":@},"thoughtSignature":@}]},{"role":"user","parts":[{"functionResponse":{"id":@,"name":"f","response":@}}]}],"systemInstruction":{"parts":[{"text":@}]},"tools":[{"functionDeclarations":[{"name":@,"parameters":SCHEMA}]}],"toolConfig":{"functionCallingConfig":{"allowedFunctionNames":@}},"generationConfig":{"maxOutputTokens":@,"thinkingConfig":{"thinkingBudget":@,"thinkingLevel":@},"responseSchema":SCHEMA,"temperature":@},"labels":@,"safetySettings":@}"#,
+    r#"{"contents":@,"tools":@,"generationConfig":@,"generation_config":@,"system_instruction":@,"labels":{"a":@}}"#,
+    r#"{"model":@,"messages":[{"role":"system","content":@},{"role":"user","content":[{"type":"text","text":@},{"type":"image_url","image_url":{"url":@}},{"type":"file","file":{"filename":@,"file_data":@}},{"type":"input_audio","input_audio":{"data":@,"format":@}}]},{"role":"assistant","content":@,"tool_calls":[{"id":@,"type":"function","function":{"name":"f","arguments":@}}]},{"role":"tool","tool_call_id":@,"content":@}],"tools":[{"type":"function","function":{"name":@,"description":@,"parameters":SCHEMA}}],"tool_choice":@,"reasoning_effort":@,"max_tokens":@,"stop":@,"response_format":{"type":"json_schema","json_schema":{"schema":SCHEMA}},"n":@,"temperature":@,"image_config":{"size":@,"width":@,"height":@,"é_x":@,"image_output_options":{"漢_a":@,"mime_type":@}},"modalities":@}"#,
+    r#"{"messages":@,"tools":@,"extra_body":{"google":{"thinking_config":{"thinking_budget":@,"thinking_level":@},"image_config":@}},"reasoning":@}"#,
+    "@",
+]
+priv fn odd_request(mut t: std.Tape) -> str { let at = t.pick(5); filled(mut t, REQUESTS[at].replace("SCHEMA", if t.bool() { SCHEMA } else { "@" })) }
+
+priv fn odd_headers(mut t: std.Tape) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for _ in 0..t.pick(4) { out.push((one(mut t, ["Retry-After", "retry-after-ms", "X-Goog-Request-Reason", "é"]), if t.bool() { NUMBERS[t.pick(16)].clone() } else { odd_text(mut t) })) }
+    out
+}
+priv fn odd_names(mut t: std.Tape) -> google.names.Names { if t.bool() { google.names.Names {} } else { google.names.of_request(google.json.known(odd_request(mut t))) } }
+priv fn odd_catalog(mut t: std.Tape) -> google.Catalog {
+    let text = filled(mut t, "{\"models\":{\"gemini-4-neon\":{\"maxOutputTokens\":@,\"maxTokens\":@,\"model\":@},\"gemini-4-neon-high\":@,\"é-\":@},\"groupedModels\":{\"gemini-4-neon\":{\"supportedThinkingLevels\":[{\"thinkingSuffix\":@}]}},\"deprecatedModelIds\":{\"gemini-old\":{\"newModelId\":@}},\"webSearchModelIds\":@}")
+    google.read_catalog(mangled(mut t, text)) ?? google.Catalog {}
+}
+
+test "no request can stop the process" {
+    verify.property(name: "google requests", seed: 41u64, trials: 5000u64) { mut t =>
+        let body = google.json.parse(odd_request(mut t)) catch { google.json.NotJson { .. } => return true }
+        let name = if t.pick(5) == 0 { odd_text(mut t) } else { one(mut t, ["gemini-4-neon", "gemini-4-neon(high)", "gemini-3-flash(99999999999)", "gemini-old", "gemini-3-pro-image", "gemini-2.5-pro(é)", "gemini-3.1-pro-low"]) }
+        let who = google.request.Account { token: "t", project: odd_text(mut t), base_url: if t.pick(4) == 0 { odd_text(mut t) } else { "" } }
+        let ids = google.request.Ids { request: "r", session: odd_text(mut t), account: odd_text(mut t) }
+        let dialect: google.think.Dialect = if t.bool() { .Gemini } else { .OpenAi }
+        let verb: google.request.Verb = match t.pick(3) { 0 => .Generate, 1 => .Stream, _ => .Count }
+        try {
+            if t.pick(3) == 0 { let _ = google.request.with_key(name, body, verb, odd_text(mut t), "k", odd_text(mut t))? }
+            else {
+                let made = google.request.through_antigravity(name, body, dialect, verb, odd_text(mut t), odd_catalog(mut t), who, ids, odd_headers(mut t))?
+                let e = made.0.clone()
+                google.request.disown(mut e, google.request.replays(e))
+                google.chat.give_back(mut e.json, [google.chat.Kept { call: odd_text(mut t), signature: odd_text(mut t) }])
+            }
+        } catch { google.NotGoogle { .. } => {}, google.request.BadRequest { .. } => {} }
+        let _ = google.request.ask_catalog(who)
+        true
+    }
+}
+
+test "no answer can stop the process" {
+    verify.property(name: "google answers", seed: 42u64, trials: 5000u64) { mut t =>
+        let s: str = ""
+        let first = odd_answer(mut t)
+        let end = one(mut t, ["\n", "\r\n", "\r"])
+        s.push("data: $first$end$end")
+        for _ in 0..t.pick(4) { s.push("${one(mut t, ["data: ", "data:", "", "event: x\ndata: "])}${odd_answer(mut t)}$end$end") }
+        let dialect: google.think.Dialect = if t.bool() { .Gemini } else { .OpenAi }
+        let r = if t.pick(3) == 0 { google.response.Relay.with_key(one(mut t, ["", "json"])) } else { google.response.Relay.new(dialect, odd_names(mut t), one(mut t, ["", "json"]), "salt") }
+        let b = mangled(mut t, s)
+        let at = t.pick(b.len() + 1)
+        let _ = r.push(b[0..at])
+        let _ = r.push(b[at..])
+        let _ = r.finish(t.pick(4) > 0)
+        let _ = r.spent()
+        let whole = mangled(mut t, first)
+        try { let _ = google.response.answer(if t.bool() { b.clone() } else { whole.clone() }, dialect, odd_names(mut t), "salt", t.bool())? } catch { google.response.Broken { .. } => {} }
+        try { let _ = google.response.answer_with_key(whole)? } catch { google.response.Broken { .. } => {} }
+        let _ = google.response.token_count(whole)
+        true
+    }
+}
+
+test "no error can stop the process" {
+    verify.property(name: "google errors", seed: 43u64, trials: 8000u64) { mut t =>
+        let b = if t.pick(4) == 0 { std.bytes.of_str(odd_text(mut t)) } else { let e = odd_answer(mut t); mangled(mut t, e) }
+        let statuses: [u16; 9] = [0, 200, 400, 401, 403, 429, 500, 502, 503]
+        let nows: [i64; 4] = [0, 1790000000, 253402300799, 1]
+        let f = google.errors.read(statuses[t.pick(9)], odd_headers(mut t), b, nows[t.pick(4)])
+        let _ = google.errors.pause(t.pick(70), f.retry_ns)
+        let _ = google.api.error_body(f.status, f.body)
+        let _ = google.api.error_frame(f.status, odd_text(mut t), "")
+        let _ = google.errors.in_band(google.json.known(odd_answer(mut t)))
+        true
+    }
+}
+
+test "no text can stop the small readers" {
+    verify.property(name: "google texts", seed: 44u64, trials: 20000u64) { mut t =>
+        let s = odd_text(mut t)
+        let _ = google.errors.duration(s)
+        let _ = google.errors.hushed(s)
+        let _ = google.errors.strict(s)
+        let _ = google.errors.wait_header([("retry-after", s.clone())], 0)
+        let _ = google.errors.http_status(t.pick(700).to_i64() - 100, s)
+        let _ = google.response.unix(s)
+        let _ = google.split_suffix(s)
+        let _ = google.variant_of(s)
+        let _ = google.level_name(s)
+        let _ = google.think.from_suffix(s)
+        let _ = google.names.clean(s)
+        let _ = google.signature.shape(s)
+        let _ = google.signature.replayable(s, t.bool())
+        let _ = google.mime.of_extension(s)
+        let _ = google.turns.bad_mime(s)
+        let _ = google.api.route(s)
+        let _ = google.api.alt_of([(s.clone(), s.clone()), ("alt", s.clone())])
+        let _ = google.request.session_hash(s)
+        let _ = google.request.address(google.request.Account { token: "t", project: "p", base_url: "https://$s" })
+        let j = google.json.parse(s) catch { google.json.NotJson { .. } => google.json.text(s) }
+        let _ = j.show()
+        let _ = j.as_int()
+        true
+    }
+}
+
+test "no schema can stop the cleaner" {
+    verify.property(name: "google schemas", seed: 45u64, trials: 5000u64) { mut t =>
+        let j = google.json.known(if t.bool() { filled(mut t, SCHEMA) } else { odd_value(mut t, 0) })
+        let _ = google.schema.for_tool(j, t.bool())
+        let _ = google.schema.for_answer(j)
+        let _ = google.schema.for_declaration(j, t.bool())
+        google.schema.plain_numbers(mut j)
+        let _ = j.sorted(t.bool())
+        let _ = j.safe()
+        true
+    }
+}
+
+/// Ways to nest that some function here follows down. `$DEEP` levels is far beyond what is read.
+priv fn deep_value(kind: u64, levels: u64) -> str {
+    let (open, close): (str, str) = match kind {
+        0 => ("[", "]"),
+        1 => ("{\"a\":", "}"),
+        2 => ("{\"type\":\"object\",\"properties\":{\"a\":", "}}"),
+        3 => ("{\"type\":\"array\",\"items\":", "}"),
+        4 => ("{\"anyOf\":[{\"type\":\"null\"},", "]}"),
+        5 => ("{\"allOf\":[", "]}"),
+        6 => ("{\"tools\":[", "]}"),
+        7 => ("{\"parts\":[", "]}"),
+        _ => ("{\"functionResponse\":{\"parts\":[", "]}}"),
+    }
+    let out = std.bytes.Bytes.new()
+    for _ in 0..levels { out.push_str(open) }
+    out.push_str("{}")
+    for _ in 0..levels { out.push_str(close) }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+priv fn deepened(template: str, at: u64, deep: str) -> str {
+    let parts = template.split("@")
+    let out = std.bytes.Bytes.new()
+    out.push_str(parts[0])
+    for i in 1..parts.len() { out.push_str(if i == at { deep } else { PLAIN[i % 12] }); out.push_str(parts[i]) }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Sends one body through everything that would read it as a request.
+priv fn sink(text: str) {
+    let body = google.json.parse(text) catch { google.json.NotJson { .. } => return }
+    let ids = google.request.Ids { request: "r" }
+    let who = google.request.Account { token: "t", project: "p" }
+    for d in [google.think.Dialect.Gemini, google.think.Dialect.OpenAi] {
+        try { let _ = google.request.through_antigravity("gemini-4-neon", body, d, .Generate, "", google.Catalog {}, who, ids, [])? } catch { google.NotGoogle { .. } => {}, google.request.BadRequest { .. } => {} }
+    }
+    try { let _ = google.request.with_key("gemini-4-neon", body, .Stream, "", "k", "")? } catch { google.NotGoogle { .. } => {}, google.request.BadRequest { .. } => {} }
+}
+
+/// Runs `body` with every way to nest, as deep as is let in and far deeper, on the threads the proxy
+/// serves from, whose stacks are the smallest it has.
+test "a request nested to any depth can't use up a worker's stack" {
+    let deep: Vec<str> = []
+    for k in 0..9u64 { for levels in [google.json.MAX_DEPTH / 2 - 8, google.json.MAX_DEPTH - 8, 10000] { deep.push(deep_value(k, levels)) } }
+    let jobs: Vec<(u64, u64)> = []
+    for r in 0..5u64 { for at in 1..REQUESTS[r].replace("SCHEMA", "@").split("@").len() { jobs.push((r, at)) } }
+    provide { std.tasks.PoolTasks } {
+        std.tasks.for_n_unordered(jobs.len() * deep.len(), 8) { i =>
+            let (r, at) = jobs[i / deep.len()]
+            sink(deepened(REQUESTS[r].replace("SCHEMA", "@"), at, deep[i % deep.len()]))
+        }
+    }
+}
+
+test "an answer nested to any depth can't use up a worker's stack" {
+    let deep: Vec<str> = []
+    for k in 0..9u64 { for levels in [google.json.MAX_DEPTH / 2 - 8, google.json.MAX_DEPTH - 8, 10000] { deep.push(deep_value(k, levels)) } }
+    let jobs: Vec<(u64, u64)> = []
+    for r in 0..9u64 { for at in 1..ANSWERS[r].replace("\"@type\"", "\"t\"").split("@").len() { jobs.push((r, at)) } }
+    provide { std.tasks.PoolTasks } {
+        std.tasks.for_n_unordered(jobs.len() * deep.len(), 8) { i =>
+            let (r, at) = jobs[i / deep.len()]
+            let text = deepened(ANSWERS[r].replace("\"@type\"", "\"t\""), at, deep[i % deep.len()])
+            let b = std.bytes.of_str(text)
+            for d in [google.think.Dialect.Gemini, google.think.Dialect.OpenAi] {
+                let relay = google.response.Relay.new(d, google.names.Names { given: ["a"], sent: ["b"] }, "", "")
+                let _ = relay.push("data: $text\n\n")
+                let _ = relay.finish(true)
+                try { let _ = google.response.answer(b, d, google.names.Names {}, "", false)? } catch { google.response.Broken { .. } => {} }
+                try { let _ = google.response.answer("data: $text\n\n", d, google.names.Names {}, "", true)? } catch { google.response.Broken { .. } => {} }
+            }
+            try { let _ = google.response.answer_with_key(b)? } catch { google.response.Broken { .. } => {} }
+            let _ = google.errors.read(429, [], b, 0)
+        }
+    }
+}
+
+test "references and dotted names can't build what nesting may not" {
+    let chain: str = ""
+    // Each definition is as deep as is let in and leads on to the next, so that following them adds up.
+    for i in 0..200u64 {
+        if i > 0 { chain.push(",") }
+        chain.push("\"d$i\":${deep_value(1, 60).replace("{}", "{\"$$ref\":\"#/$$defs/d${i + 1}\"}")}")
+    }
+    let schema: str = "{\"type\":\"object\",\"properties\":{\"x\":{\"$$ref\":\"#/$$defs/d0\"}},\"$$defs\":{$chain}}"
+    let dots: str = ""
+    for _ in 0..20000 { dots.push("a.") }
+    provide { std.tasks.PoolTasks } {
+        std.tasks.for_n_unordered(3, 3) { i =>
+            match i {
+                0 => sink("{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"tools\":[{\"functionDeclarations\":[{\"name\":\"f\",\"parameters\":$schema}]}]}"),
+                1 => { let j = google.json.known(schema); let _ = google.schema.for_tool(j, true).encode(); let _ = google.schema.for_answer(j).encode() }
+                _ => sink("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"image_config\":{\"$dots\":1,\"image_output_options\":{\"$dots\":1}},\"generationConfig\":{\"$dots\":1},\"extra_body\":{\"google\":{\"image_config\":{\"$dots\":1}}}}"),
+            }
+        }
+    }
+}
