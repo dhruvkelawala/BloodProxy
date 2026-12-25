@@ -73,13 +73,22 @@ priv fn catalog(lead: str) -> google.Catalog {
     google.read_catalog(std.bytes.of_str(text)) ?? google.Catalog {}
 }
 
+/// Adds another member called `key` after the ones there are.
+priv fn twice(mut j: google.json.J, key: str, value: str) { j.keys.push(google.json.Key { name: key.clone(), raw: google.json.quote(key) }); j.items.push(google.json.known(value)) }
+
 priv fn verb_of(n: u8) -> google.request.Verb { if n == 0 { .Generate } else if n == 1 { .Stream } else { .Count } }
 
 priv fn send(name: str, lead: str, says: str, door: Door) -> Option<str> {
     let gemini = google.json.known("{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}")
     let chat = google.json.known("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")
     if says != "" {
-        for path in ["model", "request.model", "labels.model_enum", "modelId", "generationConfig.model"] { gemini.set(path, google.json.text(says)) }
+        for path in [
+            "model", "request.model", "labels.model_enum", "modelId", "generationConfig.model", "generationConfig.routingConfig.manualMode.modelName", "generation_config.routing_config.manual_mode.model_name",
+            "generateContentRequest.model", "generateContentRequest.generateContentRequest.model", "toolConfig.x.0.baseModel", "systemInstruction.model", "a.b.c.d.fallback_model",
+        ] { gemini.set(path, google.json.text(says)) }
+        gemini.set("contents.0.model", google.json.text(says))
+        // The same members once more, where a reader that takes the last one finds them.
+        for key in ["generationConfig", "labels", "generateContentRequest", "contents"] { twice(mut gemini, key, "{\"model\":\"$says\",\"x\":{\"modelName\":\"$says\"}}") }
         for path in ["model", "extra_body.google.model", "metadata.model"] { chat.set(path, google.json.text(says)) }
     }
     let who = google.request.Account { token: "t", project: "p" }
@@ -90,7 +99,7 @@ priv fn send(name: str, lead: str, says: str, door: Door) -> Option<str> {
             .Chat(v) => google.request.through_antigravity(name, chat, .OpenAi, verb_of(v), "", catalog(lead), who, ids, [])?.1,
             .Reworked(v) => {
                 let e = google.request.through_antigravity(name, gemini, .Gemini, verb_of(v), "", catalog(lead), who, ids, [])?.0
-                if says != "" { for path in ["model", "modelId", "request.model", "request.request.model", "request.labels.model_enum"] { e.json.set(path, google.json.text(says)) } }
+                if says != "" { for path in ["model", "modelId", "request.model", "request.request.model", "request.labels.model_enum", "routing.modelName", "request.generationConfig.routingConfig.autoMode.modelRoutingPreference"] { e.json.set(path, google.json.text(says)) }; twice(mut e.json, "request", "{\"model\":\"$says\"}") }
                 google.request.seal(e, who, ids, "", [])?
             },
             .Key(v) => google.request.with_key(name, gemini, verb_of(v), "", "k", "")?,
@@ -177,6 +186,20 @@ test "no name, catalogue or body gets a request out for a model that isn't Googl
     p.assert_proved()
     // 44 names, 6 catalogues, 3 things a body can say, and what comes of each.
     assert p is .Proved { stats: .Graph { edges: n, .. } } && n == 44 * 6 * 3 * 12
+}
+
+test "a tool's own words stay as they are, whatever they call themselves" {
+    let odd = "{\"model\":\"claude-opus-4-6\",\"model\":\"gpt-5\",\"n\":1.50,\"deep\":{\"modelName\":[\"\\u0063laude\"]}}"
+    let schema = "{\"type\":\"object\",\"properties\":{\"model\":{\"type\":\"string\",\"enum\":[\"claude-opus-4-6\",\"gpt-5\"]}},\"required\":[\"model\"]}"
+    let body = google.json.known("{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]},{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"1\",\"name\":\"pick_model\",\"args\":$odd}}]},{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"id\":\"1\",\"name\":\"pick_model\",\"response\":{\"result\":$odd}}}]}],\"tools\":[{\"functionDeclarations\":[{\"name\":\"pick_model\",\"description\":\"Picks the model.\",\"parameters\":$schema}]}],\"generationConfig\":{\"responseSchema\":$schema,\"routingConfig\":{\"manualMode\":{\"modelName\":\"claude-opus-4-6\"}}}}")
+    let who = google.request.Account { token: "t", project: "p" }
+    let s = google.request.through_antigravity("gemini-4-neon", body, .Gemini, .Generate, "", google.Catalog {}, who, google.request.Ids { request: "r" }, []) catch { google.NotGoogle { .. } => { assert false; return }, google.request.BadRequest { .. } => { assert false; return } }
+    let r = google.json.known(s.1.body).copy_member("request") ?? google.json.object()
+    let k = google.request.with_key("gemini-4-neon", body, .Generate, "", "k", "") catch { google.NotGoogle { .. } => { assert false; return }, google.request.BadRequest { .. } => { assert false; return } }
+    for j in [r, google.json.known(k.body)] {
+        let whole = j.encode()
+        assert whole.split(odd).len() == 3 && whole.contains("\"Picks the model.\"") && whole.split("\"properties\":{\"model\":{\"type\":\"string\"").len() == 3 && !whole.contains("routingConfig")
+    }
 }
 
 test "a hole in the gate is found, and as the law it breaks" {

@@ -360,6 +360,7 @@ pub fn build(choice: google.Choice, body: google.json.J, dialect: google.think.D
         if verb != .Count { google.turns.end_with_user(mut env.items[r].items[c]) }
     }
     for key in ["stream", "service_account", "serviceAccount", "session_id"] { let _ = env.items[r].drop_all(key) }
+    let _ = env.items[r].drop_all("request")
     unname(mut env.items[r])
     clean_labels(mut env.items[r])?
     let own_safety = dialect == .Gemini && body.has("safetySettings")
@@ -382,18 +383,35 @@ pub fn replays(e: Envelope) -> Vec<str> { match e.json.get("request") { .Some(r)
 /// Takes out signatures that another account gave out. Google refuses a request that replays them.
 pub fn disown(mut e: Envelope, foreign: Vec<str>) { if e.json.find("request") is .Some(r) { google.signature.forget(mut e.json.items[r], foreign) } }
 
-/// Takes out everything a body says about which model to use, at every place a service might look. The
-/// name on the request is the only one that counts. A tool's arguments are left alone.
-priv fn unname(mut root: google.json.J) {
-    let _ = root.drop_all("request")
-    drop_models(mut root)
-    for key in ["generationConfig", "generation_config", "labels"] { if root.find(key) is .Some(i) { drop_models(mut root.items[i]) } }
+/// Takes out everything a body says about which model to use, however deep it says so. The name on the
+/// request is the only one that counts. A second member of the same name goes too: only the first one was
+/// ever looked at, and the service might take the other.
+///
+/// What belongs to a tool or describes an answer is left alone, down to its last byte: there a member
+/// called `model` is the client's own.
+priv fn unname(mut j: google.json.J, inside: str = "") {
+    if j.is_list() { for i in 0..j.items.len() { unname(mut j.items[i], inside) }; return }
+    if !j.is_object() { return }
+    let keys = std.mem.take(mut j.keys)
+    let items = std.mem.take(mut j.items)
+    keys.reverse()
+    items.reverse()
+    let seen: Set<str> = Set.new()
+    while items.try_pop() is .Some(item) {
+        let .Some(key) = keys.try_pop() else { break }
+        let name = google.think.plain_key(key.name)
+        // `routingConfig` does nothing else than choose a model.
+        if name.contains("model") || name == "routingconfig" || !seen.insert(key.name.clone()) { continue }
+        if !clients_own(name, inside) { unname(mut item, name) }
+        j.keys.push(move key)
+        j.items.push(move item)
+    }
 }
 
-priv fn drop_models(mut j: google.json.J) {
-    if !j.is_object() { return }
-    let i: u64 = 0
-    while i < j.items.len() { if google.think.plain_key(j.keys[i].name).starts_with("model") { j.remove(i) } else { i += 1 } }
+/// Whether the member `name` of an object that is itself called `inside` holds the client's own words.
+priv fn clients_own(name: str, inside: str) -> bool {
+    name == "functiondeclarations" || name == "responseschema" || name == "responsejsonschema"
+        || (inside == "functioncall" && (name == "args" || name == "partialargs")) || (inside == "functionresponse" && name == "response")
 }
 
 /// A client's own labels go through when they are plain text. The ones that name a model or the
@@ -487,15 +505,12 @@ pub fn seal(e: Envelope, a: Account, ids: Ids, alt: str, client: Vec<(str, str)>
     let name = e.model.name()
     let low = std.text.ascii_lower_str(name)
     // Anyone may have written to the envelope since it was built, so the model is named again here.
+    unname(mut env)
     if env.find("request") is .Some(i) {
-        unname(mut env.items[i])
+        let _ = env.items[i].drop_all("request")
         if e.verb == .Count { env.items[i].put("model", google.json.text("models/$name")) }
     }
-    if e.verb == .Count {
-        let _ = env.drop_all("project")
-        drop_models(mut env)
-    } else {
-        drop_models(mut env)
+    if e.verb == .Count { let _ = env.drop_all("project") } else {
         env.put("model", google.json.text(name))
         if a.project.trim() == "" { let _ = env.drop_all("project") } else { env.put("project", google.json.text(a.project.trim())) }
         let kind = env.str_at("requestType")
@@ -619,8 +634,8 @@ pub fn with_key(name: str, body: google.json.J, verb: Verb, alt: str, key: str, 
     let unread = match suffix { .Some(x) => !google.think.from_suffix(x).asked() && google.think.known_support(model) is .None, .None => false }
     if !unread && out.get("generationConfig.thinkingConfig.thinkingLevel") is .Some(l) && l.is_text() { out.set("generationConfig.thinkingConfig.thinkingLevel", google.json.text(std.text.lower(l.show()))) }
     if out.get("generationConfig.maxOutputTokens") is .Some(n) && n.is_number() && n.as_int() > KEY_OUTPUT && google.think.known_support(model) is .Some(_) { out.set("generationConfig.maxOutputTokens", google.json.int(KEY_OUTPUT)) }
+    for k in ["request", "session_id"] { let _ = out.drop_all(k) }
     unname(mut out)
-    let _ = out.drop_all("session_id")
     if verb == .Count { for k in ["tools", "generationConfig", "safetySettings"] { let _ = out.drop_all(k) } }
     else if !out.has("safetySettings") { out.put("safetySettings", lenient_settings()) }
     out.put("model", google.json.text(model.name()))
