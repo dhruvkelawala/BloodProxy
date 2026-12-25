@@ -1,6 +1,7 @@
 #!/bin/zsh
-# Checks the `upstream` package against the Go it stands in for, in three steps: its own tests, Go's
-# original against Blood on random input, and Go's unmodified tests with Blood answering.
+# Checks the `upstream` package against the Go it stands in for, in four steps: its own tests, Go's
+# original against Blood on random input, Go's unmodified tests with Blood answering, and conversations
+# through both proxies.
 #
 #   parity/upstream/run.sh [INPUTS]      default 100000 random inputs per comparison
 #
@@ -70,6 +71,12 @@ $here/own/own.py internal/translator/codex/openai/chat-completions internal/tran
     internal/translator/claude/openai/responses internal/thinking internal/signature internal/client/claude/models internal/client/codex/models \
     internal/runtime/executor/helps 'internal/runtime/executor:claude*_test.go' 'internal/runtime/executor:codex*_test.go' \
     sdk/api/handlers sdk/api/handlers/claude sdk/api/handlers/openai test || failed+=("Go's own tests")
+
+echo "== conversations of several turns, through both proxies"
+if [[ -z ${RUNNER_TEST-} ]]; then
+    rm -f $root/build/blood-cliproxy
+    (cd $root && blood build gateway.main -o build/blood-cliproxy) && python3 $here/turns.py || failed+=("conversations of several turns")
+fi
 
 (( $#failed )) && { print -l "== failed: "$^failed; exit 1 }
 echo "== all as expected"

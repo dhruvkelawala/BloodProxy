@@ -419,9 +419,16 @@ pub struct ClaudeStream {
     priv closed: bool = false
     /// Upstream answered with one JSON message instead of a stream.
     priv whole: bool = false
+    /// The answer is a turn of a thread, whose end is kept back until it is sure.
+    priv thread: bool = false
+    priv held: std.bytes.Bytes
 }
 
-pub fn ClaudeStream.new() -> ClaudeStream { ClaudeStream { lines: Lines.new(), event: std.bytes.Bytes.new() } }
+pub fn ClaudeStream.new() -> ClaudeStream { ClaudeStream { lines: Lines.new(), event: std.bytes.Bytes.new(), held: std.bytes.Bytes.new() } }
+
+/// For a turn of a thread. A client may go on with the thread as soon as it sees why the answer stopped,
+/// so it sees that only together with the last event, when the thread's profile has been remembered.
+pub fn ClaudeStream.of_thread() -> ClaudeStream { let s = ClaudeStream.new(); s.thread = true; s }
 
 /// What a client gets while nothing comes from upstream.
 pub const KEEP_ALIVE: str = ": keep-alive\n\n"
@@ -461,12 +468,26 @@ pub fn whole_as_is(body: [u8]) -> std.bytes.Bytes {
     own
 }
 
+/// Passes an event of a thread's turn on, or keeps it back from the reason to stop up to the last event.
+/// An error takes the place of what was kept back.
+priv fn pass_in_thread(mut s: ClaudeStream, event: [u8], data: [u8], mut out: std.bytes.Bytes) {
+    let e = json(data)
+    let kind = e.get("type").text()
+    if kind == "error" { s.held.clear() }
+    else if s.held.len() > 0 || (kind == "message_delta" && e.get("delta.stop_reason").text() != "") {
+        s.held.push_bytes(event)
+        if kind == "message_stop" && is_json(data) { let all = std.mem.replace(mut s.held, std.bytes.Bytes.new()); out.push_bytes(all) }
+        return
+    }
+    out.push_bytes(event)
+}
+
 priv fn end_event(mut s: ClaudeStream, mut out: std.bytes.Bytes) {
     if s.event.len() == 0 { return }
     let event = std.mem.replace(mut s.event, std.bytes.Bytes.new())
     let data = claude_data(event)
     if is_error_answer(if data.len() == 0 { bare(event) } else { data.view_of() }) { event = hush.clean(event); data = claude_data(event) }
-    out.push_bytes(event)
+    if !s.thread { out.push_bytes(event) } else { pass_in_thread(mut s, event, data, mut out) }
     s.started = true
     let whole = data.len() == 0
     let raw = if whole { bare(event) } else { data.view_of() }

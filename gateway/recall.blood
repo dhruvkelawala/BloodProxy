@@ -1,0 +1,61 @@
+/// What a request needs from the ones before it, and what the next ones will need from its answer: the
+/// betas a Claude thread began with, and the reasoning a GPT model sealed for a client that doesn't send
+/// it back. `upstream` knows what these mean; `Desk` holds them, apart for every client key.
+namespace gateway
+
+pub struct Recalled {
+    /// Where the conversation's turns are kept, and which request this one was. Empty when there is none.
+    priv session: str = ""
+    priv mark: str = ""
+    /// Where the thread's profiles are kept, whose thread it is, and what this turn was asked with.
+    priv thread: str = ""
+    priv caller: str = ""
+    priv account: str = ""
+    priv profile: upstream.Profile = upstream.Profile { betas: "" }
+    priv kept: bool = false
+}
+
+/// Gives a request to a GPT model the reasoning of the conversation's earlier turns.
+fn recall_turns(job: Job, mut s: upstream.Sending) -> Recalled needs { Desk, std.sys.Clock } {
+    let session = upstream.replay_session(job.headers, job.body)
+    if session == "" { return Recalled {} }
+    let key = "${job.scope}\0${upstream.json(s.body).get("model").text()}\0$session"
+    let mark = upstream.request_mark(s.body)
+    if upstream.put_back(s.body, Desk.turns(key, gateway.seam.seconds(gateway.seam.now_ns()))) is .Some(b) { s.body = b }
+    Recalled { session: key, mark }
+}
+
+/// Gives a turn of a Claude thread the betas the thread began with.
+fn recall_thread(job: Job, seat: Seat, shape: upstream.Shape, mut s: upstream.Sending) -> Recalled needs { Desk, std.sys.Clock } fails { router.failure.Failure } {
+    let .Some(from) = upstream.thread_from(job.body) else { return Recalled {} }
+    let thread = "${job.scope}\0${s.url.split("?")[0]}\0${seat.id}"
+    let before = Desk.profile(thread, from, gateway.seam.seconds(gateway.seam.now_ns()))
+    let profile = upstream.join_thread(mut s, from, before, value_of(seat.headers, "anthropic-beta"), shape) catch { upstream.Refused { status, message } => fail router.failure.Failure { status: status.to_u32(), text: message.clone(), request: true, sent: false } }
+    Recalled { thread, caller: job.scope.clone(), account: seat.id.clone(), profile }
+}
+
+/// Remembers a finished answer: a Claude message by its id, a GPT model's by the items in it. This comes
+/// before the client sees the end, because it may go on at once.
+pub fn Recalled.keep(mut r: Recalled, message: str, output: Option<std.bytes.Bytes>) needs { Desk, std.sys.Clock } {
+    if r.kept { return }
+    let now = gateway.seam.now_ns()
+    let s = gateway.seam.seconds(now)
+    if r.thread != "" && message != "" {
+        r.kept = true
+        Desk.keep_profile(r.thread, message, r.profile, s)
+        Desk.own_thread(r.caller, message, r.account, now)
+    }
+    if r.session != "" && output is .Some(o) { r.kept = true; Desk.keep_turn(r.session, upstream.turn_to_keep(r.mark, o), s) }
+}
+
+/// Forgets a conversation's reasoning when Codex says it can't read it.
+pub fn Recalled.refused(r: Recalled, status: u32, text: str) needs { Desk } { if r.session != "" && upstream.refuses_seal(status.to_u16(), text) { Desk.forget_turns(r.session) } }
+
+/// The same for an answer that comes as a stream, each time there is more of it.
+pub fn Flow.settle(mut f: Flow) needs { Desk, std.sys.Clock } {
+    if f.lane is .Claude { if f.claude[0].complete && f.claude[0].failure is .None { f.recalled.keep(f.claude[0].message_id, .None) } }
+    if f.lane is .CodexMessages {
+        f.recalled.keep("", f.codex_messages[0].output.clone())
+        if f.codex_messages[0].failure is .Some(x) { f.recalled.refused(x.status.to_u32(), x.text) }
+    }
+}

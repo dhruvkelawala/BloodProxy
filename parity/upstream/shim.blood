@@ -26,6 +26,10 @@ pub fn put(mut out: std.bytes.Bytes, b: [u8]) {
     out.push_bytes(b)
 }
 
+priv fn listed(s: str) -> Vec<str> { if s == "" { [] } else { s.split(",") } }
+/// What follows `name` among flags kept apart by spaces.
+priv fn flag(flags: str, name: str) -> Vec<str> { for f in flags.split(" ") { if f.starts_with(name) { return listed(f[name.len()..].clone()) } }; [] }
+
 /// Status, text, who is to blame, when to retry and the provider's limits, or nothing.
 priv fn put_failure(mut out: std.bytes.Bytes, f: Option<upstream.Failure>) {
     let .Some(why) = f else { return }
@@ -260,7 +264,7 @@ priv fn run(name: str, a: Args, mut out: std.bytes.Bytes) {
                 let s = if a.text(1) == "claude" {
                     let who = upstream.account(a.text(5), a.text(6))
                     let caller = if a.text(2) == "claude" { upstream.claude_caller(pairs(a, 10), a.bytes(3), flags.contains("count")) } else { upstream.Caller {} }
-                    let shape = upstream.Shape { caller, counting: flags.contains("count"), stream: on, agent: "CLIProxyAPI/dev" }
+                    let shape = upstream.Shape { caller, counting: flags.contains("count"), stream: on, agent: "CLIProxyAPI/dev", strip: flag(flags, "strip:"), append: flag(flags, "append:") }
                     match a.text(2) {
                         "claude" => upstream.claude_native(pairs(a, 10), a.bytes(3), a.text(4), who, shape)?,
                         "openai" => upstream.claude_chat(pairs(a, 10), a.bytes(3), a.text(4), who, shape)?,
@@ -283,6 +287,33 @@ priv fn run(name: str, a: Args, mut out: std.bytes.Bytes) {
                 for h in s.headers { put(mut out, h.0); put(mut out, h.1) }
             } catch { upstream.Refused { message, .. } => put(mut out, message) }
         }
+        "replay.session" => put(mut out, upstream.replay_session(pairs(a, 2), a.bytes(1))),
+        "replay.mark" => put(mut out, upstream.request_mark(a.bytes(1))),
+        "replay.keep" => { for i in upstream.turn_to_keep(a.text(1), a.bytes(2)) { put(mut out, i) } }
+        "replay.back" => {
+            let kept: Vec<str> = []
+            for i in 2..a.len() { kept.push(a.text(i)) }
+            if upstream.put_back(a.bytes(1), kept) is .Some(b) { put(mut out, b) } else { put(mut out, a.bytes(1)) }
+        }
+        "replay.refused" => put(mut out, if upstream.refuses_seal(number(a.text(1)).to_u16(), a.text(2)) { "1" } else { "" }),
+        "replay.output" => {
+            // the answer, whole or as a stream: the items it finished with
+            try { let w = upstream.codex_messages_whole(a.bytes(1), "{}", 1790000000)?; if w.output is .Some(o) { put(mut out, o) } } catch { upstream.Failure { .. } => {} }
+        }
+        "thread.join" => {
+            // body, betas, the owner's beta header, betas always removed and always added, whether a profile is known, its betas, its policy, the client's body, then its headers
+            let from = upstream.thread_from(a.bytes(1)) ?? ""
+            let before: Option<upstream.Profile> = if a.text(6) == "1" { .Some(upstream.Profile { betas: a.text(7), policy: a.text(8) }) } else { .None }
+            let body = std.bytes.Bytes.new()
+            body.push_bytes(a.bytes(1))
+            let s = upstream.Sending { url: "", headers: [("anthropic-beta", a.text(2))], body }
+            try {
+                let p = upstream.join_thread(mut s, from, before, a.text(3), upstream.Shape { caller: upstream.claude_caller(pairs(a, 10), a.bytes(9), false), strip: listed(a.text(4)), append: listed(a.text(5)) })?
+                put(mut out, "")
+                put(mut out, p.betas)
+                put(mut out, p.policy)
+            } catch { upstream.Refused { message, .. } => put(mut out, message) }
+        }
         "live" => {
             // provider and dialect, request, asked model, prompt tokens, how it ended ("", "end" or
             // "broken: why"), now, then every chunk so far
@@ -293,8 +324,8 @@ priv fn run(name: str, a: Args, mut out: std.bytes.Bytes) {
             let end: Option<upstream.Failure> = .None
             let spent = upstream.Usage {}
             match a.text(1) {
-                "claude.claude" => {
-                    let s = upstream.ClaudeStream.new()
+                "claude.claude" | "claude.thread" => {
+                    let s = if a.text(1) == "claude.thread" { upstream.ClaudeStream.of_thread() } else { upstream.ClaudeStream.new() }
                     for i in 7..a.len() { if !s.feed(a.bytes(i), mut text) { more = false; break } }
                     if last { s.finish(if a.text(5) == "end" { .None } else { .Some(a.text(5)) }, mut text) }
                     end = std.mem.replace(mut s.failure, .None)

@@ -1,0 +1,143 @@
+/// What is remembered between requests: that it comes back where it was, to whom it belongs, and that it
+/// can't grow without end.
+namespace upstream
+
+/// Sealed reasoning in the only form Codex takes back.
+priv fn sealed(seed: u8) -> str {
+    let b: Vec<u8> = [0x80]
+    for i in 1..73u64 { b.push(if i < 9 { 0 } else { ((seed.to_u64() + i) % 256).to_u8() }) }
+    std.enc.base64_str(b, .StandardNoPad).replace("+", "-").replace("/", "_")
+}
+
+priv const START: str = "{\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"model\":\"gpt-6-luna\"}}"
+
+/// A conversation as a Claude client sends it: with what the model said and called, but not its reasoning.
+priv fn request_of(turns: Vec<str>) -> str { "{\"model\":\"gpt-6-luna\",\"metadata\":{\"user_id\":\"{\\\"session_id\\\":\\\"s1\\\"}\"},\"messages\":${joined(turns)}}" }
+priv fn sent_for(turns: Vec<str>) -> std.bytes.Bytes {
+    let s = codex_messages([], request_of(turns), "gpt-6-luna", codex_account("t", "a", "pro"), CodexShape { stream: true }) catch { Refused { .. } => { assert false; return std.bytes.Bytes.new() } }
+    let Sending { body, .. } = move s
+    body
+}
+
+test "a GPT model gets every earlier thought back where it was, however the turns went" {
+    verify.property(name: "replay", seed: 71u64, trials: 400u64) { mut t =>
+        let m = Memory.new(Limits {})
+        let turns: Vec<str> = []
+        // Each thought with the words or the call that came right after it.
+        let want: Vec<(str, str)> = []
+        for n in 0..1 + t.pick(6) {
+            if n == 0 || !turns[turns.len() - 1].contains("tool_result") { turns.push("{\"role\":\"user\",\"content\":\"${one(mut t, ["hello", "again", "é"])}\"}") }
+            let now: i64 = 1000 + n.to_i64()
+            let body = sent_for(turns)
+            let mark = request_mark(body)
+            let key: str = "client\0${replay_session([], request_of(turns))}"
+            let full = put_back(body, m.turns(key, now)) ?? body
+            // Every thought so far stands right before what it led to, once.
+            let items = json(full).get("input").items()
+            let found: u64 = 0
+            for i in 0..items.len() {
+                if !items[i].get("type").is("reasoning") { continue }
+                let at = want.find_index({ w => w.0 == items[i].get("encrypted_content").text() }) ?? return false
+                if at != found || i + 1 >= items.len() || !text_of(items[i + 1].raw).contains(want[at].1) { return false }
+                found += 1
+            }
+            if found != want.len() { return false }
+            let seal = sealed(n.to_u8())
+            let own_seal = seal.clone()
+            // The model may say the same words on every turn.
+            let calls = t.bool()
+            let said = one(mut t, ["ok", "sure"])
+            let last: str = if calls { "{\"type\":\"function_call\",\"id\":\"f$n\",\"call_id\":\"call.$n\",\"name\":\"shell\",\"arguments\":\"{}\"}" } else { "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"$said\"}]}" }
+            want.push((own_seal, if calls { "call_$n" } else { said.clone() }))
+            let s = CodexMessagesStream.new(request_of(turns), 0)
+            let out = std.bytes.Bytes.new()
+            let _ = s.feed("data: $START\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs$n\",\"summary\":[],\"encrypted_content\":\"$seal\"},$last]}}\n\n", now, mut out)
+            let .Some(o) = s.output else { return false }
+            m.keep_turn(key, turn_to_keep(mark, o), now)
+            turns.push(if calls { "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"call_$n\",\"name\":\"shell\",\"input\":{}}]}" } else { "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"$said\"}]}" })
+            if calls { turns.push("{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call_$n\",\"content\":\"done\"}]}") }
+        }
+        true
+    }
+}
+
+test "reasoning goes neither to another client nor to another conversation, nor in twice" {
+    let turns: Vec<str> = ["{\"role\":\"user\",\"content\":\"hi\"}"]
+    let mark = request_mark(sent_for(turns))
+    let turn = turn_to_keep(mark, "[{\"type\":\"reasoning\",\"encrypted_content\":\"${sealed(1)}\"},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]")
+    let m = Memory.new(Limits {})
+    m.keep_turn("a\0s1", turn, 10)
+    m.keep_turn("a\0s1", turn, 11)
+    assert m.turns("a\0s1", 12).len() == 2 && m.turns("b\0s1", 12).len() == 0 && m.turns("a\0s2", 12).len() == 0
+    turns.push("{\"role\":\"assistant\",\"content\":\"ok\"}")
+    turns.push("{\"role\":\"user\",\"content\":\"more\"}")
+    let once = put_back(sent_for(turns), turn) ?? std.bytes.Bytes.new()
+    assert text_of(once).contains(sealed(1)) && put_back(once, turn) is .None
+    // Another conversation with other words before the answer isn't this one.
+    let other: Vec<str> = ["{\"role\":\"user\",\"content\":\"else\"}", "{\"role\":\"assistant\",\"content\":\"ok\"}", "{\"role\":\"user\",\"content\":\"more\"}"]
+    assert put_back(sent_for(other), turn) is .None
+    m.forget_turns("a\0s1")
+    assert m.turns("a\0s1", 12).len() == 0 && m.held().1 == 0
+    assert refuses_seal(400, codex_failure(400, [], "{\"error\":{\"code\":\"invalid_encrypted_content\",\"message\":\"x\"}}", 0).text) && !refuses_seal(400, "{\"error\":{\"message\":\"x\"}}")
+}
+
+test "the memory keeps to its limits, whatever it is given" {
+    verify.property(name: "limits", seed: 72u64, trials: 600u64) { mut t =>
+        let l = Limits { sessions: 1 + t.pick(4), turns: 1 + t.pick(3), bytes: 40 + t.pick(200), all_bytes: 100 + t.pick(300), session_age: 50, threads: 1 + t.pick(4), thread_age: 50 }
+        let m = Memory.new(l)
+        let now: i64 = 0
+        for n in 0..t.pick(60) {
+            now += t.pick(20).to_i64()
+            let key: str = "k${t.pick(6)}"
+            match t.pick(5) {
+                0 | 1 => { let pad: str = ""; for _ in 0..t.pick(60) { pad.push("x") }; m.keep_turn(key, ["{\"id\":\"$n\"}", pad], now) }
+                2 => { let k = m.turns(key, now); if k.len() > l.turns * 2 { return false } }
+                3 => m.keep_profile("s", key, Profile { betas: "$n" }, now),
+                _ => m.forget_turns(key),
+            }
+            let (sessions, bytes, threads) = m.held()
+            if sessions > l.sessions || bytes > l.all_bytes || threads > l.threads || (sessions == 0) != (bytes == 0) { return false }
+        }
+        // What is old is forgotten, also when nobody asks for it by name.
+        let _ = m.turns("nobody", now + 51)
+        m.held() == (0, 0, 0) && m.profile("s", "k1", now + 51) is .None
+    }
+}
+
+test "the first word on a message holds, and a used conversation outlives an unused one" {
+    let m = Memory.new(Limits { sessions: 2 })
+    m.keep_profile("s", "m1", Profile { betas: "a" }, 1)
+    m.keep_profile("s", "m1", Profile { betas: "b" }, 2)
+    assert m.profile("s", "m1", 3) == .Some(Profile { betas: "a" }) && m.profile("t", "m1", 3) is .None
+    m.keep_turn("one", ["{\"id\":\"1\"}"], 1)
+    m.keep_turn("two", ["{\"id\":\"1\"}"], 2)
+    let _ = m.turns("one", 3)
+    m.keep_turn("three", ["{\"id\":\"1\"}"], 4)
+    assert m.turns("one", 5).len() == 1 && m.turns("two", 5).len() == 0
+}
+
+priv fn thread_request(betas: str, body: str) -> Sending {
+    let shape = Shape { agent: "test/1" }
+    claude_native([("Anthropic-Beta", betas.clone())], body, "claude-opus-5-6", account("key", ""), shape) catch { Refused { .. } => Sending { url: "", headers: [], body: std.bytes.Bytes.new() } }
+}
+
+test "a thread keeps the betas of its first turn" {
+    let first = thread_request("message-threads-2026-08-12", "{\"model\":\"claude-opus-5-6\",\"max_tokens\":9,\"thread\":{\"type\":\"create\"},\"betas\":[\"effort-2025-11-24\"],\"messages\":[{\"role\":\"user\",\"content\":\"a\"}]}")
+    let p = join_thread(mut first, "", .None, "", Shape {}) catch { Refused { .. } => { assert false; return } }
+    assert p.betas == "message-threads-2026-08-12,effort-2025-11-24"
+    let on: str = "{\"model\":\"claude-opus-5-6\",\"max_tokens\":9,\"thread\":{\"type\":\"continue\",\"previous_message_id\":\"m1\"},\"thinking\":{\"type\":\"disabled\"},\"messages\":[{\"role\":\"user\",\"content\":\"b\"}]@}"
+    let next = thread_request("message-threads-2026-08-12", on.replace("@", ""))
+    let again = join_thread(mut next, "m1", .Some(p.clone()), "", Shape {}) catch { Refused { .. } => { assert false; return } }
+    assert again == p && header(next.headers, "Anthropic-Beta") == p.betas
+    assert thread_from(on) == .Some("m1") && thread_from("{\"thread\":{}}") == .Some("") && thread_from("{}") is .None
+    // What can't be known, or can't be done with those betas, has to start over.
+    for (before, own, more) in [(Option<Profile>.None, "", ""), (.Some(p.clone()), "", ",\"speed\":\"fast\""), (.Some(p.clone()), "owner-beta", "")] {
+        let s = thread_request("message-threads-2026-08-12", on.replace("@", more))
+        match (try join_thread(mut s, "m1", before, own, Shape {})) { .Ok(_) => { assert false }, .Err(r) => { assert r.status == 409 } }
+    }
+    let strict = thread_request("message-threads-2026-08-12", on.replace("@", ""))
+    assert (try join_thread(mut strict, "m1", .Some(p.clone()), "", Shape { strip: ["effort-2025-11-24"] })) is .Err(_)
+    // Claude Code says everything each time, so a restart of the proxy doesn't cost it the thread.
+    let own = thread_request("message-threads-2026-08-12", on.replace("@", ""))
+    assert (try join_thread(mut own, "m1", .None, "", Shape { caller: Caller { native: true } })) is .Ok(_)
+}

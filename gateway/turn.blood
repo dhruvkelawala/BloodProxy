@@ -196,13 +196,13 @@ pub fn has_usage(u: upstream.Json) -> bool {
 // One try.
 
 /// A request ready for a provider.
-struct Made { url: str, headers: Vec<(str, str)>, body: Vec<u8>, lane: Lane, gather: bool = false, envelope: Vec<google.request.Envelope> = [], names: google.names.Names = google.names.Names {}, ran_as: str = "" }
+struct Made { url: str, headers: Vec<(str, str)>, body: Vec<u8>, lane: Lane, gather: bool = false, envelope: Vec<google.request.Envelope> = [], names: google.names.Names = google.names.Names {}, ran_as: str = "", recalled: Recalled = Recalled {} }
 
 priv fn from_sending(s: upstream.Sending, lane: Lane) -> Made { Made { url: s.url.clone(), headers: s.headers.clone(), body: s.body.view_of().to_vec(), lane } }
 
 priv fn refused(status: u32, message: str) -> router.failure.Failure { router.failure.Failure { status, text: message.clone(), request: true, sent: false } }
 
-fn make(job: Job, send: router.Send, seat: Seat, token: str) -> Made needs { Desk, std.sys.Random } fails { router.failure.Failure } {
+fn make(job: Job, send: router.Send, seat: Seat, token: str) -> Made needs { Desk, std.sys.Clock, std.sys.Random } fails { router.failure.Failure } {
     if seat.provider == "claude" {
         let who = upstream.account(token, seat.base_url)
         who.login = seat.key == ""
@@ -212,7 +212,11 @@ fn make(job: Job, send: router.Send, seat: Seat, token: str) -> Made needs { Des
         return match job.kind {
             .Chat => from_sending(upstream.claude_chat(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, .ClaudeChat),
             .Responses => from_sending(upstream.claude_responses(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, .ClaudeResponses),
-            _ => from_sending(upstream.claude_native(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, .Claude),
+            _ => {
+                let s = upstream.claude_native(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }
+                let r = if counting { Recalled {} } else { recall_thread(job, seat, shape, mut s)? }
+                Made { recalled: r, ..from_sending(s, .Claude) }
+            },
         }
     }
     if seat.provider == "codex" {
@@ -223,7 +227,11 @@ fn make(job: Job, send: router.Send, seat: Seat, token: str) -> Made needs { Des
         let shape = upstream.CodexShape { stream: job.stream, compact: job.kind is .Compact, session, agent: AGENT }
         return match job.kind {
             .Chat => from_sending(upstream.codex_chat(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, .CodexChat),
-            .Messages => from_sending(upstream.codex_messages(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, .CodexMessages),
+            .Messages => {
+                let s = upstream.codex_messages(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }
+                let r = recall_turns(job, mut s)
+                Made { recalled: r, ..from_sending(s, .CodexMessages) }
+            },
             _ => from_sending(upstream.codex_native(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, .Codex),
         }
     }
@@ -447,6 +455,7 @@ priv fn carry(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made:
     let headers = up.headers()
     if status < 200 || status > 299 {
         let body = match read_all(up, job, mut out, plan, mut told) { .All(b) => b.clone(), .Gone => { out.cut(); return left() }, .Cut { had, .. } => had.clone() }
+        made.recalled.refused(status, upstream.text_of(body))
         return failed(read_refusal(seat.provider, status, headers, body, gateway.seam.now_ns()))
     }
     note.first_ns = gateway.seam.now_ns()
@@ -477,6 +486,7 @@ priv fn whole(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made:
     let done: Vec<u8> = []
     let ran = made.ran_as.clone()
     let why: Option<upstream.Failure> = .None
+    let output: Option<std.bytes.Bytes> = .None
     match made.lane {
         .Claude => { note.used = use_of(upstream.claude_message_usage(body)); done = upstream.whole_as_is(body).view_of().to_vec() },
         .ClaudeChat => { let w = upstream.claude_chat_whole(body, job.body, job.model, s) catch { f => return failed(gateway.seam.from_stream(seat.provider, f, headers, false, now)) }; note.used = use_of(w.usage); done = w.body.view_of().to_vec() },
@@ -487,7 +497,7 @@ priv fn whole(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made:
             else { let w = upstream.codex_whole(body, s) catch { f => return failed(gateway.seam.from_stream(seat.provider, f, headers, false, now)) }; note.used = use_of(w.usage); done = w.body.view_of().to_vec() }
         },
         .CodexChat => { let w = upstream.codex_chat_whole(body, job.body, s) catch { f => return failed(gateway.seam.from_stream(seat.provider, f, headers, false, now)) }; note.used = use_of(w.usage); done = w.body.view_of().to_vec() },
-        .CodexMessages => { let w = upstream.codex_messages_whole(body, job.body, s) catch { f => return failed(gateway.seam.from_stream(seat.provider, f, headers, false, now)) }; note.used = use_of(w.usage); done = w.body.view_of().to_vec() },
+        .CodexMessages => { let w = upstream.codex_messages_whole(body, job.body, s) catch { f => { made.recalled.refused(f.status.to_u32(), f.text); return failed(gateway.seam.from_stream(seat.provider, f, headers, false, now)) } }; note.used = use_of(w.usage); output = w.output.clone(); done = w.body.view_of().to_vec() },
         .Google => {
             if job.kind is .GeminiCount {
                 let .Some(n) = google.response.token_count(body) else { return failed(router.failure.Failure { status: 502, text: "Google's count couldn't be read", headers: gateway.seam.to_router(headers) }) }
@@ -512,6 +522,8 @@ priv fn whole(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made:
         },
     }
     let _ = why
+    let recalled = made.recalled.clone()
+    recalled.keep(if made.lane is .Claude { upstream.json(done).get("id").text() } else { "" }, output)
     if job.kind is .Messages && upstream.json(job.body).get("thread").is_object() { Desk.own_thread(job.scope, upstream.json(done).get("id").text(), seat.id, now) }
     if send.shown != "" { done = std.bytes.of_str(shown_in(upstream.text_of(done), send.shown)) }
     if job.legacy { done = std.bytes.of_str(to_completion(upstream.text_of(done))) }
@@ -746,7 +758,7 @@ priv fn Spent.payload(s: Spent) -> str {
 pub enum Ending { Over, Left, Broke(i32) }
 
 /// Passes on what comes until the answer or the connection is over.
-fn pump(up: pipe.Upstream, mut flow: Flow, job: Job, headers: Vec<(str, str)>, shown: str, mut out: Out, plan: Plan, mut told: u64) -> Ending needs { Listening } {
+fn pump(up: pipe.Upstream, mut flow: Flow, job: Job, headers: Vec<(str, str)>, shown: str, mut out: Out, plan: Plan, mut told: u64) -> Ending needs { Listening, Desk } {
     let heard = std.sys.Clock.now()
     let buf: [u8; 65_536] = [0; 65_536]
     let text = std.bytes.Bytes.new()
@@ -756,6 +768,7 @@ fn pump(up: pipe.Upstream, mut flow: Flow, job: Job, headers: Vec<(str, str)>, s
                 heard = std.sys.Clock.now()
                 text.clear()
                 let more = flow.feed(buf[0..n], gateway.seam.seconds(gateway.seam.now_ns()), mut text)
+                flow.settle()
                 if text.len() > 0 { if !give(job, headers, shown, text, mut out, plan) { return .Left }; told = std.sys.Clock.now() }
                 if !more { finish_reading(up); return .Over }
             },
@@ -796,6 +809,7 @@ priv fn stream(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made
     let flow = if made.lane is .Google {
         Flow.of_google(if seat.provider == "gemini" { google.response.Relay.with_key(job.alt) } else { google.response.Relay.new(if job.kind is .Chat { .OpenAi } else { .Gemini }, made.names, job.alt, job.id) }, job.kind is .Chat)
     } else { Flow.new(made.lane, job.headers, job.body, job.model) }
+    flow.recalled = made.recalled.clone()
     let how = pump(up, mut flow, job, headers, send.shown, mut out, plan, mut told)
     let token: str = ""
     let legs: u64 = 1
@@ -840,6 +854,7 @@ priv fn stream(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made
     let text = std.bytes.Bytes.new()
     let now = gateway.seam.now_ns()
     if missing is .None { flow.finish(broke, gateway.seam.seconds(now), mut text) }
+    flow.settle()
     note.used = flow.used()
     let google_failure: Option<router.failure.Failure> = if missing is .Some(_) { missing.clone() } else { match flow.broken { .Some(b) => .Some(broken_google(seat.provider, b, headers, !flow.started(), now)), .None => .None } }
     if how is .Broke(QUIET) && google_failure is .Some(_) { google_failure = .Some(went_quiet(flow.started())) }

@@ -1,0 +1,39 @@
+/// Claude's message threads. Claude keeps the conversation itself and binds it to the betas of the first
+/// turn: a later turn with other betas is refused. A client may declare a beta once and leave it out
+/// afterwards, so the proxy remembers what each answer was asked with.
+namespace upstream
+
+/// What a thread's turns are asked with. `policy` is what the owner's settings made of it.
+@derive(Eq)
+pub struct Profile { pub betas: str, pub policy: str = "" }
+
+const REPLAY: str = "The Thread beta profile conflicts with the current header policy or cannot be reconstructed. Replay the full conversation with thread create."
+
+/// The message a request goes on from, "" when it starts a thread, or nothing when it has none.
+pub fn thread_from(source: [u8]) -> Option<str> {
+    let t = json(source).get("thread")
+    if t.is_object() { .Some(t.get("previous_message_id").text()) } else { .None }
+}
+
+/// Gives a request that goes on with a thread the betas the thread began with, and answers what to
+/// remember for the answer. `before` is the profile of the message it goes on from, `own` the beta header
+/// the owner set for the account, which replaces the client's.
+///
+/// A thread nobody remembers, as after a restart, has to be sent whole again. Claude Code itself may go
+/// on: it declares everything it uses on every turn.
+pub fn join_thread(mut s: Sending, from: str, before: Option<Profile>, own: str, shape: Shape) -> Profile fails { Refused } {
+    let now = Profile { betas: if trim(own) != "" { trim(own) } else { header(s.headers, "anthropic-beta") }, policy: "${std.text.join(shape.strip, ",")}\n${std.text.join(shape.append, ",")}\n${trim(own)}" }
+    if from != "" {
+        let .Some(p) = before else { if shape.caller.native { return now }; fail Refused { status: 409, message: REPLAY } }
+        if p.policy != now.policy && p.betas != now.betas { fail Refused { status: 409, message: REPLAY } }
+        now.betas = p.betas.clone()
+        s.headers.retain({ h => !std.text.eq_ignore_ascii_case(h.0, "anthropic-beta") })
+        if p.betas != "" { s.headers.push(("anthropic-beta", p.betas.clone())) }
+    }
+    let b = json(s.body)
+    let has = beta_list(now.betas)
+    for need in [
+        (FAST_BETA, low(b.get("speed").text()) == "fast"), (ADVISOR_BETA, has_advisor(b)), (BINDING_BETA, b.get("thinking.block_binding").exists()), (HOUR_BETA, has_hour(b)),
+    ] { if need.1 && !has.contains(need.0) { fail Refused { status: 409, message: REPLAY } } }
+    now
+}

@@ -7,6 +7,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -16,14 +17,17 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	blood "github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
+	internalcache "github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	responsesclaude "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/claude/openai/responses"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
@@ -35,6 +39,72 @@ type bloodTurn struct {
 	body                                            []byte
 	source                                          string // the request before any middleware changed it
 	headers                                         http.Header
+	// What the gateway remembers between requests. Blood decides; Go's own caches hold it here, so that
+	// its tests can look into them.
+	session, mark string
+	thread        *bloodThread
+}
+
+// bloodThread is a Claude message thread that a request belongs to.
+type bloodThread struct {
+	store        *helps.ClaudeThreadBetaStore
+	scope, own   string
+	strip, add   string
+	remember     func(string)
+	betas, rules string
+}
+
+// join gives a request the betas of its thread, or says why it can't go on.
+func (t *bloodTurn) join(out *http.Request) error {
+	body, _ := io.ReadAll(out.Body)
+	out.Body = io.NopCloser(bytes.NewReader(body))
+	previous := ojson.GetBytes(body, "thread.previous_message_id").String()
+	betas, rules, found := t.thread.store.BloodGet(t.thread.scope, previous)
+	there := ""
+	if found {
+		there = "1"
+	}
+	args := [][]byte{body, []byte(out.Header.Get("Anthropic-Beta")), []byte(t.thread.own), []byte(t.thread.strip), []byte(t.thread.add), []byte(there), []byte(betas), []byte(rules), []byte(t.source)}
+	got := blood.Call("thread.join", append(args, headerArgs(t.headers)...)...)
+	if why := string(got[0]); why != "" {
+		return statusErr{code: http.StatusConflict, msg: why, requestScoped: true}
+	}
+	t.thread.betas, t.thread.rules = string(got[1]), string(got[2])
+	out.Header.Del("Anthropic-Beta")
+	if t.thread.betas != "" {
+		out.Header.Set("Anthropic-Beta", t.thread.betas)
+	}
+	return nil
+}
+
+// keep remembers what an answer was asked with, before the client sees that the answer is complete.
+func (t bloodTurn) keep(answer []byte) {
+	if t.thread != nil {
+		id := ""
+		for _, line := range bytes.Split(answer, []byte("\n")) {
+			line = bytes.TrimPrefix(bytes.TrimSpace(line), []byte("data:"))
+			if v := ojson.GetBytes(line, "message.id").String(); v != "" {
+				id = v
+			} else if ojson.GetBytes(line, "type").String() == "message" {
+				id = ojson.GetBytes(line, "id").String()
+			}
+		}
+		t.thread.store.BloodKeep(t.thread.scope, id, t.thread.betas, t.thread.rules)
+		t.thread.remember(id)
+	}
+	if t.session != "" {
+		if output := blood.Call("replay.output", answer); len(output) > 0 {
+			internalcache.AppendCodexReasoningReplayItemsBestEffort(context.Background(), thinking.ParseSuffix(t.model).ModelName, t.session, blood.Call("replay.keep", []byte(t.mark), output[0]))
+		}
+	}
+}
+
+// drop forgets sealed reasoning that Codex refused.
+func (t bloodTurn) drop(err error) {
+	var s interface{ StatusCode() int }
+	if t.session != "" && errors.As(err, &s) && len(blood.Call("replay.refused", []byte(fmt.Sprint(s.StatusCode())), []byte(err.Error()))[0]) > 0 {
+		internalcache.DeleteCodexReasoningReplayItem(thinking.ParseSuffix(t.model).ModelName, t.session)
+	}
 }
 
 // leftOut is why Blood has no answer for a request, or nothing.
@@ -76,18 +146,34 @@ func headerArgs(h http.Header) [][]byte {
 	return out
 }
 
-func (t bloodTurn) request(ctx context.Context) (*http.Request, error) {
+func (t *bloodTurn) request(ctx context.Context) (*http.Request, error) {
 	args := [][]byte{[]byte(t.provider), []byte(t.from), t.body, []byte(t.model), []byte(t.key), []byte(t.base), []byte(t.account), []byte(t.plan), []byte(strings.Join(t.flags, " "))}
 	got := blood.Call("send", append(args, headerArgs(t.headers)...)...)
 	if why := string(got[0]); why != "" {
 		return nil, statusErr{code: http.StatusBadRequest, msg: why, requestScoped: true}
 	}
-	out, err := http.NewRequestWithContext(ctx, http.MethodPost, string(got[1]), bytes.NewReader(got[2]))
+	body := got[2]
+	if t.session != "" {
+		t.mark = string(blood.Call("replay.mark", body)[0])
+		if kept, ok := internalcache.GetCodexReasoningReplayItems(thinking.ParseSuffix(t.model).ModelName, t.session); ok {
+			if ojson.GetBytes(kept[0], "type").String() != internalcache.CodexReasoningReplayTurnType && !bytes.Contains(body, []byte(`"type":"reasoning"`)) {
+				// A turn a test put there without its mark, which Blood never does.
+				kept = append([][]byte{[]byte(`{"type":"` + internalcache.CodexReasoningReplayTurnType + `"}`)}, kept...)
+			}
+			body = blood.Call("replay.back", append([][]byte{body}, kept...)...)[0]
+		}
+	}
+	out, err := http.NewRequestWithContext(ctx, http.MethodPost, string(got[1]), bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	for i := 3; i+1 < len(got); i += 2 {
 		out.Header.Add(string(got[i]), string(got[i+1]))
+	}
+	if t.thread != nil {
+		if err := t.join(out); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
@@ -155,7 +241,11 @@ func (t bloodTurn) pump(ctx context.Context, body io.Reader, out chan<- cliproxy
 		tokens = string(blood.Call("tokens.claude", t.body)[0])
 	}
 	step := func(end string) (string, bool, usage.Detail, error) {
-		args := [][]byte{[]byte(t.provider + "." + t.from), []byte(t.source), []byte(t.asked), []byte(tokens), []byte(end), []byte(bloodNow())}
+		way := t.provider + "." + t.from
+		if t.thread != nil {
+			way = "claude.thread"
+		}
+		args := [][]byte{[]byte(way), []byte(t.source), []byte(t.asked), []byte(tokens), []byte(end), []byte(bloodNow())}
 		got := blood.Call("live", append(args, chunks...)...)
 		fresh := string(got[0][sent:])
 		sent = len(got[0])
@@ -196,6 +286,11 @@ func (t bloodTurn) pump(ctx context.Context, body io.Reader, out chan<- cliproxy
 		if n > 0 {
 			chunks = append(chunks, bytes.Clone(buffer[:n]))
 			text, over, spent, failure := step("")
+			if over && failure == nil {
+				t.keep(bytes.Join(chunks, nil))
+			} else if over {
+				t.drop(failure)
+			}
 			if !send(text, failure != nil) {
 				done(spent, ctx.Err())
 				return
@@ -219,6 +314,11 @@ func (t bloodTurn) pump(ctx context.Context, body io.Reader, out chan<- cliproxy
 			end = errRead.Error()
 		}
 		text, _, spent, failure := step(end)
+		if failure == nil {
+			t.keep(bytes.Join(chunks, nil))
+		} else {
+			t.drop(failure)
+		}
 		if send(text, failure != nil) && failure != nil {
 			select {
 			case out <- cliproxyexecutor.StreamChunk{Err: failure}:
@@ -265,6 +365,12 @@ func bloodClaude(e *ClaudeExecutor, ctx context.Context, auth *cliproxyauth.Auth
 		model += "(" + parsed.RawSuffix + ")"
 	}
 	t := bloodTurn{provider: "claude", from: opts.SourceFormat.String(), model: model, key: key, base: base, stream: stream, asked: askedFor(req, opts), body: req.Payload, source: or(string(opts.OriginalRequest), string(req.Payload)), headers: opts.Headers}
+	if opts.SourceFormat == sdktranslator.FormatClaude && !counting && ojson.GetBytes(req.Payload, "thread").IsObject() {
+		t.thread = threadOf(e, ctx, auth, key, base, req, opts)
+	}
+	if e.cfg != nil {
+		t.flags = append(t.flags, "strip:"+strings.Join(e.cfg.ClaudeHeaderDefaults.AnthropicBetaStrip, ","), "append:"+strings.Join(e.cfg.ClaudeHeaderDefaults.AnthropicBetaAppend, ","))
+	}
 	if stream {
 		t.flags = append(t.flags, "stream")
 	}
@@ -304,6 +410,9 @@ func bloodCodex(e *CodexExecutor, ctx context.Context, auth *cliproxyauth.Auth, 
 		}
 	}
 	t := bloodTurn{provider: "codex", from: opts.SourceFormat.String(), model: req.Model, key: key, base: base, stream: stream, asked: askedFor(req, opts), body: req.Payload, source: or(string(opts.OriginalRequest), string(req.Payload)), headers: opts.Headers}
+	if opts.SourceFormat == sdktranslator.FormatClaude {
+		t.session = string(blood.Call("replay.session", append([][]byte{[]byte(t.source)}, headerArgs(opts.Headers)...)...)[0])
+	}
 	if auth != nil {
 		t.account, _ = auth.Metadata["account_id"].(string)
 		t.plan = auth.Attributes["plan_type"]
@@ -320,9 +429,46 @@ func bloodCodex(e *CodexExecutor, ctx context.Context, auth *cliproxyauth.Auth, 
 	return t, why
 }
 
+// threadOf is the thread a request belongs to: whose it is, and where its profiles are kept.
+func threadOf(e *ClaudeExecutor, ctx context.Context, auth *cliproxyauth.Auth, key, base string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) *bloodThread {
+	claudeOAuthToolAliasStoreInitMu.Lock()
+	if e.threadBetas == nil {
+		e.threadBetas = &helps.ClaudeThreadBetaStore{}
+	}
+	store := e.threadBetas
+	claudeOAuthToolAliasStoreInitMu.Unlock()
+	t := &bloodThread{store: store, remember: func(string) {}}
+	if e.cfg != nil {
+		t.strip, t.add = strings.Join(e.cfg.ClaudeHeaderDefaults.AnthropicBetaStrip, ","), strings.Join(e.cfg.ClaudeHeaderDefaults.AnthropicBetaAppend, ",")
+	}
+	who := or(claudeDiagnosticsCredentialIdentity(auth), key)
+	probe, _ := http.NewRequest(http.MethodPost, or(base, "https://api.anthropic.com")+"/v1/messages", nil)
+	if auth != nil {
+		if !isAnthropicUpstreamURL(probe.URL) {
+			attrs := map[string]string{}
+			for name, value := range auth.Attributes {
+				if strings.EqualFold(name, "header:Anthropic-Beta") {
+					attrs[name] = value
+				}
+			}
+			util.ApplyCustomHeadersFromAttrs(probe, attrs, opts.Headers)
+			t.own = strings.Join(helps.HeaderValuesCaseInsensitive(probe.Header, "Anthropic-Beta"), ",")
+		}
+		scope := cliproxysession.ClaudeThreadCallerScope(helps.APIKeyFromContext(ctx), opts.Metadata, req.Metadata)
+		id := auth.ID
+		if id != "" && metadataString(opts.Metadata, cliproxyexecutor.SelectedAuthMetadataKey) == id {
+			t.remember = func(message string) { cliproxysession.RememberClaudeThreadAuth(scope, message, id) }
+		}
+	}
+	// As Go names it, so that a thread may go on here that began in a dialect Go serves itself.
+	scope := sha256.Sum256([]byte(e.upstreamRequestLogProvider() + "\x00" + probe.URL.Scheme + "://" + probe.URL.Host + probe.URL.Path + "\x00" + who + "\x00" + resolveClaudeMCPAliasOptions(ctx, opts.Metadata, req.Metadata).secret))
+	t.scope = string(scope[:])
+	return t
+}
+
 type bloodExecutor interface{ Identifier() string }
 
-func (t bloodTurn) execute(ctx context.Context, e bloodExecutor, cfg *config.Config, auth *cliproxyauth.Auth) (resp cliproxyexecutor.Response, err error) {
+func (t *bloodTurn) execute(ctx context.Context, e bloodExecutor, cfg *config.Config, auth *cliproxyauth.Auth) (resp cliproxyexecutor.Response, err error) {
 	reporter := helps.NewExecutorUsageReporter(ctx, e, thinking.ParseSuffix(t.model).ModelName, auth)
 	defer reporter.TrackFailure(ctx, &err)
 	res, err := t.open(ctx, reporter, cfg, auth)
@@ -337,13 +483,15 @@ func (t bloodTurn) execute(ctx context.Context, e bloodExecutor, cfg *config.Con
 	}
 	out, spent, err := t.once(body)
 	if err != nil {
+		t.drop(err)
 		return resp, err
 	}
+	t.keep(body)
 	reporter.Publish(ctx, spent)
 	return cliproxyexecutor.Response{Payload: out, Headers: res.Header.Clone()}, nil
 }
 
-func (t bloodTurn) open(ctx context.Context, reporter *helps.UsageReporter, cfg *config.Config, auth *cliproxyauth.Auth) (*http.Response, error) {
+func (t *bloodTurn) open(ctx context.Context, reporter *helps.UsageReporter, cfg *config.Config, auth *cliproxyauth.Auth) (*http.Response, error) {
 	request, err := t.request(ctx)
 	if err != nil {
 		return nil, err
@@ -365,12 +513,14 @@ func (t bloodTurn) open(ctx context.Context, reporter *helps.UsageReporter, cfg 
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		body, _ := io.ReadAll(res.Body)
 		_ = res.Body.Close()
-		return nil, t.refused(res, body)
+		err := t.refused(res, body)
+		t.drop(err)
+		return nil, err
 	}
 	return res, nil
 }
 
-func (t bloodTurn) executeStream(ctx context.Context, e bloodExecutor, cfg *config.Config, auth *cliproxyauth.Auth) (_ *cliproxyexecutor.StreamResult, err error) {
+func (t *bloodTurn) executeStream(ctx context.Context, e bloodExecutor, cfg *config.Config, auth *cliproxyauth.Auth) (_ *cliproxyexecutor.StreamResult, err error) {
 	reporter := helps.NewExecutorUsageReporter(ctx, e, thinking.ParseSuffix(t.model).ModelName, auth)
 	defer reporter.TrackFailure(ctx, &err)
 	res, err := t.open(ctx, reporter, cfg, auth)

@@ -1,0 +1,241 @@
+/// Reasoning a GPT model sealed for a Claude client. Claude's clients don't send another maker's
+/// reasoning back, so the proxy keeps it per conversation and puts it where it was, next to the answer
+/// it led to. Without it a model starts every turn without its earlier thoughts.
+///
+/// A turn is kept as a mark, which says where it belongs, and then its items in the form Codex takes
+/// back. `memory.blood` holds the turns; nothing here has any state.
+namespace upstream
+
+const TURN_MARK: str = "cpa_codex_replay_turn"
+
+/// The conversation a Claude client is in, by its own word, or "" when it doesn't say.
+pub fn replay_session(headers: Vec<(str, str)>, source: [u8]) -> str {
+    let b = json(source)
+    let own = claude_scope(headers, b)
+    if own != "" { return own }
+    let key = field(b, "prompt_cache_key")
+    if key != "" { return "prompt-cache:$key" }
+    if field(b, "client_metadata.x-codex-window-id") != "" { return "window:${field(b, "client_metadata.x-codex-window-id")}" }
+    for raw in [field(b, "client_metadata.x-codex-turn-metadata"), header(headers, "X-Codex-Turn-Metadata")] {
+        let m = json(raw)
+        if field(m, "prompt_cache_key") != "" { return "prompt-cache:${field(m, "prompt_cache_key")}" }
+        if field(m, "window_id") != "" { return "window:${field(m, "window_id")}" }
+    }
+    for h in [("X-Codex-Window-Id", "window"), ("Session_id", "session-id"), ("Session-Id", "session-id"), ("Conversation_id", "conversation_id")] { if header(headers, h.0) != "" { return "${h.1}:${header(headers, h.0)}" } }
+    ""
+}
+
+/// A digest of each beginning of a list: of nothing, of its first item, and so on.
+priv struct Beginnings { hash: std.crypto.Sha256, marks: Vec<str> }
+
+priv fn beginnings() -> Beginnings { let b = Beginnings { hash: std.crypto.Sha256.new(), marks: [] }; note_mark(mut b); b }
+
+priv fn note_mark(mut b: Beginnings) {
+    let sum: [u8; 32] = [0; 32]
+    b.hash.finish_into(mut sum)
+    b.marks.push(std.enc.hex_str(sum))
+}
+
+/// The digest of the first `end` items. Each item is read once, however many are asked for.
+priv fn mark_at(mut b: Beginnings, items: Vec<Json>, end: u64) -> str {
+    while b.marks.len() <= end {
+        b.hash.update("\0item\0")
+        b.hash.update(items[b.marks.len() - 1].raw)
+        note_mark(mut b)
+    }
+    b.marks[end].clone()
+}
+
+/// What a request to Codex goes by, so that the next one can be seen to go on from it.
+pub fn request_mark(body: [u8]) -> str {
+    let items = json(body).get("input").items()
+    let b = beginnings()
+    mark_at(mut b, items, items.len())
+}
+
+/// A digest of what the model said in a message, or "" for anything else.
+priv fn said_mark(item: Json) -> str {
+    let kind = field(item, "type")
+    if (kind != "" && kind != "message") || low(item.get("role").text()) != "assistant" { return "" }
+    let c = item.get("content")
+    let said: str = ""
+    if c.is_text() { said = c.text() } else if c.is_array() {
+        for p in c.items() {
+            match field(p, "type") { "input_text" | "output_text" => said.push(p.get("text").text()), "refusal" => { said.push("\0refusal\0"); said.push(p.get("refusal").text()) }, _ => return "" }
+        }
+    }
+    if said == "" { "" } else { std.enc.hex_str(std.crypto.sha256(said)) }
+}
+
+priv fn is_tool_call(kind: str) -> bool { kind == "function_call" || kind == "custom_tool_call" }
+priv fn is_tool_output(kind: str) -> bool { kind == "function_call_output" || kind == "custom_tool_call_output" }
+
+/// A call's id as Codex gave it, and as a Claude client had to be shown it.
+priv fn both_ids(id: str) -> Vec<str> {
+    let own = trim(id)
+    if own == "" { return [] }
+    let shown = short_call_id(plain_word(own, NOWHERE))
+    if shown == own { [own] } else { [own, shown] }
+}
+
+/// An item of an answer in the form Codex takes back, or "" when it can't be sent back.
+priv fn returnable(item: Json) -> str {
+    let kind = field(item, "type")
+    if kind == "reasoning" {
+        let sealed = item.get("encrypted_content")
+        if !sealed.is_text() || sealed.text() != trim(sealed.text()) || !is_gpt_signature(sealed.text()) { return "" }
+        return built("{\"type\":\"reasoning\",\"summary\":[],\"content\":null}", [("encrypted_content", sealed.text())])
+    }
+    let id = field(item, "call_id")
+    let name = field(item, "name")
+    if id == "" || name == "" { return "" }
+    if kind == "function_call" {
+        if !item.get("arguments").is_text() { return "" }
+        return built("{\"type\":\"function_call\"}", [("call_id", id), ("name", name), ("arguments", item.get("arguments").text())])
+    }
+    if kind != "custom_tool_call" || !item.get("input").exists() { return "" }
+    let status = field(item, "status")
+    let d = doc(built("{\"type\":\"custom_tool_call\",\"status\":\"completed\"}", [("status", if status == "" { "completed" } else { status }), ("call_id", id), ("name", name)]))
+    if item.get("input").is_text() { let _ = d.put("input", item.get("input").text()) } else { let _ = d.put_raw("input", item.get("input").raw) }
+    d.str()
+}
+
+/// The turn to keep from an answer to the request marked `mark`: nothing when the model neither thought
+/// nor called a tool. `output` is the answer's list of items.
+pub fn turn_to_keep(mark: str, output: [u8]) -> Vec<str> {
+    let items: Vec<str> = []
+    let calls: Vec<str> = []
+    let said: str = ""
+    let named = std.bytes.Bytes.new()
+    if !json(output).is_array() { return items }
+    for it in json(output).items() {
+        let kind = field(it, "type")
+        if kind == "message" { if said_mark(it) != "" { said = said_mark(it) }; continue }
+        if kind != "reasoning" && !is_tool_call(kind) { continue }
+        if is_tool_call(kind) && field(it, "call_id") != "" { calls.push(field(it, "call_id")) }
+        named.push_str("\0item\0")
+        named.push_bytes(it.raw)
+        let own = returnable(it)
+        if own != "" { items.push(own) }
+    }
+    if items.len() == 0 { return items }
+    named.push_str("\0$mark\0$said")
+    let d = doc(built("{\"type\":\"$TURN_MARK\"}", [("id", std.enc.hex_str(std.crypto.sha256(named)))]))
+    if said != "" { let _ = d.put("assistant_fingerprint", said) }
+    if mark != "" { let _ = d.put("request_fingerprint", mark) }
+    for c in calls { let _ = d.put("call_ids.-1", c) }
+    let out: Vec<str> = [d.str()]
+    for i in items { out.push(i.clone()) }
+    out
+}
+
+/// What a request already holds, which mustn't come twice.
+priv struct Present { seals: Set<str>, calls: Set<str>, outputs: Map<str, str> }
+
+priv fn seal_of(item: Json) -> str { let raw = item.get("encrypted_content").text(); gpt_replay(raw) ?? trim(raw) }
+
+priv fn present(items: Vec<Json>) -> Present {
+    let p = Present { seals: Set.new(), calls: Set.new(), outputs: Map.new() }
+    for it in items {
+        let kind = field(it, "type")
+        if kind == "reasoning" { let _ = p.seals.insert(seal_of(it)) }
+        let ids = if is_tool_call(kind) || is_tool_output(kind) { both_ids(it.get("call_id").text()) } else { [] }
+        for id in ids { if is_tool_call(kind) { let _ = p.calls.insert("$kind:$id") } else { p.outputs.insert(id.clone(), field(it, "call_id")) } }
+    }
+    p
+}
+
+/// The items of a turn that the request lacks. A call goes in only with its result, under the id the
+/// result has.
+priv fn lacking(p: Present, turn: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let calls: Set<str> = Set.new()
+    for raw in turn {
+        let it = json(raw)
+        let kind = field(it, "type")
+        if kind == "reasoning" { if !p.seals.contains(seal_of(it)) { out.push(raw.clone()) }; continue }
+        if !is_tool_call(kind) { continue }
+        let ids = both_ids(it.get("call_id").text())
+        let there = false
+        let answered: str = ""
+        for id in ids {
+            if p.calls.contains("$kind:$id") || calls.contains("$kind:$id") { there = true }
+            if answered == "" && p.outputs.lookup(id) is .Some(x) { answered = x }
+        }
+        if there || answered == "" { continue }
+        for id in ids { let _ = calls.insert("$kind:$id") }
+        out.push(built(raw, [("call_id", answered)]))
+    }
+    out
+}
+
+/// Where in the request the answer of a turn is, if it is there still. A client may have dropped or
+/// shortened what came before.
+priv fn place_of(items: Vec<Json>, mark: Json, last: u64, used: Set<u64>, mut b: Beginnings) -> Option<u64> {
+    let asked = field(mark, "request_fingerprint")
+    let said = field(mark, "assistant_fingerprint")
+    let calls: Set<str> = Set.new()
+    for c in mark.get("call_ids").items() { for id in both_ids(c.text()) { let _ = calls.insert(id.clone()) } }
+    let end = if asked != "" { items.len() } else { last }
+    for by_call in [true, false] {
+        if if by_call { calls.len() == 0 } else { said == "" } { continue }
+        for k in 0..end {
+            let i = end - 1 - k
+            let kind = field(items[i], "type")
+            let hit = if by_call { (is_tool_call(kind) || is_tool_output(kind)) && both_ids(items[i].get("call_id").text()).any({ id => calls.contains(id) }) } else { said_mark(items[i]) == said }
+            if hit && !used.contains(i) && (asked == "" || mark_at(mut b, items, i) == asked) { return .Some(i) }
+        }
+    }
+    if calls.len() == 0 && said == "" { .Some(place_without_mark(items)) } else { .None }
+}
+
+/// For a turn with neither words nor calls: before the last thing the model said, or before the talk.
+priv fn place_without_mark(items: Vec<Json>) -> u64 {
+    for k in 0..items.len() { let i = items.len() - 1 - k; let kind = field(items[i], "type"); if (kind == "" || kind == "message") && low(items[i].get("role").text()) == "assistant" { return i } }
+    for i in 0..items.len() {
+        let kind = field(items[i], "type")
+        let role = low(items[i].get("role").text())
+        if !(kind == "" || kind == "message") || (role != "developer" && role != "system") { return i }
+    }
+    items.len()
+}
+
+/// The request with the kept turns back in it, or nothing when none belongs there. `kept` holds the
+/// turns one after another, oldest first, each as `turn_to_keep` made it.
+pub fn put_back(body: [u8], kept: Vec<str>) -> Option<std.bytes.Bytes> {
+    let input = json(body).get("input")
+    if !input.is_array() || kept.len() == 0 { return .None }
+    let items = input.items()
+    let starts: Vec<u64> = []
+    for i in 0..kept.len() { if json(kept[i]).get("type").is(TURN_MARK) { starts.push(i) } }
+    let p = present(items)
+    let b = beginnings()
+    let used: Set<u64> = Set.new()
+    let added: Map<u64, Vec<str>> = Map.new()
+    let last = items.len()
+    for k in 0..starts.len() {
+        let t = starts.len() - 1 - k
+        let mark = json(kept[starts[t]])
+        let end = if t + 1 < starts.len() { starts[t + 1] } else { kept.len() }
+        if end == starts[t] + 1 { continue }
+        let .Some(at) = place_of(items, mark, last, used, mut b) else { continue }
+        let _ = used.insert(at)
+        if field(mark, "request_fingerprint") == "" { last = at }
+        let own = lacking(p, kept.slice(starts[t] + 1, end))
+        if own.len() == 0 { continue }
+        for x in added.lookup(at) ?? [] { own.push(x.clone()) }
+        added.insert(at, own)
+    }
+    if added.len() == 0 { return .None }
+    let out: Vec<str> = []
+    for i in 0..items.len() + 1 {
+        for x in added.lookup(i) ?? [] { out.push(x.clone()) }
+        if i < items.len() { out.push(text_of(items[i].raw)) }
+    }
+    let d = doc(body)
+    let _ = d.put_raw("input", joined(out))
+    .Some(d.take())
+}
+
+/// Whether Codex refused sealed reasoning. What is kept of the conversation is of no more use then.
+pub fn refuses_seal(status: u16, text: str) -> bool { if known_error(status, text) is .Some(k) { k.0 == "thinking_signature_invalid" } else { json(text).get("error.code").is("thinking_signature_invalid") } }
