@@ -799,3 +799,91 @@ test "settings for Google's refreshes count from the moment they're given" {
         assert k.token(name(.Antigravity))? == "access-1"
     }
 }
+
+test "claude: a refusal that may pass ends nothing, even when the access token was refused too" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+        setup(.Claude, "r0", SOON)?
+        let (k, id) = (accounts.Keeper.open(DIR, accounts.Policy {})?, name(.Claude))
+        defer accounts.Keeper.close(move k)
+        mishap(.Status(400)); mishap(.Status(400))
+        let .Err(f) = try k.refresh(id, "access-0") else { assert false; return }
+        assert f.retryable && !standing(k).needs_sign_in && k.get(id) is .Some(a) && !a.is_dead() && !a.usable(accounts.now_ms())
+        // It waits a minute, then two, whoever asks, and nobody gets the token that was refused.
+        for (wait, asked) in [(1i64, 1u64), (2, 2)] {
+            for _i in 0..wait * 6 { let _ = k.tend(); assert (try k.token(id)).is_err() && (try k.refresh(id, "access-0")).is_err() && sent().len() == asked; Dial.turn(10 * accounts.SECOND) }
+            let _ = k.tend()
+            assert sent().len() == asked + 1
+        }
+        assert k.token(id)? == "access-1" && on_disk(.Claude, "refresh_token") == "r0+" && !standing(k).unavailable
+    }
+    // One that won't pass does end it.
+    provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(accounts.fakes.Provider { refusal: "{\"error\":\"invalid_grant\",\"error_description\":\"Refresh token expired\"}" }), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+        setup(.Claude, "r0", SOON)?
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        assert (try k.refresh(name(.Claude), "access-0")).is_err() && k.get(name(.Claude)) is .Some(a) && a.is_dead()
+        for _i in 0..5 { Dial.turn(accounts.HOUR); let _ = k.tend() }
+        assert sent() == ["r0"]
+    }
+}
+
+priv fn codex(k: accounts.Keeper) -> accounts.Account { k.get(name(.Codex)) ?? accounts.Account { id: "", provider: .Codex, doc: accounts.empty_doc() } }
+/// A provider whose tokens last ten days, as Codex's do.
+priv fn openai(live: Vec<str>) -> accounts.fakes.Provider { accounts.fakes.Provider { live: live.clone(), lasts: 864_000 } }
+const DAY: i64 = 86_400_000
+test "codex: when one sign-in is over, the other is renewed as ever, and the account is dead only without both" {
+    let id = name(.Codex)
+    // `main` is whether the main one still works.
+    for main in [true, false] {
+        provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(openai([if main { "r0" } else { "s0" }])), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+            two_sign_ins(GONE, GONE)?
+            let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            let first = k.token(id, main)?
+            let n = sent().len()
+            assert n == 2 && !codex(k).is_dead() && codex(k).standing.needs_sign_in
+            // Whoever needs the one that's over is told so, and the other isn't renewed for that.
+            assert (try k.token(id, !main)).is_err() && (try k.refresh(id, if main { "siwc-0" } else { "access-0" }, false, false, !main)).is_err() && sent().len() == n
+            for _i in 0..20 { let wait = k.tend(); assert wait >= accounts.SECOND && sent().len() == n; Dial.turn(wait) }
+            // By the schedule, with nobody asking. Then because a request needs it.
+            Dial.turn(10 * DAY - 2 * accounts.MINUTE - 10 * accounts.MINUTE)
+            for _i in 0..12 { Dial.turn(accounts.MINUTE); let _ = k.tend() }
+            let second = k.token(id, main)?
+            assert second != first && sent().len() == n + 1
+            Dial.turn(11 * DAY)
+            assert k.token(id, main)? != second && sent().len() == n + 2 && !codex(k).is_dead()
+            // Now that one is refused as well.
+            let p = accounts.fakes.Control.look(); p.live = []; accounts.fakes.Control.set(p)
+            Dial.turn(11 * DAY)
+            for _i in 0..20 { let wait = k.tend(); assert wait >= accounts.SECOND; Dial.turn(wait) }
+            assert codex(k).is_dead() && sent().len() == n + 3 && (try k.token(id, main)).is_err() && sent().len() == n + 3
+        }
+    }
+}
+
+test "codex: one sign-in refused for good and the other only for now: that one waits and is tried again" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(openai(["r0"])), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+        two_sign_ins(GONE, GONE)?
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        // OpenAI can't be reached for the main one, however often it's tried.
+        for _i in 0..3 { mishap(.NotSent) }
+        for _i in 0..4 { let _ = k.tend(); assert sent() == ["s0"] && !codex(k).is_dead(); Dial.turn(accounts.MINUTE) }
+        for _i in 0..3 { let _ = k.tend(); Dial.turn(accounts.MINUTE) }
+        assert sent() == ["s0", "r0"] && k.token(name(.Codex), true)? == "access-1"
+    }
+}
+
+test "codex: when the token of a refused sign-in runs out, nobody looks again and again" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(openai([])), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+        two_sign_ins("2027-12-24T12:00:00Z", "2026-12-24T12:04:00Z")?
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        let _ = k.tend()
+        assert sent() == ["s0"] && !codex(k).standing.unavailable && k.token(name(.Codex))? == "siwc-0"
+        Dial.turn(5 * accounts.MINUTE)
+        for _i in 0..5 { let _ = k.tend(); assert k.tend() >= accounts.SECOND; Dial.turn(accounts.SECOND) }
+        assert !codex(k).is_dead() && (try k.token(name(.Codex))).is_err()
+        assert k.token(name(.Codex), true)? == "access-0" && sent() == ["s0"]
+    }
+}

@@ -208,6 +208,19 @@ priv fn Account.any_grant_refused(a: Account) -> bool {
     (s.rejected_refresh != "" && a.refresh_token() == s.rejected_refresh) || (s.rejected_siwc_refresh != "" && a.siwc("refresh_token") == s.rejected_siwc_refresh)
 }
 
+/// One of a Codex account's two sign-ins is over, and the other can still be renewed.
+pub fn Account.is_half_over(a: Account) -> bool {
+    let s = a.standing
+    let (main, second) = (a.refresh_token(), a.siwc("refresh_token"))
+    a.provider is .Codex && s.needs_sign_in && a.any_grant_refused() && ((main != "" && main != s.rejected_refresh) || (second != "" && second != s.rejected_siwc_refresh && a.siwc("client_id") != ""))
+}
+
+/// Whether the provider has refused the refresh token of one of them for good.
+fn Account.is_over(a: Account, main: bool) -> bool {
+    let (token, refused) = if main { (a.refresh_token(), a.standing.rejected_refresh.clone()) } else { (a.siwc("refresh_token"), a.standing.rejected_siwc_refresh.clone()) }
+    token != "" && token == refused
+}
+
 /// The fault a request would meet: a plain 401, or, while nobody knows how a Codex refresh ended and
 /// the access token itself hasn't been refused, that.
 priv fn Account.access_fault(a: Account, message: str, refused: bool, was_dead: bool) -> Fault {
@@ -283,12 +296,16 @@ pub fn Account.failed(mut a: Account, fs: [Failure], now: i64, policy: Policy, r
         if stale { a.standing.refresh_error = .Some(fault.clone()) }
     } else { a.standing.refresh_error = .Some(fault.clone()); a.standing.needs_sign_in = false }
 
+    // Each of Codex's sign-ins is judged by its own answer. When one is over, the other isn't kept from being renewed
+    // any longer than its own failure asks for, if it failed at all.
+    let next = NEVER
+    if a.is_half_over() { for f in fs { if !f.is_final(p) { next = std.num.max(next, later(now, std.num.max(FAILURE_WAIT, f.retry_after ?? 0))) } } }
     let valid = a.has_valid_token(now)
     let refused = refused_token.bare() != "" && (a.access_token() == refused_token.bare() || a.outer_token() == refused_token.bare())
     let rescheduled = false
     if a.is_disabled() {
         a.standing.unavailable = true; a.standing.status = .Disabled
-        if grant {
+        if grant && final {
             a.standing.next_refresh = NEVER; a.standing.refresh_failures = 0; a.standing.status_message = "disabled (invalid grant)"
         } else {
             if a.standing.status_message == "" { a.standing.status_message = "disabled" }
@@ -296,17 +313,21 @@ pub fn Account.failed(mut a: Account, fs: [Failure], now: i64, policy: Policy, r
                 a.standing.refresh_failures = 0
                 if !a.all_grants_refused() { a.standing.next_refresh = later(now, FAILURE_WAIT) }
                 else { a.standing.next_refresh = if valid && !refused { a.until_expiry(now) } else { NEVER } }
+            } else if grant {
+                a.standing.refresh_failures += 1
+                a.standing.next_refresh = later(now, grant_wait(a.standing.refresh_failures)); rescheduled = true
             } else { a.standing.next_refresh = later(now, FAILURE_WAIT); rescheduled = true }
         }
-    } else if refused && (grant || final) {
-        // Neither token is any good. Requests stop coming here until the file changes.
-        a.standing.unavailable = true; a.standing.status = .Error; a.standing.next_refresh = NEVER; a.standing.next_retry = NEVER; a.standing.refresh_failures = 0
+    } else if refused && final {
+        // Neither token is any good. Requests stop coming here until the file changes. Go does the same after an
+        // `invalid_grant` that may pass, and gives up a sign-in that works a minute later.
+        a.standing.unavailable = true; a.standing.status = .Error; a.standing.next_refresh = next; a.standing.next_retry = NEVER; a.standing.refresh_failures = 0
         a.standing.last_error = .Some(Fault { code: "unauthorized", message: fault.message.clone(), status: 401 })
         a.standing.status_message = if unauthorized && !grant { "unauthorized" } else { "unauthorized (refresh token invalid)" }
     } else if !valid || refused {
         a.standing.unavailable = true; a.standing.status = .Error
         if unauthorized || final {
-            a.standing.next_refresh = NEVER; a.standing.next_retry = NEVER; a.standing.refresh_failures = 0
+            a.standing.next_refresh = next; a.standing.next_retry = NEVER; a.standing.refresh_failures = 0
             let e = a.access_fault(fault.message, refused, was_dead)
             if e.code == OUTCOME_UNKNOWN {
                 a.standing.status_message = e.message.clone()
@@ -326,13 +347,13 @@ pub fn Account.failed(mut a: Account, fs: [Failure], now: i64, policy: Policy, r
     } else if final {
         out.keeps_access = true
         a.standing.refresh_failures = 0
-        a.standing.next_refresh = if a.all_grants_refused() { a.until_expiry(now) } else { NEVER }
+        a.standing.next_refresh = if a.all_grants_refused() { a.until_expiry(now) } else { next }
         let key = "${a.standing.rejected_refresh}|${a.standing.rejected_siwc_refresh}"
         if key == "|" { key = "terminal" }
         if !a.standing.unavailable && a.standing.warned_for != key { a.standing.warned_for = key; out.warn = true }
     } else {
         out.keeps_access = true
-        let next = later(now, FAILURE_WAIT)
+        next = later(now, FAILURE_WAIT)
         if grant { a.standing.refresh_failures += 1; next = later(now, grant_wait(a.standing.refresh_failures)) } else { a.standing.refresh_failures = 0 }
         if a.token_expiry() is .Some(e) { if e != NEVER { next = std.num.min(next, e) } }
         a.standing.next_refresh = next
