@@ -7,7 +7,7 @@
 #   compare  each pure rule on BP_TRIALS (100000) random inputs, Go against Blood
 #   server   Go's real binary and Blood behind a test server, sent the same requests (compare.py)
 set -eu
-here=${0:A:h}; root=${here:h:h}; src=$root/build/go/src; work=$root/build/dashboard
+here=${0:A:h}; root=${here:h:h}; src=${${:-$root/build/go/src}:A}; work=$root/build/dashboard
 parts=($@); (( $#parts )) || parts=(tests compare server)
 [[ $parts == server ]] || $here/dylib.sh
 

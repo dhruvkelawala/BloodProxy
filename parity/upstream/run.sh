@@ -9,7 +9,7 @@
 set -eu
 setopt null_glob
 export LC_ALL=C
-root=${0:A:h:h:h}; here=$root/parity/upstream; work=$root/build/upstream; src=$root/build/go/src; inputs=${1:-100000}
+root=${0:A:h:h:h}; here=$root/parity/upstream; work=$root/build/upstream; src=${${:-$root/build/go/src}:A}; inputs=${1:-100000}
 mkdir -p $work/tmp $work/overlay
 failed=0
 

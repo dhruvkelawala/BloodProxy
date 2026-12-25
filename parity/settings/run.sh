@@ -7,7 +7,7 @@
 # each function is compared with the original on BP_TRIALS (100000) random inputs. The Go checkout and the
 # module cache are only read. Go runs in a sandbox with no internet and no credentials.
 set -eu
-here=${0:A:h}; root=${here:h:h}; go=$root/build/go; src=$go/src; work=$root/build/settings; ws=$work/ws; shims=$work/shims
+here=${0:A:h}; root=${here:h:h}; go=${${:-$root/build/go}:A}; src=$go/src; work=$root/build/settings; ws=$work/ws; shims=$work/shims
 parts=($@)
 (( $#parts )) || parts=(schema yaml bcrypt config access management)
 mkdir -p $ws $shims $go/tmp
