@@ -116,7 +116,7 @@ def torn(go, other):
     if not isinstance(go, list) or not isinstance(other, list) or not all(isinstance(e, dict) for e in go + other) or len(go) < 2: return False
     half = [i for i, e in enumerate(go) if e.get("event") != "error" and isinstance(e.get("data"), str)]
     if half != [len(go) - 2] or go[-1].get("event") != "error": return False
-    return go[:-2] + go[-1:] == other or (len(go) == 2 and bool(other) and other[0].get("event") == "message_start" and other[-1].get("event") == "message_stop" and all(isinstance(e.get("data"), dict) for e in other))
+    return go[:-2] + go[-1:] == other or (len(go) == 2 and other == shape(as_stream(claude_events("claude-opus-5-6"))))
 
 
 def meant(at, go, other):
@@ -769,7 +769,7 @@ def defaults_give_way_to_what_was_asked(p): return [p.call("POST", "/v1/chat/com
 def a_rule_puts_betas_in_the_body(p): return [claude(p, stream=False)]
 @scene(**rules("override", "claude", {"speed": "fast"}))
 def a_rule_needs_a_beta(p): return [claude(p), claude(p, stream=False)]
-def as_stream(events): return b"".join(f"event: {k}\ndata: {json.dumps(v)}\n\n".encode() for k, v in events)
+def as_stream(events): return b"".join(f"event: {k}\ndata: {json.dumps({'type': k, **v})}\n\n".encode() for k, v in events)
 # The connection breaks inside an event: the third, and the very first. Go passes the half event on.
 @scene(logins=(("claude-a", "claude"),), only=("client",))
 def claude_torn(p):
