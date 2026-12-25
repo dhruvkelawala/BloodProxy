@@ -864,24 +864,50 @@ priv fn Router.mark(mut r: Router, mut run: Run, fault: Option<router.fault.Faul
 /// Google asks for a longer wait than any request will sit through.
 const LONG_WAIT: i64 = 240_000_000_000
 
-/// Decides what a failure means for the request, the account and the conversation.
-priv fn Router.judge(mut r: Router, mut run: Run, f: router.failure.Failure, now: i64) -> Step {
-    let on = run.send.provider.clone()
-    let id = run.send.account.clone()
+/// What a failure is to be written down as: the fault, whether it counts against the whole account, and the
+/// owner's rule for it. `scoped` is `whole` before any rule. A `local` one says nothing about the account.
+priv struct Weighed { fault: router.fault.Fault, whole: bool, scoped: bool, local: bool, rule: Option<router.rule.Action>, stops: bool }
+priv fn Router.weigh(r: Router, id: str, on: str, counting: bool, f: router.failure.Failure) -> Weighed {
     let fault = f.fault()
     let scoped = f.whole || router.text.same(router.text.trim(f.code), router.fault.QUOTA)
     let whole = scoped
-    let long = on == GOOGLE && (f.retry_after ?? 0) > LONG_WAIT
-    if f.status == 402 { router.text.add(mut run.unpaid, id) } else if long { router.text.add(mut run.slow, id) }
     let local = f.code == router.fault.TARGET_REJECTED
     let rule: Option<router.rule.Action> = if local { .None } else { match r.at(id) { .Some(i) => router.rule.find(r.rules(r.accounts[i]), f.status, f.code, f.shown()), .None => .None } }
     let stops = match rule { .Some(x) => x.stop, .None => false }
     let policy = if on == GOOGLE { if f.stop && f.request && !whole { router.google.Policy.Request } else { router.google.policy(f) } } else if fault.terms() { router.google.Policy.Terms } else if router.text.key(f.code) == router.fault.POOL_PAUSED { router.google.Policy.Request } else { router.google.Policy.None }
     match policy {
         .Terms => { fault.code = router.fault.TERMS; whole = true },
-        .Request => { if !stops { fault.code = router.fault.REQUEST; whole = false } else { if run.ask.count { whole = false }; fault.code = ruled(fault, rule) } },
+        .Request => { if !stops { fault.code = router.fault.REQUEST; whole = false } else { if counting { whole = false }; fault.code = ruled(fault, rule) } },
         .None => fault.code = ruled(fault, rule),
     }
+    Weighed { fault, whole, scoped, local, rule, stops }
+}
+
+/// The number of a test request that is about to go out. `tested` takes it back.
+pub fn Router.begin_test(mut r: Router) -> u64 { r.clock += 1; r.clock }
+
+/// How a test request to one account ended. No client asked for it, so only the account learns of it, as it
+/// would from any other request for this model. A pass also ends a usage limit from before it. True when the
+/// account passed and nothing keeps all of it from work.
+pub fn Router.tested(mut r: Router, account: str, model: str, seq: u64, failure: Option<router.failure.Failure>, now: i64) -> bool {
+    let i = r.at(account) ?? return false
+    let o = router.account.Outcome { model: model.clone(), seq }
+    if failure is .Some(f) {
+        let w = r.weigh(account, r.accounts[i].runs_on(), false, f)
+        if w.local { return false }
+        o = router.account.Outcome { model: model.clone(), fault: .Some(w.fault.clone()), retry_after: f.retry_after, whole: w.whole, seq, signals: router.failure.rejected_signals(r.accounts[i].runs_on(), f.headers) }
+    } else if r.accounts[i].passed_test(seq, now) { r.look_at(i, now); return true }
+    if r.accounts[i].record_outcome(o, r.policy(r.accounts[i]), r.clock, now) { r.look_at(i, now) }
+    failure is .None && !r.accounts[i].off() && !r.accounts[i].limited(now)
+}
+
+/// Decides what a failure means for the request, the account and the conversation.
+priv fn Router.judge(mut r: Router, mut run: Run, f: router.failure.Failure, now: i64) -> Step {
+    let on = run.send.provider.clone()
+    let id = run.send.account.clone()
+    let long = on == GOOGLE && (f.retry_after ?? 0) > LONG_WAIT
+    if f.status == 402 { router.text.add(mut run.unpaid, id) } else if long { router.text.add(mut run.slow, id) }
+    let Weighed { fault, whole, scoped, local, rule, stops } = r.weigh(id, on, run.ask.count, f)
     let e = refusal(run, f, now)
     // The retry with a new token counts as part of the stream whose token was refused.
     if run.renewed && !f.inside { if run.before is .Some(b) { if b.failure.inside { e.failure.inside = true; e.bare = true } } }

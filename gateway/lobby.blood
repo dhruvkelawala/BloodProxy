@@ -61,6 +61,9 @@ const HEAD_MS: i64 = 10_000
 const BODY_MS: i64 = 300_000
 /// How long a client that was turned away may take to read why.
 const PARTING_MS: i64 = 2_000
+/// And how much of what it was still sending is read meanwhile. Closing while more is coming can cost it the
+/// answer, but somebody who never stops isn't listened to for ever.
+const MOST_DRAINED: u64 = 4_194_304
 /// Beyond this many connections the one that has been quiet longest goes.
 const MOST: u64 = 4_000
 
@@ -76,9 +79,12 @@ priv struct Guest {
     end: u64 = 0
     body: std.bytes.Bytes
     coder: http.ChunkedDecoder
-    /// How much of `rx` the chunk reader has taken.
+    /// How much of `rx` the chunk reader has taken, and how much that wasn't data it has seen so far.
     taken: u64 = 0
+    wrapping: u64 = 0
     since: i64
+    /// How much came after it was turned away, to be thrown away.
+    drained: u64 = 0
     /// The request at the front may have a long body, because a worker has seen its key.
     cleared: bool = false
 }
@@ -123,6 +129,18 @@ pub fn header_lines(rx: [u8], head: http.RequestHead) -> Option<Vec<(str, str)>>
     .Some(out)
 }
 
+/// Whether a chunked body is nearly all sizes and extensions. Go gives each chunk 16 bytes and twice its
+/// length for those, and 16 KB on top for all of them together; no chunk needs more than this allows.
+pub fn is_mostly_wrapping(wrapping: u64, data: u64) -> bool { wrapping > 16_384 + data.saturating_mul(18) }
+
+/// Lets go of the part of a chunked body that has been read. The head stays, for the worker.
+priv fn Guest.unwrap(mut g: Guest) {
+    let all = std.bytes.Bytes.into_vec(std.mem.replace(mut g.rx, std.bytes.Bytes.new()))
+    g.rx.push_bytes(all.view_of()[0..g.end])
+    g.rx.push_bytes(all.view_of()[g.taken..all.len()])
+    g.taken = g.end
+}
+
 /// Moves a connection on with what it has sent so far.
 priv fn Guest.look(mut g: Guest, max_body: u64) -> Next {
     if g.phase is .Parting { return .Wait }
@@ -139,8 +157,14 @@ priv fn Guest.look(mut g: Guest, max_body: u64) -> Next {
     let most = if max_body > 0 && max_body < LONGEST { max_body } else { LONGEST }
     if h.chunked {
         if g.taken < g.rx.len() && !g.coder.is_done() {
+            let had = g.body.len()
             let used = g.coder.feed_bounded(g.rx.view_of()[g.taken..g.rx.len()], mut g.body, most) catch { http.BadReply { .. } => return .Broken(400), http.BodyTooLarge { .. } => return .Broken(413) }
             g.taken += used
+            let got = g.body.len() - had
+            g.wrapping += used.saturating_sub(got)
+            if is_mostly_wrapping(g.wrapping, g.body.len()) { return .Broken(400) }
+            // What has been read isn't kept twice.
+            if g.taken - g.end > 65_536 { g.unwrap() }
         }
         return if g.coder.is_done() { .Ready } else { .Wait }
     }
@@ -204,6 +228,8 @@ priv fn turned_away(g: Guest) -> bool needs { Desk } {
     let a = address(target)
     let door = find_door(http.method_name(h.method), a.path)
     if door is .Nowhere | .Preflight | .Moved { return true }
+    // These take no body, and anybody may ask for them.
+    if door is .Root | .Health { return h.chunked || h.content_length > 0 }
     needs_key(door) && Desk.admit(credentials(list, a.query)) is .Err(_)
 }
 
@@ -266,8 +292,13 @@ priv fn attend(mut g: Guest, readable: bool, mut buf: [u8; 65_536], max_body: u6
             let n = pipe.Bridge.take(g.fd, mut buf)
             if n == -1 { break }
             if n <= 0 { pipe.Bridge.hang_up(g.fd); return false }
+            if g.phase is .Parting {
+                g.drained += n.to_u64()
+                if g.drained > MOST_DRAINED { pipe.Bridge.hang_up(g.fd); return false }
+                continue
+            }
             g.since = now
-            if !(g.phase is .Parting) { g.rx.push_bytes(buf[0..n.to_u64()]) }
+            g.rx.push_bytes(buf[0..n.to_u64()])
         }
     }
     let had = g.head.len() > 0

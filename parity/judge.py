@@ -547,6 +547,44 @@ def limits_outlast_a_restart(p):
     p.stop(); p.log.close(); p.start(); p.world.seen.clear()
     out += [claude(p, f"{i}" * 8 + "-2222-4333-8444-555555555555") for i in (4, 5, 6)]
     return out + [{"status": sorted({s["account"] for s in p.world.work()})}]
+# The log of a failed request, by the id its client was given.
+@scene(logins=(("claude-a", "claude"),), only=("client",), swap=(("routing:", "observability:\n  logs:\n    logging-to-file: true\n    error-logs-max-files: 10\nrouting:"),))
+def a_failed_requests_log(p):
+    p.world.push(CLAUDE, ("status", 400, {"type": "error", "error": {"type": "invalid_request_error", "message": "no"}}))
+    trace = claude(p)["headers"]["x-cpa-trace-id"]; time.sleep(0.5)
+    return [{"status": p.call("GET", "/v8/management/observability/logs/requests/" + i, headers={"authorization": "Bearer admin-key"})["status"]} for i in (trace, trace[-36:], "nobody")]
+# A stream that fails after a sign of life ends as each kind of client expects.
+@scene(logins=(("codex-a", "codex"),), only=("client",), swap=(("requests:", "requests:\n  streaming:\n    keepalive-seconds: 1\n    send-keepalive-before-ft: true"),))
+def failing_after_a_sign_of_life(p):
+    out = []
+    for status, body in ((500, {"error": {"message": "it broke", "type": "api_error"}}), (400, {"error": {"message": "bad", "type": "invalid_request_error", "code": "nope"}}), (429, {"error": {"type": "usage_limit_reached", "message": "The usage limit has been reached", "resets_in_seconds": 3600}})):
+        for headers in (codex_cli(), KEY):
+            p.world.hangs[CODEX] = 2.4; p.world.push(CODEX, *[("status", status, body)] * 4)
+            out.append(p.call("POST", "/v1/responses", response(), headers)); p.world.script.clear()
+    return out
+# A key saved from the dashboard isn't readable in the file, however it is saved.
+@scene(logins=(("claude-a", "claude"),), only=("client",))
+def a_new_management_key(p):
+    out, key = [], "admin-key"
+    for method, path, body in (("PUT", "config/management/secret-key", "second-key"), ("PATCH", "config", {"management": {"secret-key": "third-key"}}), ("PUT", "config.yaml", None)):
+        new = "fourth-key" if body is None else body if isinstance(body, str) else body["management"]["secret-key"]
+        if body is None: body = re.sub(r"secret-key: .*", "secret-key: fourth-key", p.config.read_text()).encode()
+        r = p.call(method, "/v8/management/" + path, body, {"authorization": "Bearer " + key, "content-type": "application/yaml" if isinstance(body, bytes) else "application/json"})
+        time.sleep(1.0); text = p.config.read_text()  # Go hashes it a moment later
+        out += [{"status": [r["status"], new in text, "$2a$" in text]}, {"status": [p.call("GET", "/v8/management/server/server-id", headers={"authorization": "Bearer " + k})["status"] for k in (new, key)]}]
+        key = new
+    return out
+# What the dashboard's "Verify" says, and what is known of the account afterwards.
+@scene(logins=(("claude-a", "claude"), ("codex-a", "codex"), ("google-a", "antigravity")), only=("client", "left"))
+def verifying_accounts(p):
+    admin = {"authorization": "Bearer admin-key", "content-type": "application/json"}
+    def verify(name):
+        r = p.call("POST", "/v8/management/credentials/verify", {"name": name + ".json"}, admin); d = json.loads(r["body"])
+        return {"status": [r["status"], *(d.get(k, "(absent)") for k in ("status", "verified", "inference_verified", "recovery_stage", "renewal_state"))]}
+    def known(): return {"status": [[f[k] if k in f else "(absent)" for k in ("name", "status", "unavailable", "success", "failed", "inference_verified", "recovery_stage")] for f in json.loads(p.call("GET", "/v8/management/credentials", headers=admin)["body"])["files"]]}
+    out = [verify("claude-a"), verify("codex-a"), verify("google-a"), known()]
+    p.world.push(CODEX, ("events", spent_codex)); p.world.push(CLAUDE, limit(300)); p.world.push_google(("status", 200, google_error()))
+    return out + [verify("codex-a"), verify("claude-a"), verify("google-a"), known(), verify("codex-a"), known()]
 @scene()
 def stops_cleanly(p):
     p.world.gap = 0.3

@@ -225,6 +225,27 @@ def long_bodies():
         check(f"{len(packed)} bytes that unpack to 800 MB are refused", got[0] == 400 and memory(p) - before < 450, (got, before, memory(p)))
 
 
+def wrapped_bodies():
+    """Chunks that are all wrapping, and long bodies for pages that take none, don't fill the memory."""
+    with proxy() as p:
+        for path, key in ((b"/healthz", b""), (b"/", b""), (b"/v1/messages", b"Authorization: Bearer client-key\n")):
+            before, sent = memory(p), 0
+            with socket.create_connection(("127.0.0.1", p.port), timeout=3) as s:
+                s.sendall((b"%s %s HTTP/1.1\nHost: x\n%sTransfer-Encoding: chunked\n\n" % (b"POST" if key else b"GET", path, key)).replace(b"\n", b"\r\n"))
+                piece = (b"1;" + b"a" * 1000 + b"\r\nx\r\n") * 64
+                try:
+                    while sent < 60 << 20: s.sendall(piece); sent += len(piece)
+                except OSError: pass
+            check(f"{path.decode()} stops reading chunks that are all wrapping", sent < 20 << 20 and memory(p) - before < 30, (sent >> 20, memory(p) - before))
+        head = b"GET /healthz HTTP/1.1\nHost: x\n"
+        check("a page without a body still answers a client that sends one", all(raw(p, head + more, body).startswith(b"HTTP/1.1 200") for more, body in ((b"Content-Length: 5\n\n", b"hello"), (b"Transfer-Encoding: chunked\n\n", b"5\r\nhello\r\n0\r\n\r\n"))))
+        before = memory(p)
+        body = b"".join(b"3e8\r\n" + b"x" * 1000 + b"\r\n" for _ in range(60_000))
+        with socket.create_connection(("127.0.0.1", p.port), timeout=5) as s:
+            s.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer client-key\r\nTransfer-Encoding: chunked\r\n\r\n" + body); time.sleep(0.5)
+            check("a chunked body is kept once, not as it came and as it is", memory(p) - before < 100, memory(p) - before)
+
+
 def redirects():
     seen = {}
 
@@ -259,7 +280,7 @@ def redirects():
     for s in (one, two): s.shutdown()
 
 
-SCENES = [long_bodies, redirects, encodings, edited_while_starting, read_only, links, saved_and_put_back, unusable, no_keys, saved_with_a_warning, told_twice]
+SCENES = [long_bodies, wrapped_bodies, redirects, encodings, edited_while_starting, read_only, links, saved_and_put_back, unusable, no_keys, saved_with_a_warning, told_twice]
 
 if __name__ == "__main__":
     wanted = [f for f in SCENES if len(sys.argv) < 2 or f.__name__ in sys.argv[1:]]

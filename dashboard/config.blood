@@ -275,8 +275,9 @@ priv fn change_config(d: Dashboard, r: Request, parts: Vec<str>, yaml: bool, s: 
         if r.method == "PATCH" { .Merge { json } } else { .Replace { json } }
     }
     let done = settings.edit(file, parts, change, id) catch { e => return edit_refusal(e) }
+    let saved: Vec<u8> = []
     match save_config(d, file, done.text) {
-        .Saved => {},
+        .Saved(text) => saved = text,
         .Overtaken => {
             let now: Vec<u8> = ConfigFile.read() catch { std.sys.IoError { .. } => [] }
             return (if tags.len() > 0 { refusal(412, "precondition_failed") } else { refusal(409, "config_changed") }).with("ETag", etag(now))
@@ -285,7 +286,7 @@ priv fn change_config(d: Dashboard, r: Request, parts: Vec<str>, yaml: bool, s: 
         .Unusable(why) => return explained(422, "invalid_config", why),
     }
     for a in done.archived { Notes.warn(a.warning()) }
-    reply(200, obj([("status", text("ok")), ("config-version", num(8)), ("server-id", text(done.server_id))])).with("ETag", etag(done.text)).with("X-CPA-SERVER-ID", done.server_id)
+    reply(200, obj([("status", text("ok")), ("config-version", num(8)), ("server-id", text(done.server_id))])).with("ETag", etag(saved)).with("X-CPA-SERVER-ID", done.server_id)
 }
 
 /// Go looks at the stored file before it looks at the body.
@@ -302,13 +303,21 @@ priv fn edit_refusal(e: settings.EditRefused) -> Response {
 }
 
 priv enum Kept {
-    Saved, Overtaken, Failed,
+    /// With the file as it was written.
+    Saved(Vec<u8>)
+    Overtaken, Failed,
     /// The proxy couldn't run with it, so nothing was written.
     Unusable(str),
 }
 
-/// Replaces `before` with a file that has been checked, and tells whoever needs to know.
-priv fn save_config(d: Dashboard, before: Vec<u8>, after: Vec<u8>) -> Kept needs { ConfigFile, Traffic } {
+/// Replaces `before` with a file that has been checked, and tells whoever needs to know. Every config is
+/// saved here, so that a plain management key never reaches the disk.
+priv fn save_config(d: Dashboard, before: Vec<u8>, given: Vec<u8>) -> Kept needs { ConfigFile, Traffic, std.sys.Random } {
+    let salt: [u8; 16] = [0; 16]
+    let random = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return .Failed }
+    for i in 0..16 { salt[i] = random[i] }
+    let id = if d.options.server_id != "" { d.options.server_id.clone() } else { new_uuid() ?? return .Failed }
+    let after = settings.hide_secret(given, id, salt) catch { settings.Refused { message } => return .Unusable(message) }
     // One that's no worse than the file as it is may be a step on the way out of trouble.
     if Traffic.config_trouble(after) is .Some(why) { if Traffic.config_trouble(before) != .Some(why.clone()) { return .Unusable(why) } }
     let old = read_settings(before)
@@ -316,7 +325,7 @@ priv fn save_config(d: Dashboard, before: Vec<u8>, after: Vec<u8>) -> Kept needs
     if !swapped { return .Overtaken }
     if secret_of(old) != secret_of(read_settings(after)) { d.gate.with_mutex({ mut g => g.forget() }) }
     Traffic.config_saved(after)
-    .Saved
+    .Saved(after)
 }
 priv fn secret_of(s: Option<settings.Settings>) -> str { match s { .Some(x) => x.management.secret.value.clone(), .None => "" } }
 
