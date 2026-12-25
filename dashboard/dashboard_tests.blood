@@ -431,6 +431,37 @@ layer GitHub: dashboard.Outbound needs { Stage } {
     }
 }
 
+/// The same, and the owner puts up a page of their own while the download is on its way.
+layer BusyOwner: dashboard.Outbound needs { std.sys.Fs } {
+    fn call(c: dashboard.Call) -> dashboard.Answer fails { dashboard.Unreached } {
+        let page = "<title>new</title>"
+        if c.url.starts_with("https://api.github.com/") { return dashboard.Answer { status: 200, body: std.bytes.of_str("{\"assets\":[{\"name\":\"management.html\",\"browser_download_url\":\"https://dl.example/management.html\",\"digest\":\"sha256:${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(page)))}\"}]}") } }
+        let _ = try std.sys.Fs.make_dir_all("/static")
+        let _ = try std.sys.write_text("/static/management.html", "<title>mine</title>")
+        dashboard.Answer { status: 200, body: std.bytes.of_str(page) }
+    }
+}
+
+test "an account isn't replaced by a file that's too long to be read back" {
+    provide { World, Stage.At(NOON), dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } { staged() { d, k =>
+        let pad = ""
+        for _i in 0..80_000u64 { pad.push("0123456789012345678901234567890123456789012345678901234567") }
+        let before = std.sys.Fs.read_text("$DIR/$CLAUDE") catch { _ => "" }
+        assert d.answer(k, ask("POST", "/v8/management/credentials?name=$CLAUDE", "{\"type\":\"claude\",\"access_token\":\"x\",\"pad\":\"$pad\"}")).status == 400
+        assert before != "" && (std.sys.Fs.read_text("$DIR/$CLAUDE") catch { _ => "" }) == before && k.get(CLAUDE).is_some()
+    }? }
+}
+
+test "a page that the owner puts up during a download stays" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.tasks.PoolTasks, Dialled, Busy, Few, BusyOwner, Written, Doors, Provider, accounts.Power.Always, Files, Stage.At(NOON), dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } {
+        lay_out()?
+        let d = dashboard.Dashboard.open(dashboard.Options {})?
+        defer dashboard.Dashboard.close(move d)
+        d.update_panel()
+        assert std.sys.Fs.read_text("/static/management.html")? == "<title>mine</title>" && Stage.look().notes.len() == 0
+    }
+}
+
 test "the page is fetched when missing, checked against its digest, and left alone when the owner says so" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.tasks.PoolTasks, Dialled, Busy, Few, GitHub, Written, Doors, Provider, accounts.Power.Always, Files, Stage.At(NOON), dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } {
         lay_out()?
