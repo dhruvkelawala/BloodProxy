@@ -610,13 +610,14 @@ void bp_listen_for_stop(void) { struct sigaction a = { .sa_handler = on_told }; 
 // How long the machine has slept since it started: a clock that goes on meanwhile, less one that doesn't.
 int64_t bp_slept_ms(void) {
 #ifdef __APPLE__
-    return (int64_t)((clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1000000);
+    int64_t up = (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW), all = (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    int64_t ms = (all - up) / 1000000;
 #else
     struct timespec all, up;
-    if (clock_gettime(CLOCK_BOOTTIME, &all) || clock_gettime(CLOCK_MONOTONIC, &up)) return 0;
+    if (clock_gettime(CLOCK_MONOTONIC, &up) || clock_gettime(CLOCK_BOOTTIME, &all)) return 0;
     int64_t ms = (int64_t)(all.tv_sec - up.tv_sec) * 1000 + (all.tv_nsec - up.tv_nsec) / 1000000;
-    return ms > 0 ? ms : 0;
 #endif
+    return ms > 0 ? ms : 0;   // nobody looks at both at once, so a machine that never slept can seem to be a little behind
 }
 uint32_t bp_told_to_stop(void) { return (uint32_t)told; }
 

@@ -7,7 +7,7 @@ A drop-in replacement for the owner's CLIProxyAPI (Go), written in Blood 0.0.21,
 `main` is the trunk. There are no pull requests and no long-lived branches.
 
 - **Small and often.** Finish one step, commit it, `git pull --rebase origin main`, push to `main`.
-- **Before every push** the hook runs `scripts/check.sh` on a clean copy of the commit. Dhruv's global git hooks already call lefthook; elsewhere run `lefthook install` once per clone. Never bypass it (`--no-verify`, `LEFTHOOK=0`) unless Dhruv says so.
+- **Before every push** the hook runs `scripts/check.sh` on a clean copy of the commit. Push an exact commit (`git push origin <sha>:main`): git looks at `HEAD` again after the hook, so a commit made meanwhile would go out unchecked. Dhruv's global git hooks already call lefthook; elsewhere run `lefthook install` once per clone. Never bypass it (`--no-verify`, `LEFTHOOK=0`) unless Dhruv says so.
 - **After every push** check that CI passed for your commit: `gh run list -c <sha>`. If `main` is red, the next commit fixes it or reverts.
 - **trunkr reviews every push** and files what it finds. Its reviews advise and never block, but high and critical findings get fixed next.
 - **Unfinished work stays off**, behind a config key or flag that isn't documented until the work is done.

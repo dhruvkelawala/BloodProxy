@@ -321,6 +321,9 @@ priv fn Rotation.follow(mut r: Rotation, h: Heard, now: i64) {
     let stage = field_raw(doc, "stage")
     // Claimed, and never sent: whoever claimed it has gone. Further on, it's still the newest token.
     if stage == "unsent" { if r.value == "" { r.mark() } else { r.noted = true; r.go(.Reopen, .Read) }; return }
+    // What became of a later token isn't known yet, or never will be. This file is no worse off with it than with the
+    // used one it has, and then the claim is looked at for what it is.
+    if stage != "" && r.value != "" && r.grant is .Claude { r.noted = true; r.go(.Reopen, .Read); return }
     if stage != "" { r.lost(if stage.len() <= 40 { stage } else { "other" }, time_field(doc, ["at"]) ?? NEVER, now); return }
     let code = field_raw(doc, "rejected")
     if code != "" { r.fail(Failure.refused(if code.starts_with("401") { 401 } else { 0 }, code, "token refresh rejected: $code")); return }
@@ -429,6 +432,9 @@ priv fn Rotation.reopen(mut r: Rotation, h: Heard, now: i64) {
     let there = r.grant.token(doc)
     if there != r.origin && there != field(r.record(), "refresh_token") { r.stop(.Adopted); return }
     r.grant.apply(mut doc, r.record(), now)
+    // When the journal hasn't got the answer, the file says itself which claim's token this one replaces. Otherwise
+    // another file with the old token would, after a restart, take that claim for one whose answer was lost.
+    if r.grant is .Claude && !r.noted && !r.same { put_text(mut doc, REPLACES, r.key) } else { drop_key(mut doc, REPLACES) }
     r.after = render(doc)
     r.go(.Save, .Save { text: r.after.clone(), over: r.text.clone() })
 }
@@ -459,7 +465,15 @@ pub fn Rotation.owes(r: Rotation) -> Option<(str, str)> {
     if !(r.end is .Some(.Fresh)) || r.value == "" || r.noted || r.same || !r.grant.single_use() { return .None }
     .Some((r.key.clone(), receipt_of(r.record())))
 }
-priv fn receipt_of(value: std.json.Value) -> str { let out = empty_doc(); put(mut out, "value", value); render(out) }
+fn receipt_of(value: std.json.Value) -> str { let out = empty_doc(); put(mut out, "value", value); render(out) }
+/// The same from a Claude account's file: what `claude.apply` put there.
+fn receipt_from(doc: std.json.Value) -> str {
+    let value = empty_doc()
+    for k in ["access_token", "refresh_token", "expired", "email", "account_uuid", "organization_uuid", "organization_name", "organization_type", "rate_limit_tier"] { put_known(mut value, k, field_raw(doc, k)) }
+    receipt_of(value)
+}
+/// The claim whose token an account's refresh token took the place of, when only the account file knows.
+pub const REPLACES: str = "blood_replaces"
 
 /// Whether another go may ask the provider something. Writing what it has already said doesn't.
 pub fn Rotation.may_ask(r: Rotation) -> bool { r.value == "" || r.noted }

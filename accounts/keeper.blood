@@ -40,9 +40,9 @@ const CAPABILITIES: str = "Current System Capabilities are:"
 
 /// A rotation whose result this machine's disk wouldn't take or give. `next` is by the steady clock.
 priv struct Unsaved { id: str, path: str, r: Rotation, failure: Failure, tries: u32 = 0, next: i64 }
-/// A finished sign-in that the disk wouldn't take. `known` are the tokens that the folder held when it began to wait,
-/// and what this process has got for them since.
-priv struct Homeless { login: Account, known: Vec<str> }
+/// A finished sign-in that the disk wouldn't take, with what the folder held when it began to wait and what this
+/// process has got for that since.
+priv struct Homeless { login: Account, before: Before }
 /// Anthropic asked for no more refreshes with this token until then, by the steady clock.
 priv struct Block { key: str, until: i64 }
 
@@ -401,6 +401,8 @@ priv fn Keeper.refresh_locked(k: Keeper, mut a: Account, path: str, spurned: str
         // Before it's forgotten, so that nobody can take the claim for an open one in between.
         if r.owes() is .Some((of, receipt)) { k.book.with_mutex({ mut b => b.owed.push((g, of.clone(), receipt.clone())) }); k.pay_receipts() }
         if !(r.end is .Some(.Unsaved { .. })) { k.forget_unsaved(id, g) }
+        // It may have gone on from a receipt, and then what it was told is about a later token.
+        if r.token != "" { key = hash_hex(r.token) }
         if g is .Claude && r.wait_left != told { if r.wait_left is .Some(ms) { k.note_lost(key, ms) } }
         match r.end {
             .Some(.Fresh) => { fresh = true; k.unblock(key); k.follow(token, g.token(a.doc)) },
@@ -492,7 +494,7 @@ priv fn Keeper.note_lost(k: Keeper, key: str, wait: i64) needs { std.sys.Clock, 
 priv fn Keeper.follow(k: Keeper, old: str, new: str) {
     k.book.with_mutex({ mut b =>
         b.lost.retain({ t => t.0 != hash_hex(old) })
-        for i in 0..b.homeless.list.len() { if b.homeless.list[i].what.known.contains(old) { b.homeless.list[i].what.known.push(new.clone()) } }
+        for i in 0..b.homeless.list.len() { if b.homeless.list[i].what.before.known.contains(old) { b.homeless.list[i].what.before.known.push(new.clone()) } }
     })
 }
 
@@ -527,12 +529,14 @@ pub fn Keeper.save_login(k: Keeper, fresh: Account) -> Saved needs { std.sys.Fs,
     let done = k.filing.with_mutex({ mut turn =>
         turn += 1
         // Looked at before the first go, so that whatever comes after that is newer than this one.
-        let known = known_in(match try k.folder.scan() { .Ok(s) => s.accounts.clone(), .Err(_) => k.all() }, fresh.provider)
+        let before = k.folder.logins(fresh.provider)
+        // Some of it may not be readable now. What was there is in the book.
+        if !before.sure { for a in k.all() { if a.provider == fresh.provider { before.known.push(mark_of(a.doc, a.provider)) } } }
         let done = try k.folder.save_login(fresh)
         let now = steady_ms()
         k.book.with_mutex({ mut b => match done {
             .Ok(_) => { b.homeless.forget({ old => is_same_login(old.login, fresh) }); b.behind = true },
-            .Err(.Disk(_)) => { b.homeless.forget({ old => is_same_login(old.login, fresh) }); let _ = b.homeless.add(Homeless { login: fresh.clone(), known }, now) },
+            .Err(.Disk(_)) => { b.homeless.forget({ old => is_same_login(old.login, fresh) }); let _ = b.homeless.add(Homeless { login: fresh.clone(), before }, now) },
             .Err(_) => {},
         } })
         done
@@ -567,7 +571,7 @@ priv fn Keeper.house_logins(k: Keeper, only: Option<Provider>) needs { std.sys.F
 priv fn Keeper.house_one(k: Keeper, number: u64, only: Option<Provider>) needs { std.sys.Fs, Wire, std.sys.Clock } {
     let .Some(h) = k.book.with_mutex({ mut b => b.homeless.held(number) }) else { return }
     if !is_of(h.login.provider, only) { return }
-    let done = try k.folder.put_login(h.login, .Some(h.known.clone()))
+    let done = try k.folder.put_login(h.login, .Some(h.before.clone()))
     // Google may have to be asked whose an old file is, and it can be out of reach.
     let waits = done is .Err(.Disk(_)) || done is .Err(.Wire(_))
     let now = steady_ms()

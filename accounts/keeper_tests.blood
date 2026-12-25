@@ -1035,3 +1035,132 @@ test "claude: an answer that got into its file and not into the journal isn't as
         }
     }
 }
+
+/// The journal takes nothing any more once a token is sent, and with `fail_read` it can't be read for a moment.
+pub layer BrokenReceipt(fail_read: bool): std.sys.Fs needs { std.sys.Fs, accounts.fakes.Control, Dial } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if fail_read && path.ends_with("/receipt") && sent().len() > 0 {
+            Dial.turn(1)
+            if Dial.read() == NOON + 1 { fail std.sys.io_of(std.os.EIO, path) }
+        }
+        std.sys.Fs.read_text(path)?
+    }
+    fn rename_os(src: std.path.OsPath, dst: std.path.OsPath) fails { std.sys.IoError } {
+        if sent().len() > 0 { fail std.sys.io_of(std.os.EIO, "") }
+        std.sys.Fs.rename_os(src, dst)?
+    }
+    fn rename(src: str, dst: str) fails { std.sys.IoError } {
+        if sent().len() > 0 { fail std.sys.io_of(std.os.EIO, "") }
+        std.sys.Fs.rename(src, dst)?
+    }
+    ..
+}
+
+test "claude: a receipt still owed at the end is no reason for a second file to send the token after a restart" {
+    provide { std.sys.MemFs, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+        setup(.Claude, "r0", GONE)?
+        std.sys.write_text("$DIR/backup.json", std.sys.Fs.read_text(path(.Claude))?)?
+        provide { BrokenReceipt(false) } {
+            let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            let a = k.refresh(name(.Claude))?
+            assert a.refresh_token() == "r0+" && k.only_here().len() == 0
+        }
+        let b = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move b)
+        let _ = try b.refresh("backup.json")
+        assert sent().len() == 1
+    }
+}
+
+test "claude: a receipt stays owed while the journal can't be read" {
+    provide { std.sys.MemFs, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+        setup(.Claude, "r0", GONE)?
+        std.sys.write_text("$DIR/backup.json", std.sys.Fs.read_text(path(.Claude))?)?
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        provide { BrokenReceipt(true) } {
+            let a = k.refresh(name(.Claude))?
+            assert a.refresh_token() == "r0+" && Dial.read() == NOON + 1
+        }
+        let _ = try k.refresh("backup.json")
+        assert sent().len() == 1
+    }
+}
+
+test "claude: an account file says which token its own took the place of" {
+    provide { std.sys.MemFs, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+        setup(.Claude, "r0", GONE)?
+        std.sys.write_text("$DIR/backup.json", std.sys.Fs.read_text(path(.Claude))?)?
+        let f = accounts.Folder.at(DIR)
+        let r = accounts.Rotation.begin(.Claude, "r0", "access-0")
+        while !(r.step is .Stop) {
+            let outcome = if r.step is .Note { .. } { accounts.Heard.Failed } else { f.perform(path(.Claude), .Claude, r) }
+            r.hear(outcome, NOON)
+        }
+        assert r.owes().is_some() && sent().len() == 1 && on_disk(.Claude, "refresh_token") == "r0+"
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        let _ = try k.refresh("backup.json")
+        assert sent().len() == 1
+    }
+}
+
+test "claude: a backup that meets a refresh under way isn't given up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, accounts.fakes.Control.Fake(accounts.fakes.Provider { live: ["r0"], lasts: 1 }), Slowly, accounts.Power.Always } {
+        let t = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        twins(dir)?
+        let k = accounts.Keeper.open(dir, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        let (one, two) = ("claude-me.json", "claude-me-backup.json")
+        let _ = k.refresh(one)?
+        std.sys.Clock.sleep(std.time.millis(1_100))
+        // The backup still has the first token. Its receipt leads to the second, which is being used just then.
+        std.tasks.for_n_unordered(2, 2) { i => std.sys.Clock.sleep(std.time.millis(i.to_i64() * 120)); let _ = try k.refresh(if i == 0 { one } else { two }) }
+        assert k.get(two) is .Some(b) && !b.standing.needs_sign_in
+        for _i in 0..2 { let _ = try k.force(two) }
+        let p = accounts.fakes.Control.look()
+        assert p.used.len() == p.sent.len() && p.sent.len() >= 3
+        for a in k.all() { assert !a.standing.needs_sign_in }
+        assert k.get(two) is .Some(b) && p.live.contains(b.refresh_token())
+    }
+}
+
+test "a sign-in from a time when the folder couldn't be read gives way to a later one" {
+    provide { std.sys.MemFs, accounts.fakes.Control.Fake(provider("none")), accounts.fakes.Wired } {
+        let f = accounts.Folder.at(DIR)
+        std.sys.write_text(DIR, "unavailable")?
+        let before = f.logins(.Claude)
+        assert !before.sure
+        assert (try f.put_login(signed_in("older"), .Some(before.clone()))) is .Err(.Disk(_))
+        std.sys.Fs.remove(DIR)?
+        let _ = f.save_login(signed_in("newer"))?
+        let _ = f.put_login(signed_in("older"), .Some(before.clone()))?
+        let kept = on_disk(.Claude, "refresh_token") == "newer"
+        assert kept
+    }
+}
+
+test "claude: the wait for the last try belongs to the token that was sent" {
+    provide { std.sys.MemFs, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+        setup(.Claude, "r0", GONE)?
+        let f = accounts.Folder.at(DIR)
+        let r = accounts.Rotation.begin(.Claude, "r0", "access-0")
+        while !(r.step is .Save { .. }) {
+            assert !(r.step is .Stop)
+            let h = f.perform(path(.Claude), .Claude, r)
+            r.hear(h, Dial.read())
+        }
+        Dial.turn(9 * accounts.HOUR)
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        mishap(.Status(503))
+        let _ = try k.refresh(name(.Claude))
+        assert sent().len() == 2 && on_disk(.Claude, "refresh_token") == "r0+"
+        Dial.set(2 * accounts.HOUR)
+        let _ = try k.refresh(name(.Claude))
+        assert sent().len() == 2
+    }
+}

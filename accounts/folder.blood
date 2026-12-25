@@ -262,21 +262,29 @@ pub fn look(dir: str, key: str) -> Heard needs { std.sys.Fs } {
     }
 }
 
-/// Whether a claim is there and still says that nobody knows what became of its token.
-priv fn is_open(dir: str, key: str) -> bool needs { std.sys.Fs } {
-    let .Text(.Some(text)) = look(dir, key) else { return false }
-    let doc = parse_doc(text) ?? empty_doc()
-    !has_key(doc, "value") && !has_key(doc, "rejected")
+/// Whether a claim is there and still says that nobody knows what became of its token. `.None` if that can't be told.
+priv fn is_open(dir: str, key: str) -> Option<bool> needs { std.sys.Fs } {
+    match look(dir, key) {
+        .Text(.None) => .Some(false),
+        .Text(.Some(text)) => { let doc = parse_doc(text) ?? empty_doc(); .Some(!has_key(doc, "value") && !has_key(doc, "rejected")) },
+        _ => .None,
+    }
+}
+
+/// Whether an account file has what a claim's token was used for, although the journal hasn't. If so the receipt is
+/// written after all, for whoever has another file with that token.
+priv fn Folder.has_successor(f: Folder, g: Grant, key: str) -> bool needs { std.sys.Fs } {
+    let found = f.scan() catch { std.sys.IoError { .. } => return true }
+    let .Some(i) = found.accounts.find_index({ a => a.provider == g.provider() && field(a.doc, REPLACES) == key }) else { return false }
+    let _ = f.pay(g, key, receipt_from(found.accounts[i].doc))
+    true
 }
 
 /// Writes a receipt that's owed, if the claim still waits for one. False if it has to be tried again.
 fn Folder.pay(f: Folder, g: Grant, key: str, receipt: str) -> bool needs { std.sys.Fs } {
     let dir = f.claims(g)
-    match look(dir, key) {
-        .Text(.None) => true,
-        .Text(_) => !is_open(dir, key) || write_or_fail(std.path.join(std.path.join(dir, key), "receipt"), receipt) is .Done,
-        _ => false,
-    }
+    let open = is_open(dir, key) ?? return false
+    !open || write_or_fail(std.path.join(std.path.join(dir, key), "receipt"), receipt) is .Done
 }
 
 /// Takes a claim back, unless an outcome has been written in it.
@@ -311,7 +319,7 @@ pub fn Folder.perform(f: Folder, path: str, g: Grant, r: Rotation) -> Heard need
         .Mark { key } => if g is .Claude { mark(dir, key) } else { .Done },
         .Look { key } => look(dir, key),
         // Whoever had the token may have written down the answer since the claim was last read.
-        .Last { key } => if f.has_company() || !is_open(dir, key) { .Overtaken } else { mark(dir, key, LAST_TRY) },
+        .Last { key } => if f.has_company() || is_open(dir, key) != .Some(true) || f.has_successor(g, key) { .Overtaken } else { mark(dir, key, LAST_TRY) },
         .Unlast { key } => unmark(dir, key),
         .Ask { token } => try { Heard.Answer(Wire.send(g.request(r.doc(), token).by_way_of(r.doc()))?) } catch { e => .Cut(e) },
         .Note { key, receipt } => write_or_fail(std.path.join(std.path.join(dir, key), "receipt"), receipt),

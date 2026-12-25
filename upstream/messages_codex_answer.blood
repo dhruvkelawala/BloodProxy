@@ -12,8 +12,11 @@ priv struct ClaudeFromCodex {
     block: i64 = 0,
     called: bool = false,
     spoke: bool = false,
-    /// Whether any message of this answer had words or an item of its own.
-    heard: bool = false,
+    /// The messages of this answer that have been passed on, by their ids and their places in it. `unnamed` is for
+    /// words that came without either.
+    told_ids: Vec<str> = [],
+    told_places: Vec<i64> = [],
+    unnamed: bool = false,
     text: bool = false,
     aside: bool = false,
     thinking: bool = false,
@@ -155,6 +158,30 @@ priv fn send_calls(mut s: ClaudeFromCodex, mut out: std.bytes.Bytes) {
 priv fn call_id_for_claude(id: str, at: u64) -> str { short_call_id(claude_call_id(id, 0, at)) }
 
 /// Calls the ending lists, which may be the first word of them.
+priv fn note_message(mut s: ClaudeFromCodex, id: str, e: Json) {
+    let place = e.get("output_index")
+    if id != "" && !s.told_ids.contains(id) { s.told_ids.push(id.clone()) }
+    if place.is_number() && !s.told_places.contains(place.int()) { s.told_places.push(place.int()) }
+    if id == "" && !place.is_number() { s.unnamed = true }
+}
+
+/// Messages that come only with the end of the answer. One that may have been passed on already isn't repeated.
+priv fn last_words(mut s: ClaudeFromCodex, r: Json, mut out: std.bytes.Bytes) {
+    if s.unnamed { return }
+    let items = r.get("output").items()
+    for i in 0..items.len() {
+        let it = items[i]
+        let id = it.get("id").text()
+        if !it.get("type").is("message") || is_aside(it) || (id != "" && s.told_ids.contains(id)) || s.told_places.contains(i.to_i64()) { continue }
+        if s.told_ids.len() + s.told_places.len() > 0 && id == "" && s.told_places.len() == 0 { continue }
+        let words = message_words(it)
+        if words == "" { continue }
+        start_text(mut s, mut out)
+        tell(mut out, block_delta(s.block, "text_delta", "text", words))
+        end_text(mut s, mut out)
+    }
+}
+
 priv fn last_calls(mut s: ClaudeFromCodex, r: Json, mut out: std.bytes.Bytes) {
     let items = r.get("output").items()
     for i in 0..items.len() {
@@ -325,7 +352,7 @@ priv fn claude_event(mut s: ClaudeFromCodex, event: [u8], mut out: std.bytes.Byt
         "response.content_part.added" => { if spoken && s.aside { start_thinking(mut s, mut out) } else { end_thinking(mut s, mut out); if spoken { start_text(mut s, mut out) } } }
         "response.output_text.delta" | "response.refusal.delta" => {
             let text = e.get("delta").text()
-            if text != "" { s.spoke = true; s.heard = true }
+            if text != "" { s.spoke = true; note_message(mut s, e.get("item_id").text(), e) }
             if s.aside { start_thinking(mut s, mut out); think(s, text, mut out) }
             else {
                 end_thinking(mut s, mut out)
@@ -338,7 +365,7 @@ priv fn claude_event(mut s: ClaudeFromCodex, event: [u8], mut out: std.bytes.Byt
             let r = e.get("response")
             close_blocks(mut s, mut out)
             // An answer may come only here, at its very end.
-            if !s.heard { for it in r.get("output").items() { if it.get("type").is("message") && !is_aside(it) { let words = message_words(it); if words != "" { start_text(mut s, mut out); tell(mut out, block_delta(s.block, "text_delta", "text", words)); end_text(mut s, mut out) } } } }
+            last_words(mut s, r, mut out)
             last_calls(mut s, r, mut out)
             replay_later(mut s, mut out)
             close_blocks(mut s, mut out)
@@ -371,7 +398,7 @@ priv fn claude_event(mut s: ClaudeFromCodex, event: [u8], mut out: std.bytes.Byt
             if kind == "message" {
                 let aside = s.aside || is_aside(item)
                 let text = message_words(item)
-                s.heard = true
+                note_message(mut s, item.get("id").text(), e)
                 if s.spoke { if aside { end_aside(mut s, mut out) } }
                 else if text != "" && aside {
                     close_blocks(mut s, mut out)

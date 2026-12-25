@@ -638,6 +638,14 @@ def a_new_login_in_an_old_file(p):
     out = [claude(p), {"status": known()}]
     put_login(p, "claude-a", "claude-c", "claude"); time.sleep(0.7)
     return out + [{"status": known()}, claude(p), {"status": known()}]
+# The old login's answer comes when somebody else's is in its file. It says nothing about that one.
+@scene(logins=(("claude-a", "claude"),), only=("client",))
+def an_account_is_replaced_while_it_answers(p):
+    held = p.world.hangs["/v1/messages"] = threading.Event()
+    with cf.ThreadPoolExecutor(1) as pool:
+        r = pool.submit(claude, p, stream=False)
+        within(3, lambda: p.world.work()); put_login(p, "claude-a", "claude-c", "claude"); time.sleep(0.8); held.set()
+        return [r.result(), account_state(p, "inference_verified"), claude(p), account_state(p, "inference_verified")]
 # The owner turns an account off while its model list is on the way.
 def hold_the_list(w): w.held = w.hangs["fetchAvailableModels"] = threading.Event()
 @scene(logins=(("google-a", "antigravity"),), before=hold_the_list, only=("client",))

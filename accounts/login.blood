@@ -290,19 +290,19 @@ pub fn Folder.save_login(f: Folder, fresh: Account) -> Saved needs { std.sys.Fs,
 }
 
 /// What tells one sign-in in a file from another.
-priv fn mark_of(doc: std.json.Value, p: Provider) -> str { let t = (if p is .Claude { Grant.Claude } else { Grant.Codex }).token(doc); if t != "" { t } else { outer_token(doc) } }
+fn mark_of(doc: std.json.Value, p: Provider) -> str { let t = (if p is .Claude { Grant.Claude } else { Grant.Codex }).token(doc); if t != "" { t } else { outer_token(doc) } }
 /// The sign-ins that a folder holds for one provider.
 priv fn known_in(all: Vec<Account>, p: Provider) -> Vec<str> { [mark_of(a.doc, p) for a in all if a.provider == p] }
 /// Whether a file holds a sign-in that came after another began to wait for its place, which then stays. `known` is
 /// what that one knows of: itself, whatever was there before it, renewed or not, and "" for nothing at all.
 pub fn is_news<T: Eq>(there: T, known: Vec<T>) -> bool { !known.any({ k => k == there }) }
 /// The same for an account file as it is now. The journal tells a renewed token from somebody's sign-in.
-priv fn Folder.is_newer(f: Folder, there: std.json.Value, mine: Account, before: Vec<str>) -> Result<bool, str> needs { std.sys.Fs } {
-    let known = before.clone()
+priv fn Folder.is_newer(f: Folder, there: std.json.Value, mine: Account, before: Before) -> Result<bool, str> needs { std.sys.Fs } {
+    let known = before.known.clone()
     known.push(""); known.push(mark_of(mine.doc, mine.provider))
     let mark = mark_of(there, mine.provider)
     if !is_news(mark, known) { return .Ok(false) }
-    let (g, client) = match mine.provider { .Claude => (Grant.Claude, claude.CLIENT.clone()), .Codex => (Grant.Codex, codex.CLIENT.clone()), .Antigravity => return .Ok(true) }
+    let (g, client) = match mine.provider { .Claude => (Grant.Claude, claude.CLIENT.clone()), .Codex => (Grant.Codex, codex.CLIENT.clone()), .Antigravity => return .Ok(before.sure || !is_older(there, mine.doc)) }
     // It grows as it goes: a token may have been renewed more than once.
     let i: u64 = 0
     while i < known.len() && known.len() < 100_000 {
@@ -312,15 +312,27 @@ priv fn Folder.is_newer(f: Folder, there: std.json.Value, mine: Account, before:
         }
         i += 1
     }
-    .Ok(is_news(mark, known))
+    .Ok(is_news(mark, known) && (before.sure || !is_older(there, mine.doc)))
 }
 
-/// The sign-ins that the folder holds for one provider, for `put_login`, or `.None` when it can't be read.
-pub fn Folder.logins(f: Folder, p: Provider) -> Option<Vec<str>> needs { std.sys.Fs } { match try f.scan() { .Ok(s) => .Some(known_in(s.accounts, p)), .Err(_) => .None } }
+/// Whether one sign-in's tokens are from before another's, by the times in them. Only for when nothing better is
+/// known, since somebody may have set the clock.
+priv fn is_older(there: std.json.Value, mine: std.json.Value) -> bool {
+    let theirs = came_at(there)
+    theirs == NEVER || theirs < came_at(mine)
+}
+priv fn came_at(doc: std.json.Value) -> i64 { let t = time_field(doc, ["last_refresh", "timestamp"]) ?? NEVER; if t != NEVER { t } else { stated_expiry(doc) ?? NEVER } }
+
+/// The sign-ins that a folder held for one provider at some moment. Not `sure` when some of it couldn't be read.
+pub struct Before { pub known: Vec<str> = [], pub sure: bool = true }
+/// What it holds now, for `put_login`.
+pub fn Folder.logins(f: Folder, p: Provider) -> Before needs { std.sys.Fs } {
+    match try f.gather() { .Ok(s) => Before { known: known_in(s.accounts, p), sure: !s.bad.any({ b => b.trouble is .Unreadable }) }, .Err(_) => Before { sure: false } }
+}
 
 /// The same for a sign-in that had to wait since the folder held the sign-ins in `before`. `.None` when somebody has
 /// signed in to the account since: theirs is the newer one, and stays.
-pub fn Folder.put_login(f: Folder, fresh: Account, before: Option<Vec<str>>) -> Option<Saved> needs { std.sys.Fs, Wire } fails { LoginError } {
+pub fn Folder.put_login(f: Folder, fresh: Account, before: Option<Before>) -> Option<Saved> needs { std.sys.Fs, Wire } fails { LoginError } {
     make_private_dir(f.dir) catch { std.sys.IoError { .. } => fail .Disk("the auth folder can't be made") }
     let found = f.scan() catch { std.sys.IoError { .. } => fail .Disk("the auth folder can't be read") }
     let a = fresh.clone()
@@ -356,7 +368,7 @@ pub fn Folder.put_login(f: Folder, fresh: Account, before: Option<Vec<str>>) -> 
 }
 
 /// Writes the sign-in over the file as it is now, provided that's still the account it was a moment ago.
-priv fn Folder.write_login(f: Folder, path: str, a: Account, old: Option<Account>, predecessor: Option<Account>, before: Option<Vec<str>>) -> Result<Option<std.json.Value>, str> needs { std.sys.Fs } {
+priv fn Folder.write_login(f: Folder, path: str, a: Account, old: Option<Account>, predecessor: Option<Account>, before: Option<Before>) -> Result<Option<std.json.Value>, str> needs { std.sys.Fs } {
     for _go in 0..EDITS {
         let there: Option<str> = match read_whole(path) { .Text(t) => t, _ => return .Err("the account file can't be read") }
         if before is .Some(b) { if there is .Some(text) { if f.is_newer(parse_doc(text) ?? empty_doc(), a, b)? { return .Ok(.None) } } }
