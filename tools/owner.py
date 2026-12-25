@@ -178,6 +178,7 @@ def odd_account_files():
         (p.dir / "auth").mkdir(mode=0o700); os.mkfifo(p.dir / "auth/pipe.json"); (p.dir / "auth/long.json").write_bytes(b" " * 5_000_000)
         p.start()
         check("a pipe among the accounts doesn't hold up the start", p.call("GET", "/healthz")[0] == 200 and "pipe.json isn't a usable account" in p.log() and "long.json isn't a usable account" in p.log(), p.log())
+        check("nor an upload to its name", p.call("POST", "/v8/management/credentials?name=pipe.json", {})[0] in (200, 500))
         os.mkfifo(p.dir / "auth/later.json")
         check("nor what comes later", until(lambda: "accounts read again" in p.log()))
         t = time.time(); p.stop(); check("nor the stop", time.time() - t < 3, time.time() - t)
