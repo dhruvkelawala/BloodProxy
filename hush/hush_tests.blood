@@ -1,0 +1,60 @@
+namespace hush
+
+const KEY: str = "Zq7xW2mK9pLr4tVb8nYc3sDf"
+
+test "a credential is hidden wherever an error puts it" {
+    for s in [
+        "Authorization: Bearer @", "authorization: @", "\"authorization\": \"Bearer @\"", "Authorization: Basic @ was refused", "authorization=token @", "Proxy-Authorization: Digest @",
+        "Bearer @", "bad bearer   @.", "header x-api-key: @", "X-Goog-Api-Key=@", "Incorrect API key provided: @. You can find", "api key is '@'".replace("is", "is:"), "?access_token=@&x=1", "refreshToken: @", "id-token = @",
+        "client_secret=@;", "{\"error\":{\"message\":\"Authorization: Bearer @\"}}", "{\"token\":\"@\"}", "{\"a\":\"{\\\"api_key\\\":\\\"@\\\"}\"}", "{\"a\":\"{\\\"b\\\":\\\"{\\\\\\\"secret\\\\\\\":\\\\\\\"@\\\\\\\"}\\\"}\"}",
+        "http://me:@@proxy.local:80/", "https:\\/\\/@@host", "Cookie: a=@; b=@", "{\"set-cookie\":\"sid=@; Path=/\"}", "Authorization:\\n Bearer @", "sk-ant-oat01-@", "key sk-proj-@ is off", "ya29.@", "eyJhbGciOiJIUzI1NiJ9.@.@",
+    ] {
+        let given = s.replace("@@", "$KEY@").replace("@", KEY).replace("$KEY$KEY", "$KEY@")
+        let out = text(given)
+        if out.contains(KEY) || out.contains(KEY[8..]) || !out.contains(HIDDEN) { provide { std.sys.Host } { std.sys.Stdio.eprintln("shown in: ${s}") }; assert false }
+        assert text(out) == out
+    }
+    // Slashes and signs in a token are escaped in some JSON.
+    let out = text("{\"message\":\"Authorization: Bearer Zq7x\\/W2mK9\\u002bpLr4tV\"}")
+    assert out == "{\"message\":\"Authorization: Bearer [REDACTED]\"}"
+}
+
+test "a short secret under its own name is hidden too" {
+    assert text("{\"access_token\":\"s\",\"n\":1}") == "{\"access_token\":\"[REDACTED]\",\"n\":1}"
+}
+
+test "words, numbers and ordinary errors stay as they are" {
+    for s in [
+        "Invalid bearer token", "Invalid authorization header", "OAuth token has expired. Please obtain a new token or refresh your existing token.", "x-api-key header is required", "invalid x-api-key", "max_tokens: 64000 > 32000",
+        "input token count: 1234567890", "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"Invalid bearer token\"}}", "{\"code\":\"invalid_api_key\",\"token\":12345678901,\"secret\":true,\"token_type\":\"bearer\"}",
+        "prompt is too long: 212345 tokens > 200000 maximum", "token: invalid_refresh_token_provided", "see https://platform.openai.com/account/api-keys.", "Incorrect API key provided: sk-proj-********abcd.", "The basic authentication scheme is off", "{\"refresh_token\":null}",
+        "mail me@example.com", "tokens per minute: 80000", "", ":", "://", "\\", "Authorization:", "Bearer ",
+    ] { if text(s) != s { provide { std.sys.Host } { std.sys.Stdio.eprintln("changed: $s -> ${text(s)}") }; assert false } }
+}
+
+test "what comes out of JSON is JSON, and nothing can stop the reader" {
+    let pieces: [str; 30] = [
+        "Authorization", ": ", "Bearer ", "token", "=", "\\\"", "\"", "\\\\", "\\/", "\\u002f", "\\n", " ", "api_key", "é", "漢", "://", "@", "sk-", "abcdefgh12345678", "[REDACTED]", ",", ";", "{", "}", "cookie", ":", "provided", "1", "eyJ", "'",
+    ]
+    verify.property(name: "hush", seed: 1u64, trials: 30000u64) { mut t =>
+        let s: str = ""
+        for _ in 0..t.pick(14) { s.push(pieces[t.pick(30)]) }
+        let once = text(s)
+        // As the contents of a string: valid before means valid after.
+        let own = std.bytes.of_str(s)
+        if t.pick(3) == 0 { own.push(t.pick(256).to_u8()) }
+        let _ = clean(own)
+        let j = std.json.encode<str>(s)
+        let back = std.json.decode<str>(text(j)) catch { std.json.Bad { .. } => return false }
+        let _ = back
+        text(once) == once
+    }
+}
+
+test "the time grows with the length and no faster" {
+    for piece in ["token ", "Bearer ", "api_key: ", "\\", "://", "cookie", "a", "\"token\":\"", "authorization:  "] {
+        let b = std.bytes.Bytes.new()
+        while b.len() < 1_000_000 { b.push_str(piece) }
+        let _ = clean(b)
+    }
+}

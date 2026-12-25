@@ -42,6 +42,7 @@ Ctrl-C stops it once open streams have finished, for as long as `server.shutdown
 | `router/` | which account serves a request: cooldowns, retries, sticky conversations, client profiles |
 | `upstream/` | requests to Claude and Codex, their answers, and translation between the formats |
 | `google/` | Gemini requests through Antigravity, and the rule that only Google's models go there |
+| `hush/` | taking credentials out of a provider's errors |
 | `accounts/` | sign-in, token refresh and account files |
 | `settings/` | the config file, client keys and profiles |
 | `dashboard/` | the management API |

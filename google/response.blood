@@ -562,6 +562,7 @@ priv fn Relay.take(mut r: Relay, text: str, mut out: Vec<str>) -> Option<Broken>
     if r.keyed { return r.take_keyed(p, mut out) }
     r.started = true
     if google.errors.in_band(p) is .Some(f) { return .Some(Broken { status: f.status, message: f.body.clone() }) }
+    let _ = quiet(mut p)
     if usage_of(p) is .Some(u) { r.spent = .Some(u) }
     for s in google.signature.given_out(p) { if !r.signatures.contains(s) { r.signatures.push(s.clone()) } }
     for k in google.chat.keep(p) { r.kept.push(google.chat.Kept { call: k.call.clone(), signature: k.signature.clone() }) }
@@ -590,6 +591,19 @@ priv fn error_instead(p: google.json.J) -> Option<Broken> {
     match google.errors.in_band(p) { .Some(f) => .Some(Broken { status: f.status, message: f.body.clone() }), .None => .None }
 }
 
+/// Hides secrets in what an answer says besides the answer itself: an error, or why a prompt was
+/// blocked. Says whether there was anything of the kind.
+priv fn quiet(mut p: google.json.J) -> bool {
+    let any = false
+    for path in ["error", "promptFeedback", "response.promptFeedback"] {
+        let .Some(e) = p.copy_at(path) else { continue }
+        if e.is_null() { continue }
+        p.set(path, google.json.known(google.errors.hushed(e.encode())))
+        any = true
+    }
+    any
+}
+
 /// Why the public API wouldn't look at the prompt, or nothing.
 priv fn prompt_blocked(p: google.json.J) -> str {
     for path in ["candidates", "response.candidates"] { if p.get(path) is .Some(c) && c.is_list() && c.items.len() > 0 { return "" } }
@@ -597,7 +611,7 @@ priv fn prompt_blocked(p: google.json.J) -> str {
         if !said(p, "$home.blockReason") { continue }
         let why = p.str_at("$home.blockReason").trim().clone()
         let more = p.str_at("$home.blockReasonMessage").trim().clone()
-        return if more == "" { "upstream blocked the prompt: $why" } else { "upstream blocked the prompt: $why - $more" }
+        return google.errors.hushed(if more == "" { "upstream blocked the prompt: $why" } else { "upstream blocked the prompt: $why - $more" })
     }
     ""
 }
@@ -611,6 +625,7 @@ priv fn Relay.take_keyed(mut r: Relay, given: google.json.J, mut out: Vec<str>) 
         return .None
     }
     if error_instead(p) is .Some(b) { return .Some(Broken { status: b.status, message: b.message.clone() }) }
+    let _ = quiet(mut p)
     let why = prompt_blocked(p)
     if why != "" { return .Some(Broken { status: 502, message: move why }) }
     if usage_of(p) is .Some(u) { r.spent = .Some(u) }
@@ -935,6 +950,7 @@ pub fn answer(body: [u8], dialect: google.think.Dialect, names: google.names.Nam
     if cut && token == "" { fail Broken { status: 502, message: "upstream returned CONTINUATION finishReason without continuationToken" } }
     let p = if gathered { gather(used) } else { google.json.parse(used[0]) catch { google.json.NotJson { .. } => fail Broken { status: 502, passing: true, message: WORDLESS } } }
     if empty_answer(p) is .Some(b) { fail Broken { status: b.status, message: b.message.clone(), passing: b.passing } }
+    let _ = quiet(mut p)
     let out = match dialect {
         .OpenAi => google.chat.whole(p, names, salt) ?? "",
         .Gemini => whole(p, names).encode(),
@@ -953,5 +969,5 @@ pub fn answer_with_key(body: [u8]) -> Whole fails { Broken } {
     if empty_answer(p) is .Some(b) { fail Broken { status: b.status, message: b.message.clone(), passing: b.passing } }
     let why = prompt_blocked(p)
     if why != "" { fail Broken { status: 502, message: move why } }
-    Whole { body: move text, spent: usage_of(p) }
+    Whole { body: if quiet(mut p) { p.encode() } else { move text }, spent: usage_of(p) }
 }

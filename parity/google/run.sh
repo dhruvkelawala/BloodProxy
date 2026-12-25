@@ -12,8 +12,9 @@ set -u
 root=${0:A:h:h:h}; src=${${1:-$root/build/go/src}:A}; work=$root/build/google/run; here=$root/parity/google; bad=0
 mkdir -p $work/tmp $work/ws
 rsync -a --delete $root/google/ $work/ws/google/
+rsync -a --delete $root/hush/ $work/ws/hush/
 rsync -a --delete --include='*.blood' --exclude='*' $here/ $work/ws/google_parity/
-print 'Workspace { members: ["google", "google_parity"] }' > $work/ws/workspace.blood
+print 'Workspace { members: ["hush", "google", "google_parity"] }' > $work/ws/workspace.blood
 echo "== the package's own tests"
 cd $work/ws && blood pkg lock > /dev/null && blood check google && blood test google || exit 1
 rm -f $work/google.dylib

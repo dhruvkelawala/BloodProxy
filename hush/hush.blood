@@ -1,0 +1,195 @@
+/// Takes credentials out of the text of an error before anyone reads it. Providers repeat what they were
+/// sent, and that includes the owner's own tokens.
+///
+/// It works on plain text and on JSON, however often the JSON was put inside a string of other JSON, and
+/// changes nothing but the secrets. It is meant for errors: a model's answer goes through as it is.
+namespace hush
+
+pub const HIDDEN: str = "[REDACTED]"
+
+/// Names whose value is a secret. A `_` also stands for `-`, a space or nothing.
+const NAMES: [str; 14] = ["api_key", "access_token", "refresh_token", "id_token", "auth_token", "session_token", "session_key", "authorization", "client_secret", "private_key", "password", "passwd", "secret", "token"]
+/// Words that may come before the secret itself.
+const SCHEMES: [str; 6] = ["bearer", "basic", "digest", "oauth", "apikey", "token"]
+/// Words people put between a name and its value: `API key provided: …`.
+const FILLERS: [str; 5] = ["provided", "given", "used", "is", "was"]
+/// How the providers' keys and tokens start, and how much has to follow.
+const STARTS: [(str, u64); 11] = [("sk-", 16), ("ya29.", 1), ("1//", 16), ("AIza", 30), ("eyJ", 20), ("ghp_", 16), ("gho_", 16), ("github_pat_", 16), ("rt_", 20), ("xai-", 16), ("AKIA", 16)]
+
+pub fn text(s: str) -> str { std.text.from_utf8_lossy(clean(s)) }
+
+/// The same for bytes, which needn't be UTF-8.
+pub fn clean(b: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let .Some(s) = secret_at(b, i) else { i += 1; continue }
+        out.push_bytes(b[from..s.from])
+        out.push_str(HIDDEN)
+        from = s.to
+        i = s.to
+    }
+    out.push_bytes(b[from..])
+    out
+}
+
+@derive(Copy)
+priv struct Span { from: u64, to: u64 }
+
+/// The secret that something at `i` announces: a name, a scheme, an address or the way it starts.
+priv fn secret_at(b: [u8], i: u64) -> Option<Span> {
+    let c = std.text.ascii_lower(b[i])
+    let first = i == 0 || !is_word(b[i - 1])
+    if c == ':' { return login_in_address(b, i) }
+    if !(std.text.is_ascii_alpha(c) || c == '1') { return .None }
+    if first {
+        for s in STARTS { if begins(b, i, s.0) { let end = key_end(b, i + s.0.len()); if end - i >= s.0.len() + s.1 { return .Some(Span { from: i, to: end }) } } }
+        if c == 'c' && (begins_low(b, i, "cookie")) { return cookie(b, i + 6) }
+        if past_scheme(b, i) is .Some(from) { let end = token_end(b, from); if looks_secret(b[from..end]) { return .Some(Span { from, to: end }) } }
+    }
+    for n in NAMES { if past_name(b, i, n) is .Some(end) { return value_after(b, end, i > 0 && b[i - 1] == '"') } }
+    .None
+}
+
+priv fn is_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+priv fn begins(b: [u8], i: u64, s: str) -> bool { i + s.len() <= b.len() && b[i..i + s.len()].eq(s) }
+priv fn begins_low(b: [u8], i: u64, s: str) -> bool {
+    if i + s.len() > b.len() { return false }
+    for k in 0..s.len() { if std.text.ascii_lower(b[i + k]) != s.byte(k) { return false } }
+    true
+}
+
+/// The end of the name at `i`, when the whole word is that name.
+priv fn past_name(b: [u8], i: u64, name: str) -> Option<u64> {
+    let at = i
+    for k in 0..name.len() {
+        if name.byte(k) == '_' { if at < b.len() && (b[at] == '_' || b[at] == '-' || b[at] == ' ') { at += 1 }; continue }
+        if at >= b.len() || std.text.ascii_lower(b[at]) != name.byte(k) { return .None }
+        at += 1
+    }
+    if at < b.len() && (is_word(b[at]) || b[at] == '-') { .None } else { .Some(at) }
+}
+
+/// Where the word after a scheme starts.
+priv fn past_scheme(b: [u8], i: u64) -> Option<u64> {
+    for s in SCHEMES {
+        if !begins_low(b, i, s) { continue }
+        let at = blanks(b, i + s.len())
+        if at > i + s.len() { return .Some(at) }
+    }
+    .None
+}
+
+/// White space, as it is and as JSON escapes it.
+priv fn blanks(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() {
+        if b[i] == ' ' || (b[i] >= 9 && b[i] <= 13) { i += 1; continue }
+        let k = slashes(b, i)
+        if k > i && k < b.len() && (b[k] == 'n' || b[k] == 'r' || b[k] == 't') { i = k + 1; continue }
+        break
+    }
+    i
+}
+priv fn slashes(b: [u8], from: u64) -> u64 { let i = from; while i < b.len() && b[i] == '\\' { i += 1 }; i }
+/// Quotes, with any slashes that escape them.
+priv fn quotes(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() { let k = slashes(b, i); if k < b.len() && (b[k] == '"' || b[k] == '\'' || b[k] == '`') { i = k + 1 } else { break } }
+    i
+}
+
+/// The value a name that ends at `end` is given. `quoted` says a quote stood before the name.
+priv fn value_after(b: [u8], end: u64, quoted: bool) -> Option<Span> {
+    let at = quotes(b, end)
+    let member = quoted && at > end
+    at = blanks(b, at)
+    for f in FILLERS { if begins_low(b, at, f) { at = blanks(b, at + f.len()); break } }
+    if at >= b.len() || !(b[at] == ':' || b[at] == '=') { return .None }
+    at = blanks(b, at + 1)
+    let from = quotes(b, at)
+    let given = member && from > at
+    let own = past_scheme(b, from)
+    if own is .Some(x) { from = x }
+    let to = value_end(b, from)
+    if to == from || begins(b, from, HIDDEN) { return .None }
+    if given || own.is_some() || looks_secret(b[from..to]) { .Some(Span { from, to }) } else { .None }
+}
+
+/// Where a character that JSON escaped ends, with its slashes before it, if a token may hold it: a slash,
+/// or `+`, `/` and `=` written as `\u002b` and so on.
+priv fn past_escape(b: [u8], from: u64) -> Option<u64> {
+    let k = slashes(b, from)
+    if k == from || k >= b.len() { return .None }
+    if b[k] == '/' { return .Some(k + 1) }
+    for code in ["u002b", "u002f", "u003d"] { if begins_low(b, k, code) { return .Some(k + 5) } }
+    .None
+}
+
+/// The end of a value that could hold any character. A slash or a letter that JSON escaped is part of it.
+priv fn value_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() {
+        let c = b[i]
+        if c <= ' ' || c == '"' || c == '\'' || c == '`' || c == ',' || c == ';' || c == '&' || c == '}' || c == ')' || c == ']' || c == '<' || c == '>' { break }
+        if c == '\\' { if past_escape(b, i) is .Some(k) { i = k; continue }; break }
+        i += 1
+    }
+    i
+}
+
+/// The end of a key that was known by its start.
+priv fn key_end(b: [u8], from: u64) -> u64 { let i = from; while i < b.len() && (is_word(b[i]) || b[i] == '.' || b[i] == '-') { i += 1 }; i }
+
+/// The end of a token, which has only the characters tokens are made of.
+priv fn token_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() {
+        let c = b[i]
+        if is_word(c) || c == '.' || c == '~' || c == '+' || c == '/' || c == '=' || c == '-' || c == '%' || c == '|' || c == ':' { i += 1; continue }
+        if past_escape(b, i) is .Some(k) { i = k; continue }
+        break
+    }
+    while i > from && (b[i - 1] == '.' || b[i - 1] == ':') { i -= 1 }
+    i
+}
+
+priv fn holds(b: [u8], s: str) -> bool { std.bytes.find(b, 0, b.len(), s) != b.len() }
+
+/// Whether this could be a secret, and not a word, a number or one that is masked already: `Invalid
+/// bearer token` holds none.
+priv fn looks_secret(v: [u8]) -> bool {
+    if v.len() < 8 || holds(v, "***") || holds(v, "[REDACTED") { return false }
+    let (digit, small, large, other): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for i in 0..v.len() {
+        let c = v[i]
+        if std.text.is_ascii_digit(c) { digit += 1 } else if std.text.is_ascii_lower(c) { small += 1 } else if std.text.is_ascii_upper(c) { if i > 0 { large += 1 } } else if c != '.' && c != '-' && c != '_' { other += 1 }
+    }
+    let letters = small + large
+    if letters == 0 { return false }
+    if digit > 0 { return letters > 1 }
+    (small > 0 && large > 0) || (v.len() >= 20 && (large > 0 || other > 0))
+}
+
+/// `user:password@` in an address whose `://` starts at `i`.
+priv fn login_in_address(b: [u8], i: u64) -> Option<Span> {
+    let from = i + 1
+    for _ in 0..2 { from = slashes(b, from); if from >= b.len() || b[from] != '/' { return .None }; from += 1 }
+    for at in from..b.len() {
+        let c = b[at]
+        if c == '@' { return if at > from && !begins(b, from, HIDDEN) { .Some(Span { from, to: at }) } else { .None } }
+        if c <= ' ' || c == '/' || c == '?' || c == '#' || c == '"' || c == '\\' || c == '<' || c == '>' { return .None }
+    }
+    .None
+}
+
+/// Everything a `Cookie:` or `Set-Cookie:` header holds.
+priv fn cookie(b: [u8], end: u64) -> Option<Span> {
+    let at = blanks(b, quotes(b, end))
+    if at >= b.len() || b[at] != ':' { return .None }
+    let from = quotes(b, blanks(b, at + 1))
+    let to = from
+    while to < b.len() && b[to] != '"' && b[to] != '\n' && b[to] != '\r' && b[to] != '\\' { to += 1 }
+    if to == from || begins(b, from, HIDDEN) { .None } else { .Some(Span { from, to }) }
+}

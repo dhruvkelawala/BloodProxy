@@ -86,6 +86,7 @@ pub fn codex_failure(status: u16, headers: Vec<(str, str)>, body: [u8], now: i64
         let _ = d.put("error.code", k.0)
         text = d.str()
     }
+    text = hush.text(text)
     let retry_at: Option<i64> = if code == 429 { codex_reset(json(text), now) } else { .None }
     if retry_at is .None && (code == 429 || code == 408 || code == 500 || code == 502 || code == 503 || code == 504) {
         let after = header(headers, "Retry-After")
@@ -422,7 +423,7 @@ const BAD_PATCH: str = "Invalid apply_patch tool arguments received from upstrea
 
 /// The body of a `/v1/responses/compact` answer.
 pub fn codex_compact(data: [u8]) -> Whole {
-    let d = doc(data)
+    let d = doc(whole_as_is(data))
     fill_usage(mut d)
     Whole { body: d.take(), usage: responses_usage(json(data).get("usage")) }
 }
@@ -511,7 +512,7 @@ priv fn shorten(text: str, most: u64) -> str {
 priv fn push_safe(mut out: std.bytes.Bytes, v: Json, depth: u64 = 0) {
     // Nobody reads an error this deep, and what is there might be a secret.
     if depth > DEEPEST { out.push_str("\"[REDACTED]\""); return }
-    if v.is_text() { push_string(mut out, shorten(redact(decoded(contents(v), true)), 2048), true); return }
+    if v.is_text() { push_string(mut out, shorten(redact(hush.text(decoded(contents(v), true))), 2048), true); return }
     if v.is_array() {
         let items = v.items()
         out.push_byte('[')
@@ -537,7 +538,7 @@ priv fn push_safe(mut out: std.bytes.Bytes, v: Json, depth: u64 = 0) {
 pub fn safe_error(status: u16, text: str) -> str {
     let t = trim(text)
     if t == "" { t = status_text(status) }
-    if !is_json(t) || !(json(t).is_object() || trim(t) == "null") { return shorten(redact(t), 2048) }
+    if !is_json(t) || !(json(t).is_object() || trim(t) == "null") { return shorten(redact(hush.text(t)), 2048) }
     let b = json(t)
     let out = std.bytes.Bytes.new()
     if t == "null" { return "{}" }
@@ -758,13 +759,13 @@ priv fn complete_shown(payload: [u8], f: Finished) -> std.bytes.Bytes {
 priv fn show(mut s: CodexStream, frame: [u8], mut out: std.bytes.Bytes) {
     let name = event_name(frame)
     if is_private(s, name) { return }
-    let .Some(d) = frame_data(frame) else { return emit(mut s, frame, mut out) }
+    let .Some(d) = frame_data(frame) else { return emit(mut s, hush.clean(frame), mut out) }
     if d.len() == 0 { return emit(mut s, frame, mut out) }
     if d.view_of().eq("[DONE]") { s.frames += 1; return emit(mut s, frame, mut out) }
     let b = json(d)
     let kind = b.get("type").text()
     if is_private(s, trim(kind)) { return }
-    if !is_json(d) { return emit(mut s, frame, mut out) }
+    if !is_json(d) { return if is_error_answer(d) { emit(mut s, hush.clean(frame), mut out) } else { emit(mut s, frame, mut out) } }
     s.frames += 1
     let which = if kind == "" || is_last_event(name) { name.clone() } else { kind.clone() }
     if is_error_event(kind) || carries_error(name, b) {

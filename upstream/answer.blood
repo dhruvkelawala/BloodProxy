@@ -120,16 +120,16 @@ pub fn claude_error(status: u16, text: str) -> str {
     let l = std.text.lower(message)
     if kind == "invalid_request_error" && !l.starts_with("prompt is too long") && is_too_many_tokens(l) { message = "prompt is too long: $message" }
     let lost: str = if is_lost_thread(status, if trim(text) == "" { status_text(status) } else { trim(text) }) { ",\"details\":{\"error_code\":\"thread_not_found\"}" } else { "" }
-    "{\"type\":\"error\",\"error\":{\"type\":${quoted(kind, true)},\"message\":${quoted(message, true)}$lost}}"
+    hush.text("{\"type\":\"error\",\"error\":{\"type\":${quoted(kind, true)},\"message\":${quoted(message, true)}$lost}}")
 }
 
 /// Cloudflare turning the client's software away, whatever account it uses.
 priv fn is_client_block(status: u16, text: str) -> bool { status == 403 && low(text) == "error code: 1010" }
 
-/// The body an OpenAI client gets for a failure. A provider's own JSON goes through as it is.
+/// The body an OpenAI client gets for a failure. A provider's own JSON goes through, without secrets.
 pub fn openai_error(status: u16, text: str) -> str {
     let t = trim(text)
-    if t != "" && is_json(t) { return compact(t) }
+    if t != "" && is_json(t) { return hush.text(compact(t)) }
     let message: str = if t != "" { text.clone() } else if status_text(status) != "" { status_text(status) } else { "HTTP $status" }
     let (kind, code): (str, str) = match status {
         401 => ("authentication_error", "invalid_api_key"),
@@ -140,7 +140,7 @@ pub fn openai_error(status: u16, text: str) -> str {
         _ => if status >= 500 { ("server_error", "internal_server_error") } else { ("invalid_request_error", "") },
     }
     let tail: str = if code == "" { "" } else { ",\"code\":\"$code\"" }
-    "{\"error\":{\"message\":${quoted(message, true)},\"type\":\"$kind\"$tail}}"
+    hush.text("{\"error\":{\"message\":${quoted(message, true)},\"type\":\"$kind\"$tail}}")
 }
 
 /// `Retry-After` in whole seconds, rounded up, for a moment `now` seconds since 1970.
@@ -300,7 +300,7 @@ priv fn claude_reset(h: Vec<(str, str)>, body: [u8], now: i64) -> Option<i64> {
 pub fn claude_failure(status: u16, headers: Vec<(str, str)>, body: [u8], now: i64) -> Failure {
     let limits: Vec<(str, str)> = []
     for h in headers { if std.text.ascii_lower_str(trim(h.0)).starts_with("anthropic-ratelimit-") { limits.push((h.0.clone(), h.1.clone())) } }
-    let text = text_of(body)
+    let text = hush.text(text_of(body))
     let retry_at: Option<i64> = if status >= 400 && status < 600 { claude_reset(headers, body, now) } else { .None }
     if status != 429 { return Failure { status, text, blame: if is_client_block(status, text) { .Request } else { blame_for(status) }, retry_at, limits } }
     let said = std.text.lower(json(body).get("error.message").text())
@@ -441,12 +441,33 @@ priv fn claude_data(event: [u8]) -> std.bytes.Bytes {
     joined
 }
 
+/// Whether a provider's words are an error and not part of an answer: JSON that says so, or no JSON.
+priv fn is_error_answer(data: [u8]) -> bool {
+    if data.len() == 0 { return false }
+    if !is_json(data) { return true }
+    let b = json(data)
+    b.get("type").is("error") || b.member("error").has() || b.get("response.error").has() || b.member("message").is_text()
+}
+
+/// An error's text as anyone may see it.
+pub fn without_secrets(text: str) -> str { hush.text(text) }
+
+/// A whole answer as it came, for a client that reads the provider's own dialect. A provider may send an
+/// error with status 200, and that is passed on without secrets.
+pub fn whole_as_is(body: [u8]) -> std.bytes.Bytes {
+    if is_error_answer(body) { return hush.clean(body) }
+    let own = std.bytes.Bytes.new()
+    own.push_bytes(body)
+    own
+}
+
 priv fn end_event(mut s: ClaudeStream, mut out: std.bytes.Bytes) {
     if s.event.len() == 0 { return }
     let event = std.mem.replace(mut s.event, std.bytes.Bytes.new())
+    let data = claude_data(event)
+    if is_error_answer(if data.len() == 0 { bare(event) } else { data.view_of() }) { event = hush.clean(event); data = claude_data(event) }
     out.push_bytes(event)
     s.started = true
-    let data = claude_data(event)
     let whole = data.len() == 0
     let raw = if whole { bare(event) } else { data.view_of() }
     if !is_json(raw) { return }

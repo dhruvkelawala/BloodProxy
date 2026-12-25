@@ -70,6 +70,9 @@ def whole(blood, compared, own_code):
         root = pathlib.Path(t).resolve()
         (root / "upstream").mkdir()
         (root / "upstream/a.blood").touch()
+        (root / "hush").mkdir()
+        for name in ("package", "hush"):
+            (root / f"hush/{name}.blood").touch()
         shutil.copytree(HERE, root / "parity/upstream")
         (root / "real").mkdir()
         (root / "build/go").mkdir(parents=True)

@@ -18,7 +18,8 @@ failed=()
 # A workspace holding only the packages named, so that nobody else's half-done work gets in the way.
 workspace() {
     local at=$1; shift
-    mkdir -p $at/upstream; rm -f $at/upstream/*.blood; cp $root/upstream/*.blood $at/upstream/
+    mkdir -p $at/upstream $at/hush; rm -f $at/upstream/*.blood; cp $root/upstream/*.blood $at/upstream/
+    cp $root/hush/{package,hush}.blood $at/hush/
     if [[ $* == *upstream_parity* ]]; then
         rm -f $at/upstream/*_tests.blood
         mkdir -p $at/upstream_parity; rm -f $at/upstream_parity/*.blood; cp $here/*.blood $at/upstream_parity/
@@ -35,11 +36,11 @@ if [[ -z ${RUNNER_TEST-} ]]; then
 fi
 
 echo "== Blood's own tests"
-workspace $work/ws2 upstream
+workspace $work/ws2 hush upstream
 (cd $work/ws2 && blood test upstream | tail -1) || failed+=("Blood's own tests")
 
 echo "== random input, Go against Blood, $inputs each"
-workspace $work/ws upstream upstream_parity
+workspace $work/ws hush upstream upstream_parity
 (cd $work/ws && blood build upstream_parity --emit cdylib -o $work/upstream.dylib)
 python3 - $here/go $src $work <<'PY'
 import json, pathlib, sys
