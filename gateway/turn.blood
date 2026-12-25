@@ -27,6 +27,9 @@ pub struct Note { pub model: str = "", pub account: str = "", pub provider: str 
 /// Everything a turn needs around it.
 pub bundle Around = { Desk, Front, Log, pipe.Bridge, accounts.Wire, accounts.Power, std.sys.Fs, std.sys.Clock, std.sys.Random }
 
+/// Whether a request goes out through the account's second sign-in, to OpenAI's own API. Codex's own clients
+/// and its search never do.
+pub fn Job.by_second(j: Job, seat: Seat) -> bool { seat.second && !(j.kind is .Search) && !upstream.goes_by_codex(j.headers) }
 fn Job.format(j: Job) -> str { match j.kind { .Messages | .Count => "claude", .Responses | .Compact | .Search => "openai-response", .Chat => "openai", .Gemini | .GeminiCount => "gemini" } }
 
 /// The providers whose answers this proxy can turn into what each kind of client expects.
@@ -90,7 +93,7 @@ pub fn serve_turn(job: Job, mut out: Out, k: accounts.Keeper, mut note: Note) ne
                     if t.report.begun { note.why = "broke off: status ${f.status}"; return }
                 }
             },
-            .Refresh { account } => step = renew(mut run, account, k),
+            .Refresh { account } => step = renew(job, mut run, account, k),
             .Check { probes } => {
                 let answers: Vec<router.Checked> = []
                 for p in probes { answers.push(usage_again(p, k)) }
@@ -119,10 +122,11 @@ priv fn wait_until(at: i64, job: Job, mut out: Out, plan: Plan) -> bool needs { 
 }
 
 /// Gets the router's account a new token, or says why there is none.
-priv fn renew(mut run: router.Run, id: str, k: accounts.Keeper) -> router.Step needs { Around } {
+priv fn renew(job: Job, mut run: router.Run, id: str, k: accounts.Keeper) -> router.Step needs { Around } {
     let before = k.get(id)
-    let old = match before { .Some(a) => a.access_token(), .None => "" }
-    match try k.refresh(id, old) {
+    let main = match Desk.seat(id) { .Some(s) => !job.by_second(s), .None => false }
+    let old = match before { .Some(a) => a.access_token(main), .None => "" }
+    match try k.refresh(id, old, false, false, main) {
         .Ok(a) => {
             let t = renewal_of(a)
             Desk.refreshed(mut run, id, mark_of(a.access_token()), router.Token { until: t.until, next: t.next, rotated: t.rotated }, gateway.seam.now_ns())
@@ -222,6 +226,7 @@ fn make(job: Job, send: router.Send, seat: Seat, token: str) -> Made needs { Des
     if seat.provider == "codex" {
         let who = upstream.codex_account(token, seat.account_id, seat.plan)
         who.api_key = seat.key != ""
+        if job.by_second(seat) { who = who.by_second() }
         if seat.base_url != "" { who.base_url = seat.base_url.clone() }
         let session = if job.kind is .Chat { upstream.chat_session(job.cache_name) } else { upstream.codex_session("session", send.session) }
         let shape = upstream.CodexShape { stream: job.stream, compact: job.kind is .Compact, session, agent: AGENT }
@@ -402,12 +407,16 @@ priv fn attempt(job: Job, send: router.Send, mut run: router.Run, mut out: Out, 
     note.provider = seat.provider.clone()
     let token = seat.key.clone()
     if token == "" {
-        match try k.token(seat.id) {
+        match try k.token(seat.id, !job.by_second(seat)) {
             .Ok(t) => token = t.clone(),
             .Err(f) => { let provider = match k.get(seat.id) { .Some(a) => a.provider, .None => accounts.Provider.Claude }; return failed(gateway.seam.from_fault(provider, f).0) },
         }
-        if mark_of(token) != seat.mark { if k.get(seat.id) is .Some(a) { Desk.token(seat.id, mark_of(a.access_token()), renewal_of(a), gateway.seam.now_ns()) } }
-        Desk.sends(mut run, seat.id, mark_of(token))
+        if k.get(seat.id) is .Some(a) {
+            // The router goes by the token that most requests use.
+            let mark = mark_of(a.access_token())
+            if mark != seat.mark { Desk.token(seat.id, mark, renewal_of(a), gateway.seam.now_ns()) }
+            if token == a.access_token() || token == a.outer_token() { Desk.sends(mut run, seat.id, mark) }
+        }
     }
     out.trace = "${local_stamp(gateway.seam.now_ns(), true)}-${seat.index}-${job.id}"
     if job.kind is .Count && seat.provider == "codex" { return count_here(job, send, mut out) }

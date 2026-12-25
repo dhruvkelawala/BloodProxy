@@ -353,6 +353,34 @@ def refresh_refused_mid_request(p):
     p.world.tokens.clear(); refuse_refreshes(p.world); out = [codex(p), codex(p)]; saw(p.world.denied, "a refused refresh"); return out
 
 
+# A Codex account with a second sign-in, for OpenAI's own API. Only the headers' names are compared, without the
+# `Originator` that Go invents: OWN_CODEX says why the values differ.
+def by_sign_in(p, *calls):
+    """What the clients saw, and for each request that went out: where to, with which token, and its body."""
+    out = [f(p) for f in calls]
+    for s in p.world.seen:
+        if not p.world.is_work(s["host"], s["path"]) and "search" not in s["path"]: continue
+        h = {k.lower(): v for k, v in s["headers"]}
+        out.append({"status": [s["host"] + s["path"], h["authorization"], sorted(set(h) - SKIP_OUT - {"originator"})], "headers": {}, "body": s["raw"], "whole": True})
+    return out + [{"status": p.world.used, "headers": {}, "body": b"", "whole": True}]
+
+
+TWO = (("codex-two", "codex"),)
+updates = [{"type": "message", "role": "user", "content": "a"}, {"type": "configuration_update", "reasoning": {"effort": "low"}}, {"type": "message", "role": "user", "content": "b"}]
+@scene(logins=TWO, only=("client", "left"))
+def second_codex_sign_in(p):
+    ask = lambda body, h=None, to="/v1/responses": lambda p: p.call("POST", to, body, h)
+    return by_sign_in(p, codex, ask({"model": "gpt-6.1-sol", "input": "hello"}), ask({"model": "gpt-6.1-sol", "input": "hello", "stream": True, "temperature": 1, "prompt_cache_retention": "24h", "prompt_cache_key": "k", "instructions": " ", "include": ["file_search_call.results"]}),
+        ask({"model": "gpt-6.1-sol", "input": updates, "store": True, "instructions": "be brief"}), ask({"model": "gpt-6.1-sol(high)", "input": updates}), ask({"model": "gpt-6.1-sol", "input": "hello", "store": False}, to="/v1/responses/compact"),
+        ask({**CHAT, "model": "gpt-6.1-sol"}, to="/v1/chat/completions"), ask(message(model="gpt-6.1-sol"), claude_code(), "/v1/messages"), ask({"model": "gpt-6.1-sol", "query": "x"}, to="/v1/alpha/search"))
+@scene(logins=TWO, only=("client", "left"))
+def second_codex_sign_in_refused(p):
+    p.world.tokens.clear()
+    return by_sign_in(p, codex, lambda p: p.call("POST", "/v1/responses", {"model": "gpt-6.1-sol", "input": "hello"}), codex)
+@scene(logins=TWO, lasts=-600, only=("client", "left"))
+def second_codex_sign_in_runs_out(p): return by_sign_in(p, codex, lambda p: p.call("POST", "/v1/responses", {"model": "gpt-6.1-sol", "input": "hello"}))
+
+
 # ---- answers that end badly, or not where they seem to
 codex_whole_answer = lambda p: codex(p, stream=False)
 spent_codex = [("response.failed", {"response": {"id": "resp_01", "status": "failed", "error": {"code": "usage_limit_reached", "message": "Usage limit reached", "resets_in_seconds": 3600}}})]

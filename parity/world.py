@@ -6,8 +6,9 @@ The sandbox it runs in lets nothing past 127.0.0.1, so a request this world does
 import base64, collections, datetime, http.server, json, os, pathlib, socket, socketserver, ssl, subprocess, threading, time
 
 CLAUDE, CLAUDE_LOGIN, CODEX, CODEX_LOGIN = "api.anthropic.com", "platform.claude.com", "chatgpt.com", "auth.openai.com"
+OPENAI = "api.openai.com"
 GOOGLE_LOGIN = "oauth2.googleapis.com"
-HOSTS = [CLAUDE, CLAUDE_LOGIN, "claude.ai", CODEX, "api.openai.com", CODEX_LOGIN, GOOGLE_LOGIN, "www.googleapis.com", "googleapis.com",
+HOSTS = [CLAUDE, CLAUDE_LOGIN, "claude.ai", CODEX, OPENAI, CODEX_LOGIN, GOOGLE_LOGIN, "www.googleapis.com", "googleapis.com",
          "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "daily-cloudcode-pa.sandbox.googleapis.com", "autopush-cloudcode-pa.sandbox.googleapis.com",
          "aicode.googleapis.com", "api.github.com", "github.com", "raw.githubusercontent.com", "antigravity.google"]
 
@@ -110,6 +111,9 @@ class World:
         if provider == "claude": doc |= {"account_uuid": uuid, "organization_uuid": uuid}
         if provider == "codex": doc |= {"account_id": f"acct-{account}", "id_token": self.jwt(account), "plan_type": "pro"}
         if provider == "antigravity": doc |= {"project_id": f"project-{account}", "expires_in": lasts, "timestamp": int(time.time() * 1000)}
+        if account.endswith("-two"):  # a Codex account with a second sign-in, for OpenAI's own API
+            a, r = self.mint(account)
+            doc |= {"use_siwc": True, "siwc": {"access_token": a, "refresh_token": r, "client_id": "app_issued", "expired": when(lasts), "expires_at": when(lasts), "id_token": self.jwt(account)}}
         p = pathlib.Path(folder) / f"{account}.json"
         p.write_text(json.dumps(doc)); p.chmod(0o600)
         return doc
@@ -163,8 +167,8 @@ class World:
                 return self.reply(h, 200, json.dumps({**m, "content": [{"type": "text", "text": "hello there"}], "stop_reason": "end_turn"}).encode(), extra={"request-id": "req_01"})
             if path == "/api/oauth/profile": return self.reply(h, 200, json.dumps({"account": {"uuid": "u", "email": "x@example.com"}, "organization": {"uuid": "o", "name": "n"}}).encode())
             if path == "/api/oauth/usage": return self.reply(h, self.usage[0], json.dumps(self.usage[1]).encode(), extra=self.usage[2])
-        if host == CODEX and path.endswith("/responses"): return self.stream(h, codex_events(model))
-        if host == CODEX and path.endswith("/responses/compact"): return self.reply(h, 200, json.dumps({"id": "resp_c", "object": "response.compaction", "output": []}).encode())
+        if host in (CODEX, OPENAI) and path.endswith("/responses"): return self.stream(h, codex_events(model))
+        if host in (CODEX, OPENAI) and path.endswith("/responses/compact"): return self.reply(h, 200, json.dumps({"id": "resp_c", "object": "response.compaction", "output": []}).encode())
         if "cloudcode-pa" in host:
             r = {"candidates": [{"content": {"role": "model", "parts": [{"text": "hello there"}]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 4, "totalTokenCount": 13}, "modelVersion": model, "responseId": "g1"}
             if "streamGenerateContent" in path: return self.reply(h, 200, f"data: {json.dumps({'response': r})}\n\n".encode(), "text/event-stream")
@@ -176,7 +180,7 @@ class World:
 
     @staticmethod
     def is_work(host, path):
-        return (host == CLAUDE and path.startswith("/v1/messages")) or (host == CODEX and "/responses" in path) or ("cloudcode-pa" in host and ("enerateContent" in path or "countTokens" in path))
+        return (host == CLAUDE and path.startswith("/v1/messages")) or (host in (CODEX, OPENAI) and "/responses" in path) or ("cloudcode-pa" in host and ("enerateContent" in path or "countTokens" in path))
 
     def login_server(self, h, host, raw):
         body = json.loads(raw) if raw[:1] == b"{" else {k: v for k, _, v in (p.partition("=") for p in raw.decode().split("&"))}
@@ -187,7 +191,7 @@ class World:
             if not account: self.denied.append(old); status, out = 400, self.refusal
             else:
                 a, r = self.mint(account)
-                status, out = 200, {"access_token": a, "expires_in": 28800, "token_type": "Bearer", "scope": "user:inference"}
+                status, out = 200, {"access_token": a, "expires_in": 28800, "token_type": "Bearer", "scope": "chatgpt.tokens.use.direct" if body.get("resource") else "user:inference"}
                 if host != GOOGLE_LOGIN: out["refresh_token"] = r
                 if host == CODEX_LOGIN: out["id_token"] = self.jwt(account)
         self.reply(h, status, json.dumps(out).encode())

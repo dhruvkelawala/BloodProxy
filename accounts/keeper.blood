@@ -173,13 +173,18 @@ priv fn carry_over(old: Account, new: Account) -> Standing {
     s
 }
 
-/// A token for a request to go out with now, refreshed first if it's about to run out.
-pub fn Keeper.token(k: Keeper, id: str) -> str needs { std.sys.Fs, Wire, std.sys.Clock, Power } fails { Fault } {
+/// A token for a request to go out with now, refreshed first if it's about to run out. `main` is for a request
+/// that needs a Codex account's main sign-in, whichever the others use.
+pub fn Keeper.token(k: Keeper, id: str, main: bool = false) -> str needs { std.sys.Fs, Wire, std.sys.Clock, Power } fails { Fault } {
     let .Some(a) = k.get(id) else { fail UNKNOWN_ACCOUNT }
     let now = now_ms()
-    if a.access_token() != "" && (a.is_api_key() || (a.has_valid_token(now) && (!(a.provider is .Antigravity) || a.ready_for_request(now, k.policy())))) { return a.access_token() }
-    let fresh = k.refresh(id)?
-    fresh.access_token()
+    let other = main && a.uses_siwc()
+    let had = a.access_token(main)
+    if had != "" && (a.is_api_key() || (a.has_valid_token(now, other) && (!(a.provider is .Antigravity) || a.ready_for_request(now, k.policy())))) { return had }
+    let fresh = k.refresh(id, "", false, false, main)?
+    let token = fresh.access_token(main)
+    if token == "" { fail Fault { code: "unauthorized", message: "the account has no access token for this kind of request; sign in again", status: 401 } }
+    token
 }
 
 /// Refreshes an account if it needs it and answers it as it is afterwards. Everyone who asks while that's
@@ -188,16 +193,23 @@ pub fn Keeper.token(k: Keeper, id: str) -> str needs { std.sys.Fs, Wire, std.sys
 /// `refused` is the access token the provider answered 401 to, if that's the reason; if the account has
 /// moved on to another one since, that's returned at once. `forced` means the owner asked: it skips the
 /// waiting times, and the check that the machine is awake. `early` means that nobody is waiting for it.
-pub fn Keeper.refresh(k: Keeper, id: str, refused: str = "", forced: bool = false, early: bool = false) -> Account needs { std.sys.Fs, Wire, std.sys.Clock, Power } fails { Fault } {
+/// `main` is as for `token`.
+pub fn Keeper.refresh(k: Keeper, id: str, refused: str = "", forced: bool = false, early: bool = false, main: bool = false) -> Account needs { std.sys.Fs, Wire, std.sys.Clock, Power } fails { Fault } {
     let .Some(before) = k.get(id) else { fail UNKNOWN_ACCOUNT }
+    let other = main && before.uses_siwc()
     let tries: u32 = 0
     // Nobody who needs a token joins a refresh that only the schedule wants, which puts itself off sooner.
     // If both get as far as the file's lock, the second finds the new token in the file.
-    let flight = if early { "$id\0early" } else { id.clone() }
+    // Nor does who needs one of an account's sign-ins join who needs the other: one may fail and the other not.
+    let flight = if early { "$id\0early" } else if other { "$id\0main" } else { id.clone() }
     loop {
-        let r = k.flights.run_cloned(flight.clone()) { k.refresh_alone(id, before, refused, forced, early) } catch { std.tasks.Cancelled { .. } => fail Failure.deferred("cancelled").fault(before.provider) }
+        let r = k.flights.run_cloned(flight.clone()) { k.refresh_alone(id, before, refused, forced, early, other) } catch { std.tasks.Cancelled { .. } => fail Failure.deferred("cancelled").fault(before.provider) }
         match r {
-            .Ok(a) => return a,
+            .Ok(a) => {
+                // Nothing could be renewed, so the same token would only be refused again.
+                if refused.bare() != "" && a.access_token(other) == refused.bare() { fail Failure.deferred("there is nothing to renew the refused token with").fault(before.provider) }
+                return a
+            },
             // A forced caller may have joined one that put itself off. It starts over, and whoever else
             // was forced joins it or finds the new token in the book.
             .Err(f) => if forced && f.kind is .Deferred && tries < 3 { tries += 1 } else { fail f.fault(before.provider) },
@@ -226,15 +238,15 @@ priv fn Keeper.unsaved(k: Keeper, id: str, now: i64) -> Option<(Failure, bool, b
 }
 
 /// The refresh itself; `flights` lets in one at a time per account, and the file lock one per machine.
-priv fn Keeper.refresh_alone(k: Keeper, id: str, before: Account, refused: str, forced: bool, early: bool) -> Result<Account, Failure> needs { std.sys.Fs, Wire, std.sys.Clock, Power } {
+priv fn Keeper.refresh_alone(k: Keeper, id: str, before: Account, refused: str, forced: bool, early: bool, main: bool) -> Result<Account, Failure> needs { std.sys.Fs, Wire, std.sys.Clock, Power } {
     let .Some((a, seen)) = k.look(id) else { return .Err(Failure.disk("missing")) }
     let now = now_ms()
     let policy = k.policy()
     let spurned = refused.bare()
     if a.is_api_key() { return .Err(Failure.disk("api-key")) }
     // Someone got there between this caller's look at the account and its turn.
-    if spurned != "" { if a.access_token() != spurned && a.outer_token() != spurned && a.access_token() != "" { return .Ok(a) } }
-    else if tokens_differ(before, a) && a.has_valid_token(now) { return .Ok(a) }
+    if spurned != "" { if a.access_token() != spurned && a.outer_token() != spurned && a.access_token(main) != "" { return .Ok(a) } }
+    else if tokens_differ(before, a) && a.has_valid_token(now, main) { return .Ok(a) }
     if spurned != "" { a.token_refused(spurned); k.put(a, mut seen) }
     let unsaved = k.unsaved(id, steady_ms())
     // What the provider said before has no bearing on a new token that only has to be written down.
@@ -250,7 +262,7 @@ priv fn Keeper.refresh_alone(k: Keeper, id: str, before: Account, refused: str, 
         }
         if a.provider is .Antigravity && a.standing.next_refresh > now && a.standing.refresh_error is .Some(_) { return .Err(a.last_failure()) }
         // With `lazy`, Google's are never due, and it's requests that renew one which is about to run out.
-        if spurned == "" && a.has_valid_token(now) && !a.is_due(now, policy) && (early || a.ready_for_request(now, policy)) { return .Ok(a) }
+        if spurned == "" && a.has_valid_token(now, main) && !a.is_due(now, policy) && (early || a.ready_for_request(now, policy)) { return .Ok(a) }
     }
     let asks = match unsaved { .Some(u) => u.2, .None => true }
     if asks && !forced {
@@ -261,7 +273,7 @@ priv fn Keeper.refresh_alone(k: Keeper, id: str, before: Account, refused: str, 
         }
     }
     let path = k.folder.real(id)
-    try { with_account(path) { k.refresh_locked(mut a, path, spurned, forced, mut seen) }? } catch {
+    try { with_account(path) { k.refresh_locked(mut a, path, spurned, forced, main, mut seen) }? } catch {
         std.sys.IoError { .. } => {
             let f = Failure.disk("lock")
             if unsaved is .Some(_) { k.put_back(id, f) } else {
@@ -296,7 +308,7 @@ priv fn Account.grants_due(a: Account, now: i64, forced: bool) -> Vec<Grant> {
     out
 }
 
-priv fn Keeper.refresh_locked(k: Keeper, mut a: Account, path: str, spurned: str, forced: bool, mut seen: u64) -> Result<Account, Failure> needs { std.sys.Fs, Wire, std.sys.Clock } {
+priv fn Keeper.refresh_locked(k: Keeper, mut a: Account, path: str, spurned: str, forced: bool, main: bool, mut seen: u64) -> Result<Account, Failure> needs { std.sys.Fs, Wire, std.sys.Clock } {
     let now = now_ms()
     let policy = k.policy()
     let failures: Vec<Failure> = []
@@ -340,8 +352,8 @@ priv fn Keeper.refresh_locked(k: Keeper, mut a: Account, path: str, spurned: str
     if fresh || moved {
         a.renewed(done, policy, failures)
         k.put(a, mut seen)
-        // The sign-in that requests use is the one that matters.
-        for f in failures { if f.siwc == a.uses_siwc() { return .Err(f.clone()) } }
+        // The sign-in that was asked for is the one that matters.
+        for f in failures { if f.siwc == (a.uses_siwc() && !main) { return .Err(f.clone()) } }
         return .Ok(a.clone())
     }
     if failures.len() == 0 { return .Ok(a.clone()) }
@@ -350,6 +362,7 @@ priv fn Keeper.refresh_locked(k: Keeper, mut a: Account, path: str, spurned: str
     let after = a.failed(failures, done, policy, spurned, forced)
     if after.save { save_shut(a, path) }
     k.put(a, mut seen)
+    for f in failures { if f.siwc == (a.uses_siwc() && !main) { return .Err(f.clone()) } }
     .Err(failures[0].clone())
 }
 

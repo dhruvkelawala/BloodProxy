@@ -107,15 +107,28 @@ priv fn World.now(w: World) -> i64 { if w.late { LATE } else { 0 } }
 priv fn file_for(g: accounts.Grant, token: str) -> str {
     let doc = accounts.empty_doc()
     accounts.put_text(mut doc, "type", g.provider().label())
-    accounts.put_text(mut doc, "refresh_token", token)
-    accounts.put_text(mut doc, "access_token", "access-$token")
+    // Codex's second sign-in lives in a section of its own, beside a main one that mustn't be touched.
+    accounts.put_text(mut doc, "refresh_token", if g is .Siwc { MAIN } else { token })
+    accounts.put_text(mut doc, "access_token", "access-${if g is .Siwc { MAIN } else { token }}")
+    if g is .Siwc {
+        let s = accounts.empty_doc()
+        for (k, v) in [("refresh_token", token.clone()), ("access_token", "access-$token"), ("client_id", "issued")] { accounts.put_text(mut s, k, v) }
+        accounts.put(mut doc, "siwc", s)
+    }
     accounts.put_text(mut doc, "note", "kept")
     accounts.render(doc)
 }
 
+const MAIN: str = "main"
+
 pub fn start(g: accounts.Grant) -> World { World { file: file_for(g, "a0") } }
 
-priv fn token_in(text: str) -> str { accounts.field(accounts.parse_doc(text) ?? accounts.empty_doc(), "refresh_token") }
+/// The refresh token of the sign-in that this is about.
+priv fn token_in(text: str) -> str {
+    let doc = accounts.parse_doc(text) ?? accounts.empty_doc()
+    let second = accounts.field(accounts.section(doc, "siwc"), "refresh_token")
+    if second != "" { second } else { accounts.field(doc, "refresh_token") }
+}
 priv fn World.token(w: World) -> str { token_in(w.file) }
 priv fn World.spare(w: World, name: str) -> Option<u64> { w.spares.find_index({ s => s.name == name }) }
 priv fn World.find(w: World, key: str) -> Option<u64> { w.claims.find_index({ c => c.key == key }) }
@@ -361,7 +374,7 @@ impl verify.Model<World, Act> for Machine {
 
     fn check(m: Self, s: World, mut broken: Vec<verify.FailureId>) {
         if s.broken is .Some(law) { broken.push(broke(law)); return }
-        let whole = match accounts.parse_doc(s.file) { .Some(d) => accounts.field(d, "refresh_token") != "" && accounts.field(d, "note") == "kept", .None => false }
+        let whole = match accounts.parse_doc(s.file) { .Some(d) => token_in(s.file) != "" && accounts.field(d, "note") == "kept" && (!(m.grant is .Siwc) || (accounts.field(d, "refresh_token") == MAIN && accounts.field(accounts.section(d, "siwc"), "client_id") == "issued")), .None => false }
         if !whole { broken.push(broke(.FileWhole)) }
         else if s.lock is .None && !s.in_doubt { if undisturbed(m, s) is .Some(law) { broken.push(broke(law)) } }
     }
@@ -390,9 +403,11 @@ priv fn prove(name: str, m: Machine) needs { std.test.Asserts, std.sys.Stdio } {
 test "claude: nor do two sign-ins that come while the file is replaced" { provide { std.sys.Host } { prove("claude, two sign-ins", Machine { grant: .Claude, bounds: Bounds { arrivals: 1, sign_ins: 2, losses: 0, expires: false } }) } }
 @tag("heavy") test "codex: the same" { provide { std.sys.Host } { prove("codex", Machine { grant: .Codex, bounds: Bounds { deaths: 2 } }) } }
 
+@tag("heavy") test "codex's second sign-in: the same, and the main one is never touched" { provide { std.sys.Host } { prove("siwc", Machine { grant: .Siwc, bounds: Bounds { deaths: 2 } }) } }
+
 /// Each planted mistake is found, and as the law it breaks.
-priv fn caught(slip: accounts.Slip, law: Law, bounds: Bounds = Bounds {}) -> verify.BreakVerdict {
-    let proof = explore(Machine { grant: .Claude, slip, bounds }, "slip", 3_000_000)
+priv fn caught(slip: accounts.Slip, law: Law, bounds: Bounds = Bounds {}, grant: accounts.Grant = .Claude) -> verify.BreakVerdict {
+    let proof = explore(Machine { grant, slip, bounds }, "slip", 3_000_000)
     verify.breaks("$slip", proof, op: .Some("refresh"), kind: .Some(.Custom("$law")))
 }
 
@@ -404,6 +419,14 @@ test "every planted mistake about the token is caught" {
         caught(.SkipsMark, .NoReuse),
         caught(.SkipsReceipt, .NoneLost),
         caught(.UsesBeforeSaving, .SavedFirst),
+    ])
+}
+test "and so are the same ones about Codex's second sign-in" {
+    verify.assert_all_break([
+        caught(.ReplaysUnknown, .NoReplay, Bounds {}, .Siwc),
+        caught(.SkipsClaim, .NoReplay, Bounds { deaths: 0, faults: 0 }, .Siwc),
+        caught(.SkipsReceipt, .NoneLost, Bounds {}, .Siwc),
+        caught(.UsesBeforeSaving, .SavedFirst, Bounds {}, .Siwc),
     ])
 }
 test "every planted mistake about the disk is caught" {

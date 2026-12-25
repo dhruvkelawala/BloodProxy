@@ -5,6 +5,7 @@
 namespace upstream
 
 const CODEX_URL: str = "https://chatgpt.com/backend-api/codex"
+const OPENAI_URL: str = "https://api.openai.com/v1"
 
 /// A ChatGPT login for Codex, or an OpenAI key.
 pub struct CodexAccount {
@@ -13,11 +14,23 @@ pub struct CodexAccount {
     /// `free` accounts can't make images.
     pub plan: str = ""
     pub api_key: bool = false
+    /// `token` is from the account's second sign-in, which OpenAI's own API takes, and ChatGPT's Codex doesn't.
+    pub second: bool = false
     pub base_url: str = CODEX_URL
 }
 
 pub fn codex_account(token: str, account_id: str, plan: str) -> CodexAccount {
     CodexAccount { token: token.clone(), account_id: account_id.clone(), plan: plan.clone() }
+}
+
+/// The same account through its second sign-in.
+pub fn CodexAccount.by_second(who: CodexAccount) -> CodexAccount { CodexAccount { second: true, base_url: OPENAI_URL.clone(), ..who.clone() } }
+
+/// Whether a client is one of Codex's own, by the name it gives. Those always use an account's main sign-in.
+pub fn goes_by_codex(headers: Vec<(str, str)>) -> bool {
+    let name = low(header(headers, "User-Agent"))
+    for n in ["codex-desktop", "codex desktop", "codex-rs", "codex_cli_rs", "codex-tui", "codex_exec", "codex-acp", "codex_acp"] { if name.contains(n) { return true } }
+    false
 }
 
 /// How the client asked.
@@ -83,7 +96,7 @@ priv fn keep_includes(mut d: Doc, asked: Json) {
 /// Whether an account reaches ChatGPT's Codex service rather than OpenAI's API or something like it.
 priv fn is_codex_service(who: CodexAccount) -> bool {
     let u = low(who.base_url)
-    !who.api_key || u == "" || u == "https://chatgpt.com/backend-api/codex" || u.starts_with("https://chatgpt.com/backend-api/codex/")
+    (!who.api_key && !who.second) || u == "" || u == "https://chatgpt.com/backend-api/codex" || u.starts_with("https://chatgpt.com/backend-api/codex/")
 }
 
 priv fn without_breakpoints(v: Json) -> Option<std.bytes.Bytes> {
@@ -638,6 +651,14 @@ priv fn claude_cache_key(headers: Vec<(str, str)>, b: Json, model: str) -> str {
     if scope == "" || trim(model) == "" { "" } else { stable_id("cli-proxy-api:codex:claude-code\0${trim(model)}\0$scope") }
 }
 
+/// What the second sign-in's address wants or refuses.
+priv fn for_openai(mut d: Doc, source: Json, model: str, compact: bool) {
+    if compact { delete_all(mut d, ["stream", "store"]) } else { put_bool_if_other(mut d, "store", false); put_bool_if_other(mut d, "stream", true) }
+    collapse_updates(mut d, split_model(model).1 is .Some(_))
+    delete_all(mut d, ["prompt_cache_retention", "prompt_cache_options", "max_completion_tokens", "temperature"])
+    if trim(source.get("instructions").text()) == "" && d.get("instructions").exists() && trim(d.get("instructions").text()) == "" { let _ = Doc.delete(mut d, "instructions") }
+}
+
 /// Rewrites a body already in the Responses dialect the way Go does before sending it to Codex.
 /// `source` is what the client sent, in the dialect `from`.
 pub fn codex_body(mut d: Doc, source: [u8], from: str, model: str, headers: Vec<(str, str)>, who: CodexAccount, shape: CodexShape) fails { Refused } {
@@ -662,8 +683,9 @@ pub fn codex_body(mut d: Doc, source: [u8], from: str, model: str, headers: Vec<
         if shape.stream && delivery != "" { let _ = Doc.put_raw(mut d, "stream_options.reasoning_summary_delivery", delivery) }
         cover_searches(mut d, headers)
     }
-    if !native && !d.get("instructions").has() { let _ = Doc.put(mut d, "instructions", "") }
-    if shape.compact { cover_searches(mut d, headers) } else { offer_images(mut d, headers, model, who) }
+    if who.second { for_openai(mut d, json(source), model, shape.compact) }
+    else if !native && !d.get("instructions").has() { let _ = Doc.put(mut d, "instructions", "") }
+    if shape.compact { cover_searches(mut d, headers) } else if !who.second { offer_images(mut d, headers, model, who) }
     if is_lite(headers, d.view()) { put_bool_if_other(mut d, "parallel_tool_calls", false) }
     else if !(d.get("tools").is_array() && d.get("tools").count() > 0) { let _ = Doc.delete(mut d, "parallel_tool_calls") }
     if d.get("tools").is_array() { fix_schemas(mut d, "tools") }
@@ -674,7 +696,7 @@ pub fn codex_body(mut d: Doc, source: [u8], from: str, model: str, headers: Vec<
     if key == "" { key = shape.session.clone() }
     if key != "" { put_if_other(mut d, "prompt_cache_key", key) }
     fix_ids(mut d)
-    if !shape.compact && !who.api_key && (is_lite_model(d.get("model").text()) || is_lite(headers, d.view())) && forces_images(d.view()) {
+    if !shape.compact && !who.api_key && !who.second && (is_lite_model(d.get("model").text()) || is_lite(headers, d.view())) && forces_images(d.view()) {
         fail Refused { message: "request_scoped: Hosted image_generation cannot be forced on this Codex Responses-Lite route. Use /v1/images/generations or /v1/images/edits instead." }
     }
 }
@@ -689,6 +711,13 @@ pub fn codex_headers(client: Vec<(str, str)>, b: Json, who: CodexAccount, shape:
     out.push(("Accept", if shape.compact { "application/json" } else { "text/event-stream" }))
     out.push(("Accept-Encoding", "gzip, deflate, br, zstd"))
     out.push(("Connection", "Keep-Alive"))
+    if who.second {
+        // None of Codex's own headers belong here.
+        let key = b.get("prompt_cache_key").text()
+        if trim(key) != "" { out.push(("session_id", trim(key))); out.push(("X-Client-Request-Id", trim(key))) }
+        if shape.agent != "" { out.push(("User-Agent", shape.agent.clone())) }
+        return out
+    }
     for h in client {
         let name = std.text.ascii_lower_str(trim(h.0))
         let many = name == "x-codex-exclude" || name == "x-codex-exclude-stream-fields"

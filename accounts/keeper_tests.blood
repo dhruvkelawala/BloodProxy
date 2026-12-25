@@ -268,6 +268,49 @@ test "codex's second sign-in is refreshed by itself" {
     }
 }
 
+priv fn two_sign_ins(outer_until: str, siwc_until: str, more: str = "", refresh: str = "r0") needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    setup(.Codex, refresh, outer_until)?
+    let doc = accounts.parse_doc(std.sys.Fs.read_text(path(.Codex))?) ?? accounts.empty_doc()
+    accounts.put(mut doc, "use_siwc", accounts.flag_value(true))
+    accounts.put(mut doc, "siwc", std.json.Value.parse("{\"refresh_token\":\"s0\",\"client_id\":\"issued\",\"access_token\":\"siwc-0\",\"expires_at\":\"$siwc_until\"$more}")?)
+    std.sys.write_text(path(.Codex), accounts.render(doc))?
+}
+test "codex: each request gets the token of the sign-in it needs, and a refused one is renewed once" {
+    let far = "2027-12-24T12:00:00Z"
+    let id = name(.Codex)
+    let both = accounts.fakes.Provider { live: ["r0", "s0"] }
+    provide { std.sys.MemFs, accounts.fakes.Control.Fake(both), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+        two_sign_ins(far, far)?
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        assert k.token(id)? == "siwc-0" && k.token(id, true)? == "access-0" && sent().len() == 0
+        // Whichever was refused is the one that's renewed, and the other stays.
+        assert k.refresh(id, "siwc-0")?.siwc("refresh_token") == "s0+" && sent() == ["s0"]
+        assert k.token(id)? == "siwc-1" && k.token(id, true)? == "access-0"
+        assert k.refresh(id, "access-0", false, false, true)?.refresh_token() == "r0+" && sent() == ["s0", "r0"]
+        // Someone who was late with the news gets the new one.
+        assert k.refresh(id, "siwc-0")?.access_token() == "siwc-1" && k.refresh(id, "access-0", false, false, true)?.access_token(true) == "access-2" && sent().len() == 2
+    }
+    // One of the two can't be renewed, which is no trouble to those who need the other.
+    provide { std.sys.MemFs, accounts.fakes.Control.Fake(accounts.fakes.Provider { live: ["r0"] }), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+        two_sign_ins(GONE, GONE)?
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        assert k.token(id, true)? == "access-1" && (try k.refresh(id, "siwc-0")).is_err()
+    }
+    // Nothing to renew it with: the main one has no refresh token, or OpenAI wants the second left alone.
+    for (more, spurned, main) in [("", "access-0", true), (",\"earliest_refresh_at\":\"$SOON\"", "siwc-0", false)] {
+        provide { std.sys.MemFs, accounts.fakes.Control.Fake(both), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+            two_sign_ins(far, far, more, "")?
+            let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            let r: Result<accounts.Account, accounts.Fault> = try k.refresh(id, spurned, false, false, main)
+            let .Err(f) = r else { assert false; return }
+            assert f.retryable && f.status == 0
+        }
+    }
+}
+
 test "files that aren't accounts are reported and never written to" {
     provide { std.sys.MemFs, accounts.fakes.Control.Fake(accounts.fakes.Provider { live: ["r0"] }), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
         std.sys.Fs.make_dir_all("$DIR/sub")?
