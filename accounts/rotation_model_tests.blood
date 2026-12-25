@@ -5,6 +5,10 @@
 /// it; a process can die before or after what it was doing took effect; the tokens can run out; the owner
 /// can sign in again through a program that ignores the lock, at any moment at all. The provider honours
 /// each refresh token once.
+///
+/// A state holds numbers only. What they stand for is in `Lore`: every text, `Rotation` and `Trade` that
+/// comes about, and what each of them does when it hears something. The shipping code works those out, each
+/// once, in a walk over the same states before the proof. A question `Lore` can't answer breaks the proof.
 namespace accounts.model
 
 @derive(Copy, Eq, Hash, Show)
@@ -21,6 +25,8 @@ pub enum Law {
     NoFalseAlarm,
     /// Unless an answer died with the only process that saw it, an undisturbed refresh gets a live token.
     NoneLost,
+    /// The proof itself is broken: it met something that `Lore` hasn't seen.
+    AllKnown,
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -46,43 +52,48 @@ pub enum Fate {
 @derive(Copy, Eq, Hash, Show)
 pub enum Act { Arrive(u64), Enter(u64), Go(u64, Fate), Die(u64), Expire, SignIn }
 
-@derive(Eq, Hash)
+/// Stands for "none" wherever a number stands for something.
+const NONE: u16 = 65_535
+
+@derive(Copy, Eq, Hash)
 pub enum Caller {
     Away,
     /// Has read the token and waits for the lock.
-    Waiting { held: str },
+    Waiting { held: u16 },
     /// `trade` is the replacement of the file under way, and `mends` the spare files to see to first.
-    Working { r: accounts.Rotation, trade: Option<accounts.Trade>, mends: Vec<str> },
+    Working { r: u16, trade: u16, mends: [u16; 3] },
     /// Has something to finish that the disk wouldn't take or give.
-    Holding { r: accounts.Rotation },
+    Holding { r: u16 },
 }
 
 @derive(Copy, Eq, Hash)
 pub enum Memory { Nothing, JustHeard, Refused }
 
-@derive(Eq, Hash)
-pub struct Claim { pub key: str, pub receipt: str, pub sending: bool = false }
+@derive(Copy, Eq, Hash)
+pub struct Claim { pub key: u16 = NONE, pub receipt: u16 = NONE, pub sending: bool = false }
 
 /// A new text on its way to being the file, or a file that was displaced.
-@derive(Eq, Hash)
-pub struct Spare { pub name: str, pub held: Vec<u8> }
+@derive(Copy, Eq, Hash)
+pub struct Spare { pub name: u16 = NONE, pub held: u16 = NONE }
 
-@derive(Eq, Hash)
+/// Texts and tokens go by their numbers in `Lore`, and a set of tokens has a bit for each.
+@derive(Copy, Eq, Hash)
 pub struct World {
-    pub file: str
-    pub spares: Vec<Spare> = []
+    pub file: u16
+    pub spares: [Spare; 3] = [Spare {}, Spare {}, Spare {}]
     /// Sign-ins put aside under a name the owner sees.
-    pub kept: Vec<str> = []
+    pub kept: u32 = 0
     /// The refresh token last written to the file by a refresh. The owner may have signed in since.
-    pub saved: str = ""
-    pub claims: Vec<Claim> = []
+    pub saved: u16 = NONE
+    /// In the order of their keys.
+    pub claims: [Claim; 5] = [Claim {}, Claim {}, Claim {}, Claim {}, Claim {}]
     /// The refresh token the provider would take now, for each time the owner signed in.
-    pub tips: Vec<str> = ["a0"]
-    pub spent: Vec<str> = []
-    pub doubtful: Vec<str> = []
+    pub tips: [u16; 3] = [NONE, NONE, NONE]
+    pub spent: u32 = 0
+    pub doubtful: u32 = 0
     pub late: bool = false
     pub lock: Option<u64> = .None
-    pub callers: Vec<Caller> = [.Away, .Away]
+    pub callers: [Caller; 2] = [.Away, .Away]
     pub arrivals: u8 = 0
     pub deaths: u8 = 0
     pub losses: u8 = 0
@@ -98,11 +109,16 @@ pub struct World {
 @derive(Copy)
 pub struct Bounds { pub arrivals: u8 = 3, pub deaths: u8 = 1, pub losses: u8 = 1, pub faults: u8 = 1, pub sign_ins: u64 = 1, pub expires: bool = true }
 
+/// What is explored. `apart` keeps the two callers apart, although they're alike, and `lets_both_in` is a
+/// lock that doesn't lock.
 @derive(Copy)
-pub struct Machine { pub grant: accounts.Grant, pub slip: accounts.Slip = .None, pub bounds: Bounds = Bounds {} }
+pub struct Plan { pub grant: accounts.Grant, pub slip: accounts.Slip = .None, pub bounds: Bounds = Bounds {}, pub apart: bool = false, pub lets_both_in: bool = false }
+
+pub struct Machine { pub plan: Plan, pub lore: Lore }
 
 const LATE: i64 = 36_000_000
-priv fn World.now(w: World) -> i64 { if w.late { LATE } else { 0 } }
+
+const MAIN: str = "main"
 
 priv fn file_for(g: accounts.Grant, token: str) -> str {
     let doc = accounts.empty_doc()
@@ -119,295 +135,508 @@ priv fn file_for(g: accounts.Grant, token: str) -> str {
     accounts.render(doc)
 }
 
-const MAIN: str = "main"
-
-pub fn start(g: accounts.Grant) -> World { World { file: file_for(g, "a0") } }
-
 /// The refresh token of the sign-in that this is about.
 priv fn token_in(text: str) -> str {
     let doc = accounts.parse_doc(text) ?? accounts.empty_doc()
     let second = accounts.field(accounts.section(doc, "siwc"), "refresh_token")
     if second != "" { second } else { accounts.field(doc, "refresh_token") }
 }
-priv fn World.token(w: World) -> str { token_in(w.file) }
-priv fn World.spare(w: World, name: str) -> Option<u64> { w.spares.find_index({ s => s.name == name }) }
-priv fn World.find(w: World, key: str) -> Option<u64> { w.claims.find_index({ c => c.key == key }) }
+
+/// Whether a text is a whole account with everything the owner put in it.
+priv fn is_whole(g: accounts.Grant, text: str) -> bool {
+    let .Some(d) = accounts.parse_doc(text) else { return false }
+    token_in(text) != "" && accounts.field(d, "note") == "kept" && (!(g is .Siwc) || (accounts.field(d, "refresh_token") == MAIN && accounts.field(accounts.section(d, "siwc"), "client_id") == "issued"))
+}
+
+// What the numbers stand for.
+
+@derive(Copy, Eq, Hash)
+pub enum Told { Refused, Fresh(u16), Limited, Trouble }
+/// What a rotation hears, with a text by its number.
+@derive(Copy, Eq, Hash)
+pub enum Word { Text(u16), Done, Taken, Overtaken, Failed, Unsure, Answer(Told), NotSent, Unknown }
+@derive(Copy, Eq, Hash)
+pub enum TradeWord { Did, Failed, File(u16) }
+
+/// Something only the shipping code knows.
+@derive(Copy, Eq, Hash)
+pub enum Question {
+    Begin { held: u16 }, Hear { r: u16, word: Word, late: bool }, Resume { r: u16 },
+    Trade { r: u16 }, TradeHear { t: u16, word: TradeWord }, Mend { name: u16, spare: u16, file: u16 },
+    /// The refresh token that a provider gives for one.
+    Next { token: u16 },
+}
+@derive(Copy) pub struct Unlearned { q: Question }
+
+@derive(Copy, Eq) pub enum Kind { Read, Claim, Mark, Look, Ask, Note, Drop, Forget, Save, Rest, Stop }
+@derive(Copy, Eq) pub enum Ending { None, Fresh, Unsaved, Unknown, Other }
+/// What the model has to know of a rotation. `key` is the step's own and `about` the rotation's.
+@derive(Copy)
+pub struct Look { pub kind: Kind, pub key: u16 = NONE, pub about: u16 = NONE, pub token: u16 = NONE, pub receipt: u16 = NONE, pub origin: u16 = NONE, pub gets: u16 = NONE, pub ending: Ending = .None, pub may_ask: bool = false }
+@derive(Copy)
+pub struct TradeLook { pub step: accounts.TradeStep, pub name: u16, pub spare: u16, pub mine: bool }
+
+pub struct Lore {
+    grant: accounts.Grant
+    slip: accounts.Slip
+    texts: Vec<str> = []
+    numbers: Map<str, u16> = Map.new()
+    tokens: Vec<str> = []
+    /// For each text, the token in it, and whether it's a whole account.
+    tokens_in: Vec<u16> = []
+    whole: Vec<bool> = []
+    rotations: Vec<accounts.Rotation> = []
+    rotation_numbers: Map<accounts.Rotation, u16> = Map.new()
+    looks: Vec<Look> = []
+    trades: Vec<accounts.Trade> = []
+    trade_numbers: Map<accounts.Trade, u16> = Map.new()
+    trade_looks: Vec<TradeLook> = []
+    answers: Map<Question, u16> = Map.new()
+    /// The files the owner's sign-ins write, first to last.
+    files: [u16; 3] = [NONE, NONE, NONE]
+    pending: u16 = NONE
+    unsent: u16 = NONE
+}
+
+priv fn Lore.token(mut l: Lore, t: str) -> u16 {
+    if t == "" { return NONE }
+    match l.tokens.find_index({ x => x == t }) { .Some(i) => i.to_u16(), .None => { assert l.tokens.len() < 32; l.tokens.push(t.clone()); (l.tokens.len() - 1).to_u16() } }
+}
+priv fn Lore.text(mut l: Lore, t: str) -> u16 {
+    if l.numbers.lookup(t) is .Some(n) { return n }
+    assert l.texts.len() < NONE.to_u64()
+    let n = l.texts.len().to_u16()
+    l.numbers.insert(t.clone(), n)
+    l.texts.push(t.clone())
+    let token = l.token(token_in(t))
+    l.tokens_in.push(token)
+    l.whole.push(is_whole(l.grant, t))
+    n
+}
+priv fn Lore.rotation(mut l: Lore, r: accounts.Rotation) -> u16 {
+    if l.rotation_numbers.lookup(r) is .Some(n) { return n }
+    assert l.rotations.len() < NONE.to_u64()
+    let look = Look {
+        kind: match r.step { .Read => .Read, .Claim { .. } => .Claim, .Mark { .. } => .Mark, .Look { .. } => .Look, .Ask { .. } => .Ask, .Note { .. } => .Note, .Drop { .. } => .Drop, .Forget { .. } => .Forget, .Save { .. } => .Save, .Rest { .. } => .Rest, .Stop => .Stop },
+        ending: match r.end { .None => .None, .Some(.Fresh) => .Fresh, .Some(.Unsaved { .. }) => .Unsaved, .Some(.Failed(f)) => if f.kind is .Unknown { .Unknown } else { .Other }, _ => .Other },
+        about: l.text(r.key), origin: l.token(r.origin), gets: l.token(accounts.field(r.record(), "refresh_token")), may_ask: r.may_ask(),
+    }
+    match r.step {
+        .Claim { key } | .Mark { key } | .Look { key } | .Drop { key } | .Forget { key } => look.key = l.text(key),
+        .Note { key, receipt } => { look.key = l.text(key); look.receipt = l.text(receipt) },
+        .Ask { token } => look.token = l.token(token),
+        _ => {},
+    }
+    let n = l.rotations.len().to_u16()
+    l.rotation_numbers.insert(r.clone(), n)
+    l.rotations.push(r.clone())
+    l.looks.push(look)
+    n
+}
+priv fn Lore.trade(mut l: Lore, t: accounts.Trade) -> u16 {
+    if l.trade_numbers.lookup(t) is .Some(n) { return n }
+    assert l.trades.len() < NONE.to_u64()
+    let look = TradeLook { step: t.step, name: l.text(t.name()), spare: l.text(std.text.from_utf8_lossy(t.spare)), mine: t.spare == t.text }
+    let n = l.trades.len().to_u16()
+    l.trade_numbers.insert(t.clone(), n)
+    l.trades.push(t.clone())
+    l.trade_looks.push(look)
+    n
+}
+
+priv fn Lore.response(l: Lore, told: Told) -> accounts.Response {
+    match told {
+        .Refused => accounts.Response { status: 400, body: "{\"error\":\"invalid_grant\"}" },
+        .Limited => accounts.Response { status: 429, body: "slow down" },
+        .Trouble => accounts.Response { status: 502, body: "bad gateway" },
+        .Fresh(t) => { let next = l.tokens[t.to_u64()].clone(); accounts.Response { status: 200, body: "{\"access_token\":\"access-$next\",\"refresh_token\":\"$next\",\"expires_in\":3600}" } },
+    }
+}
+
+/// Asks the shipping code.
+priv fn Lore.learn(mut l: Lore, q: Question) {
+    let answer: u16 = match q {
+        .Begin { held } => l.rotation(accounts.Rotation.begin(l.grant, if held == NONE { "" } else { l.tokens[held.to_u64()].clone() }, "", l.slip)),
+        .Resume { r } => { let x = l.rotations[r.to_u64()].clone(); x.resume(); l.rotation(x) },
+        .Hear { r, word, late } => {
+            let x = l.rotations[r.to_u64()].clone()
+            let heard: accounts.Heard = match word {
+                .Text(n) => .Text(if n == NONE { .None } else { .Some(l.texts[n.to_u64()].clone()) }),
+                .Done => .Done, .Taken => .Taken, .Overtaken => .Overtaken, .Failed => .Failed, .Unsure => .Unsure,
+                .Answer(told) => .Answer(l.response(told)), .NotSent => .Cut(.NotSent), .Unknown => .Cut(.Unknown),
+            }
+            x.hear(heard, if late { LATE } else { 0 })
+            l.rotation(x)
+        },
+        .Trade { r } => match l.rotations[r.to_u64()].step.clone() { .Save { text, over } => { let slip = l.slip; l.trade(accounts.Trade.begin(.Some(std.bytes.of_str(over)), std.bytes.of_str(text), slip)) }, _ => NONE },
+        .TradeHear { t, word } => {
+            let x = l.trades[t.to_u64()].clone()
+            x.hear(match word { .Did => .Did, .Failed => .Failed, .File(n) => .File(if n == NONE { .None } else { .Some(std.bytes.of_str(l.texts[n.to_u64()])) }) })
+            l.trade(x)
+        },
+        .Mend { name, spare, file } => { let t = accounts.Trade.mend(l.texts[name.to_u64()], std.bytes.of_str(l.texts[spare.to_u64()]), .Some(std.bytes.of_str(l.texts[file.to_u64()]))); l.trade(t) },
+        .Next { token } => { let t = l.tokens[token.to_u64()].clone(); l.token("${t[0..1]}${(accounts.parse_int(t[1..t.len()].clone()) ?? 0) + 1}") },
+    }
+    l.answers.insert(q, answer)
+}
+priv fn Lore.ask(l: Lore, q: Question) -> u16 fails { Unlearned } { l.answers.lookup(q) ?? fail Unlearned { q } }
+priv fn Lore.look(l: Lore, r: u16) -> Look { l.looks[r.to_u64()] }
+
+// The world, in numbers.
+
+priv fn has(set: u32, token: u16) -> bool { token != NONE && set & (1u32 << token.to_u32()) != 0 }
+priv fn with(set: u32, token: u16) -> u32 { if token == NONE { set } else { set | (1u32 << token.to_u32()) } }
+
+priv fn World.token(w: World, l: Lore) -> u16 { l.tokens_in[w.file.to_u64()] }
+priv fn World.spare(w: World, name: u16) -> Option<u64> { for i in 0..3u64 { if name != NONE && w.spares[i].name == name { return .Some(i) } }; .None }
+priv fn World.find(w: World, key: u16) -> Option<u64> { for i in 0..5u64 { if key != NONE && w.claims[i].key == key { return .Some(i) } }; .None }
 priv fn World.breaks(mut w: World, law: Law) { if w.broken is .None { w.broken = .Some(law) } }
 
-/// The provider gets a refresh token. `.None` when the answer never comes back.
-priv fn World.serve(mut w: World, token: str, fate: Fate) -> accounts.Response {
-    if w.spent.contains(token) { w.breaks(.NoReuse) }
-    let at = w.tips.find_index({ t => t == token })
-    let .Some(i) = at else { return accounts.Response { status: 400, body: "{\"error\":\"invalid_grant\"}" } }
-    let next = token.clone()
-    if !(fate is .KeepsToken) {
-        let n = accounts.parse_int(token[1..token.len()].clone()) ?? 0
-        next = "${token[0..1]}${n + 1}"
-        w.spent.push(token.clone())
-        w.tips[i] = next.clone()
+/// Claims stay in the order of their keys, since nobody can tell in which order they were made.
+priv fn World.add_claim(mut w: World, c: Claim) {
+    assert w.claims[4].key == NONE
+    let i: u64 = 4
+    while i > 0 && w.claims[i - 1].key > c.key { w.claims[i] = w.claims[i - 1]; i -= 1 }
+    w.claims[i] = c
+}
+priv fn World.drop_claim(mut w: World, at: u64) { for i in at..4 { w.claims[i] = w.claims[i + 1] }; w.claims[4] = Claim {} }
+/// The last one takes its place, as in a list.
+priv fn World.drop_spare(mut w: World, at: u64) {
+    let last: u64 = 2
+    while last > at && w.spares[last].name == NONE { last -= 1 }
+    w.spares[at] = w.spares[last]
+    w.spares[last] = Spare {}
+}
+
+/// The provider gets a refresh token.
+priv fn World.serve(mut w: World, l: Lore, token: u16, fate: Fate) -> Told fails { Unlearned } {
+    if has(w.spent, token) { w.breaks(.NoReuse) }
+    for i in 0..3u64 {
+        if w.tips[i] != token { continue }
+        if fate is .KeepsToken { return .Fresh(token) }
+        let next = l.ask(.Next { token })?
+        w.spent = with(w.spent, token)
+        w.tips[i] = next
+        return .Fresh(next)
     }
-    accounts.Response { status: 200, body: "{\"access_token\":\"access-$next\",\"refresh_token\":\"$next\",\"expires_in\":3600}" }
+    .Refused
 }
 
 /// Does what the caller's rotation asks, to the extent `fate` allows, and says what it hears.
-priv fn World.perform(mut w: World, r: accounts.Rotation, fate: Fate) -> accounts.Heard {
+priv fn World.perform(mut w: World, l: Lore, r: Look, fate: Fate) -> Word fails { Unlearned } {
     let lands = !(fate is .Fails)
-    match r.step {
-        .Read => return if lands { .Text(.Some(w.file.clone())) } else { .Failed },
-        .Look { key } => {
+    match r.kind {
+        .Read => return if lands { .Text(w.file) } else { .Failed },
+        .Look => {
             if !lands { return .Failed }
-            let .Some(i) = w.find(key) else { return .Text(.None) }
-            return .Text(.Some(if w.claims[i].receipt == "" { if w.claims[i].sending { "{\"stage\":\"pending\"}" } else { "{\"stage\":\"unsent\"}" } } else { w.claims[i].receipt.clone() }))
+            let .Some(i) = w.find(r.key) else { return .Text(NONE) }
+            return .Text(if w.claims[i].receipt == NONE { if w.claims[i].sending { l.pending } else { l.unsent } } else { w.claims[i].receipt })
         },
-        .Claim { key } => {
-            if w.find(key) is .Some(_) { return .Taken }
+        .Claim => {
+            if w.find(r.key) is .Some(_) { return .Taken }
             if !lands { return .Failed }
             // A Codex claim counts as sent from the start.
-            let sending = !(r.grant is .Claude)
-            w.claims.push(Claim { key: key.clone(), receipt: "", sending })
+            let sending = !(l.grant is .Claude)
+            w.add_claim(Claim { key: r.key, sending })
             if fate is .Half { if sending { w.in_doubt = true }; return .Unsure }
         },
-        .Mark { key } => {
-            if !(r.grant is .Claude) { return .Done }
-            let .Some(i) = w.find(key) else { return .Failed }
+        .Mark => {
+            if !(l.grant is .Claude) { return .Done }
+            let .Some(i) = w.find(r.key) else { return .Failed }
             if w.claims[i].sending { return .Taken }
             if !lands { return .Failed }
             w.claims[i].sending = true
             if fate is .Half { w.in_doubt = true; return .Unsure }
         },
-        .Ask { token } => {
-            if fate is .Fails { return .Cut(.NotSent) }
-            if w.doubtful.contains(token) { w.breaks(.NoReplay) }
-            if fate is .Limited { return .Answer(accounts.Response { status: 429, body: "slow down" }) }
+        .Ask => {
+            let token = r.token
+            if fate is .Fails { return .NotSent }
+            if has(w.doubtful, token) { w.breaks(.NoReplay) }
+            if fate is .Limited { return .Answer(.Limited) }
             if fate is .TroubleBefore | .TroubleAfter {
-                if fate is .TroubleAfter { let _ = w.serve(token, fate) }
-                w.doubtful.push(token.clone())
+                if fate is .TroubleAfter { let _ = w.serve(l, token, fate)? }
+                w.doubtful = with(w.doubtful, token)
                 w.in_doubt = true
-                return .Answer(accounts.Response { status: 502, body: "bad gateway" })
+                return .Answer(.Trouble)
             }
-            if fate is .LostGoing { w.doubtful.push(token.clone()); w.in_doubt = true; return .Cut(.Unknown) }
-            let answer = w.serve(token, fate)
-            if fate == .LostComing || fate == .DiesAfter { w.doubtful.push(token.clone()); w.in_doubt = true; return .Cut(.Unknown) }
+            if fate is .LostGoing { w.doubtful = with(w.doubtful, token); w.in_doubt = true; return .Unknown }
+            let answer = w.serve(l, token, fate)?
+            if fate == .LostComing || fate == .DiesAfter { w.doubtful = with(w.doubtful, token); w.in_doubt = true; return .Unknown }
             return .Answer(answer)
         },
-        .Note { key, receipt } => if lands { if w.find(key) is .Some(i) { w.claims[i].receipt = receipt.clone() } },
-        .Drop { key } => { if lands { if w.find(key) is .Some(i) { let _ = try w.claims.swap_remove(i) } } else { w.in_doubt = true } },
-        .Forget { key } => { if lands { if w.find(key) is .Some(i) { let _ = try w.claims.swap_remove(i) } } },
-        .Save { .. } | .Rest { .. } | .Stop => {},
+        .Note => if lands { if w.find(r.key) is .Some(i) { w.claims[i].receipt = r.receipt } },
+        .Drop => { if lands { if w.find(r.key) is .Some(i) { w.drop_claim(i) } } else { w.in_doubt = true } },
+        .Forget => if lands { if w.find(r.key) is .Some(i) { w.drop_claim(i) } },
+        .Save | .Rest | .Stop => {},
     }
     if fate == .Fails || fate == .Half { .Failed } else { .Done }
 }
 
 /// Does what a replacement asks, and says what it hears.
-priv fn World.trade(mut w: World, t: accounts.Trade, name: str, fate: Fate) -> accounts.TradeHeard {
+priv fn World.trade(mut w: World, l: Lore, t: TradeLook, name: u16, fate: Fate) -> TradeWord {
     let lands = !(fate is .Fails)
     match t.step {
-        .Look => return if lands { .File(.Some(std.bytes.of_str(w.file))) } else { .Failed },
-        .Check => { if !lands { return .Failed }; return .File(match w.spare(name) { .Some(i) => .Some(w.spares[i].held.clone()), .None => .None }) },
-        .Stage => { if w.spare(name) is .Some(_) { return .Failed }; if lands { w.spares.push(Spare { name: name.clone(), held: t.spare.clone() }) } },
+        .Look => return if lands { .File(w.file) } else { .Failed },
+        .Check => { if !lands { return .Failed }; return .File(match w.spare(name) { .Some(i) => w.spares[i].held, .None => NONE }) },
+        .Stage => {
+            if w.spare(name) is .Some(_) { return .Failed }
+            if lands { let i: u64 = 0; while w.spares[i].name != NONE { i += 1 }; w.spares[i] = Spare { name, held: t.spare } }
+        },
         .Swap => if lands {
             let .Some(i) = w.spare(name) else { return .Failed }
-            let new = std.text.from_utf8_lossy(w.spares[i].held)
-            w.spares[i].held = std.bytes.of_str(w.file)
+            let new = w.spares[i].held
+            w.spares[i].held = w.file
             w.file = new
-            if t.spare == t.text { w.saved = w.token(); w.memory = .Nothing }
+            if t.mine { w.saved = w.token(l); w.memory = .Nothing }
         },
-        .Keep => if lands { if w.spare(name) is .Some(i) { w.kept.push(token_in(std.text.from_utf8_lossy(w.spares[i].held))); let _ = try w.spares.swap_remove(i) } },
-        .Drop => if lands { if w.spare(name) is .Some(i) { let _ = try w.spares.swap_remove(i) } },
+        .Keep => if lands { if w.spare(name) is .Some(i) { w.kept = with(w.kept, l.tokens_in[w.spares[i].held.to_u64()]); w.drop_spare(i) } },
+        .Drop => if lands { if w.spare(name) is .Some(i) { w.drop_spare(i) } },
         .Link | .Rename | .Over(_) => {},
     }
     if fate == .Fails || fate == .Half { .Failed } else { .Did }
 }
 
+priv fn count_of(mends: [u16; 3]) -> u64 { let n: u64 = 0; while n < 3 && mends[n] != NONE { n += 1 }; n }
+
 /// One step for the caller at work.
-priv fn World.advance(mut w: World, m: Machine, i: u64, fate: Fate) {
-    let .Working { r, trade, mends } = std.mem.replace(mut w.callers[i], Caller.Away) else { return }
-    if trade is .None && mends.len() > 0 {
-        let name = mends.swap_remove(0) ?? ""
-        if w.spare(name) is .Some(at) { trade = .Some(accounts.Trade.mend(name, w.spares[at].held, .Some(std.bytes.of_str(w.file)))) }
+priv fn World.advance(mut w: World, l: Lore, i: u64, fate: Fate) fails { Unlearned } {
+    let .Working { r, trade, mends } = w.callers[i] else { return }
+    let n = count_of(mends)
+    if trade == NONE && n > 0 {
+        let name = mends[0]
+        mends[0] = mends[n - 1]
+        mends[n - 1] = NONE
+        n -= 1
+        if w.spare(name) is .Some(at) { trade = l.ask(.Mend { name, spare: w.spares[at].held, file: w.file })? }
         // Which file it's for is part of the state, so that a crash finds it again.
-        if trade is .Some(_) { mends.push(name); w.callers[i] = .Working { r, trade, mends }; return }
+        if trade != NONE { mends[n] = name; w.callers[i] = .Working { r, trade, mends }; return }
     }
-    let saving = r.step is .Save { .. } && mends.len() == 0
-    if trade is .None { if r.step is .Save { text, over } { if mends.len() == 0 { trade = .Some(accounts.Trade.begin(.Some(std.bytes.of_str(over)), std.bytes.of_str(text), m.slip)) } } }
-    let heard: accounts.Heard = .Done
-    if trade is .Some(t) {
-        let now = t.clone()
-        let name = if saving { now.name() } else { mends[mends.len() - 1].clone() }
-        let said = w.trade(now, name, fate)
-        now.hear(said)
-        if fate is .DiesAfter { w.callers[i] = .Working { r, trade: .Some(now), mends }; w.die(i); return }
-        let .Over(end) = now.step else { w.callers[i] = .Working { r, trade: .Some(now), mends }; return }
-        if !saving { let _ = mends.pop() catch { NotFound { .. } => "" }; w.callers[i] = .Working { r, trade: .None, mends }; return }
+    let look = l.look(r)
+    let saving = look.kind is .Save && n == 0
+    if trade == NONE && saving { trade = l.ask(.Trade { r })? }
+    let heard: Word = .Done
+    if trade != NONE {
+        let now = l.trade_looks[trade.to_u64()]
+        let name = if saving { now.name } else { mends[n - 1] }
+        let said = w.trade(l, now, name, fate)
+        let next = l.ask(.TradeHear { t: trade, word: said })?
+        if fate is .DiesAfter { w.callers[i] = .Working { r, trade: next, mends }; w.die(l, i); return }
+        let .Over(end) = l.trade_looks[next.to_u64()].step else { w.callers[i] = .Working { r, trade: next, mends }; return }
+        if !saving { mends[n - 1] = NONE; w.callers[i] = .Working { r, trade: NONE, mends }; return }
         heard = match end { .Done => .Done, .Overtaken => .Overtaken, .Failed => .Failed }
     } else {
-        heard = w.perform(r, fate)
-        let (asked, wrote) = (r.step is .Ask { .. }, r.step is .Note { .. })
+        heard = w.perform(l, look, fate)?
+        let (asked, wrote) = (look.kind is .Ask, look.kind is .Note)
         if asked { w.memory = if heard is .Answer(_) { .JustHeard } else { .Nothing } }
         else if wrote && !(heard is .Done) && !(w.memory is .Nothing) { w.memory = .Refused }
         else if wrote || w.memory is .JustHeard { w.memory = .Nothing }
-        if fate is .DiesAfter { w.callers[i] = .Working { r, trade: .None, mends }; w.die(i); return }
+        if fate is .DiesAfter { w.callers[i] = .Working { r, trade: NONE, mends }; w.die(l, i); return }
     }
-    let unread = heard is .Failed && (r.step is .Look { .. } || r.step is .Read)
-    r.hear(heard, w.now())
-    if unread { if r.end is .Some(.Failed(f)) { if f.kind is .Unknown { w.breaks(.NoFalseAlarm) } } }
-    w.tell(i, move r)
+    let unread = heard is .Failed && look.kind is .Look | .Read
+    let next = l.ask(.Hear { r, word: heard, late: w.late })?
+    if unread && l.look(next).ending is .Unknown { w.breaks(.NoFalseAlarm) }
+    w.tell(l, i, next)
 }
 
 /// Whoever gets the lock looks after what a crash left before anything else.
-priv fn World.at_work(w: World, r: accounts.Rotation) -> Caller { Caller.Working { r: r.clone(), trade: .None, mends: [s.name.clone() for s in w.spares] } }
+priv fn World.at_work(w: World, r: u16) -> Caller { Caller.Working { r, trade: NONE, mends: [w.spares[0].name, w.spares[1].name, w.spares[2].name] } }
 
 /// A process dies. The token's fate can die with it once the claim is marked: it was about to send it, had
 /// sent it, or was about to say that it hadn't.
-priv fn World.die(mut w: World, i: u64) {
+priv fn World.die(mut w: World, l: Lore, i: u64) {
     let (key, origin, mid) = match w.callers[i] {
-        .Working { r, .. } => (r.key.clone(), r.origin.clone(), r.step is .Mark { .. } || (r.step is .Claim { .. } && !(r.grant is .Claude)) || r.step is .Ask { .. } || r.step is .Drop { .. } || !(w.memory is .Nothing)),
-        .Holding { r } => (r.key.clone(), r.origin.clone(), true), _ => ("", "", false),
+        .Working { r, .. } => { let x = l.look(r); (x.about, x.origin, x.kind is .Mark || (x.kind is .Claim && !(l.grant is .Claude)) || x.kind is .Ask || x.kind is .Drop || !(w.memory is .Nothing)) },
+        .Holding { r } => { let x = l.look(r); (x.about, x.origin, true) }, _ => (NONE, NONE, false),
     }
-    let bare = match w.find(key) { .Some(at) => w.claims[at].receipt == "" && w.claims[at].sending, .None => false }
-    if mid && bare && w.token() == origin { w.in_doubt = true }
+    let bare = match w.find(key) { .Some(at) => w.claims[at].receipt == NONE && w.claims[at].sending, .None => false }
+    if mid && bare && w.token(l) == origin { w.in_doubt = true }
     if w.lock == .Some(i) { w.lock = .None; w.memory = .Nothing }
     w.callers[i] = .Away
 }
 
 /// Lets the caller, who has heard how its step went, leave if it's finished.
-priv fn World.tell(mut w: World, i: u64, move r: accounts.Rotation) {
-    if !(r.step is .Stop) { w.callers[i] = .Working { r, trade: .None, mends: [] }; return }
-    w.lock = .None
+priv fn World.tell(mut w: World, l: Lore, i: u64, r: u16) {
+    let x = l.look(r)
+    if !(x.kind is .Stop) { w.callers[i] = .Working { r, trade: NONE, mends: [NONE, NONE, NONE] }; return }
+    if w.lock == .Some(i) { w.lock = .None }
     w.memory = .Nothing
-    match r.end {
-        .Some(.Fresh) => { if w.saved != accounts.field(r.record(), "refresh_token") { w.breaks(.SavedFirst) }; w.callers[i] = .Away },
-        .Some(.Unsaved { .. }) => w.callers[i] = if r.slip is .DropsUnsaved { .Away } else { .Holding { r } },
-        _ => w.callers[i] = .Away,
-    }
+    w.callers[i] = .Away
+    if x.ending is .Fresh && w.saved != x.gets { w.breaks(.SavedFirst) }
+    if x.ending is .Unsaved && !(l.slip is .DropsUnsaved) { w.callers[i] = .Holding { r } }
 }
 
 priv fn costs(f: Fate) -> (u8, u8, u8) {
     match f { .Fine => (0, 0, 0), .DiesAfter => (1, 0, 0), .LostGoing | .LostComing => (0, 1, 0), _ => (0, 0, 1) }
 }
 
-pub fn step(m: Machine, s: World, a: Act) -> Option<World> {
-    let w = s.clone()
+/// Another go at what a caller holds, or, by mistake, a fresh start.
+priv fn again(l: Lore, r: u16) -> u16 fails { Unlearned } { if l.slip is .StartsOver { l.ask(.Begin { held: NONE })? } else { l.ask(.Resume { r })? } }
+
+pub fn step(p: Plan, l: Lore, s: World, a: Act) -> Option<World> fails { Unlearned } {
+    let w = s
     match a {
-        .Arrive(i) => { w.callers[i] = .Waiting { held: w.token() }; w.arrivals += 1 },
+        .Arrive(i) => { w.callers[i] = .Waiting { held: w.token(l) }; w.arrivals += 1 },
         .Enter(i) => {
-            if !(w.lock is .None) { return .None }
-            w.lock = .Some(i)
-            match std.mem.replace(mut w.callers[i], Caller.Away) {
-                .Waiting { held } => w.callers[i] = w.at_work(accounts.Rotation.begin(m.grant, held, "", m.slip)),
-                .Holding { r } => {
-                    if m.slip is .StartsOver { r = accounts.Rotation.begin(m.grant, "", "", m.slip) } else { if !r.may_ask() { w.memory = .Refused }; r.resume() }
-                    w.callers[i] = w.at_work(r)
-                },
+            if w.lock is .Some(_) && !p.lets_both_in { return .None }
+            if w.lock is .None { w.lock = .Some(i) }
+            match w.callers[i] {
+                .Waiting { held } => w.callers[i] = w.at_work(l.ask(.Begin { held })?),
+                .Holding { r } => { if !(l.slip is .StartsOver) && !l.look(r).may_ask { w.memory = .Refused }; w.callers[i] = w.at_work(again(l, r)?) },
                 _ => return .None,
             }
         },
         .Go(i, fate) => {
-            let (d, l, f) = costs(fate)
-            w.deaths += d; w.losses += l; w.faults += f
-            w.advance(m, i, fate)
+            let (d, n, f) = costs(fate)
+            w.deaths += d; w.losses += n; w.faults += f
+            w.advance(l, i, fate)?
         },
-        .Die(i) => { w.deaths += 1; w.die(i) },
+        .Die(i) => { w.deaths += 1; w.die(l, i) },
         .Expire => w.late = true,
         // The owner's new tokens replace the file, and whatever the old ones were up to no longer matters.
-        .SignIn => { let t = if w.tips.len() == 1 { "b0" } else { "c0" }; w.file = file_for(m.grant, t); w.tips.push(t); w.in_doubt = false },
+        .SignIn => { let n: u64 = if w.tips[1] == NONE { 1 } else { 2 }; w.file = l.files[n]; w.tips[n] = w.token(l); w.in_doubt = false },
     }
+    if !p.apart { w = settled(w) }
     .Some(w)
 }
 
-/// The law broken by a refresh that nothing disturbs, if it doesn't end with a token the provider takes.
-priv fn undisturbed(m: Machine, s: World) -> Option<Law> {
-    let w = s.clone()
-    for i in 0..2u64 {
-        if w.callers[i] is .Holding { .. } {
-            let .Holding { r } = std.mem.replace(mut w.callers[i], Caller.Away) else { return .Some(.NoneLost) }
-            if m.slip is .StartsOver { r = accounts.Rotation.begin(m.grant, "", "", m.slip) } else { r.resume() }
-            finish(mut w, m, i, move r)
-        }
-    }
-    let r = accounts.Rotation.begin(m.grant, "", "", m.slip)
-    finish(mut w, m, 0, move r)
-    let last = w.tips[w.tips.len() - 1].clone()
-    if w.broken is .Some(_) { w.broken } else if w.token() != last && !w.kept.contains(last) { .Some(.NoneLost) } else { .None }
+/// The two callers run the same code on the same files, so two states that differ only in which of them is
+/// which are one. This one stands for both.
+pub fn settled(s: World) -> World {
+    if std.Hash.hash(s.callers[0]) <= std.Hash.hash(s.callers[1]) { return s }
+    World { callers: [s.callers[1], s.callers[0]], lock: match s.lock { .Some(i) => .Some(1 - i), .None => .None }, ..s }
 }
 
-priv fn finish(mut w: World, m: Machine, i: u64, move r: accounts.Rotation) {
+/// The law broken by a refresh that nothing disturbs, if it doesn't end with a token the provider takes.
+/// Whoever holds something finishes it before that, `first` before the other.
+priv fn undisturbed(l: Lore, s: World, first: u64) -> Option<Law> fails { Unlearned } {
+    let w = s
+    for k in 0..2u64 { let i = if k == 0 { first } else { 1 - first }; if w.callers[i] is .Holding { r } { w.finish(l, i, again(l, r)?)? } }
+    w.finish(l, 0, l.ask(.Begin { held: NONE })?)?
+    let last = w.tips[if w.tips[2] != NONE { 2 } else if w.tips[1] != NONE { 1 } else { 0 }]
+    if w.broken is .Some(_) { w.broken } else if w.token(l) != last && !has(w.kept, last) { .Some(.NoneLost) } else { .None }
+}
+priv fn World.finish(mut w: World, l: Lore, i: u64, r: u16) fails { Unlearned } {
     let left: u64 = 120
     w.callers[i] = w.at_work(r)
-    while left > 0 && w.callers[i] is .Working { .. } { w.advance(m, i, .Fine); left -= 1 }
+    while left > 0 && w.callers[i] is .Working { .. } { w.advance(l, i, .Fine)?; left -= 1 }
+}
+
+/// The law a state breaks, if it does.
+priv fn verdict(l: Lore, s: World) -> Option<Law> fails { Unlearned } {
+    if s.broken is .Some(_) { return s.broken }
+    if !l.whole[s.file.to_u64()] { return .Some(.FileWhole) }
+    if !(s.lock is .None) || s.in_doubt { return .None }
+    let law = undisturbed(l, s, 0)?
+    if law is .None && s.callers[0] is .Holding { .. } && s.callers[1] is .Holding { .. } { undisturbed(l, s, 1)? } else { law }
+}
+
+priv fn choices(p: Plan, l: Lore, s: World, mut out: Vec<Act>) {
+    let b = p.bounds
+    if s.broken is .Some(_) { return }
+    for i in 0..2u64 {
+        match s.callers[i] {
+            .Away => if s.arrivals < b.arrivals { out.push(.Arrive(i)) },
+            .Waiting { .. } | .Holding { .. } => if s.lock is .None || p.lets_both_in { out.push(.Enter(i)) },
+            .Working { r, trade, mends } => {
+                let kind = l.look(r).kind
+                out.push(.Go(i, .Fine))
+                // Choosing what to do about a spare file is no step of its own.
+                if trade == NONE && mends[0] != NONE { continue }
+                let (reads, asks, rests) = if trade != NONE { let t = l.trade_looks[trade.to_u64()].step; (t is .Look || t is .Check, false, false) } else { (kind is .Read | .Look, kind is .Ask, kind is .Rest) }
+                if s.faults < b.faults && !rests {
+                    out.push(.Go(i, .Fails))
+                    if asks { for f in [Fate.TroubleBefore, .TroubleAfter, .Limited, .KeepsToken] { out.push(.Go(i, f)) } } else if !reads { out.push(.Go(i, .Half)) }
+                }
+                if s.losses < b.losses && asks { out.push(.Go(i, .LostGoing)); out.push(.Go(i, .LostComing)) }
+                if s.deaths < b.deaths { out.push(.Die(i)); if !reads && !rests { out.push(.Go(i, .DiesAfter)) } }
+            },
+        }
+    }
+    if b.expires && !s.late { out.push(.Expire) }
+    // Whoever signs in through this proxy takes the lock. Go's Claude sign-in doesn't.
+    let sign_ins: u64 = 0
+    for i in 1..3u64 { if s.tips[i] != NONE { sign_ins += 1 } }
+    if sign_ins < b.sign_ins { out.push(.SignIn) }
+}
+
+priv fn begin(l: Lore) -> World { let w = World { file: l.files[0] }; w.tips[0] = w.token(l); w }
+
+/// Walks over every state once, as the proof will, and asks the shipping code whatever comes up. It ends at
+/// the first broken law, where the proof does too.
+pub fn study(p: Plan) -> Machine {
+    let l = Lore { grant: p.grant, slip: p.slip }
+    l.files = [l.text(file_for(p.grant, "a0")), l.text(file_for(p.grant, "b0")), l.text(file_for(p.grant, "c0"))]
+    l.pending = l.text("{\"stage\":\"pending\"}")
+    l.unsent = l.text("{\"stage\":\"unsent\"}")
+    let seen: Set<World> = Set.new()
+    let queue: Vec<World> = [begin(l)]
+    let _ = seen.insert(queue[0])
+    let acts: Vec<Act> = []
+    let at: u64 = 0
+    while at < queue.len() {
+        let s = queue[at]
+        at += 1
+        let law: Option<Law> = .None
+        loop { match try verdict(l, s) { .Ok(v) => { law = v; break }, .Err(e) => l.learn(e.q) } }
+        if law is .Some(_) { break }
+        acts.clear()
+        choices(p, l, s, mut acts)
+        for a in acts { loop { match try step(p, l, s, a) { .Ok(n) => { if n is .Some(w) { if seen.insert(w) { queue.push(w) } }; break }, .Err(e) => l.learn(e.q) } } }
+    }
+    Machine { plan: p, lore: l }
 }
 
 impl verify.Model<World, Act> for Machine {
-    fn init(m: Self, mut out: Vec<World>) { out.push(start(m.grant)) }
-
-    fn actions(m: Self, s: World, mut out: Vec<Act>) {
-        let b = m.bounds
-        if s.broken is .Some(_) { return }
-        for i in 0..2u64 {
-            match s.callers[i] {
-                .Away => if s.arrivals < b.arrivals { out.push(.Arrive(i)) },
-                .Waiting { .. } | .Holding { .. } => if s.lock is .None { out.push(.Enter(i)) },
-                .Working { r, trade, mends } => {
-                    let step = r.step.clone()
-                    out.push(.Go(i, .Fine))
-                    // Choosing what to do about a spare file is no step of its own.
-                    if trade is .None && mends.len() > 0 { continue }
-                    let (reads, asks, rests) = match trade {
-                        .Some(t) => (t.step is .Look || t.step is .Check, false, false),
-                        .None => (step is .Read || step is .Look { .. }, step is .Ask { .. }, step is .Rest { .. }),
-                    }
-                    if s.faults < b.faults && !rests {
-                        out.push(.Go(i, .Fails))
-                        if asks { for f in [Fate.TroubleBefore, .TroubleAfter, .Limited, .KeepsToken] { out.push(.Go(i, f)) } } else if !reads { out.push(.Go(i, .Half)) }
-                    }
-                    if s.losses < b.losses && asks { out.push(.Go(i, .LostGoing)); out.push(.Go(i, .LostComing)) }
-                    if s.deaths < b.deaths { out.push(.Die(i)); if !reads && !rests { out.push(.Go(i, .DiesAfter)) } }
-                },
-            }
-        }
-        if b.expires && !s.late { out.push(.Expire) }
-        // Whoever signs in through this proxy takes the lock. Go's Claude sign-in doesn't.
-        if s.tips.len() <= b.sign_ins { out.push(.SignIn) }
-    }
-
-    fn step(m: Self, s: World, a: Act) -> Option<World> { step(m, s, a) }
-
+    fn init(m: Self, mut out: Vec<World>) { out.push(begin(m.lore)) }
+    fn actions(m: Self, s: World, mut out: Vec<Act>) { choices(m.plan, m.lore, s, mut out) }
+    fn step(m: Self, s: World, a: Act) -> Option<World> { step(m.plan, m.lore, s, a) catch { Unlearned { .. } => { let w = s; w.breaks(.AllKnown); .Some(w) } } }
     fn check(m: Self, s: World, mut broken: Vec<verify.FailureId>) {
-        if s.broken is .Some(law) { broken.push(broke(law)); return }
-        let whole = match accounts.parse_doc(s.file) { .Some(d) => token_in(s.file) != "" && accounts.field(d, "note") == "kept" && (!(m.grant is .Siwc) || (accounts.field(d, "refresh_token") == MAIN && accounts.field(accounts.section(d, "siwc"), "client_id") == "issued")), .None => false }
-        if !whole { broken.push(broke(.FileWhole)) }
-        else if s.lock is .None && !s.in_doubt { if undisturbed(m, s) is .Some(law) { broken.push(broke(law)) } }
+        let law: Option<Law> = verdict(m.lore, s) catch { Unlearned { .. } => .Some(.AllKnown) }
+        if law is .Some(x) { broken.push(broke(x)) }
     }
 }
+impl verify.Symmetric<World> for Machine { fn canonical(_m: Self, s: World) -> World { settled(s) } }
 impl verify.Named<Act> for Machine {
     fn action_name(_m: Self, a: Act) -> str { match a { .Arrive(_) => "arrive", .Enter(_) => "enter", .Go(_, _) => "go", .Die(_) => "die", .Expire => "expire", .SignIn => "sign-in" } }
 }
 
 pub fn broke(law: Law) -> verify.FailureId { verify.FailureId.invariant("refresh", .Custom("$law")) }
 
-pub fn explore(m: Machine, name: str, max: u64) -> verify.Proof<Act> {
-    verify.spec<Machine, World, Act>(m).try_explore(.{ name: name.clone(), max_states: .Some(max) }).verdict
+pub fn explore(p: Plan, name: str, max: u64) -> verify.Proof<Act> {
+    verify.spec<Machine, World, Act>(study(p)).try_explore(.{ name: name.clone(), max_states: .Some(max) }).verdict
 }
 
-priv fn prove(name: str, m: Machine) needs { std.test.Asserts, std.sys.Stdio } {
-    let proof = explore(m, name, 3_000_000)
+priv fn prove(name: str, p: Plan) needs { std.test.Asserts, std.sys.Stdio } {
+    let proof = explore(p, name, 3_000_000)
     if proof is .Proved { stats: .Graph { states, edges, depth, .. } } { std.sys.Stdio.eprintln("  $name: proved over $states states, $edges edges, depth $depth") }
     if proof is .Violated { witness: .Trace { steps, .. }, .. } { for a in steps { std.sys.Stdio.eprintln("    $a") } }
     proof.assert_proved()
 }
 
-@tag("heavy") test "claude: two callers, two crashes, a lost answer and a failing disk never replay a token or lose a login" {
-    provide { std.sys.Host } { prove("claude", Machine { grant: .Claude, bounds: Bounds { deaths: 2 } }) }
+test "claude: two callers, two crashes, a lost answer and a failing disk never replay a token or lose a login" {
+    provide { std.sys.Host } { prove("claude", Plan { grant: .Claude, bounds: Bounds { deaths: 2 } }) }
 }
-@tag("heavy") test "claude: nor do two disk failures at once" { provide { std.sys.Host } { prove("claude, bad disk", Machine { grant: .Claude, bounds: Bounds { faults: 2, arrivals: 2 } }) } }
-test "claude: nor do two sign-ins that come while the file is replaced" { provide { std.sys.Host } { prove("claude, two sign-ins", Machine { grant: .Claude, bounds: Bounds { arrivals: 1, sign_ins: 2, losses: 0, expires: false } }) } }
-@tag("heavy") test "codex: the same" { provide { std.sys.Host } { prove("codex", Machine { grant: .Codex, bounds: Bounds { deaths: 2 } }) } }
+test "claude: nor do two disk failures at once" { provide { std.sys.Host } { prove("claude, bad disk", Plan { grant: .Claude, bounds: Bounds { faults: 2, arrivals: 2 } }) } }
+test "claude: nor do two sign-ins that come while the file is replaced" { provide { std.sys.Host } { prove("claude, two sign-ins", Plan { grant: .Claude, bounds: Bounds { arrivals: 1, sign_ins: 2, losses: 0, expires: false } }) } }
+test "codex: the same" { provide { std.sys.Host } { prove("codex", Plan { grant: .Codex, bounds: Bounds { deaths: 2 } }) } }
+test "codex's second sign-in: the same, and the main one is never touched" { provide { std.sys.Host } { prove("siwc", Plan { grant: .Siwc, bounds: Bounds { deaths: 2 } }) } }
 
-@tag("heavy") test "codex's second sign-in: the same, and the main one is never touched" { provide { std.sys.Host } { prove("siwc", Machine { grant: .Siwc, bounds: Bounds { deaths: 2 } }) } }
+/// `pkg/verify` checks for itself, on every state of a smaller world, that a state and the one that stands
+/// for it can do the same things and break the same laws. It takes up to 32,768 states for that.
+test "the two callers are alike, so one state can stand for both" {
+    provide { std.sys.Host } {
+        for g in [accounts.Grant.Claude, .Codex] {
+            let p = Plan { grant: g, apart: true, bounds: Bounds { arrivals: 2, deaths: 0, sign_ins: 0 } }
+            let v = verify.spec<Machine, World, Act>(study(p)).fold().try_explore(.{ name: "alike", max_states: .Some(3_000_000) }).verdict
+            if v is .Proved { stats: .Graph { states, folded, .. } } { std.sys.Stdio.eprintln("  alike: $states states, $folded folded"); assert folded > 0 }
+            v.assert_proved()
+        }
+    }
+}
 
 /// Each planted mistake is found, and as the law it breaks.
 priv fn caught(slip: accounts.Slip, law: Law, bounds: Bounds = Bounds {}, grant: accounts.Grant = .Claude) -> verify.BreakVerdict {
-    let proof = explore(Machine { grant, slip, bounds }, "slip", 3_000_000)
+    let proof = explore(Plan { grant, slip, bounds }, "slip", 3_000_000)
     verify.breaks("$slip", proof, op: .Some("refresh"), kind: .Some(.Custom("$law")))
 }
 
@@ -439,4 +668,12 @@ test "every planted mistake about the disk is caught" {
         caught(.SavesBlindly, .NoneLost, Bounds { deaths: 0, losses: 0, faults: 0 }),
         caught(.SwapsUnchecked, .NoneLost, Bounds { deaths: 0, losses: 0, faults: 0 }),
     ])
+}
+
+/// A caller that claims nothing is safe while nothing goes wrong and the lock holds. It takes both at work at
+/// once, each at another step, to send a token twice. So a state that forgot how the two differ would hide it.
+test "a mistake that only two different callers can make is caught" {
+    let calm = Plan { grant: .Claude, slip: .SkipsClaim, bounds: Bounds { arrivals: 2, deaths: 0, losses: 0, faults: 0, sign_ins: 0 } }
+    explore(calm, "alone", 3_000_000).assert_proved()
+    verify.assert_all_break([verify.breaks("lets both in", explore(Plan { lets_both_in: true, ..calm }, "both", 3_000_000), op: .Some("refresh"), kind: .Some(.Custom("${Law.NoReuse}")))])
 }
