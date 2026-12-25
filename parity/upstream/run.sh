@@ -38,7 +38,8 @@ fi
 
 echo "== Blood's own tests"
 workspace $work/ws2 hush upstream
-(cd $work/ws2 && blood test upstream | tail -1) || failed+=("Blood's own tests")
+# Optimised, like scripts/check.sh: unoptimised, the longest proofs come too close to 30 s a test.
+(cd $work/ws2 && blood test upstream --release | tail -1) || failed+=("Blood's own tests")
 
 echo "== random input, Go against Blood, $inputs each"
 workspace $work/ws hush upstream upstream_parity

@@ -16,7 +16,7 @@ rsync -a --delete $root/hush/ $work/ws/hush/
 rsync -a --delete --include='*.blood' --exclude='*' $here/ $work/ws/google_parity/
 print 'Workspace { members: ["hush", "google", "google_parity"] }' > $work/ws/workspace.blood
 echo "== the package's own tests"
-cd $work/ws && blood pkg lock > /dev/null && blood check google && blood test google || exit 1
+cd $work/ws && blood pkg lock > /dev/null && blood check google && blood test google --release || exit 1
 rm -f $work/google.dylib
 blood build google_parity --emit cdylib -o $work/google.dylib || exit 1
 
