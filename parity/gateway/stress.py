@@ -427,8 +427,12 @@ def signing_in(a):
     rig = Rig()
     try:
         env = {"PATH": os.environ["PATH"], "HOME": str(rig.dir), "SSL_CERT_FILE": str(rig.dir / "ca.pem")}
+        files = lambda: {f.name: f.read_text() for f in (rig.dir / "auth").glob("*.json")}
+        # The running proxy renews what is due when it starts. Only what `login` changes counts here.
+        last = None
+        while last != (last := files()): time.sleep(2)
         for name in ("claude", "codex", "antigravity"):
-            before = {f.name: f.read_text() for f in (rig.dir / "auth").glob("*.json")}
+            before = files()
             p = subprocess.Popen(["sandbox-exec", "-f", str(judge.SANDBOX), str(BIN), "login", name, "--config", str(rig.config), "--no-browser"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             said, url = "", ""
             while "Waiting for" not in said and (line := p.stdout.readline()): said += line; url = line.strip() if line.startswith("https://") else url
