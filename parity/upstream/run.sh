@@ -6,12 +6,14 @@
 #
 # The Go checkout in build/go/src is never written to: `-overlay` swaps files for these runs only.
 # Nothing reaches the network: Go runs under sandbox-exec with build/go/nonet.sb, against fakes.
-set -eu
+set -eu -o pipefail
 setopt null_glob
 export LC_ALL=C
-root=${0:A:h:h:h}; here=$root/parity/upstream; work=$root/build/upstream; src=$root/build/go/src; src=${src:A}; inputs=${1:-100000}
+root=${0:A:h:h:h}; here=$root/parity/upstream; work=$root/build/upstream; inputs=${1:-100000}
+# Go names a file by its real path, so an overlay written with a symlink in it swaps nothing.
+src=$root/build/go/src; src=${src:A}
 mkdir -p $work/tmp $work/overlay
-failed=0
+failed=()
 
 # A workspace holding only the packages named, so that nobody else's half-done work gets in the way.
 workspace() {
@@ -27,10 +29,14 @@ workspace() {
 }
 setopt extended_glob
 
+if [[ -z ${RUNNER_TEST-} ]]; then
+    echo "== this runner, with steps that fail and tests that never run"
+    python3 $here/runner_test.py || exit 1
+fi
+
 echo "== Blood's own tests"
 workspace $work/ws2 upstream
-(cd $work/ws2 && blood test upstream > $work/own-tests.txt 2>&1) || failed=1
-tail -1 $work/own-tests.txt
+(cd $work/ws2 && blood test upstream | tail -1) || failed+=("Blood's own tests")
 
 echo "== random input, Go against Blood, $inputs each"
 workspace $work/ws upstream upstream_parity
@@ -52,16 +58,17 @@ gomods=$(cd $src && go env GOMODCACHE); gocache=$(cd $src && go env GOCACHE)
 (cd $src && env -i PATH=$PATH HOME=$root/build/go/home TMPDIR=$work/tmp GOTMPDIR=$work/tmp GOMODCACHE="$gomods" GOCACHE="$gocache" \
     GOFLAGS=-mod=readonly GOPROXY=off GOTOOLCHAIN=local BLOOD_N=$inputs CGO_LDFLAGS="$work/upstream.dylib -Wl,-rpath,$work" CGO_LDFLAGS_ALLOW='.*' \
     sandbox-exec -f $root/build/go/nonet.sb go test -vet=off -p 2 -count=1 -timeout 120m -overlay $work/overlay.json -v -run '^(TestJSON|TestBlood)' \
-    ./internal/buildinfo ./internal/runtime/executor/helps ./internal/runtime/executor ./sdk/api/handlers/claude ./sdk/api/handlers/openai) > $work/random.txt 2>&1 || failed=1
-grep -aE '^(--- |ok|FAIL|panic)|compared:' $work/random.txt | sed 's/ *blood_gen.go:[0-9]*: //'
+    ./internal/buildinfo ./internal/runtime/executor/helps ./internal/runtime/executor ./sdk/api/handlers/claude ./sdk/api/handlers/openai) > $work/random.txt 2>&1 || failed+=("random input")
+grep -aE '^(--- |ok|FAIL|panic)|compared:' $work/random.txt | sed 's/ *blood_gen.go:[0-9]*: //' || true
+python3 $here/ran.py $here/go $work/random.txt || failed+=("random input: not every comparison ran")
 
-python3 $here/../ended.py $work/random.txt ./internal/buildinfo ./internal/runtime/executor/helps ./internal/runtime/executor ./sdk/api/handlers/claude ./sdk/api/handlers/openai || failed=1
+python3 $here/../ended.py $work/random.txt ./internal/buildinfo ./internal/runtime/executor/helps ./internal/runtime/executor ./sdk/api/handlers/claude ./sdk/api/handlers/openai || failed+=("random input: a package never finished")
 
 echo "== Go's own tests, answered by Blood"
 $here/own/own.py internal/translator/codex/openai/chat-completions internal/translator/claude/openai/chat-completions internal/translator/codex/claude \
     internal/translator/claude/openai/responses internal/thinking internal/signature internal/client/claude/models internal/client/codex/models \
     internal/runtime/executor/helps 'internal/runtime/executor:claude*_test.go' 'internal/runtime/executor:codex*_test.go' \
-    sdk/api/handlers sdk/api/handlers/claude sdk/api/handlers/openai test || failed=1
+    sdk/api/handlers sdk/api/handlers/claude sdk/api/handlers/openai test || failed+=("Go's own tests")
 
-(( failed )) && { echo "== something failed"; exit 1 }
+(( $#failed )) && { print -l "== failed: "$^failed; exit 1 }
 echo "== all as expected"

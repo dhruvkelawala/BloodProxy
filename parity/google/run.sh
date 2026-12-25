@@ -48,6 +48,8 @@ for pkg in internal/util internal/signature sdk/api/handlers/gemini internal/run
   code=$?
   python3 $here/../ended.py $work/compare.log $pkg || bad=1
   sed -nE 's/^ +blood_compare_test.go:[0-9]+: (.*inputs.*)/\1/p' $work/compare.log
+  # Go counts "no tests to run" as a pass.
+  grep -qE '^--- (PASS|FAIL): TestBloodCompare' $work/compare.log || { echo "  $pkg: no comparison ran"; bad=1; }
   if (( code )); then grep -A4 -E 'blood_compare_test.go:[0-9]+: ' $work/compare.log | cut -c1-900 | head -40; tail -3 $work/compare.log; bad=1; fi
 done
 (( bad )) && echo "== something differs" || echo "== all as expected"
