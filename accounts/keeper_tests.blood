@@ -523,7 +523,10 @@ test "files that aren't accounts are reported and never written to" {
     }
 }
 
-pub layer Dozing: accounts.Power { fn hold_off() -> accounts.Hold { .Yes("the Mac is only half awake") } }
+pub layer Dozing: accounts.Power {
+    fn hold_off() -> accounts.Hold { .Yes("the Mac is only half awake") }
+    fn slept() -> i64 { 0 }
+}
 test "a file can be turned off while somebody notes that it's on" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all(DIR)?
@@ -538,7 +541,10 @@ test "a file can be turned off while somebody notes that it's on" {
 }
 
 /// `pmset` fails, or says something nobody can read.
-pub layer Mute: accounts.Power { fn hold_off() -> accounts.Hold { .Unsure("the Mac's power state is unknown") } }
+pub layer Mute: accounts.Power {
+    fn hold_off() -> accounts.Hold { .Unsure("the Mac's power state is unknown") }
+    fn slept() -> i64 { 0 }
+}
 test "when nobody can say whether the Mac is awake, a timer waits and a request only for a while" {
     provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, Mute } {
         setup(.Claude, "r0", GONE)?
@@ -876,6 +882,29 @@ test "claude: a clock set forward brings no last try before its time" {
         let _ = k.tend()
         Dial.set(WEEK)
         for _i in 0..59 { let _ = k.tend(); assert (try k.refresh(name(.Claude))).is_err() && sent().len() == 1; Dial.turn(accounts.MINUTE) }
+    }
+}
+
+/// What the wall clock is ahead by is what the machine slept.
+pub layer Napping: accounts.Power needs { Dial } {
+    fn hold_off() -> accounts.Hold { .No }
+    fn slept() -> i64 { Dial.wall() - Dial.read() }
+}
+
+test "claude: the time that the machine slept counts for the last try" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, Napping } {
+        // An hour of the access token is left when the answer is lost, and then the lid is closed.
+        setup(.Claude, "r0", SOON)?
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        mishap(.Status(503))
+        let _ = k.tend()
+        Dial.set(30 * accounts.MINUTE)
+        let _ = k.tend()
+        assert (try k.force(name(.Claude))).is_err() && sent().len() == 1
+        Dial.set(8 * accounts.HOUR)
+        for _i in 0..3 { let _ = k.tend(); Dial.turn(accounts.MINUTE) }
+        assert sent() == ["r0", "r0"] && on_disk(.Claude, "refresh_token") == "r0+" && !standing(k).needs_sign_in
     }
 }
 

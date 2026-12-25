@@ -11,8 +11,15 @@ pub enum Hold {
     /// Nobody can say, for this reason. A refresh nobody is waiting for can wait too.
     Unsure(str),
 }
-pub shareable service Power { fn hold_off() -> Hold }
-pub layer Power.Always: Power { fn hold_off() -> Hold { .No } }
+pub shareable service Power {
+    fn hold_off() -> Hold
+    /// How many milliseconds the machine has slept since it started. The steady clock stands still meanwhile.
+    fn slept() -> i64
+}
+pub layer Power.Always: Power {
+    fn hold_off() -> Hold { .No }
+    fn slept() -> i64 { 0 }
+}
 
 /// How long a request goes without its token because nobody can say whether the machine is awake. It's
 /// probably awake: something on it is asking.
@@ -78,6 +85,8 @@ priv fn disk_wait(tries: u32) -> i64 { if tries >= 5 { 30 * SECOND } else { SECO
 
 /// Milliseconds by a clock that nobody can set. It says nothing about the time of day.
 pub fn steady_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+/// The same with the time that the machine slept, for what goes on meanwhile elsewhere, such as a token's life.
+priv fn passed_ms() -> i64 needs { std.sys.Clock, Power } { steady_ms() + Power.slept() }
 
 /// Every login in one folder. There should be one `Keeper` for a folder in a process, for as long as it runs:
 /// a token that the disk won't take lives only here.
@@ -278,7 +287,7 @@ priv fn Keeper.refresh_alone(k: Keeper, id: str, before: Account, refused: str, 
     if spurned != "" { if a.access_token() != spurned && a.outer_token() != spurned && a.access_token(main) != "" { return .Ok(a) } }
     else if tokens_differ(before, a) && a.has_valid_token(now, main) { return .Ok(a) }
     if spurned != "" { a.token_refused(spurned); k.put(a, mut seen) }
-    k.watch(steady_ms(), now)
+    k.watch(passed_ms(), now)
     let unsaved = k.unsaved(id, steady_ms())
     // What the provider said before has no bearing on a new token that only has to be written down.
     if unsaved is .Some((f, due, _)) { if !due && !forced { return .Err(f.clone()) } }
@@ -349,7 +358,7 @@ priv fn Account.can_renew(a: Account, main: bool, now: i64) -> bool {
     else { a.siwc_due(now) is .Some(_) && a.siwc_earliest() <= now && a.siwc("refresh_token") != a.standing.rejected_siwc_refresh }
 }
 
-priv fn Keeper.refresh_locked(k: Keeper, mut a: Account, path: str, spurned: str, forced: bool, main: bool, mut seen: u64) -> Result<Account, Failure> needs { std.sys.Fs, Wire, std.sys.Clock } {
+priv fn Keeper.refresh_locked(k: Keeper, mut a: Account, path: str, spurned: str, forced: bool, main: bool, mut seen: u64) -> Result<Account, Failure> needs { std.sys.Fs, Wire, std.sys.Clock, Power } {
     let now = now_ms()
     let policy = k.policy()
     let failures: Vec<Failure> = []
@@ -456,8 +465,8 @@ priv fn Keeper.pay_receipts(k: Keeper) needs { std.sys.Fs } {
 }
 
 /// Notes when the access tokens run out. Called often enough to see each while the clock is still what it was when the
-/// token came. A Mac's steady clock stands still while it sleeps, so after a night what's left is what was left before.
-priv fn Keeper.watch(k: Keeper, steady: i64, wall: i64) {
+/// token came. Both go by `passed_ms`: a token doesn't last longer because the machine slept.
+priv fn Keeper.watch(k: Keeper, passed: i64, wall: i64) {
     k.book.with_mutex({ mut b =>
         let ends: Vec<(str, i64)> = []
         for a in b.accounts {
@@ -465,7 +474,7 @@ priv fn Keeper.watch(k: Keeper, steady: i64, wall: i64) {
             if end == NEVER || a.outer_token() == "" { continue }
             let key = hash_hex(a.outer_token())
             if ends.any({ e => e.0 == key }) { continue }
-            let at = match b.ends.find_index({ e => e.0 == key }) { .Some(i) => b.ends[i].1, .None => later(steady, later(end, 0 - wall)) }
+            let at = match b.ends.find_index({ e => e.0 == key }) { .Some(i) => b.ends[i].1, .None => later(passed, later(end, 0 - wall)) }
             ends.push((key, at))
         }
         b.ends = ends
@@ -473,12 +482,12 @@ priv fn Keeper.watch(k: Keeper, steady: i64, wall: i64) {
 }
 /// How long an access token still works, and how long the last try of a refresh token has to wait, as far as this
 /// process has seen either begin. Both go by their hashes.
-priv fn Keeper.left(k: Keeper, access: str, refresh: str) -> (Option<i64>, Option<i64>) needs { std.sys.Clock } {
-    let now = steady_ms()
+priv fn Keeper.left(k: Keeper, access: str, refresh: str) -> (Option<i64>, Option<i64>) needs { std.sys.Clock, Power } {
+    let now = passed_ms()
     k.book.with_mutex({ mut b => (left_in(b.ends, access, now), left_in(b.lost, refresh, now)) })
 }
 priv fn left_in(times: Vec<(str, i64)>, key: str, now: i64) -> Option<i64> { match times.find_index({ t => t.0 == key }) { .Some(i) => .Some(std.num.max(later(times[i].1, 0 - now), 0)), .None => .None } }
-priv fn Keeper.note_lost(k: Keeper, key: str, wait: i64) needs { std.sys.Clock } { let at = later(steady_ms(), wait); k.book.with_mutex({ mut b => b.lost.retain({ t => t.0 != key }); b.lost.push((key.clone(), at)) }) }
+priv fn Keeper.note_lost(k: Keeper, key: str, wait: i64) needs { std.sys.Clock, Power } { let at = later(passed_ms(), wait); k.book.with_mutex({ mut b => b.lost.retain({ t => t.0 != key }); b.lost.push((key.clone(), at)) }) }
 /// A token was replaced by a refresh, which is no news to a sign-in that waits to take its place.
 priv fn Keeper.follow(k: Keeper, old: str, new: str) {
     k.book.with_mutex({ mut b =>
@@ -613,7 +622,7 @@ pub fn Keeper.due(k: Keeper, now: i64, only: Option<Provider> = .None) -> Vec<st
 pub fn Keeper.tend(k: Keeper, only: Option<Provider> = .None) -> i64 needs { std.sys.Fs, Wire, std.sys.Clock, Power, std.tasks.Tasks } {
     let before = steady_ms()
     k.mind_the_clock(before, now_ms())
-    k.watch(before, now_ms())
+    k.watch(passed_ms(), now_ms())
     k.pay_receipts()
     let ids = k.due(now_ms(), only)
     for id in k.book.with_mutex({ mut b => let out: Vec<str> = [u.id.clone() for u in b.unsaved if u.next <= before && is_of(u.r.grant.provider(), only)]; out }) { if !ids.contains(id) { ids.push(id.clone()) } }
