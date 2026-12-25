@@ -77,7 +77,7 @@ pub fn serve_turn(job: Job, mut out: Out, k: accounts.Keeper, mut note: Note) ne
     loop {
         match step {
             .Send { send } => {
-                let t = attempt(job, send, mut out, plan, k, mut note)
+                let t = attempt(job, send, mut run, mut out, plan, k, mut note)
                 if t.left { note.why = "client left"; return }
                 let now = gateway.seam.now_ns()
                 Desk.count(send.account, t.report.failure is .None, now)
@@ -90,9 +90,9 @@ pub fn serve_turn(job: Job, mut out: Out, k: accounts.Keeper, mut note: Note) ne
                 }
             },
             .Refresh { account } => step = renew(mut run, account, k),
-            .Check { accounts } => {
+            .Check { probes } => {
                 let answers: Vec<router.Checked> = []
-                for id in accounts { answers.push(usage_again(id, k)) }
+                for p in probes { answers.push(usage_again(p, k)) }
                 step = Desk.checked(mut run, answers, gateway.seam.now_ns())
             },
             .Wait { until, spread } => {
@@ -138,24 +138,25 @@ priv fn renew(mut run: router.Run, id: str, k: accounts.Keeper) -> router.Step n
 const USAGE_URL: str = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1"
 
 /// Whether Claude says an account has usage again. Everyone who asks at once shares one question.
-pub fn usage_again(id: str, k: accounts.Keeper) -> router.Checked needs { Desk, pipe.Bridge, std.sys.Clock } {
-    let ticket = Desk.ask_first(id)
+pub fn usage_again(p: router.Probe, k: accounts.Keeper) -> router.Checked needs { Desk, pipe.Bridge, std.sys.Clock } {
+    let ticket = Desk.ask_first(p)
     if ticket == 0 {
-        let out = match ask_usage(id, k) {
+        let out = match ask_usage(p.account, k) {
             .Ok(yes) => Told { recovered: yes },
             .Err(wait) => Told { failed: true, wait: if wait > 0 { .Some(wait) } else { .None } },
         }
-        Desk.asked(id, out)
-        return checked_of(id, out)
+        Desk.asked(p, out)
+        return checked_of(p, out)
     }
     let end = std.sys.Clock.now() + 6_000_000_000
     while std.sys.Clock.now() < end {
-        if Desk.told(id, ticket) is .Some(c) { return checked_of(id, c) }
+        if Desk.told(p, ticket) is .Some(c) { return checked_of(p, c) }
         std.sys.Clock.sleep(std.time.millis(10))
     }
-    router.Checked { account: id.clone(), failed: true }
+    // Whoever asked will tell the router. This request only waited in vain.
+    router.Checked { account: p.account.clone() }
 }
-priv fn checked_of(id: str, t: Told) -> router.Checked { router.Checked { account: id.clone(), recovered: t.recovered, failed: t.failed, retry_after: t.wait } }
+priv fn checked_of(p: router.Probe, t: Told) -> router.Checked { router.Checked { account: p.account.clone(), number: p.number, recovered: t.recovered, failed: t.failed, retry_after: t.wait } }
 
 /// True or false from the provider, or how many nanoseconds it wants to be left alone.
 priv fn ask_usage(id: str, k: accounts.Keeper) -> Result<bool, i64> needs { Desk, pipe.Bridge, std.sys.Clock } {
@@ -357,7 +358,7 @@ fn read_refusal(provider: str, status: u32, headers: Vec<(str, str)>, body: Vec<
 }
 
 /// Tries one account.
-priv fn attempt(job: Job, send: router.Send, mut out: Out, plan: Plan, k: accounts.Keeper, mut note: Note) -> Tried needs { Around } {
+priv fn attempt(job: Job, send: router.Send, mut run: router.Run, mut out: Out, plan: Plan, k: accounts.Keeper, mut note: Note) -> Tried needs { Around } {
     let .Some(seat) = Desk.seat(send.account) else { return failed(router.failure.Failure { text: "the account was removed", sent: false }) }
     note.account = seat.id.clone()
     note.provider = seat.provider.clone()
@@ -367,7 +368,8 @@ priv fn attempt(job: Job, send: router.Send, mut out: Out, plan: Plan, k: accoun
             .Ok(t) => token = t.clone(),
             .Err(f) => { let provider = match k.get(seat.id) { .Some(a) => a.provider, .None => accounts.Provider.Claude }; return failed(gateway.seam.from_fault(provider, f).0) },
         }
-        if mark_of(token) != seat.mark { if k.get(seat.id) is .Some(a) { Desk.token(seat.id, mark_of(token), renewal_of(a), gateway.seam.now_ns()) } }
+        if mark_of(token) != seat.mark { if k.get(seat.id) is .Some(a) { Desk.token(seat.id, mark_of(a.access_token()), renewal_of(a), gateway.seam.now_ns()) } }
+        Desk.sends(mut run, seat.id, mark_of(token))
     }
     out.trace = "${local_stamp(gateway.seam.now_ns(), true)}-${seat.index}-${job.id}"
     if job.kind is .Count && seat.provider == "codex" { return count_here(job, send, mut out) }

@@ -5,8 +5,9 @@ namespace router.recovery
 const MINUTE: i64 = 60_000_000_000
 const PAUSE: i64 = 15_000_000_000
 
+/// `number` tells one check from the next, so that the answer to an old one isn't taken for a new one's.
 @derive(Eq, Hash, std.Json)
-pub struct Job { pub account: str, running: bool = false, last: i64 = 0, next: i64 = 0, poll: i64 = 0, trouble: i64 = 0, hold: i64 = 0, seen: i64 = 0 }
+pub struct Job { pub account: str, number: u64 = 0, running: bool = false, last: i64 = 0, next: i64 = 0, poll: i64 = 0, trouble: i64 = 0, hold: i64 = 0, seen: i64 = 0 }
 
 /// Resting on a usage limit that a check could lift.
 pub fn candidate(a: router.account.Account, now: i64) -> bool {
@@ -27,16 +28,22 @@ pub fn due(jobs: Vec<Job>, id: str, now: i64) -> bool {
     match find(jobs, id) { .Some(i) => !jobs[i].running && jobs[i].next <= now, .None => true }
 }
 
-/// `seen` is when the account last changed: an answer about an account that changed since says nothing.
-pub fn started(mut jobs: Vec<Job>, id: str, seen: i64, now: i64) {
-    if find(jobs, id) is .None { jobs.push(Job { account: id.clone() }) }
-    let i = find(jobs, id) ?? return
-    if !jobs[i].running { jobs[i].running = true; jobs[i].last = now; jobs[i].seen = seen }
+/// Begins check `number`, or joins the one under way, whose number comes back. `seen` is when the account
+/// last changed: an answer about an account that changed since says nothing.
+pub fn started(mut jobs: Vec<Job>, id: str, number: u64, seen: i64, now: i64) -> u64 {
+    let i = match find(jobs, id) { .Some(i) => i, .None => { jobs.push(Job { account: id.clone() }); jobs.len() - 1 } }
+    if !jobs[i].running { jobs[i].running = true; jobs[i].number = number; jobs[i].last = now; jobs[i].seen = seen }
+    jobs[i].number
 }
 
+/// Whether an answer to check `number` is still waited for. Only the first one is.
+pub fn waits_for(jobs: Vec<Job>, id: str, number: u64) -> bool { match find(jobs, id) { .Some(i) => jobs[i].running && jobs[i].number == number, .None => false } }
 pub fn still(jobs: Vec<Job>, id: str, seen: i64) -> bool { match find(jobs, id) { .Some(i) => jobs[i].seen == seen, .None => false } }
+/// Something happened to the account, so a check under way may speak of the time before. The clock alone
+/// can't tell: two things may happen within one tick of it.
+pub fn overtaken(mut jobs: Vec<Job>, id: str) { if find(jobs, id) is .Some(i) { jobs[i].seen = -1 } }
 
-/// The owner cleared the account's limits, so what earlier checks said is void.
+/// The owner cleared the account's limits or removed it, so what earlier checks said is void.
 pub fn forget(mut jobs: Vec<Job>, id: str) { jobs.retain({ j => j.account != id }) }
 
 /// Notes the answer. The next check is one to three minutes away, or one to fifteen after failures, and
@@ -56,7 +63,7 @@ pub fn finished(mut jobs: Vec<Job>, id: str, recovered: bool, failed: bool, retr
         j.poll = std.num.min(std.num.max(j.poll * 2, MINUTE), 3 * MINUTE)
         wait = j.poll
     }
-    if retry_after is .Some(d) { j.hold = std.num.max(j.hold, now + d); wait = std.num.max(wait, d) }
-    j.next = now + wait
+    if retry_after is .Some(d) { j.hold = std.num.max(j.hold, router.account.plus(now, d)); wait = std.num.max(wait, d) }
+    j.next = router.account.plus(now, wait)
     jobs[i] = j
 }

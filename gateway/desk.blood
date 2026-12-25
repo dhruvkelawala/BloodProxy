@@ -90,22 +90,28 @@ priv struct Rest {
 @derive(Copy, Eq, Hash)
 pub struct Told { pub recovered: bool = false, pub failed: bool = false, pub wait: Option<i64> = .None }
 
-/// The latest question about an account's usage. `number` goes up with each one.
+/// The latest question about an account's usage. `probe` is the router's number for it, and `number` goes up
+/// each time the provider is asked.
 @derive(Eq, Hash)
-pub struct Question { id: str, number: u64 = 0, open: bool = false, answer: Option<Told> = .None }
+pub struct Question { id: str, probe: u64 = 0, number: u64 = 0, open: bool = false, answer: Option<Told> = .None }
 
-pub fn first_to_ask(mut all: Vec<Question>, id: str) -> u64 {
-    let i = match all.find_index({ q => q.id == id }) { .Some(i) => i, .None => { all.push(Question { id: id.clone() }); all.len() - 1 } }
+pub fn first_to_ask(mut all: Vec<Question>, id: str, probe: u64) -> u64 {
+    let i = match all.find_index({ q => q.id == id && q.probe == probe }) { .Some(i) => i, .None => { all.push(Question { id: id.clone(), probe }); all.len() - 1 } }
     if all[i].open { return all[i].number }
     all[i].number += 1
     all[i].open = true
     all[i].answer = .None
     0
 }
-pub fn answered(mut all: Vec<Question>, id: str, answer: Told) { if all.find_index({ q => q.id == id }) is .Some(i) { all[i].open = false; all[i].answer = .Some(answer) } }
+pub fn answered(mut all: Vec<Question>, id: str, probe: u64, answer: Told) {
+    if all.find_index({ q => q.id == id && q.probe == probe }) is .Some(i) { all[i].open = false; all[i].answer = .Some(answer) }
+    // Whoever waits for an answer looks for it within a hundredth of a second, long before this many more.
+    if all.len() > MOST_QUESTIONS { if all.find_index({ q => !q.open }) is .Some(i) { let _old = try all.remove(i) } }
+}
+const MOST_QUESTIONS: u64 = 256
 /// The answer to a question, or to a later one that has been answered since.
-pub fn answer_to(all: Vec<Question>, id: str, ticket: u64) -> Option<Told> {
-    match all.find_index({ q => q.id == id }) { .Some(i) => if all[i].number >= ticket && !all[i].open { all[i].answer } else { .None }, .None => .None }
+pub fn answer_to(all: Vec<Question>, id: str, probe: u64, ticket: u64) -> Option<Told> {
+    match all.find_index({ q => q.id == id && q.probe == probe }) { .Some(i) => if all[i].number >= ticket && !all[i].open { all[i].answer } else { .None }, .None => .None }
 }
 
 const REMEMBERED: u64 = 4096
@@ -139,6 +145,8 @@ pub shareable service Desk {
     /// Tells the router of a token, once, however many saw it change.
     fn token(id: str, mark: str, t: router.account.Renewal, now: i64)
     fn no_token(id: str, trouble: str, why: router.failure.Failure, now: i64)
+    /// Tells the router which token this request goes out with, if the account still has it.
+    fn sends(mut run: router.Run, id: str, mark: str)
     /// Every model on offer, from every account that is on.
     fn offered() -> Vec<upstream.Served>
 
@@ -149,7 +157,7 @@ pub shareable service Desk {
     fn refreshed(mut run: router.Run, id: str, mark: str, t: router.Token, now: i64) -> router.Step
     fn checked(mut run: router.Run, answers: Vec<router.Checked>, now: i64) -> router.Step
     fn resume(mut run: router.Run, now: i64) -> router.Step
-    fn due_checks(now: i64) -> Vec<str>
+    fn due_checks(now: i64) -> Vec<router.Probe>
     fn checked_one(c: router.Checked, now: i64)
     fn own_thread(scope: str, message: str, id: str, now: i64)
     fn own_continuation(scope: str, token: str, id: str, now: i64)
@@ -178,9 +186,9 @@ pub shareable service Desk {
 
     /// 0 for whoever should ask about an account's usage, who then calls `asked`. Anyone else gets the
     /// number of the question under way, to look for its answer with `told`.
-    fn ask_first(id: str) -> u64
-    fn asked(id: str, answer: Told)
-    fn told(id: str, ticket: u64) -> Option<Told>
+    fn ask_first(p: router.Probe) -> u64
+    fn asked(p: router.Probe, answer: Told)
+    fn told(p: router.Probe, ticket: u64) -> Option<Told>
 
     /// True the first time it's called for an account.
     fn first_use(id: str) -> bool
@@ -339,6 +347,11 @@ priv fn put_catalog(mut r: Rest, id: str, c: Option<google.Catalog>, now: i64) {
 priv fn due_catalog(r: Rest, id: str, now: i64) -> bool {
     match r.catalogues.find_index({ c => c.id == id }) { .Some(i) => now - r.catalogues[i].at_ms > CATALOG_MS && now - r.catalogues[i].tried_ms > CATALOG_RETRY_MS, .None => true }
 }
+/// Drops what was kept for accounts that aren't there any more. The same file added again starts afresh.
+priv fn forget_gone(mut r: Rest, all: Vec<Seat>) {
+    r.catalogues.retain({ c => all.any({ s => s.id == c.id }) })
+    r.used.retain({ u => all.any({ s => s.id == u }) })
+}
 priv fn remember_in(mut r: Rest, id: str, signatures: Vec<str>, calls: Vec<(str, str)>) {
     for s in signatures { r.signatures.put(accounts.hash_hex(s), id) }
     for c in calls { r.calls.put(c.0, c.1) }
@@ -381,9 +394,13 @@ pub layer Desk.Live(file: Vec<u8>, first: settings.Settings, ca: str): Desk {
 
     fn seat(id: str) -> Option<Seat> { book.with_mutex({ mut b => match b.at(id) { .Some(i) => Option<Seat>.Some(b.seats[i].clone()), .None => Option<Seat>.None } }) }
     fn seats() -> Vec<Seat> { book.with_mutex({ mut b => b.seats.clone() }) }
-    fn seat_all(all: Vec<Seat>, states: Vec<router.account.Account>, now: i64) { book.with_mutex({ mut b => seat_them(mut b, all, states, now) }) }
+    fn seat_all(all: Vec<Seat>, states: Vec<router.account.Account>, now: i64) {
+        book.with_mutex({ mut b => seat_them(mut b, all, states, now) })
+        rest.with_mutex({ mut r => forget_gone(mut r, all) })
+    }
     fn token(id: str, mark: str, t: router.account.Renewal, now: i64) { book.with_mutex({ mut b => tell_token(mut b, id, mark, t, now) }) }
     fn no_token(id: str, trouble: str, why: router.failure.Failure, now: i64) { book.with_mutex({ mut b => tell_trouble(mut b, id, trouble, why, now) }) }
+    fn sends(mut run: router.Run, id: str, mark: str) { book.with_mutex({ mut b => if b.at(id) is .Some(i) { if b.seats[i].mark == mark { b.router.holds_newest(mut run) } } }) }
     fn offered() -> Vec<upstream.Served> { book.with_mutex({ mut b => offered_by(b) }) }
 
     fn providers(model: str) -> Vec<str> { book.with_mutex({ mut b => b.router.providers(model) }) }
@@ -392,7 +409,7 @@ pub layer Desk.Live(file: Vec<u8>, first: settings.Settings, ca: str): Desk {
     fn refreshed(mut run: router.Run, id: str, mark: str, t: router.Token, now: i64) -> router.Step { book.with_mutex({ mut b => step_refreshed(mut b, mut run, id, mark, t, now) }) }
     fn checked(mut run: router.Run, answers: Vec<router.Checked>, now: i64) -> router.Step { book.with_mutex({ mut b => b.router.checked(mut run, answers, now) }) }
     fn resume(mut run: router.Run, now: i64) -> router.Step { book.with_mutex({ mut b => b.router.resume(mut run, now) }) }
-    fn due_checks(now: i64) -> Vec<str> { book.with_mutex({ mut b => b.router.due_checks(now) }) }
+    fn due_checks(now: i64) -> Vec<router.Probe> { book.with_mutex({ mut b => b.router.due_checks(now) }) }
     fn checked_one(c: router.Checked, now: i64) { book.with_mutex({ mut b => let _ = b.router.checked_one(c, now) }) }
     fn own_thread(scope: str, message: str, id: str, now: i64) { book.with_mutex({ mut b => b.router.own_thread(scope, message, id, now) }) }
     fn own_continuation(scope: str, token: str, id: str, now: i64) { book.with_mutex({ mut b => b.router.own_continuation(scope, token, id, now) }) }
@@ -417,9 +434,9 @@ pub layer Desk.Live(file: Vec<u8>, first: settings.Settings, ca: str): Desk {
     fn foreign(id: str, signatures: Vec<str>) -> Vec<str> { rest.with_mutex({ mut r => foreign_in(r, id, signatures) }) }
     fn signature_of(call: str) -> Option<str> { rest.with_mutex({ mut r => r.calls.get(call) }) }
 
-    fn ask_first(id: str) -> u64 { rest.with_mutex({ mut r => first_to_ask(mut r.questions, id) }) }
-    fn asked(id: str, answer: Told) { rest.with_mutex({ mut r => answered(mut r.questions, id, answer) }) }
-    fn told(id: str, ticket: u64) -> Option<Told> { rest.with_mutex({ mut r => answer_to(r.questions, id, ticket) }) }
+    fn ask_first(p: router.Probe) -> u64 { rest.with_mutex({ mut r => first_to_ask(mut r.questions, p.account, p.number) }) }
+    fn asked(p: router.Probe, answer: Told) { rest.with_mutex({ mut r => answered(mut r.questions, p.account, p.number, answer) }) }
+    fn told(p: router.Probe, ticket: u64) -> Option<Told> { rest.with_mutex({ mut r => answer_to(r.questions, p.account, p.number, ticket) }) }
 
     fn first_use(id: str) -> bool { rest.with_mutex({ mut r => if r.used.contains(id) { false } else { r.used.push(id.clone()); true } }) }
     fn note_accounts() { rest.with_mutex({ mut r => r.accounts_changed = true }) }

@@ -45,7 +45,11 @@ pub struct Router {
     pub affinity: router.affinity.Affinity
     /// The number of the last attempt.
     pub clock: u64 = 0
+    /// Above every token version of the accounts removed so far.
+    floor: u64 = 0
     checks: Vec<router.recovery.Job> = []
+    /// The number of the last usage check.
+    checked: u64 = 0
     owners: Vec<Owner> = []
     continued: Vec<Owner> = []
     cursors: Vec<Cursor> = []
@@ -81,6 +85,10 @@ pub struct Ask {
 @derive(Eq, Hash)
 pub struct Send { pub account: str, pub provider: str, pub model: str, pub shown: str = "", pub session: str = "", pub parent: str = "", pub moved: bool = false, pub attempt: u64 = 0 }
 
+/// One question about an account's usage. Requests that wait for the same one hold the same number.
+@derive(Eq, Hash)
+pub struct Probe { pub account: str, pub number: u64 = 0 }
+
 /// The next thing for the caller to do.
 @derive(Eq)
 pub enum Step {
@@ -89,7 +97,7 @@ pub enum Step {
     Refresh { account: str }
     /// Ask the provider whether these accounts have usage again, once for all requests that want to know,
     /// for five seconds at most. Then call `checked`.
-    Check { accounts: Vec<str> }
+    Check { probes: Vec<Probe> }
     /// Call `resume` at `until`, or up to `spread` later so that waiting requests don't all come at once.
     Wait { until: i64, spread: i64 }
     Done
@@ -190,13 +198,19 @@ pub fn Router.put(mut r: Router, a: router.account.Account, now: i64) {
         if a.disabled != was.disabled { r.disable(a.id, a.disabled, now) } else { r.relax(i, now); r.look_at(i, now) }
         return
     }
-    r.accounts.push(a.clone())
+    // The same file may have been here before. Answers still on their way to that one aren't about this one.
+    let fresh = a.clone()
+    fresh.version = std.num.max(a.version, r.floor)
+    fresh.grant = std.num.max(a.grant, r.floor)
+    r.accounts.push(fresh)
     r.accounts.sort_by({ x, y => x.id.cmp(y.id) })
 }
 
 /// Forgets an account and lets its conversations go elsewhere.
 pub fn Router.remove(mut r: Router, id: str, now: i64) {
+    if r.at(id) is .Some(i) { r.floor = std.num.max(r.floor, std.num.max(r.accounts[i].version, r.accounts[i].grant) + 1) }
     r.accounts.retain({ a => a.id != id })
+    router.recovery.forget(mut r.checks, id)
     r.affinity.rotation.forget(id)
     let _n = r.affinity.release_account(id, true, now)
 }
@@ -206,6 +220,7 @@ pub fn Router.disable(mut r: Router, id: str, off: bool, now: i64) {
     let i = r.at(id) ?? return
     let never = r.policy(r.accounts[i]).never_cools
     r.accounts[i].turn(off, r.clock, never, now)
+    router.recovery.overtaken(mut r.checks, id)
     if off { r.affinity.rotation.forget(id) }
     r.look_at(i, now)
 }
@@ -219,19 +234,21 @@ pub fn Router.reset_quota(mut r: Router, id: str, now: i64) {
 }
 
 /// Accounts to ask the provider about in the once-a-minute round. Call `checked_one` with each answer.
-pub fn Router.due_checks(mut r: Router, now: i64) -> Vec<str> {
-    let out: Vec<str> = []
-    for a in r.accounts { if r.config.checks.contains(a.runs_on()) && router.recovery.candidate(a, now) && router.recovery.due(r.checks, a.id, now) { out.push(a.id.clone()) } }
-    for id in out { r.asks(id, now) }
-    out
+pub fn Router.due_checks(mut r: Router, now: i64) -> Vec<Probe> {
+    let ids: Vec<str> = []
+    for a in r.accounts { if r.config.checks.contains(a.runs_on()) && router.recovery.candidate(a, now) && router.recovery.due(r.checks, a.id, now) { ids.push(a.id.clone()) } }
+    r.ask_about(ids, now)
 }
 
-/// One account's usage, as the provider tells it.
-pub struct Checked { pub account: str, pub recovered: bool = false, pub failed: bool = false, pub retry_after: Option<i64> = .None }
+/// One account's usage, as the provider tells it, in answer to the probe with this number. A caller that got
+/// no answer leaves the number at 0, and only looks at what the account has become meanwhile.
+pub struct Checked { pub account: str, pub number: u64 = 0, pub recovered: bool = false, pub failed: bool = false, pub retry_after: Option<i64> = .None }
 
+/// Takes an answer, once however many requests waited for it. True when the account isn't limited any more.
 pub fn Router.checked_one(mut r: Router, c: Checked, now: i64) -> bool {
     let i = r.at(c.account) ?? return false
     let was_open = !r.accounts[i].quota.exceeded
+    if !router.recovery.waits_for(r.checks, c.account, c.number) { return was_open }
     let good = c.recovered && !c.failed && router.recovery.candidate(r.accounts[i], now) && router.recovery.still(r.checks, c.account, r.accounts[i].updated)
     if good { r.accounts[i].reset_quota(r.clock, now); r.look_at(i, now) }
     router.recovery.finished(mut r.checks, c.account, good, c.failed, c.retry_after, now)
@@ -332,8 +349,9 @@ priv fn Router.admit(mut r: Router, mut run: Run, now: i64) -> Step {
     if run.ask.profile is .Some(p) {
         let (id, no) = p.pin(r.accounts, run.providers, run.pin, now)
         if no is .Some(e) {
-            if e.fault.code == "target_unavailable" && !run.asked {
-                let only = p.rules[p.rules.find_index({ x => x.provider == run.providers[0] }) ?? 0].only.clone()
+            let named = p.rules.find_index({ x => x.provider == run.providers[0] })
+            if e.fault.code == "target_unavailable" && !run.asked && named is .Some(n) {
+                let only = p.rules[n].only.clone()
                 let who = router.profile.target(r.accounts, run.providers[0], only, now).0
                 let ids = r.askable(run, who, now)
                 if !ids.is_empty() { run.door = true; return r.check(mut run, ids, now) }
@@ -410,11 +428,18 @@ priv fn Router.askable(r: Router, run: Run, pin: str, now: i64) -> Vec<str> {
     }
     out
 }
-priv fn Router.asks(mut r: Router, id: str, now: i64) { let seen = match r.at(id) { .Some(i) => r.accounts[i].updated, .None => 0 }; router.recovery.started(mut r.checks, id, seen, now) }
+priv fn Router.ask_about(mut r: Router, ids: Vec<str>, now: i64) -> Vec<Probe> {
+    let out: Vec<Probe> = []
+    for id in ids {
+        let i = r.at(id) ?? continue
+        r.checked += 1
+        out.push(Probe { account: id.clone(), number: router.recovery.started(mut r.checks, id, r.checked, r.accounts[i].updated, now) })
+    }
+    out
+}
 priv fn Router.check(mut r: Router, mut run: Run, ids: Vec<str>, now: i64) -> Step {
     run.asked = true
-    for id in ids { r.asks(id, now) }
-    .Check { accounts: ids.clone() }
+    .Check { probes: r.ask_about(ids, now) }
 }
 
 /// The answers to a `Check`.
@@ -487,8 +512,8 @@ priv fn Router.none_left(mut r: Router, mut run: Run, e: router.refusal.Refusal,
 }
 
 priv fn Router.send(mut r: Router, mut run: Run, id: str, now: i64) -> Step {
+    let i = r.at(id) ?? return r.end_round(mut run, router.refusal.error("auth_not_found", NONE_LEFT, 0), now)
     r.clock += 1
-    let i = r.at(id) ?? 0
     let a = r.accounts[i].clone()
     let to = upstream(a, run.ask.model)
     if run.google {
@@ -508,6 +533,10 @@ priv fn Router.send(mut r: Router, mut run: Run, id: str, now: i64) -> Step {
     run.send = Send { account: id.clone(), provider: a.runs_on(), model: to.upstream, shown: if to.force { to.shown } else { "" }, session, parent, moved: run.thread.moved, attempt: r.clock }
     .Send { send: run.send.clone() }
 }
+
+/// The last `Send` is about to go out with the newest token the account has, which may be newer than it was
+/// when the account was chosen. What the provider answers is about that token.
+pub fn Router.holds_newest(r: Router, mut run: Run) { if r.at(run.send.account) is .Some(i) { run.version = r.accounts[i].version; run.grant = r.accounts[i].grant } }
 
 /// The profile checked once more against the account about to be used, or refreshed when there is no `model`.
 priv fn Router.breaks(r: Router, p: router.profile.Profile, run: Run, a: router.account.Account, model: Option<str>, now: i64) -> Option<router.refusal.Refusal> {
@@ -684,7 +713,7 @@ priv fn Router.plain(mut r: Router, run: Run, now: i64) -> Pick {
     let groups: Vec<Vec<router.rotation.Seat>> = []
     let total: u64 = 0
     for p in run.providers { let g = best.clone(); g.retain({ s => s.provider == p }); total += g.len(); groups.push(g) }
-    let pick = groups.find_index({ g => !g.is_empty() }) ?? 0
+    let pick = groups.find_index({ g => !g.is_empty() }) ?? return no(router.refusal.error("auth_not_found", NONE_LEFT, 0))
     if r.affinity.rotation.strategy is .FillFirst { return Pick { account: groups[pick][0].id.clone() } }
     if run.pin == "" && run.providers.len() > 1 {
         let name = "${std.text.join(run.providers, ",")}:$key"
@@ -772,8 +801,14 @@ pub struct Token { pub until: i64 = 0, pub next: i64 = 0, pub rotated: bool = fa
 pub fn Router.refreshed(mut r: Router, mut run: Run, token: Token, now: i64) -> Step {
     if run.over { return .Done }
     if token.failure is .None && !token.quiet {
+        // The account was removed meanwhile, so its new token serves nobody.
+        let .Some(i) = r.at(run.send.account) else {
+            let f = run.held.clone() ?? return .Done
+            run.held = .None
+            return r.judge(mut run, f, now)
+        }
         // Another request that waited for the same refresh has told already.
-        if r.at(run.send.account) is .Some(i) { if r.accounts[i].version > run.version { return r.again(mut run, now) } }
+        if r.accounts[i].version > run.version { return r.again(mut run, now) }
         r.token(run.send.account, router.account.Renewal { until: token.until, next: token.next, rotated: token.rotated }, now)
         return r.again(mut run, now)
     }
@@ -792,6 +827,7 @@ pub fn Router.no_token(mut r: Router, account: str, why: router.failure.Failure,
     let i = r.at(account) ?? return
     let was = r.accounts[i].off()
     r.accounts[i].refresh_failed(why, now)
+    router.recovery.overtaken(mut r.checks, account)
     r.look_at(i, now)
     if !was && r.accounts[i].off() { r.affinity.rotation.forget(account); let _n = r.affinity.release_account(account, false, now) }
 }
@@ -801,6 +837,7 @@ pub fn Router.token(mut r: Router, account: str, t: router.account.Renewal, now:
     let i = r.at(account) ?? return
     let never = r.policy(r.accounts[i]).never_cools
     r.accounts[i].renewed(t, r.clock, never, now)
+    router.recovery.overtaken(mut r.checks, account)
     r.look_at(i, now)
 }
 
@@ -815,6 +852,7 @@ priv fn Router.mark(mut r: Router, mut run: Run, fault: Option<router.fault.Faul
             let about_account = a.runs_on() == GOOGLE && a.can_refresh && run.grant == a.grant && (match fault { .Some(f) => f.terms() || router.google.validation(f.status, f.code, f.message), .None => false })
             if !about_account { return }
         }
+        router.recovery.overtaken(mut r.checks, a.id)
         let p = r.policy(a)
         let o = router.account.Outcome { model: run.send.model.clone(), fault: fault.clone(), retry_after, whole, seq: run.send.attempt, signals: router.failure.rejected_signals(run.send.provider, headers) }
         if !r.accounts[i].record_outcome(o, p, r.clock, now) { return }

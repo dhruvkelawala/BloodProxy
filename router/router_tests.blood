@@ -133,8 +133,8 @@ test "a profile that names one account uses it or nothing" {
     let b = ask("one")
     b.profile = .Some(only)
     let (later, first) = r.begin(b, NOW + SECOND)
-    assert on(first) == "check"
-    let refused = r.checked(mut later, [router.Checked { account: "bob" }], NOW + SECOND)
+    let .Check { probes } = first else { assert false; return }
+    let refused = r.checked(mut later, [router.Checked { account: "bob", number: probes[0].number }], NOW + SECOND)
     assert reply(refused, "openai").status == 503
     assert reply(refused, "openai").body == "{\"error\":{\"code\":\"target_unavailable\",\"field\":\"claude\"}}"
 }
@@ -267,6 +267,126 @@ test "waits and lifetimes longer than time itself last forever instead of ending
     let _t = r.report(mut run, failed(router.failure.Failure { status: 503, text: "down" }), NOW)
     let (_r, step) = r.begin(ask("three"), NOW + SECOND)
     assert on(step) == "fail"
+}
+
+test "numbers no clock can hold don't end the process" {
+    for raw in ["1790000000000", "99999999999999999999", "Fri, 31 Dec 9999 23:59:59 GMT", "Mon, 01 Jan 1700 00:00:00 GMT", "Fri, 01 Jan 0001 00:00:00 GMT", "9999-12-31T23:59:59Z", "1e300", "-1e300", "nan", "inf"] {
+        let h: Vec<router.text.Header> = [router.text.Header { name: "Retry-After", value: raw.clone() }, router.text.Header { name: "Anthropic-Ratelimit-Unified-Status", value: "rejected" }, router.text.Header { name: "Anthropic-Ratelimit-Unified-Reset", value: raw.clone() }]
+        let _p = router.failure.plain(503, h, "", NOW)
+        let body = "{\"error\":{\"type\":\"usage_limit_reached\",\"message\":\"x\",\"resets_at\":${if raw.len() < 12 || raw.starts_with("1") { "1e300" } else { "-1e300" }},\"resets_in_seconds\":1e300}}"
+        for f in [router.failure.claude(429, h, "", 30 * SECOND, NOW), router.failure.codex(429, h, body, NOW), router.failure.codex(503, h, "", NOW)] {
+            let r = house(0)
+            let (run, step) = r.begin(ask("one"), NOW)
+            assert on(step) == "ana"
+            assert on(r.report(mut run, failed(f), NOW)) == "bob"
+            let told = reply(r.report(mut run, failed(f), NOW))
+            assert told.status >= 400
+        }
+        // The same header on a usage check.
+        let r = house(0)
+        let (run, _s) = r.begin(ask("one"), NOW)
+        let _t = r.report(mut run, failed(limit(3_600, true)), NOW)
+        for p in r.due_checks(NOW) { assert !r.checked_one(router.Checked { account: p.account.clone(), number: p.number, failed: true, retry_after: router.failure.retry_after(h, NOW) }, NOW) }
+        assert r.due_checks(NOW + 59 * SECOND).is_empty()
+    }
+}
+test "a header's name may hold anything" {
+    for name in ["\u{e9}t\u{e9}", "x-\u{1F600}", "", "-", "a b"] { let _n = router.text.canonical(name) }
+}
+
+/// One Claude account whose usage is out for an hour.
+priv fn spent() -> router.Router {
+    let r = house(0)
+    r.remove("bob", NOW)
+    let (run, _s) = r.begin(ask("one"), NOW)
+    let _t = r.report(mut run, failed(limit(3_600, true)), NOW)
+    r
+}
+priv fn asked(step: router.Step) -> Vec<router.Probe> { match step { .Check { probes } => probes.clone(), _ => [] } }
+
+test "an account removed while its token was renewed ends the request and not the process" {
+    let refused = failed(router.failure.Failure { status: 401, text: "Invalid bearer token" })
+    for others in [false, true] {
+        let r = house(0)
+        if !others { r.remove("bob", NOW) }
+        let (run, step) = r.begin(ask("one"), NOW)
+        assert on(step) == "ana"
+        assert on(r.report(mut run, refused, NOW)) == "refresh ana"
+        r.remove("ana", NOW)
+        assert on(r.refreshed(mut run, router.Token { rotated: true }, NOW)) == (if others { "bob" } else { "fail" })
+    }
+}
+
+test "a limit counts against the token that was sent, however late it was renewed" {
+    let r = house(0)
+    let (run, step) = r.begin(ask("one"), NOW)
+    assert on(step) == "ana"
+    let (old, _s) = r.begin(router.Ask { pin: "ana", ..ask("two") }, NOW)
+    r.token("ana", router.account.Renewal { until: NOW + 7_200 * SECOND, next: 0, rotated: true }, NOW + SECOND)
+    r.holds_newest(mut run)
+    // This one went out before the renewal, so its answer is about a token nobody uses any more.
+    let _a = r.report(mut old, failed(limit(3_600, true)), NOW + 2 * SECOND)
+    assert !r.accounts[0].quota.exceeded
+    let _b = r.report(mut run, failed(limit(3_600, true)), NOW + 2 * SECOND)
+    assert r.accounts[0].quota.exceeded
+}
+
+test "one failed check counts once, however many requests waited for it" {
+    let r = spent()
+    let (one, first) = r.begin(ask("one"), NOW + SECOND)
+    let (two, second) = r.begin(ask("two"), NOW + SECOND)
+    let p = asked(first)
+    assert p.len() == 1 && p == asked(second)
+    let trouble = router.Checked { account: "ana", number: p[0].number, failed: true }
+    assert on(r.checked(mut one, [trouble.clone()], NOW + 2 * SECOND)) == "fail"
+    assert on(r.checked(mut two, [trouble], NOW + 2 * SECOND)) == "fail"
+    assert r.due_checks(NOW + 61 * SECOND).is_empty()
+    assert r.due_checks(NOW + 62 * SECOND).len() == 1
+}
+
+test "everyone who waited for a good check is served" {
+    let r = spent()
+    let (one, first) = r.begin(ask("one"), NOW + SECOND)
+    let (two, _s) = r.begin(ask("two"), NOW + SECOND)
+    let good = router.Checked { account: "ana", number: asked(first)[0].number, recovered: true }
+    assert on(r.checked(mut one, [good.clone()], NOW + 2 * SECOND)) == "ana"
+    assert on(r.checked(mut two, [good], NOW + 2 * SECOND)) == "ana"
+}
+
+test "an old check's good news doesn't lift a newer limit" {
+    let r = spent()
+    let old = r.due_checks(NOW + SECOND)
+    r.reset_quota("ana", NOW + 2 * SECOND)
+    let (next, again) = r.begin(ask("two"), NOW + 3 * SECOND)
+    assert on(again) == "ana"
+    let _s = r.report(mut next, failed(limit(3_600, true)), NOW + 3 * SECOND)
+    let (_pending, probe) = r.begin(ask("three"), NOW + 4 * SECOND)
+    assert asked(probe)[0].number != old[0].number
+    assert !r.checked_one(router.Checked { account: "ana", number: old[0].number, recovered: true }, NOW + 5 * SECOND)
+    assert r.accounts[0].quota.exceeded
+}
+
+test "an answer to an account that was removed isn't held against the same file added again" {
+    let r = house(0)
+    r.remove("bob", NOW)
+    let (run, step) = r.begin(ask("one"), NOW)
+    assert on(step) == "ana"
+    r.remove("ana", NOW)
+    r.put(account("ana", "claude", ["opus"]), NOW)
+    let _s = r.report(mut run, failed(limit(3_600, true)), NOW)
+    assert serve(mut r, "two", NOW) == "ana"
+}
+
+test "an account that was removed and came back is checked again" {
+    let r = spent()
+    let old = r.due_checks(NOW + SECOND)
+    r.remove("ana", NOW + 2 * SECOND)
+    let _a = r.checked_one(router.Checked { account: "ana", number: old[0].number, failed: true }, NOW + 3 * SECOND)
+    r.put(account("ana", "claude", ["opus"]), NOW + 4 * SECOND)
+    let (next, again) = r.begin(ask("two"), NOW + 5 * SECOND)
+    assert on(again) == "ana"
+    let _s = r.report(mut next, failed(limit(3_600, true)), NOW + 6 * SECOND)
+    assert r.due_checks(NOW + 7 * SECOND).len() == 1
 }
 
 priv fn times(s: str, n: u64) -> str { let out: str = ""; for _i in 0..n { out.push(s) }; out }

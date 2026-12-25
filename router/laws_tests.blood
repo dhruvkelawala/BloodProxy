@@ -22,28 +22,71 @@ pub enum Law {
     NotOff,
     /// Every request ends, with an account's answer or an error.
     Ends,
+    /// A removed account is never sent to, whatever was under way on it.
+    Gone,
+    /// An account that said its usage is out, to the token it has now, isn't sent to until that ends or a
+    /// check begun afterwards says otherwise. A request that waited for a new token goes again, as in Go.
+    Rests,
+    /// A check that says there is usage again puts the account back to work, for all who waited for it.
+    Lifts,
+    /// A limited account is checked again in time: at once at first, and after `n` checks that changed nothing
+    /// within 1, 2, 4, 8 or 15 minutes, however many requests waited for each.
+    Checked,
 }
 
 /// A mistake planted between the router and the rest, to show that its law would be missed.
 @derive(Copy, Eq, Hash, Show)
-pub enum Slip { None, DropsPin, OffersAll, SwapsModel, OpensGoogle, Forgets, KeepsOff, GoesRound }
+pub enum Slip {
+    None, DropsPin, OffersAll, SwapsModel, OpensGoogle, Forgets, KeepsOff, GoesRound
+    /// The account chosen stands even after it is removed.
+    KeepsRemoved,
+    /// The router isn't told that a newer token went out.
+    HidesToken,
+    /// An answer to an old check passes for one to the newest.
+    MixesChecks,
+    /// Good news from a check is dropped.
+    DropsNews,
+    /// A failed check counts once for each request that waited.
+    CountsEach,
+    /// What was being checked outlives the account.
+    KeepsCheck,
+}
 
 @derive(Copy, Eq, Hash, Show)
 pub enum Fate { Fine, ModelLimit, AccountLimit, Refused, Down, Missing, Invalid }
 
 @derive(Copy, Eq, Hash, Show)
-pub enum Act { Ask(u64), Answer(u64, Fate), Renew(u64, bool), Usage(u64, bool), Wake(u64), Pass, Toggle, Idle }
+pub enum Act { Ask(u64), Answer(u64, Fate), Renew(u64, bool), Usage(u64, bool), Wake(u64), Pass, Toggle, Idle
+    /// The token of the account a request goes to is renewed just before it goes out.
+    Early(u64)
+    /// The owner removes the account, and adds the same file again.
+    Remove, Return
+    /// The owner clears the account's limits.
+    Reset
+    /// The once-a-minute round asks, and hears.
+    Round, Hear(u64, bool)
+}
 
 @derive(Copy, Eq, Hash)
 pub enum Phase { Away, Renewing, Checking, Waiting(i64) }
 
 @derive(Eq, Hash)
-pub struct Flight { pub kind: u64, pub run: router.Run, pub phase: Phase, pub on: str = "", pub steps: u32 = 0, pub sent: bool = false, pub again: bool = false }
+pub struct Flight { pub kind: u64, pub run: router.Run, pub phase: Phase, pub on: str = "", pub steps: u32 = 0, pub sent: bool = false, pub again: bool = false
+    /// Which token of its account it went out with and after which clearing of its limits, and the checks it
+    /// waits for.
+    /// `past` is one that went out to an account that was removed since, and `freed` one whose conversation
+    /// that removal let go.
+    pub token: u64 = 0, pub era: u64 = 0, pub past: bool = false, pub freed: bool = false, pub probes: Vec<router.Probe> = [] }
 
 @derive(Eq, Hash)
 pub struct Home { pub kind: u64, pub account: str }
 @derive(Eq, Hash)
 pub struct Trouble { pub account: str, pub until: i64 }
+
+/// A check the provider was asked for: what it said, whether something happened to the account since it was
+/// asked and whether that was a new limit, and whether the owner has made it pointless.
+@derive(Eq, Hash)
+pub struct Query { pub probe: router.Probe, pub round: bool = false, pub said: Option<bool> = .None, pub touched: bool = false, pub limited: bool = false, pub void: bool = false }
 
 @derive(Eq, Hash)
 pub struct World {
@@ -58,11 +101,31 @@ pub struct World {
     /// Until when each account has a known reason not to serve, by what its provider answered.
     pub trouble: Vec<Trouble> = []
     pub off: bool = false
+    /// The rest is about `ana` in the machines where she is alone. `tokens` goes up with each new token, and
+    /// `eras` when her limits are cleared, after which older answers say nothing about them. Then until when
+    /// she is out of usage, and the checks.
+    pub tokens: u64 = 0
+    pub eras: u64 = 0
+    pub out_until: i64 = 0
+    pub queries: Vec<Query> = []
+    /// Checks in a row that changed nothing, and when the last one ended.
+    pub vain: u64 = 0
+    pub vain_at: i64 = 0
+    pub gone: bool = false
+    /// Her token was refused, and no new one has come yet.
+    pub refused: bool = false
+    pub early: u64 = 0
+    pub removed: u64 = 0
+    pub resets: u64 = 0
+    pub rounds: u64 = 0
     pub broken: Option<Law> = .None
 }
 
 @derive(Copy)
-pub struct Machine { pub strategy: router.rotation.Strategy = .RoundRobin, pub sticky: bool = true, pub slip: Slip = .None, pub asks: u64 = 2, pub at_once: u64 = 2, pub kinds: u64 = 31, pub passes: u64 = 1, pub toggles: u64 = 1, pub rounds: i64 = 1, pub fates: u64 = 127 }
+pub struct Machine { pub strategy: router.rotation.Strategy = .RoundRobin, pub sticky: bool = true, pub slip: Slip = .None, pub asks: u64 = 2, pub at_once: u64 = 2, pub kinds: u64 = 31, pub passes: u64 = 1, pub toggles: u64 = 1, pub rounds: i64 = 1, pub fates: u64 = 127
+    /// Only `ana` is there, and how often its token is renewed early, it is removed, its limits are cleared
+    /// and the once-a-minute round comes by.
+    pub alone: bool = false, pub early: u64 = 0, pub removes: u64 = 0, pub resets: u64 = 0, pub checks: u64 = 0 }
 
 const SECOND: i64 = 1_000_000_000
 const START: i64 = 1_000 * SECOND
@@ -115,13 +178,14 @@ priv fn offers(m: Machine, account: str) -> Vec<str> {
 pub fn begin(m: Machine) -> World {
     let config = router.Config { rounds: m.rounds, sticky: m.sticky }
     let r = router.new(config, m.strategy, 3600 * SECOND, "any", [], true)
-    for i in 0..4u64 {
-        let a = router.account.Account { id: ACCOUNTS[i], provider: PROVIDERS[i], offers: offers(m, ACCOUNTS[i]) }
-        if PROVIDERS[i] == "claude" { a.aliases = [router.model.Alias { name: "haiku", alias: "quick" }] }
-        if ACCOUNTS[i] == "bob" { a.account_ref = BOB }
-        r.put(a, START)
-    }
+    for i in 0..(if m.alone { 1u64 } else { 4 }) { r.put(account(m, i), START) }
     World { router: r, now: START }
+}
+priv fn account(m: Machine, i: u64) -> router.account.Account {
+    let a = router.account.Account { id: ACCOUNTS[i], provider: PROVIDERS[i], offers: offers(m, ACCOUNTS[i]) }
+    if PROVIDERS[i] == "claude" { a.aliases = [router.model.Alias { name: "haiku", alias: "quick" }] }
+    if ACCOUNTS[i] == "bob" { a.account_ref = BOB }
+    a
 }
 
 priv fn World.breaks(mut w: World, law: Law) { if w.broken is .None { w.broken = .Some(law) } }
@@ -151,20 +215,71 @@ priv fn World.obey(mut w: World, m: Machine, mut f: Flight, step: router.Step) -
             if send.provider == "antigravity" && f.kind != 4 { w.breaks(.OnlyGoogle) }
             if !may(f.kind, send.account) { w.breaks(.Offered) }
             if w.off && send.account == "ana" && !(f.again && send.account == f.on) { w.breaks(.NotOff) }
+            if w.gone && send.account == "ana" { w.breaks(.Gone) }
+            if m.alone && w.out_until > w.now && !(f.again && send.account == f.on) { w.breaks(.Rests) }
+            f.token = w.tokens
+            f.era = w.eras
             let home = w.home(f.kind)
             if m.sticky && !f.sent && home != "" && home != send.account && w.fit(home) { w.breaks(.Stays) }
             f.on = send.account.clone()
+            f.past = false
             f.sent = true
             f.phase = .Away
             f.again = false
             true
         },
         .Refresh { account } => { f.on = account.clone(); f.phase = .Renewing; true },
-        .Check { accounts } => { f.on = std.text.join(accounts, " "); f.phase = .Checking; true },
+        .Check { probes } => {
+            f.phase = .Checking
+            f.probes = probes.clone()
+            for p in probes { w.asks(p) }
+            true
+        },
         .Wait { until, .. } => { f.phase = .Waiting(until); true },
         .Done | .Fail { .. } => false,
     }
 }
+
+priv fn World.asks(mut w: World, p: router.Probe, round: bool = false) { if w.queries.find_index({ q => q.probe == p }) is .None { w.queries.push(Query { probe: p.clone(), round }) } }
+
+/// The provider's word on a check, the same for everyone who asked at once. The second is whether that has to
+/// put the account back to work.
+priv fn World.says(mut w: World, m: Machine, p: router.Probe, good: bool) -> Option<(router.Checked, bool)> {
+    let i = w.queries.find_index({ q => q.probe == p })?
+    let q = w.queries[i].clone()
+    let fits = !q.touched && !q.void && !w.off && !w.gone && !w.refused
+    let lifts = good && fits && w.out_until > w.now
+    if q.said is .Some(before) {
+        if before != good { return .None }
+        if m.slip is .CountsEach && !good { router.recovery.finished(mut w.router.checks, p.account, false, true, .None, w.now) }
+    } else {
+        w.queries[i].said = .Some(good)
+        // Like the owner's reset, it leaves requests sent before it without a say.
+        if !q.void { if lifts { w.vain = 0; w.eras += 1 } else { w.vain += 1; w.vain_at = w.now } }
+        if good && !q.limited && !q.void { w.out_until = 0 }
+    }
+    let number = p.number
+    if m.slip is .MixesChecks { for j in w.router.checks { number = j.number } }
+    .Some((router.Checked { account: p.account.clone(), number, recovered: good && !(m.slip is .DropsNews), failed: !good }, good && fits))
+}
+/// Lets go of answers nobody waits for any more.
+priv fn World.tidy(mut w: World) {
+    let kept: Vec<Query> = []
+    for q in w.queries { if (q.round && q.said is .None) || w.live.any({ f => f.phase is .Checking && f.probes.contains(q.probe) }) { kept.push(q.clone()) } }
+    w.queries = kept
+}
+priv fn World.touch(mut w: World, limited: bool) { for q in mut w.queries { q.touched = true; if limited { q.limited = true } } }
+/// The owner made what was known of the account's limits void.
+priv fn World.afresh(mut w: World) {
+    w.eras += 1
+    w.out_until = 0
+    w.vain = 0
+    w.vain_at = 0
+    for q in mut w.queries { q.void = true }
+    w.trouble.retain({ t => t.account != "ana" })
+}
+/// How long a limited account may go without a check after `n` that changed nothing.
+priv fn patience(n: u64) -> i64 { let minutes: [i64; 6] = [0, 1, 2, 4, 8, 15]; minutes[std.num.min(n, 5)] * 60 * SECOND }
 
 priv fn World.carry(mut w: World, m: Machine, i: u64, given: Flight, step: router.Step) {
     let f = given.clone()
@@ -216,9 +331,13 @@ pub fn step(m: Machine, from: World, act: Act) -> Option<World> {
         .Idle => {},
         .Answer(i, fate) => {
             let f = w.live[i].clone()
-            if fate is .Fine { w.settle(f.kind, f.on) } else {
+            if fate is .Fine { if !f.freed { w.settle(f.kind, f.on) } } else {
                 if w.home(f.kind) == f.on { w.settle(f.kind, "") }
                 w.hurt(f.on, w.now + grief(fate))
+            }
+            if m.alone && !w.gone && !f.past && f.token == w.tokens {
+                w.touch(fate is .AccountLimit)
+                if fate is .Refused { w.refused = true } else if f.era == w.eras { w.out_until = if fate is .AccountLimit { w.now + 3600 * SECOND } else { 0 } }
             }
             let failure: Option<router.failure.Failure> = if fate is .Fine { .None } else { .Some(answer(fate)) }
             f.again = fate is .Refused
@@ -228,6 +347,8 @@ pub fn step(m: Machine, from: World, act: Act) -> Option<World> {
         .Renew(i, good) => {
             let f = w.live[i].clone()
             if good { w.trouble.retain({ t => t.account != f.on }) }
+            // The first to come back with a new token makes the old one's answers void.
+            if m.alone && !w.gone { if !good { w.refused = true } else if !f.past && f.token == w.tokens { w.tokens += 1; w.touch(false); w.refused = false } }
             let token = if good { router.Token { rotated: true } } else { router.Token { failure: .Some(router.failure.Failure { status: 400, text: "invalid_grant" }) } }
             f.again = true
             let step = w.router.refreshed(mut f.run, token, w.now)
@@ -236,10 +357,45 @@ pub fn step(m: Machine, from: World, act: Act) -> Option<World> {
         .Usage(i, good) => {
             let f = w.live[i].clone()
             let answers: Vec<router.Checked> = []
-            for a in f.on.split(" ") { answers.push(router.Checked { account: a.clone(), recovered: good }) }
+            let lifts = false
+            for p in f.probes { let (c, back) = w.says(m, p, good)?; answers.push(c); lifts = lifts || back }
             f.again = false
             let step = w.router.checked(mut f.run, answers, w.now)
+            if lifts && !(step is .Send { .. }) { w.breaks(.Lifts) }
+            f.probes = []
             w.carry(m, i, f, step)
+        },
+        .Early(i) => {
+            let f = w.live[i].clone()
+            w.early += 1
+            if !w.gone { w.tokens += 1; w.touch(false) }
+            w.router.token("ana", router.account.Renewal { until: 0, next: 0, rotated: false }, w.now)
+            if !(m.slip is .HidesToken) { w.router.holds_newest(mut f.run) }
+            f.token = w.tokens
+            w.live[i] = f
+        },
+        .Remove => {
+            w.removed += 1
+            w.gone = true
+            w.afresh()
+            for k in 0..KINDS { if w.home(k) == "ana" { w.settle(k, "") } }
+            for x in mut w.live { if x.on == "ana" { x.past = true; x.freed = true } }
+            let checks = w.router.checks.clone()
+            if !(m.slip is .KeepsRemoved) { w.router.remove("ana", w.now) }
+            if m.slip is .KeepsCheck { w.router.checks = checks }
+        },
+        .Return => { w.gone = false; w.refused = false; w.afresh(); w.router.put(account(m, 0), w.now) },
+        .Reset => { w.resets += 1; w.afresh(); w.router.reset_quota("ana", w.now) },
+        .Round => {
+            w.rounds += 1
+            let probes = w.router.due_checks(w.now)
+            let under_way = w.queries.any({ q => !q.void && q.said is .None })
+            if w.out_until > w.now && !w.off && !w.gone && !w.refused && !under_way && w.now >= w.vain_at + patience(w.vain) && probes.is_empty() { w.breaks(.Checked) }
+            for p in probes { w.asks(p, true) }
+        },
+        .Hear(k, good) => {
+            let (c, _back) = w.says(m, w.queries[k].probe.clone(), good)?
+            let _open = w.router.checked_one(c, w.now)
         },
         .Wake(i) => {
             let f = w.live[i].clone()
@@ -250,6 +406,7 @@ pub fn step(m: Machine, from: World, act: Act) -> Option<World> {
             w.carry(m, i, f, step)
         },
     }
+    w.tidy()
     .Some(w)
 }
 
@@ -269,6 +426,11 @@ impl verify.Model<World, Act> for Machine {
         }
         if s.passed < m.passes { out.push(.Pass) }
         if s.toggled < m.toggles { out.push(.Toggle) }
+        if s.early < m.early { for i in 0..s.live.len() { if s.live[i].phase is .Away { out.push(.Early(i)) } } }
+        if s.gone { out.push(.Return) } else if s.removed < m.removes { out.push(.Remove) }
+        if s.resets < m.resets && s.out_until > s.now { out.push(.Reset) }
+        if s.rounds < m.checks && s.out_until > s.now { out.push(.Round) }
+        for k in 0..s.queries.len() { if s.queries[k].round && s.queries[k].said is .None { out.push(.Hear(k, true)); out.push(.Hear(k, false)) } }
         // Without this a request that nothing can move on would go unnoticed.
         if s.live.is_empty() { out.push(.Idle) }
     }
@@ -278,7 +440,7 @@ impl verify.Model<World, Act> for Machine {
     fn check(_m: Self, s: World, mut broken: Vec<verify.FailureId>) { if s.broken is .Some(law) { broken.push(verify.FailureId.invariant("router", .Custom("$law"))) } }
 }
 impl verify.Named<Act> for Machine {
-    fn action_name(_m: Self, a: Act) -> str { match a { .Ask(_) => "ask", .Answer(_, _) => "answer", .Renew(_, _) => "renew", .Usage(_, _) => "usage", .Wake(_) => "wake", .Pass => "pass", .Toggle => "toggle", .Idle => "idle" } }
+    fn action_name(_m: Self, a: Act) -> str { match a { .Ask(_) => "ask", .Answer(_, _) => "answer", .Renew(_, _) => "renew", .Usage(_, _) => "usage", .Wake(_) => "wake", .Pass => "pass", .Toggle => "toggle", .Idle => "idle", .Early(_) => "early", .Remove => "remove", .Return => "return", .Reset => "reset", .Round => "round", .Hear(_, _) => "hear" } }
 }
 
 pub fn explore(m: Machine, name: str, max: u64) -> verify.Proof<Act> {
@@ -349,6 +511,25 @@ test "without sticky conversations" {
     provide { std.sys.Host } { prove("not sticky", Machine { sticky: false, rounds: 0, at_once: 1, passes: 0, fates: FINE + REFUSED + MODEL_LIMIT }) }
 }
 
+// One Claude account that runs out of usage, and everything that can bring it back.
+const ALONE: Machine = Machine { alone: true, kinds: OPUS, rounds: 0, toggles: 0, passes: 0, fates: FINE + ACCOUNT_LIMIT }
+
+test "a token renewed just before sending" {
+    provide { std.sys.Host } { prove("early token", Machine { early: 2, asks: 3, ..ALONE }) }
+}
+test "an account that is removed and comes back" {
+    provide { std.sys.Host } { prove("removed", Machine { removes: 1, asks: 3, checks: 1, fates: FINE + ACCOUNT_LIMIT + REFUSED, ..ALONE }) }
+}
+test "requests that share a check" {
+    provide { std.sys.Host } { prove("shared check", Machine { asks: 3, passes: 2, checks: 2, ..ALONE }) }
+}
+test "a check overtaken by the owner and a new limit" {
+    provide { std.sys.Host } { prove("overtaken check", Machine { asks: 3, resets: 1, checks: 2, passes: 1, ..ALONE }) }
+}
+test "removing one of several accounts" {
+    provide { std.sys.Host } { prove("removed, others left", Machine { asks: 2, removes: 1, kinds: OPUS, rounds: 0, toggles: 0, passes: 0, fates: FINE + REFUSED + DOWN }) }
+}
+
 priv fn caught(m: Machine, law: Law) -> verify.BreakVerdict { verify.breaks("${m.slip}", explore(m, "slip", 600_000), op: .Some("router"), kind: .Some(.Custom("$law"))) }
 
 test "a mistake against each law is caught, and as that law" {
@@ -361,5 +542,11 @@ test "a mistake against each law is caught, and as that law" {
         caught(Machine { slip: .Forgets, ..m }, .Stays),
         caught(Machine { slip: .KeepsOff, ..m }, .NotOff),
         caught(Machine { slip: .GoesRound, asks: 1, kinds: OPUS, fates: MODEL_LIMIT, passes: 0, toggles: 0, ..m }, .Ends),
+        caught(Machine { slip: .KeepsRemoved, removes: 1, ..ALONE }, .Gone),
+        caught(Machine { slip: .HidesToken, early: 1, ..ALONE }, .Rests),
+        caught(Machine { slip: .MixesChecks, resets: 1, asks: 4, at_once: 3, ..ALONE }, .Rests),
+        caught(Machine { slip: .DropsNews, ..ALONE }, .Lifts),
+        caught(Machine { slip: .CountsEach, asks: 3, passes: 1, checks: 1, ..ALONE }, .Checked),
+        caught(Machine { slip: .KeepsCheck, removes: 1, asks: 2, checks: 2, ..ALONE }, .Checked),
     ])
 }

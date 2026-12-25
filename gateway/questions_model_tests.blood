@@ -27,14 +27,14 @@ priv fn step(m: Machine, s: World, a: Act) -> Option<World> {
     match a {
         .Come(i) => {
             w.left[i] -= 1
-            let ticket = if m.slip is .AlwaysAsks { 0 } else { gateway.first_to_ask(mut w.book, ID) }
+            let ticket = if m.slip is .AlwaysAsks { 0 } else { gateway.first_to_ask(mut w.book, ID, 1) }
             w.who[i] = if ticket == 0 { .Asking } else { .Waiting { ticket: if m.slip is .TakesOld { 0 } else { ticket }, since: w.answers } }
             if m.slip is .TakesOld && ticket != 0 { if w.book[0].answer is .None && w.answers > 0 { w.book[0].open = false; w.book[0].answer = .Some(gateway.Told { wait: .Some(w.answers.to_i64() - 1) }) } }
         },
-        .Answer(i) => { gateway.answered(mut w.book, ID, gateway.Told { recovered: true, wait: .Some(w.answers.to_i64()) }); w.answers += 1; w.who[i] = .Done },
+        .Answer(i) => { gateway.answered(mut w.book, ID, 1, gateway.Told { recovered: true, wait: .Some(w.answers.to_i64()) }); w.answers += 1; w.who[i] = .Done },
         .Look(i) => {
             let .Waiting { ticket, since } = w.who[i] else { return .None }
-            let .Some(t) = gateway.answer_to(w.book, ID, ticket) else { return .None }
+            let .Some(t) = gateway.answer_to(w.book, ID, 1, ticket) else { return .None }
             if (t.wait ?? 0) < since.to_i64() { w.stale = true }
             w.who[i] = .Done
         },
@@ -49,7 +49,7 @@ impl verify.Model<World, Act> for Machine {
             match s.who[i] {
                 .Idle | .Done => if s.left[i] > 0 { out.push(.Come(i)) },
                 .Asking => out.push(.Answer(i)),
-                .Waiting { ticket, .. } => if gateway.answer_to(s.book, ID, ticket) is .Some(_) { out.push(.Look(i)) },
+                .Waiting { ticket, .. } => if gateway.answer_to(s.book, ID, 1, ticket) is .Some(_) { out.push(.Look(i)) },
             }
         }
         let _ = m
@@ -80,4 +80,15 @@ test "asking twice at once and answering with old news are both caught" {
         verify.breaks("always asks", explore(Machine { slip: .AlwaysAsks }, "always asks"), op: .Some("ask"), kind: .Some(.Custom("${Law.OneAtOnce}"))),
         verify.breaks("takes old", explore(Machine { slip: .TakesOld }, "takes old"), op: .Some("ask"), kind: .Some(.Custom("${Law.Fresh}"))),
     ])
+}
+test "an answer goes only to those who asked that question, and old questions don't pile up" {
+    let all: Vec<gateway.Question> = []
+    assert gateway.first_to_ask(mut all, ID, 1) == 0
+    // The owner cleared the limit and a new one came, so this is another question.
+    assert gateway.first_to_ask(mut all, ID, 2) == 0
+    gateway.answered(mut all, ID, 1, gateway.Told { recovered: true })
+    assert gateway.answer_to(all, ID, 2, 1) is .None
+    assert gateway.answer_to(all, ID, 1, 1) is .Some(_)
+    for n in 3..2_000 { let _t = gateway.first_to_ask(mut all, ID, n); gateway.answered(mut all, ID, n, gateway.Told {}) }
+    assert all.len() < 300 && gateway.answer_to(all, ID, 1_999, 1) is .Some(_)
 }
