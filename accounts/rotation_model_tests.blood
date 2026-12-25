@@ -71,8 +71,9 @@ pub enum Caller {
     Away,
     /// Has read the token and waits for the lock.
     Waiting { held: u16 },
-    /// `trade` is the replacement of the file under way, and `mends` the spare files to see to first.
-    Working { r: u16, trade: u16, mends: [u16; 3] },
+    /// `trade` is the replacement of the file under way, `spare` the name it gave its spare file when it began, and
+    /// `mends` the spare files to see to first.
+    Working { r: u16, trade: u16, spare: u16, mends: [u16; 3] },
     /// Has something to finish that the disk wouldn't take or give.
     Holding { r: u16 },
 }
@@ -471,7 +472,7 @@ priv fn count_of(mends: [u16; 3]) -> u64 { let n: u64 = 0; while n < 3 && mends[
 
 /// One step for the caller at work.
 priv fn World.advance(mut w: World, l: Lore, i: u64, fate: Fate) fails { Unlearned } {
-    let .Working { r, trade, mends } = w.callers[i] else { return }
+    let .Working { r, trade, spare, mends } = w.callers[i] else { return }
     let n = count_of(mends)
     if trade == NONE && n > 0 {
         let name = mends[0]
@@ -480,20 +481,21 @@ priv fn World.advance(mut w: World, l: Lore, i: u64, fate: Fate) fails { Unlearn
         n -= 1
         if w.spare(name) is .Some(at) { trade = l.ask(.Mend { name, spare: w.spares[at].held, file: w.file })? }
         // Which file it's for is part of the state, so that a crash finds it again.
-        if trade != NONE { mends[n] = name; w.callers[i] = .Working { r, trade, mends }; return }
+        if trade != NONE { mends[n] = name; w.callers[i] = .Working { r, trade, spare: NONE, mends }; return }
     }
     let look = l.look(r)
     let saving = look.kind is .Save && n == 0
-    if trade == NONE && saving { trade = l.ask(.Trade { r })? }
+    // Once. What the replacement believes is there may change on the way, and with it the name it would choose.
+    if trade == NONE && saving { trade = l.ask(.Trade { r })?; spare = l.trade_looks[trade.to_u64()].name }
     let heard: Word = .Done
     if trade != NONE {
         let now = l.trade_looks[trade.to_u64()]
-        let name = if saving { now.name } else { mends[n - 1] }
+        let name = if saving { spare } else { mends[n - 1] }
         let said = w.trade(l, now, name, fate)
         let next = l.ask(.TradeHear { t: trade, word: said })?
-        if fate is .DiesAfter { w.callers[i] = .Working { r, trade: next, mends }; w.die(l, i); return }
-        let .Over(end) = l.trade_looks[next.to_u64()].step else { w.callers[i] = .Working { r, trade: next, mends }; return }
-        if !saving { mends[n - 1] = NONE; w.callers[i] = .Working { r, trade: NONE, mends }; return }
+        if fate is .DiesAfter { w.callers[i] = .Working { r, trade: next, spare, mends }; w.die(l, i); return }
+        let .Over(end) = l.trade_looks[next.to_u64()].step else { w.callers[i] = .Working { r, trade: next, spare, mends }; return }
+        if !saving { mends[n - 1] = NONE; w.callers[i] = .Working { r, trade: NONE, spare: NONE, mends }; return }
         heard = match end { .Done => .Done, .Overtaken => .Overtaken, .Failed => .Failed }
     } else {
         heard = w.perform(l, i, look, fate)?
@@ -501,7 +503,7 @@ priv fn World.advance(mut w: World, l: Lore, i: u64, fate: Fate) fails { Unlearn
         if asked { w.memory = if heard is .Answer(_) { .JustHeard } else { .Nothing } }
         else if wrote && !(heard is .Done) && !(w.memory is .Nothing) { w.memory = .Refused }
         else if wrote || w.memory is .JustHeard { w.memory = .Nothing }
-        if fate is .DiesAfter { w.callers[i] = .Working { r, trade: NONE, mends }; w.die(l, i); return }
+        if fate is .DiesAfter { w.callers[i] = .Working { r, trade: NONE, spare: NONE, mends }; w.die(l, i); return }
     }
     let unread = heard is .Failed && look.kind is .Look | .Read
     let next = l.ask(.Hear { r, word: heard, late: w.late })?
@@ -510,7 +512,7 @@ priv fn World.advance(mut w: World, l: Lore, i: u64, fate: Fate) fails { Unlearn
 }
 
 /// Whoever gets the lock looks after what a crash left before anything else.
-priv fn World.at_work(w: World, r: u16) -> Caller { Caller.Working { r, trade: NONE, mends: [w.spares[0].name, w.spares[1].name, w.spares[2].name] } }
+priv fn World.at_work(w: World, r: u16) -> Caller { Caller.Working { r, trade: NONE, spare: NONE, mends: [w.spares[0].name, w.spares[1].name, w.spares[2].name] } }
 
 /// A process dies. The token's fate can die with it once the claim is marked: it was about to send it, had
 /// sent it, or was about to say that it hadn't.
@@ -528,7 +530,7 @@ priv fn World.die(mut w: World, l: Lore, i: u64) {
 /// Lets the caller, who has heard how its step went, leave if it's finished.
 priv fn World.tell(mut w: World, l: Lore, i: u64, r: u16) {
     let x = l.look(r)
-    if !(x.kind is .Stop) { w.callers[i] = .Working { r, trade: NONE, mends: [NONE, NONE, NONE] }; return }
+    if !(x.kind is .Stop) { w.callers[i] = .Working { r, trade: NONE, spare: NONE, mends: [NONE, NONE, NONE] }; return }
     if w.lock == .Some(i) { w.lock = .None }
     w.memory = .Nothing
     w.callers[i] = .Away
@@ -617,7 +619,7 @@ priv fn choices(p: Plan, l: Lore, s: World, mut out: Vec<Act>) {
         match s.callers[i] {
             .Away => if s.arrivals < b.arrivals { out.push(.Arrive(i)) },
             .Waiting { .. } | .Holding { .. } => if s.lock is .None || p.lets_both_in { out.push(.Enter(i)) },
-            .Working { r, trade, mends } => {
+            .Working { r, trade, mends, .. } => {
                 let kind = l.look(r).kind
                 out.push(.Go(i, .Fine))
                 // Choosing what to do about a spare file is no step of its own.
@@ -700,6 +702,28 @@ test "claude: nor do two disk failures at once" { provide { std.sys.Host } { pro
 test "claude: nor do two sign-ins that come while the file is replaced" { provide { std.sys.Host } { prove("claude, two sign-ins", Plan { grant: .Claude, bounds: Bounds { arrivals: 1, sign_ins: 2, losses: 0, expires: 0 } }) } }
 test "codex: the same" { provide { std.sys.Host } { prove("codex", Plan { grant: .Codex, bounds: Bounds { deaths: 2 } }) } }
 test "codex's second sign-in: the same, and the main one is never touched" { provide { std.sys.Host } { prove("siwc", Plan { grant: .Siwc, bounds: Bounds { deaths: 2 } }) } }
+
+/// The replacement puts back a sign-in that came between its look and its swap. For that it goes on with the spare
+/// file it began with, whatever name it would choose by then.
+test "a replacement that takes itself back goes on with the same spare file" {
+    let m = study(Plan { grant: .Claude, bounds: Bounds { arrivals: 1, deaths: 0, losses: 0, faults: 0, expires: 0 } })
+    let l = m.lore
+    let w = begin(l)
+    let signed_in = false
+    let put_back = false
+    let acts: Vec<Act> = [.Arrive(0), .Enter(0)]
+    for a in acts { w = step(m.plan, l, w, a)? ?? w }
+    for _i in 0..60 {
+        let i: u64 = if w.callers[0] is .Working { .. } { 0 } else { 1 }
+        let .Working { trade, .. } = w.callers[i] else { break }
+        if trade != NONE && !signed_in && l.trade_looks[trade.to_u64()].step is .Swap { w = step(m.plan, l, w, .SignIn)? ?? w; signed_in = true; continue }
+        w = step(m.plan, l, w, .Go(i, .Fine))? ?? w
+        if signed_in && w.file == l.files[1] { put_back = true }
+        for s in w.spares { if s.name != NONE { assert s.name == w.spares[0].name } }
+    }
+    assert put_back && w.file == l.files[1] && w.spares[0].name == NONE && w.broken is .None && w.kept == 0
+    assert !(w.callers[0] is .Working { .. } | .Holding { .. }) && !(w.callers[1] is .Working { .. } | .Holding { .. })
+}
 
 /// `pkg/verify` checks for itself, on every state of a smaller world, that a state and the one that stands
 /// for it can do the same things and break the same laws. It takes up to 32,768 states for that.
