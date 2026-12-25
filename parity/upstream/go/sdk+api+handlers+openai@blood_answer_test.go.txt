@@ -3,12 +3,14 @@ package openai
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -181,6 +183,89 @@ func statusAndText(err error) (int, string) {
 	return status, err.Error()
 }
 
+// eventLines is a stream's lines with their ends, each event's in a list of its own.
+func eventLines(s string) [][]string {
+	var out [][]string
+	var now []string
+	for _, l := range strings.SplitAfter(s, "\n") {
+		if l == "" {
+			continue
+		}
+		now = append(now, l)
+		if strings.TrimRight(l, "\r\n") == "" {
+			out = append(out, now)
+			now = nil
+		}
+	}
+	return append(out, now)
+}
+
+// eachNamed gives every event of a Codex stream a name line. Known difference: Go puts the name of the
+// next event on one that came without, and then loses the next one or its text. Blood keeps them apart,
+// so Go is asked about the stream it can read.
+func eachNamed(s string) string {
+	var b strings.Builder
+	for _, e := range eventLines(s) {
+		whole := strings.Join(e, "")
+		at := max(strings.Index(whole, "data: {"), strings.Index(whole, "data: ["))
+		if at >= 0 && !strings.Contains(whole, "event:") {
+			kind := "message"
+			if i := strings.Index(whole, `"type":"`); i >= 0 && !strings.Contains(whole[:i], `"error":`) {
+				if name, _, ended := strings.Cut(whole[i+8:], `"`); ended {
+					kind = strings.Replace(name, "response.done", "response.completed", 1)
+				}
+			}
+			whole = whole[:at] + "event: " + kind + "\n" + whole[at:]
+		}
+		b.WriteString(whole)
+	}
+	return b.String()
+}
+
+// dataOf is an event's data, its lines joined as the format says.
+func dataOf(e []string) string {
+	var data []string
+	for _, l := range e {
+		if strings.HasPrefix(l, "data:") {
+			data = append(data, strings.TrimSpace(l[5:]))
+		}
+	}
+	return strings.Join(data, "\n")
+}
+
+// uncut leaves out the event the stream was cut off in. Known difference: Go's translations read such an
+// event as if it had come whole, so that a cut-off ending passes for a finished answer. To Blood it never
+// came, so Go is asked about the stream without it.
+func uncut(s string) string {
+	events := eventLines(s)
+	last := len(events) - 1
+	if one := dataOf(events[last]); one != "[DONE]" && (strings.HasPrefix(one, "{") || strings.HasPrefix(one, "[")) && !json.Valid([]byte(one)) {
+		events = events[:last]
+	}
+	var b strings.Builder
+	for _, e := range events {
+		b.WriteString(strings.Join(e, ""))
+	}
+	return b.String()
+}
+
+// oneLine writes each event's data on one line. Known difference: Go's translations of Claude's answers
+// lose an event whose data comes on several.
+func oneLine(s string) string {
+	var b strings.Builder
+	for _, e := range eventLines(s) {
+		one := dataOf(e)
+		if !strings.Contains(one, "\n") || !json.Valid([]byte(one)) {
+			b.WriteString(strings.Join(e, ""))
+			continue
+		}
+		b.WriteString("data: " + strings.ReplaceAll(one, "\n", "") + "\n\n")
+	}
+	return b.String()
+}
+
+var nameLine = regexp.MustCompile(`(?m)^event: .*\n`)
+
 func TestBloodCodexStream(t *testing.T) {
 	gin.SetMode(gin.ReleaseMode)
 	d := blood.NewDiff(t)
@@ -191,7 +276,8 @@ func TestBloodCodexStream(t *testing.T) {
 	body := []byte(`{"model":"gpt-6-luna","stream":true,"input":[]}`)
 	for i := 0; i < blood.N(); i++ {
 		s := codexAnswer(r)
-		wire := &fakeWire{status: 200, chunks: cut(r, s)}
+		named := eachNamed(s)
+		wire := &fakeWire{status: 200, chunks: cut(r, named)}
 		headers := http.Header{}
 		headers.Set("User-Agent", blood.Pick(r, "codex_cli_rs/0.177.0", "codex_cli_rs/0.177.0", "curl/8"))
 		if r.Intn(2) == 0 {
@@ -201,7 +287,7 @@ func TestBloodCodexStream(t *testing.T) {
 		for k, v := range headers {
 			args = append(args, []byte(k), []byte(v[0]))
 		}
-		args = append(args, wire.chunks...)
+		args = append(args, cut(r, s)...)
 		in := fmt.Sprintf("%v %q", headers, s)
 		got := blood.Call("codex.stream", args...)
 		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(wire))
@@ -223,9 +309,14 @@ func TestBloodCodexStream(t *testing.T) {
 		}
 		failed = orEmpty(chunks, failed)
 		w, first, started := responsesHandlerOutput(h, headers, chunks, failed)
+		blooded := string(got[0])
+		if named != s {
+			// One blank line more or less at the end says nothing either.
+			w, blooded = strings.TrimRight(nameLine.ReplaceAllString(w, ""), "\n"), strings.TrimRight(nameLine.ReplaceAllString(blooded, ""), "\n")
+		}
 		d.Same("started", in, map[bool]string{true: "1"}[started], string(got[2]))
 		if started {
-			d.Same("stream", in, fmt.Sprintf("%q", w), fmt.Sprintf("%q", got[0]))
+			d.Same("stream", in, fmt.Sprintf("%q", w), fmt.Sprintf("%q", blooded))
 			// What the router learns, when the one bad event is the last. After an earlier one the client's
 			// stream is over, and Go's executor reads on where Blood stops.
 			body := strings.TrimRight(s, "\r\n")
@@ -247,7 +338,7 @@ func TestBloodCodexWhole(t *testing.T) {
 	body := []byte(`{"model":"gpt-6-luna","input":[]}`)
 	for i := 0; i < blood.N(); i++ {
 		s := codexAnswer(r)
-		wire := &fakeWire{status: 200, chunks: cut(r, s)}
+		wire := &fakeWire{status: 200, chunks: cut(r, uncut(s))}
 		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(wire))
 		res, err := ex.Execute(ctx, codexAuth(), cliproxyexecutor.Request{Model: "gpt-6-luna", Payload: body}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, OriginalRequest: body, Headers: http.Header{}})
 		got := blood.Call("codex.whole", []byte(s))

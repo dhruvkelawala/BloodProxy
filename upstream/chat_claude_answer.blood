@@ -183,6 +183,7 @@ priv fn claude_chat_event(mut s: ChatFromClaude, event: [u8], now: i64) -> str {
 /// A Claude answer streamed to a chat client.
 pub struct ClaudeChatStream {
     priv lines: Lines
+    priv joiner: Joiner
     priv watch: ClaudeStream
     priv chat: ChatFromClaude
     priv sent: ChatOut
@@ -198,7 +199,7 @@ pub fn ClaudeChatStream.new(request: [u8], asked: str) -> ClaudeChatStream {
     let own = std.bytes.Bytes.new()
     own.push_bytes(request)
     ClaudeChatStream {
-        lines: Lines.new(), watch: ClaudeStream.new(), sent: ChatOut {},
+        lines: Lines.new(), joiner: new_joiner(), watch: ClaudeStream.new(), sent: ChatOut {},
         chat: ChatFromClaude { request: own, asked: asked.clone(), names: chat_tool_names(request), fallbacks: no_fallbacks(), spent: Spent {}, tools: [] },
     }
 }
@@ -206,8 +207,13 @@ pub fn ClaudeChatStream.new(request: [u8], asked: str) -> ClaudeChatStream {
 priv fn claude_chat_line(mut s: ClaudeChatStream, line: [u8], now: i64, mut out: std.bytes.Bytes) {
     let more = watch_line(mut s.watch, line)
     s.usage = s.watch.usage
-    if begins(line, "data:") {
-        let chunk = claude_chat_event(mut s.chat, bare(line[5..]), now)
+    let ready: Vec<std.bytes.Bytes> = []
+    join_line(mut s.joiner, line, mut ready)
+    for l in ready {
+        if !begins(l, "data:") { continue }
+        let data = bare(l.view_of()[5..])
+        if is_broken_ending(data) { s.watch.failure = .Some(Failure { status: 502, text: MALFORMED }); return end_claude_chat(mut s, mut out) }
+        let chunk = claude_chat_event(mut s.chat, data, now)
         let fine = chunk == "" || put_chunk(mut s.sent, chunk, mut out)
         s.started = s.sent.started
         if !fine { s.closed = true; s.failure = why_broken(mut s.watch); return }

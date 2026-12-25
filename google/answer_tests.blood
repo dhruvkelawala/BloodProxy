@@ -53,6 +53,74 @@ test "where the bytes are cut never changes what the client gets" {
     }
 }
 
+/// A payload in any of the ways the format lets an event be written.
+priv fn anyhow(mut t: std.Tape, p: str) -> str {
+    let ends: [str; 3] = ["\n", "\r\n", "\r"]
+    let odd: [str; 6] = [": note", ":", "id: 7", "retry: 5", "event: message", "event"]
+    let end = ends[t.pick(3)].clone()
+    let lines: Vec<str> = []
+    if t.pick(6) == 0 { lines.push("data:") }
+    let from: u64 = 0
+    // After the comma between two members is one of the places where JSON allows white space.
+    loop {
+        let at = p.find_from(",\"", from) catch { NotFound => break }
+        if t.pick(3) == 0 { break }
+        lines.push("data:${if t.bool() { " " } else { "" }}${p[from..at + 1]}")
+        from = at + 1
+    }
+    lines.push("data: ${p[from..]}")
+    if t.pick(6) == 0 { lines.push("data") }
+    for _ in 0..t.pick(3) { lines.insert(t.pick(lines.len() + 1), odd[t.pick(6)].clone()) catch { NotFound => {} } }
+    "${std.text.join(lines.map { l => "$l$end" }, "")}$end"
+}
+
+/// One way to read an answer, and what came of it.
+priv fn read_by(door: u64, body: [u8]) -> str {
+    match door {
+        0 => relay(body, [], .Gemini, "", true),
+        1 => relay(body, [], .OpenAi, "", true),
+        2 => relay(body, [], .Gemini, "json", true),
+        3 => {
+            let r = google.response.Relay.with_key("")
+            let out: str = ""
+            took(mut out, r.push(body))
+            took(mut out, r.finish(true))
+            out
+        },
+        n => match (try google.response.answer(body, if n == 4 { .Gemini } else { .OpenAi }, names(), "s", true)) { .Ok(w) => w.body.clone(), .Err(b) => "!${b.status} ${b.message}" },
+    }
+}
+
+test "an answer cut off inside a payload is never taken for a whole one, however it is written" {
+    let kinds: [u64; 4] = [1, 2, 3, 4]
+    for door in 0..6u64 {
+        verify.property(.{ name: "every cut", trials: 25 }) { mut t =>
+            let body: str = ""
+            let plain: str = ""
+            // Where each payload starts, and where it is whole.
+            let spans: Vec<(u64, u64)> = []
+            for i in 0..1 + t.pick(4) {
+                let p = if i == 0 { PAYLOADS[1].clone() } else { PAYLOADS[kinds[t.pick(4)]].clone() }
+                if door == 3 { let j = google.json.known(p); p = (j.copy_member("response") ?? j).encode() }
+                let e = anyhow(mut t, p)
+                let first = e.find("{") catch { NotFound => 0 }
+                let last = e.rfind("}") catch { NotFound => 0 }
+                spans.push((body.len() + first, body.len() + last))
+                body.push(e)
+                plain.push("data: $p\n\n")
+            }
+            let b = std.bytes.of_str(body)
+            if read_by(door, b) != read_by(door, std.bytes.of_str(plain)) { return false }
+            for n in 0..b.len() {
+                if !spans.any({ s => n > s.0 && n <= s.1 }) { continue }
+                let out = read_by(door, b[0..n])
+                if !out.contains("!502 upstream closed the connection before the answer was complete") || out.contains("[DONE]") { return false }
+            }
+            true
+        }
+    }
+}
+
 priv fn stream(all: Vec<str>) -> Vec<u8> { std.bytes.of_str(std.text.join(all.map { p => "data: $p\n\n" }, "")) }
 
 test "a Gemini client gets the inner answer under its own tool names" {
@@ -115,6 +183,17 @@ test "the public API's answers have no envelope" {
     let shut = "{\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}"
     let blocked = google.response.Relay.with_key("")
     assert (try google.response.answer_with_key(std.bytes.of_str(shut))) is .Err(_) && blocked.push(stream([shut.clone()])).broken is .Some(_)
+}
+
+test "an error or broken JSON from the public API isn't an answer, whole or streamed" {
+    let slow = "{\"error\":{\"code\":429,\"message\":\"slow\",\"status\":\"RESOURCE_EXHAUSTED\"}}"
+    for (body, status) in [(slow.clone(), 429u16), ("[$slow]", 429), ("{\"error\":{\"message\":\"x\"}}", 502), ("{\"candidates\":[", 502), ("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\"}]}}]", 502), ("<html>", 502), ("[]", 502), ("null", 502), ("", 502)] {
+        match (try google.response.answer_with_key(std.bytes.of_str(body))) { .Ok(_) => { assert false }, .Err(b) => { assert b.status == status } }
+    }
+    let r = google.response.Relay.with_key("")
+    assert r.push(stream([slow.clone()])).broken is .Some(b) && b.status == 429
+    let good = "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\"}]},\"finishReason\":\"STOP\"}]}"
+    assert (try google.response.answer_with_key(std.bytes.of_str(good))) is .Ok(w) && w.body == good
 }
 
 test "a count is a whole number or nothing" {

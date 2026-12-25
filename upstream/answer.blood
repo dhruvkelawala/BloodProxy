@@ -354,8 +354,9 @@ priv fn claude_usage(u: Json, before: Usage) -> Usage {
 /// Counts from a whole Claude message.
 pub fn claude_message_usage(body: [u8]) -> Usage { let u = json(body).get("usage"); if u.exists() { claude_usage(u, Usage {}) } else { Usage {} } }
 
-/// Splits a byte stream into lines, however it was cut into chunks.
-pub struct Lines { priv held: std.bytes.Bytes }
+/// Splits a byte stream into lines, however it was cut into chunks. A line ends in `\n`, `\r\n` or `\r`,
+/// and the mark some senders put before the first one isn't part of it.
+pub struct Lines { priv held: std.bytes.Bytes, priv begun: bool = false, priv after_return: bool = false }
 
 pub fn Lines.new() -> Lines { Lines { held: std.bytes.Bytes.new() } }
 
@@ -364,9 +365,13 @@ pub fn Lines.feed(mut l: Lines, chunk: [u8]) -> Vec<std.bytes.Bytes> {
     let out: Vec<std.bytes.Bytes> = []
     let from: u64 = 0
     while from < chunk.len() {
-        let end = std.bytes.find_byte(chunk, from, chunk.len(), '\n')
+        if l.after_return && chunk[from] == '\n' { l.after_return = false; from += 1; continue }
+        l.after_return = false
+        let feed = std.bytes.find_byte(chunk, from, chunk.len(), '\n')
+        let end = std.bytes.find_byte(chunk, from, feed, '\r')
         l.held.push_bytes(chunk[from..end])
         if end == chunk.len() { break }
+        l.after_return = chunk[end] == '\r'
         out.push(cut_line(mut l))
         from = end + 1
     }
@@ -378,8 +383,12 @@ pub fn Lines.rest(mut l: Lines) -> Option<std.bytes.Bytes> { if l.held.len() == 
 
 priv fn cut_line(mut l: Lines) -> std.bytes.Bytes {
     let line = std.mem.replace(mut l.held, std.bytes.Bytes.new())
-    if line.len() > 0 && line.byte(line.len() - 1) == '\r' { line.truncate(line.len() - 1) }
-    line
+    let marked = !l.begun && begins(line, "\u{FEFF}")
+    l.begun = true
+    if !marked { return line }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(line.view_of()[3..])
+    rest
 }
 
 priv fn bare(line: [u8]) -> [u8] {

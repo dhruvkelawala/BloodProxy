@@ -7,7 +7,7 @@ const NOW: i64 = 1790000000
 @derive(Eq)
 priv struct Seen { text: str, failure: str, usage: Usage, started: bool }
 
-priv fn told(f: Option<Failure>) -> str { if f is .Some(x) { "${x.status} ${x.text}" } else { "" } }
+priv fn told(f: Option<Failure>) -> str { if f is .Some(x) { "${x.status} ${if is_json(x.text) { compact(x.text) } else { x.text.clone() }}" } else { "" } }
 
 /// Runs `s` through a stream of kind `which` in the pieces that `cuts` makes of it.
 priv fn run_through(which: u64, s: [u8], cuts: Vec<u64>) -> Seen {
@@ -33,6 +33,7 @@ priv fn run_through(which: u64, s: [u8], cuts: Vec<u64>) -> Seen {
 
 priv fn one(mut t: std.Tape, all: Vec<str>) -> str { all[t.pick(all.len())].clone() }
 
+/// An event as most senders write it.
 priv fn sse(mut out: str, mut t: std.Tape, data: str) {
     let end = one(mut t, ["\n", "\n", "\r\n"])
     if t.pick(6) > 0 { out.push("event: ${json(data).get("type").text()}$end") }
@@ -40,59 +41,128 @@ priv fn sse(mut out: str, mut t: std.Tape, data: str) {
     if t.pick(8) == 0 { out.push(": ping$end$end") }
 }
 
-priv fn claude_answer(mut t: std.Tape) -> str {
-    let s: str = ""
-    sse(mut s, mut t, "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-6\",\"content\":[],\"usage\":{\"input_tokens\":12,\"cache_read_input_tokens\":3,\"output_tokens\":1}}}")
+/// Lines of data that together are this JSON: cut only where JSON allows white space.
+priv fn data_lines(mut t: std.Tape, data: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = std.bytes.Bytes.new()
+    let inside = false
+    let b: [u8] = data
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        now.push_byte(c)
+        if inside && c == '\\' { i += 1; now.push_byte(b[i]) } else if c == '"' { inside = !inside }
+        i += 1
+        if !inside && (c == '{' || c == ',' || c == ':' || c == '[') && t.pick(12) == 0 { out.push(text_of(now)); now.clear(); if t.pick(4) == 0 { out.push("") } }
+    }
+    out.push(text_of(now))
+    out
+}
+
+/// The event in any of the ways the format lets it be written: line ends, spaces, the order of the
+/// fields, data on several lines, and lines that mean nothing in between.
+priv fn sse_any(mut out: str, mut t: std.Tape, data: str) {
+    let end = one(mut t, ["\n", "\r\n", "\r"])
+    let lines: Vec<str> = if t.pick(8) == 0 { ["data:"] } else { [] }
+    for d in data_lines(mut t, data) { lines.push(if d == "" { one(mut t, ["data", "data:", "data: "]) } else { "data:${one(mut t, ["", " "])}$d" }) }
+    if t.pick(8) == 0 { lines.push("data:") }
+    if t.pick(3) > 0 { lines.insert(t.pick(lines.len() + 1), "event:${one(mut t, ["", " "])}${json(data).get("type").text()}") catch { std.NotFound => {} } }
+    for _ in 0..t.pick(3) { lines.insert(t.pick(lines.len() + 1), one(mut t, [": note", ":", "id: 7", "id", "retry: 5", "x-new: y"])) catch { std.NotFound => {} } }
+    for l in lines { out.push("$l$end") }
+    out.push(end)
+}
+
+priv fn claude_answer(mut t: std.Tape) -> Vec<str> {
+    let s: Vec<str> = []
+    s.push("{\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-6\",\"content\":[],\"usage\":{\"input_tokens\":12,\"cache_read_input_tokens\":3,\"output_tokens\":1}}}")
     for i in 0..t.pick(4) {
         match t.pick(3) {
             0 => {
-                sse(mut s, mut t, "{\"type\":\"content_block_start\",\"index\":$i,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}")
-                for _ in 0..t.pick(4) { let w = one(mut t, ["hi", "é", "漢", "\\n", "\\ud83d\\ude42", "<b>"]); sse(mut s, mut t, "{\"type\":\"content_block_delta\",\"index\":$i,\"delta\":{\"type\":\"text_delta\",\"text\":\"$w\"}}") }
+                s.push("{\"type\":\"content_block_start\",\"index\":$i,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}")
+                for _ in 0..t.pick(4) { let w = one(mut t, ["hi", "é", "漢", "\\n", "\\ud83d\\ude42", "<b>"]); s.push("{\"type\":\"content_block_delta\",\"index\":$i,\"delta\":{\"type\":\"text_delta\",\"text\":\"$w\"}}") }
             }
             1 => {
-                sse(mut s, mut t, "{\"type\":\"content_block_start\",\"index\":$i,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}")
-                sse(mut s, mut t, "{\"type\":\"content_block_delta\",\"index\":$i,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hm\"}}")
+                s.push("{\"type\":\"content_block_start\",\"index\":$i,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}")
+                s.push("{\"type\":\"content_block_delta\",\"index\":$i,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hm\"}}")
             }
             _ => {
-                sse(mut s, mut t, "{\"type\":\"content_block_start\",\"index\":$i,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_$i\",\"name\":\"shell\",\"input\":{}}}")
-                sse(mut s, mut t, "{\"type\":\"content_block_delta\",\"index\":$i,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"a\\\":1}\"}}")
+                s.push("{\"type\":\"content_block_start\",\"index\":$i,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_$i\",\"name\":\"shell\",\"input\":{}}}")
+                s.push("{\"type\":\"content_block_delta\",\"index\":$i,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"a\\\":1}\"}}")
             }
         }
-        sse(mut s, mut t, "{\"type\":\"content_block_stop\",\"index\":$i}")
+        s.push("{\"type\":\"content_block_stop\",\"index\":$i}")
     }
-    if t.pick(6) == 0 { sse(mut s, mut t, "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}") }
-    sse(mut s, mut t, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}")
-    sse(mut s, mut t, "{\"type\":\"message_stop\"}")
+    if t.pick(6) == 0 { s.push("{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}") }
+    s.push("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}")
+    s.push("{\"type\":\"message_stop\"}")
     s
 }
 
-priv fn codex_answer(mut t: std.Tape) -> str {
-    let s: str = ""
-    sse(mut s, mut t, "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6-luna\",\"status\":\"in_progress\",\"output\":[]}}")
+priv fn codex_answer(mut t: std.Tape) -> Vec<str> {
+    let s: Vec<str> = []
+    s.push("{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6-luna\",\"status\":\"in_progress\",\"output\":[]}}")
     for i in 0..t.pick(4) {
         if t.pick(3) > 0 {
-            for _ in 0..t.pick(4) { let w = one(mut t, ["hi", "é", "漢", "\\n", "\\ud83d\\ude42", "<b>"]); sse(mut s, mut t, "{\"type\":\"response.output_text.delta\",\"output_index\":$i,\"delta\":\"$w\"}") }
-            sse(mut s, mut t, "{\"type\":\"response.output_item.done\",\"output_index\":$i,\"item\":{\"type\":\"message\",\"id\":\"msg_$i\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}}")
+            for _ in 0..t.pick(4) { let w = one(mut t, ["hi", "é", "漢", "\\n", "\\ud83d\\ude42", "<b>"]); s.push("{\"type\":\"response.output_text.delta\",\"output_index\":$i,\"delta\":\"$w\"}") }
+            s.push("{\"type\":\"response.output_item.done\",\"output_index\":$i,\"item\":{\"type\":\"message\",\"id\":\"msg_$i\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}}")
         } else {
             let call = "{\"type\":\"function_call\",\"id\":\"fc_$i\",\"call_id\":\"call_$i\",\"name\":\"shell\",\"arguments\":\"{\\\"a\\\":1}\"}"
-            sse(mut s, mut t, "{\"type\":\"response.output_item.added\",\"output_index\":$i,\"item\":$call}")
-            sse(mut s, mut t, "{\"type\":\"response.output_item.done\",\"output_index\":$i,\"item\":$call}")
+            s.push("{\"type\":\"response.output_item.added\",\"output_index\":$i,\"item\":$call}")
+            s.push("{\"type\":\"response.output_item.done\",\"output_index\":$i,\"item\":$call}")
         }
     }
     let usage: str = "\"usage\":{\"input_tokens\":12,\"input_tokens_details\":{\"cached_tokens\":3},\"output_tokens\":9,\"total_tokens\":21}"
     match t.pick(8) {
-        0 => sse(mut s, mut t, "{\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}}"),
-        1 => sse(mut s, mut t, "{\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_1\",\"status\":\"incomplete\",\"output\":[{\"type\":\"message\",\"content\":[]}],$usage}}"),
-        _ => sse(mut s, mut t, "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[],$usage}}"),
+        0 => s.push("{\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}}"),
+        1 => s.push("{\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_1\",\"status\":\"incomplete\",\"output\":[{\"type\":\"message\",\"content\":[]}],$usage}}"),
+        _ => s.push("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[],$usage}}"),
     }
     s
 }
 
+priv fn events_for(which: u64, mut t: std.Tape) -> Vec<str> { if which < 3 { claude_answer(mut t) } else { codex_answer(mut t) } }
+priv fn plainly(mut t: std.Tape, events: Vec<str>) -> str { let s: str = ""; for e in events { sse(mut s, mut t, e) }; s }
+priv fn anyhow(mut t: std.Tape, events: Vec<str>) -> str { let s: str = if t.pick(4) == 0 { "\u{FEFF}" } else { "" }; for e in events { sse_any(mut s, mut t, e) }; s }
+
 /// An answer for the stream `which`, whole or broken off somewhere.
 priv fn answer_for(which: u64, mut t: std.Tape) -> Vec<u8> {
-    let b = std.bytes.of_str(if which < 3 { claude_answer(mut t) } else { codex_answer(mut t) })
+    let events = events_for(which, mut t)
+    let b = std.bytes.of_str(if t.bool() { plainly(mut t, events) } else { anyhow(mut t, events) })
     if t.pick(3) == 0 { let n = t.pick(b.len() + 1); return b[0..n].to_vec() }
     b
+}
+
+/// The data of each event a client reads out of a stream, by the letter of the format.
+priv fn read_as_client(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let data: Vec<str> = []
+    for l in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        if l == "" { if data.len() > 0 { let d = std.text.join(data, "\n"); out.push(if is_json(d) { compact(d) } else { d }) }; data.clear() }
+        else if l.starts_with("data:") { data.push(if l.starts_with("data: ") { l[6..].clone() } else { l[5..].clone() }) }
+    }
+    out
+}
+
+/// How a client takes an answer: finished, failed, or neither when nothing more comes.
+priv fn ended_as(which: u64, text: str) -> str {
+    let how: str = ""
+    for d in read_as_client(text) {
+        let e = json(d)
+        let kind = e.get("type").text()
+        if d == "[DONE]" || (which % 3 != 1 && (kind == "message_stop" || kind == "response.completed" || kind == "response.incomplete")) { how = "finished" }
+        if kind == "error" || kind == "response.failed" || (which % 3 == 1 && e.get("error").exists()) { return "failed" }
+    }
+    how
+}
+
+/// Whether a client is told the truth about an answer cut off at `n`: either it lost nothing by it, or
+/// both the client and the router learn that it failed.
+priv fn is_honest(which: u64, b: [u8], n: u64, whole: Seen, all: Vec<str>) -> bool {
+    let s = run_through(which, b[0..n], [])
+    if s.failure == whole.failure && read_as_client(s.text) == all { return true }
+    if s.failure == "" { return false }
+    if !s.started { return s.text == "" }
+    ended_as(which, s.text) == "failed"
 }
 
 test "a stream gives the same bytes, failure and counts however it is cut" {
@@ -116,16 +186,75 @@ test "byte by byte is no different" {
     }
 }
 
-test "an answer cut short is always reported, and one that never began writes nothing" {
-    verify.property(name: "short", seed: 3u64, trials: 1500u64) { mut t =>
+test "an event means the same however it is written, to every client" {
+    verify.property(name: "spellings", seed: 5u64, trials: 1500u64) { mut t =>
         let which = t.pick(6)
-        let b = std.bytes.of_str(if which < 3 { claude_answer(mut t) } else { codex_answer(mut t) })
-        // Up to the last event. That one counts, as in Go, even if it is cut off once its name has come.
-        let text = text_of(b)
-        let last: u64 = 0
-        for mark in ["{\"type\":\"message_delta\"", "{\"type\":\"response.failed\"", "{\"type\":\"response.incomplete\"", "{\"type\":\"response.completed\""] { last = last + (text.find(mark) catch { NotFound => 0 }) }
-        let s = run_through(which, b[0..t.pick(last)], [])
-        s.failure != "" && (s.started || s.text == "")
+        let events = events_for(which, mut t)
+        let a = run_through(which, plainly(mut t, events), [])
+        let odd = anyhow(mut t, events)
+        // The last blank line may be missing.
+        let b = run_through(which, if t.pick(4) == 0 { trim(odd) } else { odd }, [])
+        a.failure == b.failure && a.usage == b.usage && a.started == b.started && read_as_client(a.text) == read_as_client(b.text)
+    }
+}
+
+test "wherever an answer is cut off, no client takes it for a finished one" {
+    for which in 0..6u64 {
+        verify.property(name: "every cut", seed: 3u64 + which, trials: 40u64) { mut t =>
+            let events = events_for(which, mut t)
+            let b = std.bytes.of_str(if t.bool() { plainly(mut t, events) } else { anyhow(mut t, events) })
+            let whole = run_through(which, b, [])
+            let all = read_as_client(whole.text)
+            for n in 0..b.len() { if !is_honest(which, b, n, whole, all) { return false } }
+            true
+        }
+    }
+}
+
+/// An answer for a client that doesn't stream, or why there is none.
+priv fn whole_for(which: u64, b: [u8]) -> str {
+    let request: str = "{\"model\":\"m\"}"
+    try {
+        let w = match which {
+            0 => claude_chat_whole(b, request, "m", NOW)?,
+            1 => claude_responses_whole(b, request, "m", NOW)?,
+            2 => codex_whole(b, NOW)?,
+            3 => codex_chat_whole(b, request, NOW)?,
+            _ => codex_messages_whole(b, request, NOW)?,
+        }
+        text_of(w.body)
+    } catch { Failure { .. } => "failed" }
+}
+
+test "a whole answer is the same however its events are written, and is never made from a part" {
+    for which in 0..5u64 {
+        verify.property(name: "whole", seed: 13u64 + which, trials: 40u64) { mut t =>
+            let events = events_for(if which < 2 { 0 } else { 3 }, mut t)
+            let b = std.bytes.of_str(anyhow(mut t, events))
+            let want = whole_for(which, plainly(mut t, events))
+            for n in 0..b.len() { let got = whole_for(which, b[0..n]); if got != "failed" && got != want { return false } }
+            whole_for(which, b) == want
+        }
+    }
+}
+
+test "an ending with broken JSON in it doesn't finish an answer" {
+    for which in 0..6u64 {
+        let start: str = if which < 3 { "data: {\"type\":\"message_start\",\"message\":{\"id\":\"a\",\"model\":\"b\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" } else { "data: {\"type\":\"response.created\",\"response\":{\"id\":\"a\"}}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n" }
+        let ends: Vec<str> = if which < 3 { ["{\"type\":\"message_stop\"", "{\"type\":\"message_stop\",}"] } else { ["{\"type\":\"response.completed\",\"response\":{", "{\"type\":\"response.incomplete\",\"response\":{\"output\":[]}", "{\"type\":\"response.done\""] }
+        for end in ends {
+            let s = run_through(which, "${start}data: $end\n\n", [])
+            assert s.failure != "" && ended_as(which, s.text) == "failed"
+        }
+    }
+}
+
+test "an event without a name keeps apart from the next one" {
+    let delta: str = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n"
+    let done: str = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"usage\":{\"input_tokens\":4}}}\n\n"
+    for middle in ["", "event: codex.rate_limits\ndata: {\"type\":\"codex.rate_limits\"}\n\n", "event: response.completed\n\n"] {
+        let s = run_through(3, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\n$delta$middle$done", [])
+        assert s.failure == "" && s.usage.input == 4 && s.text.contains(delta) && s.text.contains(done[0..30])
     }
 }
 

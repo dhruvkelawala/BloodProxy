@@ -191,6 +191,10 @@ pub struct Frames {
     priv labelled: bool = false
     /// A payload was too long, so everything up to the next blank line is skipped.
     priv skipping: bool = false
+    /// The last line ended in `\r`, so a `\n` right after it belongs to it.
+    priv after_return: bool = false
+    /// The stream was cut off inside a payload, or one was too long to read.
+    pub lost: bool = false
 }
 
 priv fn payload_of(line: str) -> str {
@@ -238,7 +242,7 @@ priv fn Frames.line(mut f: Frames, raw: str, mut out: Vec<str>) {
     f.held = ""
     if google.json.is_json(joined) { out.push(move joined) }
     else if joined.len() <= MAX_FRAME { f.held = move joined }
-    else { f.skipping = f.labelled }
+    else { f.skipping = f.labelled; f.lost = true }
 }
 
 /// Adds bytes as they came and gives back the payloads they complete.
@@ -246,7 +250,10 @@ pub fn Frames.push(mut f: Frames, bytes: [u8]) -> Vec<str> {
     let out: Vec<str> = []
     let from: u64 = 0
     for i in 0..bytes.len() {
-        if bytes[i] != '\n' { continue }
+        let after = f.after_return
+        f.after_return = bytes[i] == '\r'
+        if after && bytes[i] == '\n' { from = i + 1; continue }
+        if bytes[i] != '\n' && bytes[i] != '\r' { continue }
         f.rest.push_bytes(bytes[from..i])
         from = i + 1
         f.take_line(mut out)
@@ -256,17 +263,17 @@ pub fn Frames.push(mut f: Frames, bytes: [u8]) -> Vec<str> {
 }
 
 priv fn Frames.take_line(mut f: Frames, mut out: Vec<str>) {
-    let n = f.rest.len()
-    if n > 0 && f.rest[n - 1] == '\r' { n -= 1 }
-    let line = std.text.from_utf8_lossy(f.rest.view_of()[0..n])
+    let line = std.text.from_utf8_lossy(f.rest)
     f.rest.clear()
     f.line(line, mut out)
 }
 
-/// The end of the stream: a last line without a newline still counts.
+/// The end of the stream: a last line without a newline still counts, if the payload is whole with it.
 pub fn Frames.finish(mut f: Frames) -> Vec<str> {
     let out: Vec<str> = []
+    let last = std.text.from_utf8_lossy(f.rest).trim().clone()
     if f.rest.len() > 0 { f.take_line(mut out) }
+    if f.held != "" || (last != "" && "data:".starts_with(last)) { f.lost = true }
     out
 }
 
@@ -577,6 +584,12 @@ priv fn Relay.take(mut r: Relay, text: str, mut out: Vec<str>) -> Option<Broken>
     r.admit(p, mut out)
 }
 
+/// The error the public API sent where an answer should be, though it said 200.
+priv fn error_instead(p: google.json.J) -> Option<Broken> {
+    for path in ["candidates", "response.candidates"] { if p.get(path) is .Some(c) && c.is_list() && c.items.len() > 0 { return .None } }
+    match google.errors.in_band(p) { .Some(f) => .Some(Broken { status: f.status, message: f.body.clone() }), .None => .None }
+}
+
 /// Why the public API wouldn't look at the prompt, or nothing.
 priv fn prompt_blocked(p: google.json.J) -> str {
     for path in ["candidates", "response.candidates"] { if p.get(path) is .Some(c) && c.is_list() && c.items.len() > 0 { return "" } }
@@ -597,8 +610,7 @@ priv fn Relay.take_keyed(mut r: Relay, given: google.json.J, mut out: Vec<str>) 
         r.note = .Some(move p)
         return .None
     }
-    let some = ["candidates", "response.candidates"].any { path => match p.get(path) { .Some(c) => c.is_list() && c.items.len() > 0, .None => false } }
-    if !some && google.errors.in_band(p) is .Some(f) { return .Some(Broken { status: f.status, message: f.body.clone() }) }
+    if error_instead(p) is .Some(b) { return .Some(Broken { status: b.status, message: b.message.clone() }) }
     let why = prompt_blocked(p)
     if why != "" { return .Some(Broken { status: 502, message: move why }) }
     if usage_of(p) is .Some(u) { r.spent = .Some(u) }
@@ -648,6 +660,8 @@ priv fn Relay.run(mut r: Relay, ready: Vec<str>) -> Step {
     Step { send: move out }
 }
 
+const CUT: str = "upstream closed the connection before the answer was complete"
+
 /// Google closed the stream. `cleanly` is false when the connection broke; then nothing is made up to
 /// look like an ending.
 pub fn Relay.finish(mut r: Relay, cleanly: bool) -> Step {
@@ -656,7 +670,7 @@ pub fn Relay.finish(mut r: Relay, cleanly: bool) -> Step {
     if r.over { return step }
     r.over = true
     let out = move step.send
-    if !cleanly { return Step { send: move out, broken: .Some(Broken { status: 502, passing: true, message: "upstream closed the connection before the answer was complete" }) } }
+    if !cleanly || r.frames.lost { return Step { send: move out, broken: .Some(Broken { status: 502, passing: true, message: CUT }) } }
     if r.keyed {
         let broken = r.finish_keyed(mut out)
         return Step { send: move out, broken: move broken }
@@ -882,6 +896,7 @@ pub fn answer(body: [u8], dialect: google.think.Dialect, names: google.names.Nam
         let f = Frames {}
         texts = f.push(body)
         for t in f.finish() { texts.push(t.clone()) }
+        if f.lost { fail Broken { status: 502, passing: true, message: CUT } }
     } else { texts.push(std.text.from_utf8_lossy(body)) }
     let used: Vec<str> = []
     let held: str = ""
@@ -931,10 +946,12 @@ pub fn answer(body: [u8], dialect: google.think.Dialect, names: google.names.Nam
 /// The public API's whole answer goes to the client as it came, unless it is a failure.
 pub fn answer_with_key(body: [u8]) -> Whole fails { Broken } {
     let text = std.text.from_utf8_lossy(body)
-    let p = google.json.parse(text) catch { google.json.NotJson { .. } => google.json.known("null") }
+    if text == "" { fail Broken { status: 502, passing: true, message: WORDLESS } }
+    let p = google.errors.unwrap(google.json.parse(text) catch { google.json.NotJson { .. } => google.json.known("null") })
+    if !p.is_object() { fail Broken { status: 502, passing: true, message: "upstream returned a body that isn't an answer" } }
+    if error_instead(p) is .Some(b) { fail Broken { status: b.status, message: b.message.clone() } }
     if empty_answer(p) is .Some(b) { fail Broken { status: b.status, message: b.message.clone(), passing: b.passing } }
     let why = prompt_blocked(p)
     if why != "" { fail Broken { status: 502, message: move why } }
-    if text == "" { fail Broken { status: 502, passing: true, message: WORDLESS } }
     Whole { body: move text, spent: usage_of(p) }
 }

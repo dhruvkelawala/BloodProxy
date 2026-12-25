@@ -223,7 +223,13 @@ priv fn responses_usage(u: Json) -> Usage {
 }
 
 /// Joins stream lines whose JSON was split over several `data:` lines.
-priv struct Joiner { held: std.bytes.Bytes, joined: std.bytes.Bytes, count: u64 = 0, depth: i64 = 0, quoted: bool = false, escaped: bool = false }
+priv struct Joiner {
+    held: std.bytes.Bytes, joined: std.bytes.Bytes, count: u64 = 0, depth: i64 = 0, quoted: bool = false, escaped: bool = false,
+    /// The event's data so far is one empty line, which only counts if no more comes.
+    blank: bool = false,
+    /// The event's data has been passed on.
+    told: bool = false,
+}
 
 priv fn new_joiner() -> Joiner { Joiner { held: std.bytes.Bytes.new(), joined: std.bytes.Bytes.new() } }
 
@@ -239,9 +245,12 @@ priv fn nest(mut j: Joiner, p: [u8]) -> bool {
     false
 }
 
+/// Passes on what an event had, even if it isn't whole.
 priv fn let_go(mut j: Joiner, mut out: Vec<std.bytes.Bytes>) {
+    if j.blank { let own = std.bytes.Bytes.new(); own.push_str("data:"); out.push(own); j.blank = false }
     if j.count == 0 { return }
     let old = std.mem.replace(mut j, new_joiner())
+    j.told = true
     if old.count > 1 && is_json(old.joined) {
         let whole = std.bytes.Bytes.new()
         whole.push_str("data: ")
@@ -254,6 +263,27 @@ priv fn let_go(mut j: Joiner, mut out: Vec<std.bytes.Bytes>) {
     out.push(whole)
 }
 
+/// Whether an event's data is all there. Only JSON can be seen to be cut.
+priv fn is_whole(data: [u8]) -> bool { data.len() == 0 || !(data[0] == '{' || data[0] == '[') || data.eq("[DONE]") || is_json(data) }
+
+const MALFORMED: str = "stream error: upstream sent an ending that isn't whole"
+
+/// An answer's last event with broken JSON in it. Any other event is read as far as it goes, as in Go,
+/// but this one would make a broken answer look finished.
+priv fn is_broken_ending(data: [u8]) -> bool {
+    if is_whole(data) { return false }
+    let kind = json(data).get("type").text()
+    kind == "message_stop" || kind == "response.completed" || kind == "response.incomplete" || kind == "response.done"
+}
+
+/// The last lines of a stream that is over. An event it was cut off in never came.
+priv fn last_lines(mut lines: Lines, mut j: Joiner) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    if lines.rest() is .Some(l) { join_line(mut j, l, mut out) }
+    if is_whole(j.joined) { let_go(mut j, mut out) }
+    out
+}
+
 priv fn is_open(v: [u8]) -> bool {
     if v.len() == 0 || !(v[0] == '{' || v[0] == '[') { return false }
     let last = v[v.len() - 1]
@@ -263,12 +293,14 @@ priv fn is_open(v: [u8]) -> bool {
 priv fn join_line(mut j: Joiner, line: [u8], mut out: Vec<std.bytes.Bytes>) {
     let own = std.bytes.Bytes.new()
     own.push_bytes(line)
-    if !begins(line, "data:") {
-        if line.len() == 0 { let_go(mut j, mut out) }
+    if !begins(line, "data:") && !line.eq("data") {
+        if line.len() == 0 { let_go(mut j, mut out); j.told = false }
         out.push(own)
         return
     }
-    if j.count == 0 && !is_open(bare(line[5..])) { out.push(own); return }
+    if line.len() <= 5 || bare(line[5..]).len() == 0 { j.blank = j.count == 0 && !j.told; return }
+    j.blank = false
+    if j.count == 0 && !is_open(bare(line[5..])) { j.told = true; out.push(own); return }
     let value = if line.len() > 5 && line[5] == ' ' { line[6..] } else { line[5..] }
     if j.count > 0 { j.held.push_byte('\n'); j.joined.push_byte('\n') }
     j.held.push_bytes(line)
@@ -358,13 +390,13 @@ priv fn codex_ending(data: [u8], now: i64) -> std.bytes.Bytes fails { Failure } 
     let joiner = new_joiner()
     let all: Vec<std.bytes.Bytes> = []
     for l in lines.feed(data) { join_line(mut joiner, l, mut all) }
-    if lines.rest() is .Some(l) { join_line(mut joiner, l, mut all) }
-    let_go(mut joiner, mut all)
+    for l in last_lines(mut lines, mut joiner) { all.push(l.clone()) }
     let items = no_items()
     let spoke = false
     for l in all {
         if !begins(l, "data:") { continue }
         let event = bare(l.view_of()[5..])
+        if is_broken_ending(event) { fail Failure { status: 502, text: MALFORMED } }
         let e = json(event)
         if says_something(e) { spoke = true }
         if codex_event_failure(event, now) is .Some(f) { fail f }
@@ -768,8 +800,6 @@ priv fn let_out(mut s: CodexStream, mut out: std.bytes.Bytes) {
     show(mut s, frame, mut out)
 }
 
-priv fn starts_field(l: [u8]) -> bool { begins(l, "data:") || begins(l, "event:") || begins(l, "id:") || begins(l, "retry:") || begins(l, ":") }
-
 /// Whether a line after an event with empty data belongs to the next event.
 priv fn stands_alone(line: [u8]) -> bool {
     if !begins(line, "data:") { return true }
@@ -779,14 +809,19 @@ priv fn stands_alone(line: [u8]) -> bool {
 
 /// Adds one line to the event being gathered, and shows the event once its data is whole.
 priv fn gather(mut s: CodexStream, line: [u8], mut out: std.bytes.Bytes) {
-    if line.len() == 0 || s.ending != "" { return }
+    if s.ending != "" { return }
+    if line.len() == 0 {
+        // The event is over. What it had must not be taken for a part of the next one.
+        if has_field(s.pending, "data:") { let_out(mut s, mut out) } else if has_field(s.pending, "event:") { s.pending.clear() }
+        return
+    }
     s.lines_out += 1
     let had = bare(s.pending)
     let nameless = had.len() > 0 && !has_field(had, "event:") && has_field(had, "data:") && data_ready(had)
     if nameless && begins(bare(line), "data:") { let_out(mut s, mut out); if s.ending != "" { return } }
     let blank_event = has_field(s.pending, "event:") && (if frame_data(s.pending) is .Some(d) { d.len() == 0 } else { false })
     if blank_event && stands_alone(bare(line)) { let_out(mut s, mut out); if s.ending != "" { return } }
-    if s.pending.len() > 0 && starts_field(bare(line)) { s.pending.push_byte('\n') }
+    if s.pending.len() > 0 { s.pending.push_byte('\n') }
     s.pending.push_bytes(line)
     let now = bare(s.pending)
     if now.len() == 0 { s.pending.clear(); return }
@@ -826,6 +861,7 @@ priv fn take_line(mut s: CodexStream, line: [u8], now: i64, mut out: std.bytes.B
     }
     if says_something(e) { s.spoke = true }
     if made_nothing(e, count_items(s.items), s.spoke) { return stop(mut s, Failure { status: 502, text: NOTHING_MADE, blame: .Request }, mut out) }
+    if is_broken_ending(data) { return close_answer(mut s, mut out) }
     let kind = e.get("type").text()
     let d = doc(data)
     let last = kind == "response.completed" || kind == "response.incomplete" || kind == "response.done"
@@ -874,7 +910,8 @@ pub fn CodexStream.feed(mut s: CodexStream, chunk: [u8], now: i64, mut out: std.
 pub fn CodexStream.finish(mut s: CodexStream, now: i64, mut out: std.bytes.Bytes) {
     if s.closed { return }
     let ready: Vec<std.bytes.Bytes> = []
-    if s.lines.rest() is .Some(l) { join_line(mut s.joiner, l, mut ready) }
+    // A last line that is only a field's name was cut off.
+    if s.lines.rest() is .Some(l) && !l.view_of().eq("data") { join_line(mut s.joiner, l, mut ready) }
     let_go(mut s.joiner, mut ready)
     for l in ready { if !s.closed { take_line(mut s, l, now, mut out) } }
     if s.closed { return }

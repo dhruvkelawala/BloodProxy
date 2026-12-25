@@ -782,7 +782,7 @@ func TestBloodCompareKeyAnswers(t *testing.T) {
 	ctx := bloodOver(func(string, string) (int, http.Header, io.ReadCloser) { return 200, http.Header{}, &cut{reply, r} })
 	e := NewGeminiExecutor(&config.Config{})
 	auth := &cliproxyauth.Auth{ID: "key", Provider: "gemini", Attributes: map[string]string{"api_key": "key-123", "base_url": "http://test.invalid"}}
-	bad, failed, rounds := map[string]int{}, 0, bloodRounds()
+	bad, failed, refused, rounds := map[string]int{}, 0, 0, bloodRounds()
 	in := `{"contents":[{"role":"user","parts":[{"text":"q"}]}]}`
 	for i := 0; i < rounds; i++ {
 		var all []string
@@ -805,6 +805,9 @@ func TestBloodCompareKeyAnswers(t *testing.T) {
 			reply, size = r.sse(all), 1+r.Intn(60)
 		} else {
 			reply = all[r.Intn(len(all))]
+			if r.one(20) {
+				reply = reply[:1+r.Intn(len(reply))]
+			}
 		}
 		sent := reply
 		if stream {
@@ -838,6 +841,22 @@ func TestBloodCompareKeyAnswers(t *testing.T) {
 			want += fmt.Sprintf("%d|%s", code, err.Error())
 		}
 		got, ok := blood.BloodCall(24, sent, alt, strconv.Itoa(size))
+		// Known difference: Go gives the client an error or broken JSON that came with status 200 as if it
+		// were the answer. Blood fails, with the error's own status.
+		var said struct {
+			Error struct{ Code int }
+		}
+		broken := json.Unmarshal([]byte(sent), &said) != nil
+		if broken {
+			said.Error.Code = 502
+		}
+		if !stream && (err == nil || broken) && said.Error.Code != 0 {
+			refused++
+			if ok || !strings.HasPrefix(got, strconv.Itoa(said.Error.Code)+"|") {
+				t.Errorf("key answer that isn't one\n  in    %q\n  blood %q", sent, got)
+			}
+			continue
+		}
 		if a, b := bloodSame(want), bloodSame(got); a != b || ok != (err == nil) {
 			what := fmt.Sprint("stream=", stream, " alt=", alt, " failed=", err != nil)
 			if bad[what]++; bad[what] <= 2 {
@@ -845,7 +864,7 @@ func TestBloodCompareKeyAnswers(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("key answers: %d inputs, %d failed in Go, differences: %v", rounds, failed, bad)
+	t.Logf("key answers: %d inputs, %d failed in Go, %d weren't answers and only Blood refused, differences: %v", rounds, failed, refused, bad)
 }
 
 // Token counts, both the service's odd answers and the good ones.

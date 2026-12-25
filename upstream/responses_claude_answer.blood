@@ -634,6 +634,7 @@ priv fn responses_event(mut s: ResponsesFromClaude, event: [u8], now: i64, mut o
 /// A Claude answer streamed to a client of the Responses API.
 pub struct ClaudeResponsesStream {
     priv lines: Lines
+    priv joiner: Joiner
     priv watch: ClaudeStream
     priv made: ResponsesFromClaude
     /// The part Codex's answers go through too: what the client is shown, and how it ends.
@@ -646,7 +647,7 @@ pub struct ClaudeResponsesStream {
 
 /// `request` is the client's own, `asked` the model name it used.
 pub fn ClaudeResponsesStream.new(headers: Vec<(str, str)>, request: [u8], asked: str) -> ClaudeResponsesStream {
-    ClaudeResponsesStream { lines: Lines.new(), watch: ClaudeStream.new(), made: responses_from_claude(request, asked), front: CodexStream.new(headers, request, asked) }
+    ClaudeResponsesStream { lines: Lines.new(), joiner: new_joiner(), watch: ClaudeStream.new(), made: responses_from_claude(request, asked), front: CodexStream.new(headers, request, asked) }
 }
 
 priv fn show_events(mut s: ClaudeResponsesStream, events: Vec<str>, mut out: std.bytes.Bytes) {
@@ -663,7 +664,14 @@ priv fn responses_line(mut s: ClaudeResponsesStream, line: [u8], now: i64, mut o
     let more = watch_line(mut s.watch, line)
     s.usage = s.watch.usage
     let events: Vec<str> = []
-    if begins(line, "data:") { responses_event(mut s.made, bare(line[5..]), now, mut events) }
+    let ready: Vec<std.bytes.Bytes> = []
+    join_line(mut s.joiner, line, mut ready)
+    for l in ready {
+        if !begins(l, "data:") { continue }
+        let data = bare(l.view_of()[5..])
+        if is_broken_ending(data) { s.watch.failure = .Some(Failure { status: 502, text: MALFORMED }); more = false; break }
+        responses_event(mut s.made, data, now, mut events)
+    }
     show_events(mut s, events, mut out)
     if s.made.broken { stop(mut s.front, Failure { status: 502, text: BAD_PATCH }, mut out) }
     else if s.front.failure.is_some() || s.front.ending == "response.completed" { s.front.closed = true }
