@@ -3,7 +3,7 @@
 from the dashboard. It needs only the binary. Everything is on 127.0.0.1 in folders of its own, and no
 provider is asked anything.
 """
-import concurrent.futures, contextlib, gzip, http.client, json, os, pathlib, signal, socket, subprocess, sys, tempfile, threading, time
+import concurrent.futures, contextlib, gzip, http.client, http.server, json, os, pathlib, signal, socket, subprocess, sys, tempfile, threading, time
 
 BIN = pathlib.Path(__file__).resolve().parent.parent / "build/blood-cliproxy"
 HANDS_OFF = (8317, 8318, 18317)
@@ -145,7 +145,79 @@ def no_keys():
         check("and again whenever the config is read", until(lambda: said() == 2))
 
 
-SCENES = [encodings, edited_while_starting, read_only, links, saved_and_put_back, unusable, no_keys]
+def raw(p, head, body=b"", wait=5):
+    """Sends a head and maybe a body, and answers what came back and whether all of the body was taken."""
+    with socket.create_connection(("127.0.0.1", p.port), timeout=wait) as s:
+        s.sendall(head.replace(b"\n", b"\r\n"))
+        s.settimeout(0.4)
+        try:
+            early = s.recv(65536)
+            if early and not early.startswith(b"HTTP/1.1 100"): return early
+        except TimeoutError: pass
+        s.settimeout(wait)
+        s.sendall(body)
+        return s.recv(65536)
+
+
+def memory(p): return int(subprocess.run(["ps", "-o", "rss=", "-p", str(p.proc.pid)], capture_output=True, text=True).stdout) // 1024
+
+
+def long_bodies():
+    with proxy() as p:
+        for path in (b"/v0/management/config", b"/v8/management/credentials"):
+            for length in (b"Content-Length: 900000000", b"Transfer-Encoding: chunked"):
+                got = raw(p, b"POST " + path + b" HTTP/1.1\nHost: x\nAuthorization: Bearer wrong%d\n" % len(bad) + length + b"\n\n")
+                check(f"{path.decode()} without the key is refused before its body is read ({length[:7].decode()})", got.startswith(b"HTTP/1.1 40"), got[:80])
+    with proxy() as p:
+        text = p.file.read_bytes() + b"# " + b"x" * 3_000_000 + b"\n"
+        key = b"Host: x\nAuthorization: Bearer admin-key\nContent-Type: application/yaml\n"
+        got = raw(p, b"PUT /v8/management/config.yaml HTTP/1.1\n" + key + b"Expect: 100-continue\nContent-Length: %d\n\n" % len(text), text)
+        check("with the key a long body is taken, for a client that waits to be asked", b" 200 " in got and p.file.stat().st_size > 3_000_000, got[:200])
+        text = text.replace(b"xxx", b"yyy")
+        chunks = b"".join(b"%x\r\n%s\r\n" % (len(c), c) for c in (text[i:i + 100_000] for i in range(0, len(text), 100_000))) + b"0\r\n\r\n"
+        got = raw(p, b"PUT /v8/management/config.yaml HTTP/1.1\n" + key + b"Transfer-Encoding: chunked\n\n", chunks)
+        check("and in chunks", b" 200 " in got and b"yyyyy" in p.file.read_bytes(), got[:200])
+        before = memory(p)
+        packed = gzip.compress(gzip.compress(b" " * 800_000_000, 9), 9)
+        got = p.call("POST", "/v1/messages", packed, {"authorization": "Bearer client-key", "content-type": "application/json", "content-encoding": "gzip, gzip"})
+        check(f"{len(packed)} bytes that unpack to 800 MB are refused", got[0] == 400 and memory(p) - before < 450, (got, before, memory(p)))
+
+
+def redirects():
+    seen = {}
+
+    class Web(http.server.BaseHTTPRequestHandler):
+        def do_GET(self): self.do_POST()
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("content-length") or 0))
+            seen.setdefault(self.server.server_port, []).append((self.path, dict(self.headers), body))
+            to = {"/away": f"http://127.0.0.1:{two.server_port}/end", "/near": "/end"}.get(self.path)
+            self.send_response(307 if to else 200)
+            if to: self.send_header("Location", to)
+            self.send_header("Content-Length", "0"); self.end_headers()
+        def log_message(self, *a): pass
+
+    one, two = (http.server.ThreadingHTTPServer(("127.0.0.1", 0), Web) for _ in range(2))
+    for s in (one, two): threading.Thread(target=s.serve_forever, daemon=True).start()
+    with proxy(start=False) as p:
+        (p.dir / "auth").mkdir()
+        (p.dir / "auth/claude-a.json").write_text(json.dumps({"type": "claude", "email": "a@example.com", "access_token": "the-token", "refresh_token": "r", "expired": "2099-01-01T00:00:00Z"}))
+        p.start()
+        index = json.loads(p.call("GET", "/v8/management/credentials")[1])["files"][0]["auth_index"]
+        def ask(path, data=""):
+            seen.clear()
+            r = p.call("POST", "/v8/management/requests/api-call", {"auth_index": index, "method": "POST", "url": f"http://127.0.0.1:{one.server_port}{path}", "header": {"X-Mine": "$TOKEN$", "X-Plain": "1"}, "data": data})
+            return r, seen.get(one.server_port, []), seen.get(two.server_port, [])
+        _, first, far = ask("/away")
+        check("a header with the token in it stays with its host, whatever it's called", first[0][1].get("X-Mine") == "the-token" and len(far) == 1 and "X-Mine" not in far[0][1] and far[0][1].get("X-Plain") == "1", (first, far))
+        _, first, _ = ask("/near")
+        check("and goes along within it", [x[1].get("X-Mine") for x in first] == ["the-token"] * 2, first)
+        r, _, far = ask("/away", "it is $TOKEN$")
+        check("a body with the token in it goes nowhere else", not far and r[0] == 502, (r, far))
+    for s in (one, two): s.shutdown()
+
+
+SCENES = [long_bodies, redirects, encodings, edited_while_starting, read_only, links, saved_and_put_back, unusable, no_keys]
 
 if __name__ == "__main__":
     wanted = [f for f in SCENES if len(sys.argv) < 2 or f.__name__ in sys.argv[1:]]

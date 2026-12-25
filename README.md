@@ -21,8 +21,14 @@ Ctrl-C stops it once open streams have finished, for as long as `server.shutdown
 - Plugins, images, audio, video, live sessions, Responses over WebSocket, and providers other than Claude, Codex, Antigravity and Gemini API keys.
 - A crash can't be kept to one request. It ends the process and cuts every open stream, so run it under something that restarts it.
 - About 230 requests can be active at once; more wait in a queue.
-- When Anthropic answers a token refresh with a 5xx, or anything else that doesn't prove the token unused, Go sends the token again. This proxy doesn't: the token may be used up, and sending it twice can end the sign-in. It asks the owner to sign in once the access token runs out.
 - It doesn't disguise clients, as the Go proxy does. Whether every provider accepts that is what the trial is for.
+
+## Where it means to differ from Go
+
+- **A 5xx to a Claude token refresh.** Go sends the token again. The token may be used up by then, and sending it twice can end the sign-in, so this proxy never does unless the answer proves the token unused. It asks the owner to sign in once the access token runs out.
+- **`access.api-keys` with nothing but blank keys in it.** Go lets everyone in. This proxy won't start with it or save it. An empty list lets everyone in here too, with a warning in the log.
+- **The dashboard page.** Go falls back on a page from its project's website, and replaces a page the owner put there. This proxy takes only a page that matches the digest its GitHub release publishes, and never replaces the owner's own.
+- **A packed request** may unpack to 128 MB unless `server.max-request-body-bytes` says otherwise.
 
 ## How it fits together
 

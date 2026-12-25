@@ -1,9 +1,9 @@
-/// The dashboard's web page. It's a file beside the config, fetched from its project's releases when it
-/// isn't there.
+/// The dashboard's web page. It's a file beside the config, fetched from its project's releases on GitHub
+/// when it isn't there. The page holds the owner's key while it's open, so only one that matches the digest
+/// its release publishes is taken, and one the owner put there is never replaced.
 namespace dashboard
 
 const PANEL_RELEASES: str = "https://api.github.com/repos/router-for-me/Cli-Proxy-API-Management-Center/releases/latest"
-const PANEL_FALLBACK: str = "https://cpamc.router-for.me/"
 const LARGEST_PANEL: u64 = 52_428_800
 
 priv fn panel_page(d: Dashboard, config: Option<settings.Settings>) -> Response needs { Panel, Outbound, Notes, std.sys.Clock } {
@@ -51,26 +51,32 @@ priv fn fetch(url: str, accept: str, proxy: str, token: str) -> Option<Vec<u8>> 
     if a.status == 200 && a.body.len() <= LARGEST_PANEL { .Some(a.body.clone()) } else { .None }
 }
 
-/// At most one attempt in half a minute, however often the page is asked for.
+priv fn digest_of(page: Vec<u8>) -> str { std.enc.hex_32(std.crypto.sha256(page)) }
+
+/// At most one attempt in half a minute, however often the page is asked for. Go falls back on a page of
+/// its project's website, which nothing vouches for. This doesn't.
 priv fn install_panel(d: Dashboard, s: settings.Settings) needs { Panel, Outbound, Notes, std.sys.Clock } {
-    let now = accounts.now_ms()
+    let now = accounts.steady_ms()
     if !d.panel_tried.with_mutex({ mut t => if t != NEVER && now - t < 30_000 { false } else { t = now; true } }) { return }
-    let have: Option<Vec<u8>> = try { Panel.page()? } catch { std.sys.IoError { .. } => .None }
+    let have: Option<Vec<u8>> = Panel.page() catch { std.sys.IoError { .. } => return }
+    // Whatever this proxy didn't put there is the owner's.
+    if have is .Some(h) { if digest_of(h) != Panel.ours() { return } }
     let proxy = proxy_address(s.requests.proxy_url.value) ?? ""
-    let page: Option<Vec<u8>> = .None
+    let why = ""
     match newest_asset(release_address(s.management.panel_repository), proxy, d.options.github_token) {
+        .None => why = "its project's releases can't be read",
         .Some((url, digest)) => {
-            if have is .Some(h) { if digest != "" && std.enc.hex_32(std.crypto.sha256(h)) == digest { return } }
-            page = fetch(url, "", proxy, "")
-            if page is .Some(p) { if digest != "" && std.enc.hex_32(std.crypto.sha256(p)) != digest { Notes.warn("the dashboard page that was downloaded isn't the one its release names, so it was dropped"); return } }
+            if have is .Some(h) { if digest_of(h) == digest { return } }
+            if digest == "" { why = "its release gives no digest to check it by" }
+            else {
+                match fetch(url, "", proxy, "") {
+                    .None => why = "it can't be downloaded",
+                    .Some(p) => if digest_of(p) != digest { why = "what was downloaded isn't the page its release names" } else if (try Panel.install(p)) is .Err(_) { why = "it can't be written" },
+                }
+            }
         },
-        .None => {},
     }
-    if page is .None && have is .None {
-        page = fetch(PANEL_FALLBACK, "", proxy, "")
-        if page is .Some(_) { Notes.warn("the dashboard page came from its fallback address, where its digest can't be checked") }
-    }
-    if page is .Some(p) { if (try Panel.install(p)) is .Err(_) { Notes.warn("the dashboard page can't be written") } } else if have is .None { Notes.warn("the dashboard page can't be downloaded") }
+    if why != "" { Notes.warn("the dashboard page wasn't ${if have is .None { "installed" } else { "updated" }}: $why") }
 }
 
 /// Where the newest page is, and its SHA-256 if the release gives one.

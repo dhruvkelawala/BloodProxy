@@ -229,6 +229,10 @@ test "api-call sends the account's token and gives nobody else a sight of it" {
         let calls = Stage.look().calls.len()
         let _ = d.answer(k, ask("POST", "/v8/management/requests/api-call", "{\"auth_index\":\"$index\",\"method\":\"GET\",\"url\":\"https://api.example/x\"}"))
         assert Stage.look().calls[calls].headers.len() == 1
+        // Whoever makes the call is told which of its parts give the token away.
+        let _ = d.answer(k, ask("POST", "/v8/management/requests/api-call", "{\"auth_index\":\"$index\",\"method\":\"POST\",\"url\":\"https://api.example/x\",\"header\":{\"x-mine\":\"$$TOKEN$$\",\"X-Other\":\"1\",\"Host\":\"$$TOKEN$$\"},\"data\":\"$$TOKEN$$\"}"))
+        let told = Stage.look().calls[calls + 1].clone()
+        assert told.token_in == ["X-Mine", "Host"] && told.token_in_body
         // A header that would break out of its line isn't sent.
         let n = Stage.look().calls.len()
         assert d.answer(k, ask("POST", "/v8/management/requests/api-call", "{\"method\":\"GET\",\"url\":\"https://api.example/x\",\"header\":{\"X-A\":\"b\\r\\nX-B: c\"}}")).status == 502
@@ -424,6 +428,7 @@ test "the page is fetched when missing, checked against its digest, and left alo
         Stage.tick(31_000)
         assert said(d.answer(k, ask("GET", "/management.html", "", ""))) == "<title>new</title>"
         for c in Stage.look().calls { assert c.headers.any({ h => h.value == "Bearer gh-secret" }) == c.url.starts_with("https://api.github.com/") }
+        assert std.sys.Fs.read_text("/static/management.html.installed")? == Stage.look().verify
         // Up to date: one look, and no download.
         Stage.tick(31_000)
         let before = Stage.look().calls.len()
@@ -436,6 +441,32 @@ test "the page is fetched when missing, checked against its digest, and left alo
             assert Stage.look().calls.len() == before + 1
             assert d.answer(k, ask("GET", "/management.html", "", "")).status == (if off == "disable-control-panel" { 404u32 } else { 200 })
         }
+        std.sys.write_text(CONFIG, YAML)?
+        // A newer release without a digest, or with another one, changes nothing.
+        std.sys.write_text("/static/management.html", "<title>older</title>")?
+        std.sys.write_text("/static/management.html.installed", std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("<title>older</title>"))))?
+        for digest in ["", "00"] {
+            s = Stage.look(); s.verify = digest.clone(); Stage.set(s)
+            Stage.tick(31_000)
+            d.update_panel()
+            assert std.sys.Fs.read_text("/static/management.html")? == "<title>older</title>"
+        }
+        // One with the right digest replaces a page that this proxy had put there.
+        let right = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("<title>new</title>")))
+        s = Stage.look(); s.verify = right.clone(); Stage.set(s)
+        Stage.tick(31_000)
+        d.update_panel()
+        assert std.sys.Fs.read_text("/static/management.html")? == "<title>new</title>"
+        // The owner's own page stays, with a mark from before or with none, and nobody is even asked.
+        for mark in [right.clone(), ""] {
+            std.sys.write_text("/static/management.html", "<title>mine</title>")?
+            std.sys.write_text("/static/management.html.installed", mark)?
+            let asked = Stage.look().calls.len()
+            Stage.tick(31_000)
+            d.update_panel()
+            assert std.sys.Fs.read_text("/static/management.html")? == "<title>mine</title>" && Stage.look().calls.len() == asked
+        }
+        for c in Stage.look().calls { assert c.url.starts_with("https://api.github.com/") || c.url == "https://dl.example/management.html" }
     }
 }
 

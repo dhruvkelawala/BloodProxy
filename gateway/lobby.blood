@@ -23,8 +23,9 @@ pub struct Visit {
     pub at_ns: i64 = 0
 }
 
-/// A connection that comes back from a worker.
-pub struct Back { pub fd: i32, pub rest: Vec<u8> = [], pub keep: bool = false }
+/// A connection that comes back from a worker. `cleared` means that a worker has seen the head of the request
+/// in `rest`, and the lobby may read its body.
+pub struct Back { pub fd: i32, pub rest: Vec<u8> = [], pub keep: bool = false, pub cleared: bool = false }
 
 /// What workers, the lobby and the main thread tell each other.
 pub shareable service Front {
@@ -78,6 +79,21 @@ priv struct Guest {
     /// How much of `rx` the chunk reader has taken.
     taken: u64 = 0
     since: i64
+    /// The request at the front may have a long body, because a worker has seen its key.
+    cleared: bool = false
+}
+
+/// A body for the dashboard longer than this isn't read before the key is checked. Checking takes too long
+/// for the lobby, so a worker does it.
+const UNASKED: u64 = 65_536
+priv fn Guest.must_knock(g: Guest) -> bool {
+    if g.cleared { return false }
+    let h = g.head[0]
+    if !h.chunked && h.content_length <= UNASKED { return false }
+    let rx = g.rx.view_of()
+    let (from, len) = (h.target.off.to_u64(), h.target.len.to_u64())
+    if from > rx.len() || len > rx.len() - from { return false }
+    find_door(http.method_name(h.method), address(std.text.from_utf8_lossy(rx[from..from + len])).path) is .Dash
 }
 
 priv fn guest(fd: i32, rest: [u8], now: i64) -> Guest {
@@ -146,6 +162,8 @@ pub struct Parcel {
     body: Vec<u8> = []
     broken: u32 = 0
     unread: bool = false
+    /// Only the head is here, and the question is whether the rest may come.
+    knocks: bool = false
     at_ns: i64 = 0
 }
 
@@ -200,7 +218,7 @@ pub fn lobby(listener: i32, out: std.sync.Channel<Parcel>) needs { Desk, Front, 
     while !Front.stopping() {
         for b in Front.returned() {
             let now = accounts.now_ms()
-            if b.keep { guests.push(guest(b.fd, b.rest, now)) }
+            if b.keep { let g = guest(b.fd, b.rest, now); g.cleared = b.cleared; guests.push(g) }
             else { pipe.Bridge.say_done(b.fd); let g = guest(b.fd, [], now); g.phase = .Parting; guests.push(g) }
         }
         let fds: Vec<i32> = [listener]
@@ -255,6 +273,7 @@ priv fn attend(mut g: Guest, readable: bool, mut buf: [u8; 65_536], max_body: u6
     let unread = false
     if next is .Wait && !had && g.head.len() > 0 {
         if turned_away(g) { next = .Ready; unread = true }
+        else if g.must_knock() { let p = g.pack(0, true, gateway.seam.now_ns()); p.knocks = true; hand_over(p, out); return false }
         else if g.head[0].expect_continue { let _ = pipe.Bridge.put(g.fd, "HTTP/1.1 100 Continue\r\n\r\n", 1_000) }
     }
     match next {

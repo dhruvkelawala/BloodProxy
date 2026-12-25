@@ -6,13 +6,39 @@ pub fn worker(visits: std.sync.Channel<Parcel>, d: dashboard.Dashboard, k: accou
     loop {
         let got = std.sync.Channel.recv(visits) catch { std.sync.ChannelClosed { .. } => return }
         pipe.Bridge.in_line(-1)
+        let (knocks, rx) = (got.knocks, if got.knocks { got.rx.clone() } else { [] })
         let v = got.visit()
         let fd = v.fd
+        // The lobby reads on once it's let in. What it had read goes back with the connection.
+        if knocks && v.broken == 0 {
+            if let_in(v, d) { if !Front.give_back(Back { fd, rest: rx, keep: true, cleared: true }) { pipe.Bridge.hang_up(fd) } }
+            pipe.Bridge.ring()
+            continue
+        }
         let rest = v.rest.clone()
         let keep = serve(v, d, k)
         if !Front.give_back(if keep { Back { fd, rest, keep: true } } else { Back { fd } }) { pipe.Bridge.hang_up(fd) }
         pipe.Bridge.ring()
     }
+}
+
+priv fn dash_request(v: Visit, a: Address, who: str) -> dashboard.Request {
+    let mark = v.target.find("?") ?? v.target.len()
+    dashboard.Request { method: v.method.clone(), path: v.target[0..mark].clone(), query: a.query.clone(), headers: gateway.seam.to_accounts(v.headers), body: v.body.clone(), client: who.clone() }
+}
+
+/// Whether the dashboard would hear a request out, by its head. If not, it's told why, here and now.
+priv fn let_in(v: Visit, d: dashboard.Dashboard) -> bool needs { Around, dashboard.Needs } {
+    let (plan, a) = (Desk.plan(), address(v.target))
+    let who = client_address(v.peer, v.headers, plan.trusted)
+    let .Some(r) = d.turns_away(dash_request(v, a, who)) else { return true }
+    let began = std.sys.Clock.now()
+    let out = Out { fd: v.fd, modern: v.modern, keep: false, bare: v.method == "HEAD", packing: "", pack_from: 0, allowed: allowed_headers("") }
+    if r.status == 301 || r.status == 307 { out.cors = false }
+    out.whole(r.status, gateway.seam.from_accounts(r.headers), r.body)
+    write_down(v, a, "", who, out, Note {}, std.sys.Clock.now() - began, plan)
+    if !Front.give_back(Back { fd: v.fd }) { pipe.Bridge.hang_up(v.fd) }
+    false
 }
 
 priv fn is_ai(path: str) -> bool { for p in ["/v1", "/v1beta", "/openai/v1", "/backend-api/codex", "/muse-code"] { if path == p || path.starts_with("$p/") { return true } }; false }
@@ -100,18 +126,21 @@ priv fn moved(v: Visit, mut out: Out) needs { pipe.Bridge, std.sys.Clock } {
 }
 
 priv fn dash(v: Visit, a: Address, who: str, d: dashboard.Dashboard, k: accounts.Keeper, mut out: Out) needs { Around, dashboard.Needs } {
-    let mark = v.target.find("?") ?? v.target.len()
-    let r = d.answer(k, dashboard.Request { method: v.method.clone(), path: v.target[0..mark].clone(), query: a.query.clone(), headers: gateway.seam.to_accounts(v.headers), body: v.body.clone(), client: who.clone() })
+    let r = d.answer(k, dash_request(v, a, who))
     if r.status == 301 || r.status == 307 { out.cors = false }
     take_up(k)
     out.whole(r.status, gateway.seam.from_accounts(r.headers), r.body)
 }
 
+/// What a packed body may unpack to when the config sets no limit. Go sets none either, and there 821
+/// bytes can take a gigabyte. No request is anywhere near this long.
+const UNPACKED: u64 = 134_217_728
+
 /// Unpacks a request's body as Go does. A body that says it's packed and isn't is taken as it is.
 pub fn unpack(body: Vec<u8>, encoding: str, most: u64) -> Result<Vec<u8>, str> {
     let e = encoding.trim()
     if e == "" || std.text.eq_ignore_ascii_case(e, "identity") { return .Ok(body.clone()) }
-    let room = if most > 0 { most } else { 1_073_741_824 }
+    let room = if most > 0 { most } else { UNPACKED }
     let out = body.clone()
     let parts = e.split(",")
     let i = parts.len()

@@ -126,7 +126,11 @@ pub bundle Needs = { ConfigFile, Traffic, Catalog, Outbound, LogFolder, Ports, P
 
 /// Answers one request.
 pub fn Dashboard.answer(d: Dashboard, k: accounts.Keeper, r: Request) -> Response needs { Needs } {
-    let out = route(d, k, r)
+    finished(d, route(d, k, r), r)
+}
+/// Adds the headers that every answer has.
+priv fn finished(_d: Dashboard, given: Response, r: Request) -> Response {
+    let out = given.clone()
     // Go sends these on before it gets to the headers below.
     if out.status == 301 || out.status == 307 { return out }
     out.headers.push(accounts.head("Access-Control-Allow-Origin", "*"))
@@ -161,6 +165,36 @@ priv fn header_case(name: str) -> str {
     out
 }
 
+/// What a request would be told whatever its body says, or `.None` if it may go on. The proxy asks before it
+/// reads a long body, so that nobody without the key can fill its memory.
+pub fn Dashboard.turns_away(d: Dashboard, r: Request) -> Option<Response> needs { ConfigFile, std.sys.Clock } {
+    let path = { let p: str = ""; std.enc.push_percent_decode_lossy(mut p, r.path); p }
+    if r.method == "OPTIONS" || path == "/management.html" || callback_provider(path) != "" { return .Some(empty(404)) }
+    match gate(d, r, path, current_config(d), accounts.now_ms()) { .Ok(g) => if g.place is .None { .Some(finished(d, empty(404), r)) } else { .None }, .Err(refused) => .Some(finished(d, refused, r)) }
+}
+
+/// A request that has the key: what it's for, if it's for anything, and the config it met.
+priv struct Admitted { place: Option<Place>, settings: settings.Settings }
+
+/// Everything about a request that comes before its body.
+priv fn gate(d: Dashboard, r: Request, path: str, config: Option<settings.Settings>, now: i64) -> Result<Admitted, Response> {
+    let .Some(s) = config else { return .Err(empty(404)) }
+    // Go adds these routes when there is a key to guard them.
+    let rules = s.gate_rules(d.options.password)
+    if rules.secret == "" && rules.env_secret == "" { return .Err(empty(404)) }
+    let place = find_route(r.method, path)
+    if place is .None {
+        let other = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { "$path/" }
+        if path != "" && find_route(r.method, other) is .Some(_) { return .Err(moved(r, if r.path.ends_with("/") { r.path[0..r.path.len() - 1].clone() } else { "${r.path}/" })) }
+        if !path.starts_with("/v0/management") { return .Err(empty(404)) }
+    }
+    let key = settings.management_key(r.header("Authorization"), r.header("X-Management-Key"))
+    let refused = d.gate.with_mutex({ mut g => match try g.check(rules, r.client, key, now * 1_000_000) { .Ok(_) => Option<settings.Denied>.None, .Err(e) => Option<settings.Denied>.Some(e.clone()) } })
+    if refused is .Some(e) { return .Err(d.signed(refusal(e.status, e.message))) }
+    .Ok(Admitted { place, settings: s.clone() })
+}
+priv fn Dashboard.signed(d: Dashboard, move r: Response) -> Response { (move r).with("X-CPA-VERSION", d.options.version).with("X-CPA-COMMIT", d.options.commit).with("X-CPA-BUILD-DATE", d.options.built).with("X-CPA-SUPPORT-PLUGIN", "0") }
+
 priv fn route(d: Dashboard, k: accounts.Keeper, r: Request) -> Response needs { Needs } {
     if r.method == "OPTIONS" { return empty(204) }
     let path = { let p: str = ""; std.enc.push_percent_decode_lossy(mut p, r.path); p }
@@ -169,30 +203,16 @@ priv fn route(d: Dashboard, k: accounts.Keeper, r: Request) -> Response needs { 
     if path == "/management.html" { return if r.method == "GET" { panel_page(d, config) } else { empty(404) } }
     let sign_in = callback_provider(path)
     if sign_in != "" { return if r.method == "GET" { browser_back(d, sign_in, r, now) } else { empty(404) } }
-    let .Some(s) = config else { return empty(404) }
-    // Go adds these routes when there is a key to guard them.
-    let rules = s.gate_rules(d.options.password)
-    if rules.secret == "" && rules.env_secret == "" { return empty(404) }
-    let place = find_route(r.method, path)
-    if place is .None {
-        let other = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { "$path/" }
-        if path != "" && find_route(r.method, other) is .Some(_) { return moved(r, if r.path.ends_with("/") { r.path[0..r.path.len() - 1].clone() } else { "${r.path}/" }) }
-        if !path.starts_with("/v0/management") { return empty(404) }
+    let admitted = match gate(d, r, path, config, now) { .Ok(g) => g, .Err(refused) => return refused.clone() }
+    let s = admitted.settings.clone()
+    let out = empty(404)
+    if admitted.place is .Some(p) {
+        // Go takes this one without the key. The page sends it anyway, and browsers use the callback pages.
+        if p.op is .Callback { return callback_request(d, r, now) }
+        out = serve(d, k, r, p, Seat { settings: s.clone(), now })
     }
-    let key = settings.management_key(r.header("Authorization"), r.header("X-Management-Key"))
-    let refused = d.gate.with_mutex({ mut g => match try g.check(rules, r.client, key, now * 1_000_000) { .Ok(_) => Option<settings.Denied>.None, .Err(e) => Option<settings.Denied>.Some(e.clone()) } })
-    let out = match refused {
-        .Some(e) => refusal(e.status, e.message),
-        .None => {
-            // Go takes this one without the key. The page sends it anyway, and browsers use the callback pages.
-            if place is .Some(p) { if p.op is .Callback { return callback_request(d, r, now) } }
-            let seat = Seat { settings: s.clone(), now }
-            let done = match place { .Some(p) => serve(d, k, r, p, seat), .None => empty(404) }
-            if done.headers.find_index({ h => h.name == "X-CPA-SERVER-ID" }) is .None { done = done.with("X-CPA-SERVER-ID", s.server.id) }
-            done
-        },
-    }
-    out.with("X-CPA-VERSION", d.options.version).with("X-CPA-COMMIT", d.options.commit).with("X-CPA-BUILD-DATE", d.options.built).with("X-CPA-SUPPORT-PLUGIN", "0")
+    if out.headers.find_index({ h => h.name == "X-CPA-SERVER-ID" }) is .None { out = out.with("X-CPA-SERVER-ID", s.server.id) }
+    d.signed(out)
 }
 
 /// The same page without, or with, the slash at its end.
