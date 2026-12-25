@@ -173,12 +173,18 @@ pub fn Dashboard.turns_away(d: Dashboard, r: Request) -> Option<Response> needs 
 /// A request that has the key: what it's for, if it's for anything, and the config it met.
 priv struct Admitted { place: Option<Place>, settings: settings.Settings }
 
+/// Whether there is a key that guards the dashboard. Without one, Go leaves its routes out.
+priv fn has_gate(d: Dashboard, config: Option<settings.Settings>) -> bool {
+    let .Some(s) = config else { return false }
+    let rules = s.gate_rules(d.options.password)
+    rules.secret != "" || rules.env_secret != ""
+}
+
 /// Everything about a request that comes before its body.
 priv fn gate(d: Dashboard, r: Request, path: str, config: Option<settings.Settings>, now: i64) -> Result<Admitted, Response> {
     let .Some(s) = config else { return .Err(empty(404)) }
-    // Go adds these routes when there is a key to guard them.
+    if !has_gate(d, config) { return .Err(empty(404)) }
     let rules = s.gate_rules(d.options.password)
-    if rules.secret == "" && rules.env_secret == "" { return .Err(empty(404)) }
     let place = find_route(r.method, path)
     if place is .None {
         let other = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { "$path/" }
@@ -200,12 +206,12 @@ priv fn route(d: Dashboard, k: accounts.Keeper, r: Request) -> Response needs { 
     if path == "/management.html" { return if r.method == "GET" { panel_page(d, config) } else { empty(404) } }
     let sign_in = callback_provider(path)
     if sign_in != "" { return if r.method == "GET" { browser_back(d, sign_in, r, now) } else { empty(404) } }
+    // The page a provider sends the browser back to has no key to show. The sign-in's own `state` guards it.
+    if find_route(r.method, path) is .Some(p) { if p.op is .Callback && has_gate(d, config) { return callback_request(d, r, now) } }
     let admitted = match gate(d, r, path, config, now) { .Ok(g) => g, .Err(refused) => return refused.clone() }
     let s = admitted.settings.clone()
     let out = empty(404)
     if admitted.place is .Some(p) {
-        // Go takes this one without the key. The page sends it anyway, and browsers use the callback pages.
-        if p.op is .Callback { return callback_request(d, r, now) }
         out = serve(d, k, r, p, Seat { settings: s.clone(), now })
         if holds_secrets(p.op) { out = private(out) }
     }
@@ -228,7 +234,7 @@ priv enum Op {
     Config, ConfigYaml, OldConfig, ServerId, LatestVersion, ApiCall, CooldownReset, SessionRelease, ModelDefinitions, ModelRefresh,
     Logs, LogsClear, ErrorLogs, ErrorLog, RequestLog, KeyUsage, UsageQueue, InFlight,
     Accounts, Upload, Delete, Models, Download, Status, Fields, Refresh, Verify,
-    Import, AuthUrl, SiwcStatus, SignInStatus, Cancel, Callback,
+    Import, AuthUrl, SiwcBind, SiwcStatus, SignInStatus, Cancel, Callback,
     Plugins, PluginStore, PluginInstall, PluginDelete, PluginQuota, PluginRoute,
 }
 
@@ -236,7 +242,7 @@ priv struct Place { op: Op, v8: bool = true, rest: str = "" }
 
 /// Method, path below `/v8/management/` and what it does. A path ending in `:` takes one more segment,
 /// and one ending in `*` takes everything after it.
-const ROUTES: [(str, str, Op); 57] = [
+const ROUTES: [(str, str, Op); 58] = [
     ("GET", "client-profiles/capabilities", .Capabilities), ("POST", "client-profiles/preview", .Preview),
     ("GET", "client-profiles", .Profiles), ("POST", "client-profiles", .Profiles), ("PUT", "client-profiles/:", .Profiles), ("DELETE", "client-profiles/:", .Profiles),
     ("GET", "client-profile-keys", .ProfileKeys), ("POST", "client-profile-keys", .ProfileKeys), ("PUT", "client-profile-keys/:", .ProfileKeys), ("DELETE", "client-profile-keys/:", .ProfileKeys),
@@ -251,7 +257,7 @@ const ROUTES: [(str, str, Op); 57] = [
     ("GET", "observability/requests/in-flight", .InFlight),
     ("GET", "credentials", .Accounts), ("POST", "credentials", .Upload), ("DELETE", "credentials", .Delete), ("GET", "credentials/models", .Models), ("GET", "credentials/download", .Download),
     ("PATCH", "credentials/status", .Status), ("PATCH", "credentials/fields", .Fields), ("POST", "credentials/refresh", .Refresh), ("POST", "credentials/verify", .Verify),
-    ("POST", "oauth/import", .Import), ("GET", "oauth/auth-url", .AuthUrl), ("POST", "oauth/auth-url", .AuthUrl), ("GET", "oauth/siwc/status", .SiwcStatus), ("GET", "credentials/siwc/status", .SiwcStatus),
+    ("POST", "oauth/import", .Import), ("GET", "oauth/auth-url", .AuthUrl), ("POST", "oauth/auth-url", .AuthUrl), ("POST", "oauth/siwc/bind", .SiwcBind), ("GET", "oauth/siwc/status", .SiwcStatus), ("GET", "credentials/siwc/status", .SiwcStatus),
     ("GET", "oauth/status", .SignInStatus), ("DELETE", "oauth/session", .Cancel), ("GET", "oauth/callback", .Callback), ("POST", "oauth/callback", .Callback),
     ("GET", "plugins", .Plugins), ("GET", "plugins/store", .PluginStore),
 ]
@@ -320,6 +326,7 @@ priv fn serve(d: Dashboard, k: accounts.Keeper, r: Request, p: Place, s: Seat) -
         .SignInStatus => sign_in_status(d, k, r, s),
         .Cancel => cancel_request(d, r, s),
         .Callback => empty(404),
+        .SiwcBind => status_error(501, "this proxy can't give an account a second sign-in; CLIProxyAPI can, and this one uses it"),
         .Plugins => plugins(),
         .PluginStore => plugin_store(s),
         .PluginInstall => plugin_install(p.rest),
@@ -342,7 +349,7 @@ priv fn holds_secrets(op: Op) -> bool {
         .KeyUsage | .UsageQueue | .ApiCall | .AuthUrl => true,
         .Capabilities | .LatestVersion | .CooldownReset | .SessionRelease | .ModelDefinitions | .ModelRefresh | .Models => false,
         .Logs | .LogsClear | .ErrorLogs | .ErrorLog | .RequestLog | .InFlight => false,
-        .Upload | .Delete | .Status | .Fields | .Import | .SiwcStatus | .SignInStatus | .Cancel | .Callback => false,
+        .Upload | .Delete | .Status | .Fields | .Import | .SiwcBind | .SiwcStatus | .SignInStatus | .Cancel | .Callback => false,
         .Plugins | .PluginStore | .PluginInstall | .PluginDelete | .PluginQuota | .PluginRoute => false,
     }
 }

@@ -655,6 +655,29 @@ def gemini_stream_as_json(p): return [p.call("POST", GEN + "streamGenerateConten
 def usage_by_the_providers_name(p):
     codex(p, model="my-codex"); codex(p)
     return [{"status": [[d[k] for k in ("alias", "model", "provider", "failed")] for d in json.loads(p.call("GET", "/v8/management/observability/usage/queue?count=5", headers={"authorization": "Bearer admin-key"})["body"])]}]
+ADMIN = {"authorization": "Bearer admin-key", "content-type": "application/json"}
+# The page a provider sends the browser back to has no key to show.
+@scene(only=("client",))
+def sign_in_callback_without_a_key(p): return [p.call("POST", "/v8/management/oauth/callback", {"provider": "claude", "state": "zzzz", "code": "c"}, {"content-type": "application/json"}), p.call("GET", "/v8/management/oauth/callback?state=zz&code=1", headers={}), p.call("GET", "/v8/management/credentials", headers={})]
+@scene(logins=(("claude-a", "claude"),), only=("client",))
+def letting_conversations_go(p):
+    long = [{"role": "user", "content": "hello " * 900}, {"role": "assistant", "content": "yes"}, {"role": "user", "content": "more"}]
+    for m in (long, long + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "again"}]): p.call("POST", "/v1/messages", {"model": "claude-opus-5-6", "max_tokens": 5, "messages": m}, {**KEY, "anthropic-version": "2023-06-01"})
+    claude(p)
+    return [p.call("DELETE", "/v8/management/routing/session-affinity?name=claude-a.json", headers=ADMIN) for _ in range(2)]
+@scene(only=("client",), swap=(("oauth:", "oauth:\n  providers:\n    aistudio:\n      ws-auth: false"),))
+def a_profile_key_without_ws_auth(p):
+    tag = lambda x: {**ADMIN, "if-match": p.call("GET", "/v8/management/" + x, headers=ADMIN)["headers"]["etag"]}
+    r = p.call("POST", "/v8/management/client-profiles", {"label": "one", "policies": {n: {"mode": "automatic"} for n in ("claude", "codex", "antigravity")}}, tag("client-profiles"))
+    r = p.call("POST", "/v8/management/client-profile-keys", {"label": "k", "profile_ref": json.loads(r["body"])["result"]["profile_ref"], "api_key": "client-key"}, tag("client-profile-keys"))
+    return [{"status": [r["status"], json.loads(r["body"])]}]
+def also_in_a_folder(w): (w.dir / "auth/sub").mkdir(); w.login(w.dir / "auth/sub", "codex-a", "codex")
+@scene(logins=(("codex-a", "codex"),), before=also_in_a_folder, only=("client",))
+def an_account_in_a_folder(p):
+    files = lambda: json.loads(p.call("GET", "/v8/management/credentials", headers=ADMIN)["body"])["files"]
+    out = [{"status": sorted((f["name"], f["id"]) for f in files())}]
+    out.append({"status": p.call("PATCH", "/v8/management/credentials/status", {"name": "sub/codex-a.json", "disabled": True}, ADMIN)["status"]})
+    return out + [{"status": sorted((f["name"], f["disabled"]) for f in files())}]
 # What the dashboard's "Verify" says, and what is known of the account afterwards.
 @scene(logins=(("claude-a", "claude"), ("codex-a", "codex"), ("google-a", "antigravity")), only=("client", "left"))
 def verifying_accounts(p):
