@@ -137,6 +137,68 @@ def unusable():
         r = p.run("--check"); check("a list of blank keys is refused at the start", r.returncode == 1 and "blank" in r.stderr, r)
 
 
+def broken_and_edited():
+    """A config the proxy can't use isn't in force, so a key taken away there would go on working."""
+    with proxy() as p:
+        p.file.write_text(p.file.read_text().replace(f"port: {p.port}", "port: 0"))
+        until(lambda: "the old one stays" in p.log())
+        broken = p.file.read_text()
+        check("with a config that can't be used, a change of keys is refused", p.put("access/api-keys", ["new-key"]) == 422 and p.file.read_text() == broken)
+        check("another setting may be saved on the way out of it", p.put("observability/logs/debug", True) == 200)
+        check("and once it's mended, keys change at once", p.put("server/port", p.port) == 200 and p.put("access/api-keys", ["new-key"]) == 200 and [p.call("GET", "/v1/models", headers={"authorization": "Bearer " + k})[0] for k in ("client-key", "new-key")] == [401, 200])
+
+
+def put_back_at_once():
+    """A file that was in force before is as good as any other, however quickly it comes back."""
+    with proxy() as p:
+        first = p.file.read_text().replace("[client-key]", "[by-hand]"); p.file.write_text(first)
+        works = lambda key: p.call("GET", "/v1/models", headers={"authorization": "Bearer " + key})[0] == 200
+        until(lambda: works("by-hand"))
+        p.put("access/api-keys", ["from-the-dashboard"]); p.file.write_text(first)
+        check("a config put back right after a change from the dashboard is in force again", until(lambda: works("by-hand") and not works("from-the-dashboard"), 3))
+
+
+def config_in_chunks():
+    """The key is checked before a long body is read, and nothing of it is lost by that."""
+    with proxy() as p:
+        chunk = lambda b: b"%x\r\n%s\r\n" % (len(b), b)
+        head = b"PUT /v8/management/config.yaml HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer admin-key\r\nContent-Type: application/yaml\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        first, whole = p.file.read_bytes(), True
+        for size in (30_000, 70_000, 300_000):
+            with socket.create_connection(("127.0.0.1", p.port), timeout=5) as s:
+                s.sendall(head + chunk(b"routing: {session-affinity: true}\n#" + b"x" * size + b"\n")); time.sleep(0.3)
+                s.sendall(chunk(first) + b"0\r\n\r\n"); got = s.recv(65536)
+            whole = whole and b" 200 " in got.split(b"\r\n")[0] and b"session-affinity: true" in p.file.read_bytes()
+        check("a config sent in chunks is saved whole", whole, got[:200])
+
+
+def odd_account_files():
+    """A pipe among the accounts keeps nobody waiting, at the start or later."""
+    with proxy(start=False) as p:
+        (p.dir / "auth").mkdir(mode=0o700); os.mkfifo(p.dir / "auth/pipe.json"); (p.dir / "auth/long.json").write_bytes(b" " * 5_000_000)
+        p.start()
+        check("a pipe among the accounts doesn't hold up the start", p.call("GET", "/healthz")[0] == 200 and "pipe.json isn't a usable account" in p.log() and "long.json isn't a usable account" in p.log(), p.log())
+        os.mkfifo(p.dir / "auth/later.json")
+        check("nor what comes later", until(lambda: "accounts read again" in p.log()))
+        t = time.time(); p.stop(); check("nor the stop", time.time() - t < 3, time.time() - t)
+
+
+def nobody_reads_the_log():
+    """On a terminal that takes no more output the first two signals may go unheard. The third ends it."""
+    with proxy(start=False) as p:
+        r, w = os.pipe(); os.set_blocking(w, False)
+        p.out = open(p.dir / "out", "ab")
+        p.proc = subprocess.Popen([BIN, "--config", p.config], cwd=p.dir, env=p.env(), stdout=w, stderr=p.out)
+        until(lambda: p.call("GET", "/healthz")[0] == 200)
+        for size in (512, 1):   # to the last byte
+            with contextlib.suppress(BlockingIOError):
+                while True: os.write(w, b" " * size)
+        os.set_blocking(w, True)
+        for _ in range(3): p.proc.send_signal(signal.SIGINT); time.sleep(0.3)
+        check("Control-C three times always ends it", until(lambda: p.proc.poll() is not None, 2), p.proc.poll())
+        os.close(r); os.close(w)
+
+
 def no_keys():
     """Without a client key there is no proxy: not at the start, not from the dashboard and not on reload."""
     for keys in ("[]", ""):
@@ -251,7 +313,8 @@ def wrapped_bodies():
         body = b"".join(b"3e8\r\n" + b"x" * 1000 + b"\r\n" for _ in range(60_000))
         with socket.create_connection(("127.0.0.1", p.port), timeout=5) as s:
             s.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer client-key\r\nTransfer-Encoding: chunked\r\n\r\n" + body); time.sleep(0.5)
-            check("a chunked body is kept once, not as it came and as it is", memory(p) - before < 100, memory(p) - before)
+            # Room for it is made as it grows, and the system takes a moment to have the old room back.
+            check("a chunked body is kept once, not as it came and as it is", until(lambda: memory(p) - before < 100, 3), memory(p) - before)
 
 
 def redirects():
@@ -376,7 +439,7 @@ def signing_in_here():
             check("a pasted address is taken, and a wrong one asked for again", "That isn't the address" in out and "can't be reached" in err and "the-code" not in out + err, (out, err))
 
 
-SCENES = [command_line, signing_in_here, example_keys, callers_behind_a_proxy, google_lists, long_bodies, wrapped_bodies, redirects, encodings, edited_while_starting, read_only, links, saved_and_put_back, unusable, no_keys, saved_with_a_warning, told_twice]
+SCENES = [command_line, signing_in_here, example_keys, callers_behind_a_proxy, google_lists, long_bodies, wrapped_bodies, redirects, encodings, edited_while_starting, read_only, links, saved_and_put_back, unusable, broken_and_edited, put_back_at_once, config_in_chunks, odd_account_files, nobody_reads_the_log, no_keys, saved_with_a_warning, told_twice]
 
 if __name__ == "__main__":
     wanted = [f for f in SCENES if len(sys.argv) < 2 or f.__name__ in sys.argv[1:]]

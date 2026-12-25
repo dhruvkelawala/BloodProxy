@@ -2,7 +2,7 @@
 import pathlib, sys
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import json
-from judge import DISGUISE, IDENTITY, differences, lost_words, meant, near
+from judge import DISGUISE, IDENTITY, differences, lost_marks, lost_words, meant, near
 
 R, S = "client.0.headers.retry-after", "client.0.body.error.message"
 wait = lambda t: f"rate limited (retry after {t})"
@@ -14,6 +14,7 @@ for at, a, b, claude, want in [
     ("client.0.body.error.reset_seconds", 100, 101, False, True), ("client.0.body.error.reset_seconds", 100, 129, False, False), ("client.0.body.error.reset_seconds", True, 2, True, False),
 ]: assert near(at, a, b, claude) is want, (at, a, b, claude)
 assert list(differences({"a": [1, {"b": 2}]}, {"a": [1, {"b": 3}]})) == [("a[1].b", 2, 3)]
+assert list(differences({"a": True, "b": 0, "c": 1}, {"a": 1, "b": False, "c": 1})) == [("a", True, 1), ("b", 0, False)]
 assert list(differences({"a": 1}, {})) == [("a", 1, "(absent)")]
 
 # What Go's disguise excuses, and right beside it the losses it must not excuse.
@@ -47,4 +48,9 @@ assert not list(lost_words(moved, {"provider": {"0": {"body": {"system": [text("
 assert list(lost_words(moved, {"provider": {"0": {"body": {"messages": [hello]}}}}))
 own = lambda *system: {"provider": {"0": {"headers": {"user-agent": "claude-cli/2.1.354"}, "body": {"system": list(system), "messages": [hello]}}}}
 assert not list(lost_words(own(*forged), own(text(line("cch=00000;")), text(IDENTITY)))) and list(lost_words(own(*forged), own()))
+# Go makes these up for others, but Claude Code brought its own.
+sent = lambda agent, headers, body: {"provider": {"0": {"headers": {"user-agent": agent, **headers}, "body": body}}}
+full = ({"x-app": "cli", "x-client-request-id": "<uuid>"}, {"metadata": {"user_id": "u"}})
+assert not list(lost_marks(sent("claude-cli/2", *full), sent("claude-cli/2", *full))) and not list(lost_marks(sent("claude-cli/2", *full), sent("blood-proxy/0", {}, {})))
+assert len(list(lost_marks(sent("claude-cli/2", *full), sent("claude-cli/2", {"x-app": "cli"}, {})))) == 2
 print("the judge tells waits apart, and a disguise from a loss")

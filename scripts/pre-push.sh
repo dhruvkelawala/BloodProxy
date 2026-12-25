@@ -8,7 +8,8 @@ cd "$root"
 zero=0000000000000000000000000000000000000000
 while read -r _ sha to old; do
     [[ $sha != "$zero" && $to == refs/heads/main ]] || continue
-    if [[ $old != "$zero" ]] && ! git diff --name-only "$old" "$sha" | grep -qvE '\.md$'; then echo "only Markdown changed; checks skipped"; continue; fi
+    # What can't be compared, because the old commit isn't here, is checked.
+    if [[ $old != "$zero" ]] && changed=$(git diff --name-only "$old" "$sha" 2>/dev/null) && ! grep -qvE '\.md$' <<<"$changed"; then echo "only Markdown changed; checks skipped"; continue; fi
     copy=$(mktemp -d "${TMPDIR:-/tmp}/blood-proxy-push.XXXXXX")
     trap 'git -C "$root" worktree remove --force "$copy" 2>/dev/null || true' EXIT
     git worktree add --quiet --detach "$copy" "$sha"

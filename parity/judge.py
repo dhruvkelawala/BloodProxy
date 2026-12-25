@@ -98,6 +98,18 @@ def lost_words(go, other):
                     if t not in kept: yield f"provider.{i}.body.system (the client's own words)", t, kept or "(absent)"
 
 
+def lost_marks(go, other):
+    """What Claude Code said of itself, wherever ours no longer has it. Go makes the same things up for every other
+    client, so the rules above excuse their absence, but a request that calls itself Claude Code brought its own."""
+    for i, a in go.get("provider", {}).items():
+        b = other.get("provider", {}).get(i)
+        if not isinstance(a, dict) or not isinstance(b, dict) or not str(b.get("headers", {}).get("user-agent", "")).startswith("claude-cli/"): continue
+        for name in GO_HEADERS:
+            if name in a.get("headers", {}) and name not in b["headers"]: yield f"provider.{i}.headers.{name} (the client's own)", a["headers"][name], "(absent)"
+        x, y = a.get("body"), b.get("body")
+        if isinstance(x, dict) and isinstance(y, dict) and "metadata" in x and "metadata" not in y: yield f"provider.{i}.body.metadata (the client's own)", x["metadata"], "(absent)"
+
+
 def meant(at, go, other):
     """Why a difference is meant to be there, or "" when it isn't. It looks at the values, not only the field."""
     if at.startswith("provider.") and at.rpartition(".headers.")[2] in CLAUDE_HEADERS: return OWN_CLAUDE
@@ -524,11 +536,12 @@ def an_answer_sent_twice(p):
         out.append(claude(p, KNOWN[i], text=who, stream=False)); time.sleep(0.2)
         if f"for {who}".encode() not in out[-1]["body"]: raise RuntimeError(f"{who} got {out[-1]['body'][:200]}")
     return out
-@scene(claude_limits=True, config="""  client-profiles:
+PINNED = """  client-profiles:
     - {profile_ref: aaaaaaaa-1111-4111-8111-111111111111, label: pinned, revision: 1, policies: {claude: {mode: only, account_ref: REF-B}, codex: {mode: automatic}}}
   client-profile-keys:
     - {key_ref: bbbbbbbb-1111-4111-8111-111111111111, label: pinned, profile_ref: aaaaaaaa-1111-4111-8111-111111111111, fingerprint: %s, revision: 1}
-""" % hashlib.sha256(b"pinned-key").hexdigest())
+""" % hashlib.sha256(b"pinned-key").hexdigest()
+@scene(claude_limits=True, config=PINNED)
 def pinned_client(p):
     pin = lambda s: p.call("POST", "/v1/messages", message(session=s), {**claude_code(s), "authorization": "Bearer pinned-key"})
     out = [pin(f"{i}1111111-2222-4333-8444-555555555555") for i in range(4)]
@@ -600,6 +613,78 @@ def nobody_new_while_it_stops(p):
             try: socket.create_connection(("127.0.0.1", p.port), 1).close(); return False
             except OSError: return p.proc.poll() is None
         return [within(1, refused), r.result(), within(3, gone(p))]
+# A request waits for its answer while the account it went to changes: `change` happens before the 401 comes.
+def refused_after(p, change, headers):
+    p.world.push(CLAUDE, ("status", 401, {"type": "error", "error": {"type": "authentication_error", "message": "Invalid bearer token"}}))
+    held = p.world.hangs["/v1/messages"] = threading.Event()
+    with cf.ThreadPoolExecutor(1) as pool:
+        r = pool.submit(p.call, "POST", "/v1/messages", message(), headers)
+        try: within(3, lambda: p.world.work()); change(p.world.work()[0]["account"]); time.sleep(1)
+        finally: held.set()
+        return r.result()
+def put_login(p, name, account, provider): return p.call("POST", f"/v8/management/credentials?name={name}.json", p.world.login(p.dir, account, provider), ADMIN)
+# Its file holds a login of another provider by then. Nothing meant for Claude may go there, least of all for a client tied to one account.
+@scene(logins=(("claude-a", "claude"), ("claude-b", "claude")), config=PINNED, only=("client", "provider"))
+def a_pinned_account_becomes_codex(p): return [refused_after(p, lambda who: put_login(p, who, "codex-c", "codex"), {**claude_code(), "authorization": "Bearer pinned-key"})]
+@scene(logins=(("claude-a", "claude"), ("claude-b", "claude")), config=PINNED, only=("client", "provider"))
+def a_pinned_account_becomes_somebody_elses(p): return [refused_after(p, lambda who: put_login(p, who, "claude-c", "claude"), {**claude_code(), "authorization": "Bearer pinned-key"})]
+@scene(logins=(("claude-a", "claude"),), only=("client",))
+def a_new_login_in_an_old_file(p):
+    known = lambda: [{k: f.get(k) for k in ("inference_verified", "recovery_stage")} for f in json.loads(p.call("GET", "/v8/management/credentials", headers=ADMIN)["body"])["files"]]
+    out = [claude(p), {"status": known()}]
+    put_login(p, "claude-a", "claude-c", "claude"); time.sleep(0.7)
+    return out + [{"status": known()}, claude(p), {"status": known()}]
+# The owner turns an account off while its model list is on the way.
+def hold_the_list(w): w.held = w.hangs["fetchAvailableModels"] = threading.Event()
+@scene(logins=(("google-a", "antigravity"),), before=hold_the_list, only=("client",))
+def google_is_turned_off_while_its_list_comes(p):
+    off = p.call("PATCH", "/v8/management/credentials/status", {"name": "google-a.json", "disabled": True}, ADMIN)
+    p.world.held.set(); time.sleep(1.5)
+    return [off, {"status": json.loads((p.dir / "auth/google-a.json").read_text()).get("disabled")}]
+@scene(logins=(("google-a", "antigravity"),), lasts=4, swap=(("oauth:", "oauth:\n  providers:\n    antigravity:\n      refresh-mode: lazy"),), only=("client",))
+def google_is_renewed_by_the_request_that_needs_it(p): time.sleep(3.5); return [{"status": gemini_whole(p)["status"]}, {"status": len(p.world.used)}]
+def console_wish(p): return [{"status": "create_api_key" in p.call("GET", "/v8/management/oauth/auth-url?provider=claude", headers=ADMIN)["body"].decode()}]
+for i, word in enumerate(("false", "False", "off", "no", "true")):
+    scene(logins=(("claude-a", "claude"),), only=("client",), swap=(("oauth:", "oauth:\n  providers:\n    claude:\n      oauth-include-create-api-key: " + word),))(type(console_wish)(console_wish.__code__, globals(), f"leave_to_make_keys_{i}"))
+# A client that has said all it has to say, and closes its side, still gets its answer.
+@scene(logins=(("claude-a", "claude"),), only=("client",))
+def a_client_that_closes_its_side(p):
+    with socket.create_connection(("127.0.0.1", p.port), 5) as s:
+        s.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n"); s.shutdown(socket.SHUT_WR); got = b""
+        while more := s.recv(4096): got += more
+    return [{"status": got.split(b"\r\n")[0].decode(), "body": got.partition(b"\r\n\r\n")[2]}]
+# The owner ties the client to another account while its request waits. The 401 that follows ends it.
+@scene(logins=(("claude-a", "claude"), ("claude-b", "claude")), config=PINNED, only=("client", "provider"))
+def a_client_is_tied_to_another_account(p):
+    def move(_who):
+        now = p.call("GET", "/v8/management/client-profiles", headers=ADMIN); one = json.loads(now["body"])["profiles"][0]
+        one["policies"]["claude"]["account_ref"] = p.docs["claude-a"]["account_ref"]
+        p.call("PUT", f"/v8/management/client-profiles/{one['profile_ref']}", {"label": "pinned", "policies": one["policies"]}, {**ADMIN, "if-match": now["headers"]["etag"]})
+    return [refused_after(p, move, {**claude_code(), "authorization": "Bearer pinned-key"}), p.call("POST", "/v1/messages", message(session=KNOWN[1]), {**claude_code(KNOWN[1]), "authorization": "Bearer pinned-key"})]
+def account_state(p, *names): return {"status": [{k: f.get(k) for k in names} for f in json.loads(p.call("GET", "/v8/management/credentials", headers=ADMIN)["body"])["files"]]}
+@scene(logins=(("claude-a", "claude"),), docs={"claude-a": {"disabled": "true"}}, only=("client",))
+def turned_off_in_words(p): return [account_state(p, "disabled"), claude(p)]
+@scene(logins=(("codex-a", "codex"),), only=("client",))
+def counting_proves_nothing(p): return [p.call("POST", "/v1/messages/count_tokens", message(model="gpt-6.1-sol"), claude_code()), account_state(p, "inference_verified", "success")]
+# Claude knows its models by their own names, whatever the owner calls them here.
+def only_real_names(w):
+    answer = w.answer
+    def strict(h, host, raw):
+        if host == CLAUDE and h.path.startswith("/v1/messages") and "/" in json.loads(raw)["model"]: w.push(CLAUDE, ("status", 404, {"type": "error", "error": {"type": "not_found_error", "message": "unknown model"}}))
+        return answer(h, host, raw)
+    w.answer = strict
+@scene(logins=(("claude-a", "claude"),), before=only_real_names, docs={"claude-a": {"prefix": "dev"}}, swap=(("routing:", "routing:\n  force-model-prefix: true"),), only=("client",))
+def testing_an_account_with_a_prefix(p): return [{"status": p.call("POST", "/v8/management/credentials/verify", {"name": "claude-a.json", "model": m}, ADMIN)["status"]} for m in ("", "dev/claude-opus-5-6")] + [claude(p, model="dev/claude-opus-5-6")]
+# Google may pause twice with the same token, or forget it.
+@scene(logins=(("google-a", "antigravity"),), only=("client",), swap=(("request-retry: 1", "request-retry: 0"), ("routing:", "routing:\n  cooldown:\n    disable-cooling: true")))
+def google_pauses_twice(p):
+    out = []
+    for whole in (True, False):
+        for second in ("two", "one", None):
+            parts = [google_part("FIRST", "CONTINUATION", "one"), google_part("SECOND", "CONTINUATION", second), google_part("LAST")]
+            p.world.script.clear(); p.world.push_google(*[("status", 200, x) if whole else events_of(x) for x in parts])
+            r = gemini_chat(p, not whole); out.append({"status": [r["status"], [w.decode() for w in (b"FIRST", b"SECOND", b"LAST", b"error", b"[DONE]") if w in r["body"]]]})
+    return out
 # A limit met just before the stop is still known after the next start.
 @scene(logins=(("claude-a", "claude"), ("claude-b", "claude")), swap=(("routing:", "routing:\n  cooldown:\n    save-cooldown-status: true"),), only=("client",))
 def limits_outlast_a_restart(p):
@@ -742,16 +827,16 @@ def heads(pairs, skip): return {k.lower(): plain(v.encode()).decode() for k, v i
 
 
 def seen(p, crowd):
-    out = [{"to": s["host"] + s["path"], "query": s["query"], "account": s["account"], "headers": heads(s["headers"], SKIP_OUT), "body": shape(s["raw"])} for s in p.world.work()]
+    out = [{"to": f"{s['method']} {s['host']}{s['path']}", "query": s["query"], "account": s["account"], "headers": heads(s["headers"], SKIP_OUT), "body": shape(s["raw"])} for s in p.world.work()]
     return {"requests": len(out)} if crowd else {f"{i}": s for i, s in enumerate(out)}
 
 
 def left(p):
     files = {}
-    for f in sorted((p.dir / "auth").glob("*.json")):
+    for f in sorted((p.dir / "auth").rglob("*.json")):
         try: d = json.loads(f.read_text())
         except ValueError: d = "not JSON"
-        files[f.name] = shape(json.dumps(d).encode())
+        files[str(f.relative_to(p.dir / "auth"))] = shape(json.dumps(d).encode())
     return {"files": files, "refreshes": sorted(p.world.used), "sent twice": sorted({t for t in p.world.used if t and p.world.used.count(t) > 1 and "google" not in t})}
 
 
@@ -789,7 +874,8 @@ def differences(a, b, at="", claude_limits=False):
         for k in sorted(set(a) | set(b)): yield from differences(a.get(k, "(absent)"), b.get(k, "(absent)"), f"{at}.{k}" if at else str(k), claude_limits)
     elif isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
         for i, (x, y) in enumerate(zip(a, b)): yield from differences(x, y, f"{at}[{i}]", claude_limits)
-    elif a != b and not near(at, a, b, claude_limits): yield at, a, b
+    # Python takes `true` for 1, and no provider does.
+    elif (a != b or type(a) is not type(b)) and not near(at, a, b, claude_limits): yield at, a, b
 
 
 def run(cmd, name):
@@ -803,7 +889,7 @@ def run(cmd, name):
 
 def compare(name, go, it):
     out = [(at, x, y, meant(at, x, y)) for at, x, y in differences(go, it, "", SCENES[name][1].get("claude_limits", False))]
-    return out + [(at, x, y, "") for at, x, y in lost_words(go, it)]
+    return out + [(at, x, y, "") for at, x, y in [*lost_words(go, it), *lost_marks(go, it)]]
 
 
 def judge(name, other):

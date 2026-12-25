@@ -5,7 +5,7 @@ Exits 1 if a test fails that `known_differences.txt` doesn't explain, or if Bloo
 import glob, json, os, sys
 
 out, work = sys.argv[1:3]
-result, text, pkg = {}, {}, {}
+result, text, pkg, broke = {}, {}, {}, set()
 for line in open(out):
     try:
         e = json.loads(line)
@@ -15,6 +15,7 @@ for line in open(out):
     if "Output" in e and "Test" not in e and ("FAIL" in e["Output"] or ".go:" in e["Output"]):
         print(e["Output"].rstrip()[:300])
     if "Test" not in e:
+        if e.get("Action") == "fail": broke.add(e["Package"].split("CLIProxyAPI/v8/")[-1])
         continue
     name = e["Package"].split("CLIProxyAPI/v8/")[-1] + "." + e["Test"]
     pkg[name] = e["Package"].split("CLIProxyAPI/v8/")[-1]
@@ -54,5 +55,9 @@ for n in sorted(top):
         if os.environ.get("SHOW"):
             subs = [k for k in text if k == n or k.startswith(n + "/")]
             print("".join("".join(text[k]) for k in subs)[:1500])
+# Go fails a package for its failing tests, and those are told apart above. Without any, something else is wrong.
+for p in sorted(broke - {pkg[n] for n, r in result.items() if r == "fail"}):
+    bad = 1
+    print("FAILED", p, "although none of its tests did")
 json.dump({"result": result, "asked": {k: sorted(v) for k, v in asked.items()}}, open(work + "/tests.json.sum", "w"), indent=1)
 sys.exit(bad)
