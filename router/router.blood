@@ -151,6 +151,9 @@ pub struct Run {
 
 priv fn Router.at(r: Router, id: str) -> Option<u64> { r.accounts.find_index({ a => a.id == id }) }
 
+/// The account that a request went out on, if it's still there and hasn't become another provider's.
+priv fn Router.still(r: Router, run: Run) -> Option<u64> { let i = r.at(run.send.account)?; if r.accounts[i].runs_on() == run.send.provider { .Some(i) } else { .None } }
+
 /// Takes the owner's new settings. Where cooldowns are now off, rests end that no rule of the owner's forced.
 pub fn Router.configure(mut r: Router, config: Config, now: i64) {
     r.config = config.clone()
@@ -175,17 +178,21 @@ pub fn Router.saved(r: Router, now: i64) -> str {
 pub fn Router.restore(mut r: Router, text: str, now: i64) -> bool {
     let from: Saved = std.json.decode(text) catch { std.json.Bad { .. } => return false }
     if from.version != 1 { return false }
-    for s in from.accounts { if r.at(s.id) is .Some(i) { r.accounts[i].resume(s, now); r.relax(i, now); r.look_at(i, now) } }
+    for s in from.accounts { if r.at(s.id) is .Some(i) { if r.accounts[i].runs_on() == s.runs_on() { r.accounts[i].resume(s, now); r.relax(i, now); r.look_at(i, now) } } }
     true
 }
 
 /// Adds an account, or gives a known one new settings: its models, names, turns and rules, and whether it is
 /// off. What is known about its limits and its token stays; a new token goes through `token`.
 pub fn Router.put(mut r: Router, a: router.account.Account, now: i64) {
+    // Another provider's login under the same name is another account.
+    if r.at(a.id) is .Some(i) { if r.accounts[i].runs_on() != a.runs_on() { r.remove(a.id, now) } }
     if r.at(a.id) is .Some(i) {
         let was = r.accounts[i].clone()
         let k = was.clone()
         k.provider = a.provider.clone()
+        // Whoever sends with it sees to its token now, so the router needn't.
+        if a.token_until == 0 { k.token_until = 0 }
         k.priority = a.priority
         k.weight = a.weight
         k.offers = a.offers.clone()
@@ -551,6 +558,7 @@ priv fn Router.breaks(r: Router, p: router.profile.Profile, run: Run, a: router.
     if !p.strict() { return .None }
     let on = a.runs_on()
     let .Some(i) = p.rules.find_index({ x => x.provider == on }) else { return .Some(router.refusal.profile("profile_provider_unsupported", on)) }
+    if model is .None && on != run.send.provider { return .Some(router.refusal.profile("target_unsupported", on)) }
     if p.rules[i].only == "" { return .None }
     let (id, wrong) = router.profile.target(r.accounts, on, p.rules[i].only, now)
     if wrong != "" { return .Some(router.refusal.profile(wrong, on)) }
@@ -753,7 +761,7 @@ pub fn Router.report(mut r: Router, mut run: Run, report: Report, now: i64) -> S
     if broken is .Some(e) { return r.end_round(mut run, e, now) }
     if wants {
         run.held = .Some(f.clone())
-        let i = r.at(run.send.account) ?? return r.judge(mut run, f, now)
+        let i = r.still(run) ?? return r.judge(mut run, f, now)
         // Another request already fetched one in place of the token that was refused.
         if seen(run, r.accounts[i]).version > run.version { return r.again(mut run, now) }
         return .Refresh { account: run.send.account.clone() }
@@ -770,6 +778,7 @@ priv fn Router.wants_token(mut r: Router, mut run: Run, f: router.failure.Failur
     let code = router.text.trim(f.code)
     if code == router.fault.OTHER_TOKEN || code == router.fault.UNREAD_401 || code == router.fault.FINAL_401 || code == router.fault.REQUEST { return (false, .None) }
     let i = r.at(run.send.account) ?? return (false, .None)
+    if r.still(run) is .None { return (false, if run.ask.profile is .Some(p) { r.breaks(p, run, r.accounts[i], .None, now) } else { .None }) }
     if router.rule.find(r.rules(r.accounts[i]), f.status, f.code, f.shown()) is .Some(_) { return (false, .None) }
     let known = seen(run, r.accounts[i]).version == run.version
     if known { r.accounts[i].reject(run.ask.by_main); r.look_at(i, now) }
@@ -810,8 +819,8 @@ pub struct Token { pub until: i64 = 0, pub next: i64 = 0, pub rotated: bool = fa
 pub fn Router.refreshed(mut r: Router, mut run: Run, token: Token, now: i64) -> Step {
     if run.over { return .Done }
     if token.failure is .None && !token.quiet {
-        // The account was removed meanwhile, so its new token serves nobody.
-        let .Some(i) = r.at(run.send.account) else {
+        // The account was removed meanwhile, or is another provider's now, so its new token is of no use here.
+        let .Some(i) = r.still(run) else {
             let f = run.held.clone() ?? return .Done
             run.held = .None
             return r.judge(mut run, f, now)

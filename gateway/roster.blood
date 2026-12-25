@@ -140,6 +140,12 @@ pub fn aliases_of(doc: std.json.Value, common: Vec<settings.ModelAlias>) -> Vec<
     out
 }
 
+/// A digest of whose login it is, or empty when the file doesn't say.
+fn owner_of(a: accounts.Account) -> str {
+    let all = [a.email(), accounts.field(a.doc, "account_id"), accounts.field(a.doc, "account_uuid")]
+    if all.any({ x => x != "" }) { accounts.short_hash("${std.text.lower(all[0])}\0${all[1]}\0${all[2]}") } else { "" }
+}
+
 /// One saved login as a seat and as the router's account.
 pub fn seat_of(a: accounts.Account, path: str, s: settings.Settings, catalog: Option<google.Catalog>) -> (Seat, router.account.Account) {
     let provider = a.provider.label()
@@ -160,12 +166,12 @@ pub fn seat_of(a: accounts.Account, path: str, s: settings.Settings, catalog: Op
     for k in accounts.keys_of(own) { headers.push((k.clone(), accounts.field(own, k))) }
     let seat = Seat {
         id: a.id.clone(), provider: provider.clone(), index: gateway.seam.account_index(if kind == "" { provider.clone() } else { kind }, path), base_url: text_at(d, ["base_url"]), proxy: text_at(d, ["proxy_url"]),
-        headers, plan, account_id, project: text_at(d, ["project_id"]), unified: a.provider is .Antigravity && accounts.google.is_unified(d), second: a.uses_siwc(), offered: offered.clone(),
+        headers, plan, account_id, project: text_at(d, ["project_id"]), unified: a.provider is .Antigravity && accounts.google.is_unified(d), second: a.uses_siwc(), offered: offered.clone(), owner: owner_of(a),
     }
     let r = router.account.Account {
         id: a.id.clone(), provider, priority: int_at(d, ["priority"]) ?? 0, weight: weight_of(int_at(d, ["weight"])), disabled: a.is_disabled(), offers: names_of(offered), prefix, aliases: aliases_for(aliases),
         account_ref: accounts.field(d, "account_ref"), never_cools: accounts.as_flag(match d.get_view("disable_cooling") { .Some(v) => .Some(v), .None => d.get_view("disable-cooling") }), rounds: int_at(d, ["request_retry", "request-retry"]),
-        can_refresh: a.can_refresh(), token_until: gateway.seam.token_until(a), shut: a.is_disabled() && a.is_blocked(), sign_in: a.standing.needs_sign_in,
+        can_refresh: a.can_refresh(), token_until: gateway.seam.token_until(a, false, s.oauth.antigravity.lazy), shut: a.is_disabled() && a.is_blocked(), sign_in: a.standing.needs_sign_in,
         refresh_at: gateway.seam.ns_of_ms(a.standing.next_refresh), main: if a.uses_siwc() { .Some(router.account.Main { until: gateway.seam.token_until(a, true) }) } else { .None },
     }
     (seat, r)
@@ -254,10 +260,10 @@ pub fn tell_tokens(k: accounts.Keeper) needs { Desk, std.sys.Fs, std.sys.Clock }
 pub fn settle_file(k: accounts.Keeper, id: str) needs { Desk, std.sys.Fs } {
     let .Some(a) = k.get(id) else { return }
     if accounts.has_key(a.doc, "disabled") || !Desk.first_use(id) { return }
-    let _ = k.folder.edit(id, [("disabled", .Some(accounts.flag_value(false)))])
+    let _ = k.folder.edit(id, [], [("disabled", accounts.flag_value(false))])
 }
 
-pub fn renewal_of(a: accounts.Account) -> router.account.Renewal { router.account.Renewal { until: gateway.seam.token_until(a), next: gateway.seam.ns_of_ms(a.standing.next_refresh), rotated: !(a.provider is .Antigravity), main: if a.uses_siwc() { .Some(gateway.seam.token_until(a, true)) } else { .None } } }
+pub fn renewal_of(a: accounts.Account) -> router.account.Renewal needs { Desk } { router.account.Renewal { until: gateway.seam.token_until(a, false, a.provider is .Antigravity && Desk.settings().oauth.antigravity.lazy), next: gateway.seam.ns_of_ms(a.standing.next_refresh), rotated: !(a.provider is .Antigravity), main: if a.uses_siwc() { .Some(gateway.seam.token_until(a, true)) } else { .None } } }
 
 /// Where Go keeps an account's catalogue, so that either proxy has it at once after a restart.
 const CATALOG_FIELD: str = "antigravity_capability_hints"
@@ -341,9 +347,7 @@ pub fn refresh_catalogs(k: accounts.Keeper, now_or_never: bool) -> Lists needs {
                 let old = accounts.section(a.doc, CATALOG_FIELD)
                 let fresh = catalog_value(a, x, google.request.address(who), now)
                 if CATALOG_PARTS.any({ x => !accounts.same_field(old, fresh, x) }) || !accounts.has_key(a.doc, "disabled") {
-                    let edits: Vec<(str, Option<std.json.Value>)> = [(CATALOG_FIELD.clone(), .Some(fresh))]
-                    if !accounts.has_key(a.doc, "disabled") { edits.push(("disabled", .Some(accounts.flag_value(false)))) }
-                    let _ = k.folder.edit(a.id, edits)
+                    let _ = k.folder.edit(a.id, [(CATALOG_FIELD.clone(), .Some(fresh))], [("disabled", accounts.flag_value(false))])
                 }
                 continue
             }

@@ -95,12 +95,17 @@ fn flaw_in(provider: str, headers: Vec<(str, str)>, body: Vec<u8>, now: i64) -> 
     }
 }
 
+const REPLACED: dashboard.Unverified = dashboard.Unverified { status: 409, message: "another login took this account's place while it was tested; it was not marked verified" }
+/// Whether the account's file still has the login that this seat was made from.
+priv fn same_login(k: accounts.Keeper, seat: Seat) -> bool { seat.key != "" || (match k.get(seat.id) { .Some(a) => a.provider.label() == seat.provider && owner_of(a) == seat.owner, .None => false }) }
+
 /// One small request through one account, whatever the router thinks of it. What came of it counts for the
 /// account like any other answer.
 priv fn try_out(k: accounts.Keeper, id: str, asked: str) needs { Desk, pipe.Bridge, accounts.Wire, accounts.Power, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { dashboard.Unverified } {
     let .Some(seat) = Desk.seat(id) else { fail dashboard.Unverified { status: 404, message: "no such account" } }
     let model = if asked.trim() == "" { small_model(seat) } else { asked.trim().clone() }
     if model == "" { fail dashboard.Unverified { status: 400, message: "the account offers no model" } }
+    model = Desk.real_name(id, model)
     let name = upstream.quoted(model, true)
     let (kind, body): (Kind, str) = match seat.provider {
         "claude" => (.Messages, "{\"model\":$name,\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}"),
@@ -112,15 +117,16 @@ priv fn try_out(k: accounts.Keeper, id: str, asked: str) needs { Desk, pipe.Brid
     let token = seat.key.clone()
     let renewed = false
     loop {
-        if seat.key == "" { token = k.token(id, main) catch { accounts.Fault { status, message, .. } => fail dashboard.Unverified { status: if status == 0 { 502 } else { status }, message } } }
+        if seat.key == "" { token = k.token(id, main) catch { accounts.Fault { status, message, .. } => fail dashboard.Unverified { status: if status == 0 { 502 } else { status }, message } }; if !same_login(k, seat) { fail REPLACED } }
         let made = make(job, router.Send { account: id.clone(), provider: seat.provider.clone(), model: model.clone() }, seat, token) catch { f => fail dashboard.Unverified { status: f.status, message: f.text.clone() } }
         let seq = Desk.begin_test()
         let .Some(r) = fetch("POST", made.url, for_wire(made.headers, seat.headers), made.body, seat.proxy, 60_000) else { fail dashboard.Unverified { status: 502, message: "the provider couldn't be reached" } }
         // A token that ran out early is no reason to call the account broken.
         if r.status == 401 && seat.key == "" && !renewed { renewed = true; if (try k.refresh(id, token, false, false, main)) is .Ok(_) { continue } }
+        if !same_login(k, seat) { fail REPLACED }
         let now = gateway.seam.now_ns()
         let flaw = if r.status < 200 || r.status > 299 { Option<router.failure.Failure>.Some(read_refusal(seat.provider, r.status, r.headers, r.body, now)) } else { flaw_in(seat.provider, r.headers, r.body, now) }
-        let passed = Desk.tested(id, model, seq, flaw, now)
+        let .Some(passed) = Desk.tested(seat, model, seq, flaw, now) else { fail REPLACED }
         settle_file(k, id)
         if passed { return }
         let .Some(f) = flaw else { fail dashboard.Unverified { status: 409, message: "upstream completed the verification request, but the credential is still cooling down or disabled; it was not marked verified" } }

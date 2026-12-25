@@ -150,7 +150,11 @@ priv fn Guest.look(mut g: Guest, max_body: u64) -> Next {
         match http.next_head(g.rx, mut g.scan, LIMITS) {
             .More => return .Wait,
             .Refused { status, .. } => return .Broken(status.to_u32()),
-            .Whole { head, end } => { g.head.push(head); g.end = end; g.taken = end; g.phase = .Body },
+            .Whole { head, end } => {
+                g.head.push(head); g.end = end; g.taken = end; g.phase = .Body
+                // Whoever lets it in gets the bytes as they came, so none may be taken apart before that.
+                if g.must_knock() { return .Wait }
+            },
         }
     }
     let h = g.head[0]
@@ -287,10 +291,13 @@ pub fn lobby(listener: i32, out: std.sync.Channel<Parcel>) needs { Desk, Front, 
 
 /// Reads what a connection has for us. False once it is a worker's, or closed.
 priv fn attend(mut g: Guest, readable: bool, mut buf: [u8; 65_536], max_body: u64, now: i64, out: std.sync.Channel<Parcel>) -> bool needs { Desk, pipe.Bridge, std.sys.Clock } {
+    // It sends nothing more, but may still be waiting for the answer to what it sent.
+    let over = false
     if readable {
         for _n in 0..64u64 {
             let n = pipe.Bridge.take(g.fd, mut buf)
             if n == -1 { break }
+            if n == 0 && g.rx.len() > 0 && g.phase != Phase.Parting { over = true; break }
             if n <= 0 { pipe.Bridge.hang_up(g.fd); return false }
             if g.phase is .Parting {
                 g.drained += n.to_u64()
@@ -313,8 +320,8 @@ priv fn attend(mut g: Guest, readable: bool, mut buf: [u8; 65_536], max_body: u6
         .Wait => {
             let quiet = now - g.since
             let late = match g.phase { .Idle => false, .Head => quiet > HEAD_MS, .Body => quiet > BODY_MS, .Parting => quiet > PARTING_MS }
-            if late { pipe.Bridge.hang_up(g.fd) }
-            !late
+            if late || over { pipe.Bridge.hang_up(g.fd) }
+            !late && !over
         },
         .Close => { pipe.Bridge.hang_up(g.fd); false },
         .Ready => { hand_over(g.pack(0, unread, gateway.seam.now_ns()), out); false },

@@ -297,7 +297,7 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
     for b in k.bad_files() { Log.say("warn", "", "${b.id} isn't a usable account") }
     pipe.Bridge.listen_for_stop()
     let crews = (workers + CREW - 1) / CREW
-    let ends = Ends { crews: std.sync.Atomic.new<u64>(0), keepers: std.sync.Atomic.new<u64>(0), others: std.sync.Atomic.new<u64>(0) }
+    let ends = Ends { crews: std.sync.Atomic.new<u64>(0), keepers: std.sync.Atomic.new<u64>(0), signers: std.sync.Atomic.new<u64>(0), others: std.sync.Atomic.new<u64>(0) }
     // Whatever may wait for somebody else has a place of its own, so that it keeps nothing but itself waiting.
     std.tasks.for_n_unordered(crews + PLACES, crews + PLACES) { i =>
         match i {
@@ -305,7 +305,7 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
             1 => { nurse(k, .Claude, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
             2 => { nurse(k, .Codex, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
             3 => { nurse(k, .Antigravity, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
-            4 | 5 | 6 => { finish_sign_ins(d, k); let _ = ends.keepers.fetch_add(1, .SeqCst) },
+            4 | 5 | 6 => { finish_sign_ins(d, k); let _ = ends.signers.fetch_add(1, .SeqCst); let _ = ends.keepers.fetch_add(1, .SeqCst) },
             7 => { lobby(door, visits); let _ = ends.others.fetch_add(1, .SeqCst) },
             8 => { clerk(d, k); let _ = ends.others.fetch_add(1, .SeqCst) },
             9 => { list_models(k); let _ = ends.others.fetch_add(1, .SeqCst) },
@@ -321,9 +321,11 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
 const PLACES: u64 = 12
 const KEEPERS: u64 = 6
 const OTHERS: u64 = 5
+/// Those of the keepers who finish sign-ins.
+const SIGNERS: u64 = 3
 
 /// How many of each have gone home: the crews, those who may have a token in hand, and the rest.
-struct Ends { crews: std.sync.Atomic<u64>, keepers: std.sync.Atomic<u64>, others: std.sync.Atomic<u64> }
+struct Ends { crews: std.sync.Atomic<u64>, keepers: std.sync.Atomic<u64>, signers: std.sync.Atomic<u64>, others: std.sync.Atomic<u64> }
 
 /// Sign-ins under way, as far as nobody else has to be asked, and changes to take up.
 priv fn clerk(d: dashboard.Dashboard, k: accounts.Keeper) needs { Around, dashboard.Needs } {
@@ -382,11 +384,11 @@ priv fn nurse(k: accounts.Keeper, p: accounts.Provider, crews: u64, ends: Ends) 
         std.sys.Clock.sleep(std.time.millis(200))
     }
     // A token that only this process has dies with it, so the disk gets a few more chances. A request that is
-    // still open may bring another one.
+    // still open may bring another one, and so may a sign-in.
     let tries: u64 = 0
     loop {
         let left = k.only_here(.Some(p))
-        let over = ends.crews.load(.SeqCst) == crews || Front.overtime(std.sys.Clock.now())
+        let over = ends.signers.load(.SeqCst) == SIGNERS && (ends.crews.load(.SeqCst) == crews || Front.overtime(std.sys.Clock.now()))
         if left.len() == 0 { if over { return }; std.sys.Clock.sleep(std.time.millis(20)); continue }
         if over { tries += 1 }
         if tries == 5 { Log.say("error", "", "the disk wouldn't take new tokens, so sign in again: ${std.text.join(left, ", ")}"); return }
@@ -432,7 +434,7 @@ pub fn Cooldowns.save(mut c: Cooldowns) needs { Desk, Log, std.sys.Fs, std.sys.C
 pub enum Parting { Stay, Leave, GiveUp }
 /// Whether a proxy that was told to stop may go, `past` milliseconds after its grace time, which is negative
 /// until then. `done` says that everybody who matters has finished, and `at_stake` that a token or a code
-/// is on its way that works only once.
+/// is on its way that works only once, or that only this process has one and still tries to save it.
 pub fn parting(past: i64, done: bool, at_stake: bool) -> Parting {
     if done { return .Leave }
     // Whoever has just been cut off needs a moment to say so.
@@ -463,7 +465,7 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, 
         let now = accounts.steady_ms()
         if Front.stopping() {
             if now >= end { pipe.Bridge.end_all() }
-            let how = parting(now - end, ends.crews.load(.SeqCst) == crews && ends.keepers.load(.SeqCst) == KEEPERS, k.at_stake() || d.at_stake())
+            let how = parting(now - end, ends.crews.load(.SeqCst) == crews && ends.keepers.load(.SeqCst) == KEEPERS, k.at_stake() || d.at_stake() || (ends.keepers.load(.SeqCst) < KEEPERS && k.only_here().len() > 0))
             if how is .Stay { std.sys.Clock.sleep(std.time.millis(20)); continue }
             // Every answer is over, and what the last ones taught counts too.
             limits.save()
@@ -475,7 +477,7 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, 
         }
         if now - looked >= 500 {
             looked = now
-            if config.look(r.path) is .Some(file) { follow_config(file) }
+            if config.look(r.path) is .Some(file) { if follow_config(file) { config.refused = [] } }
             let there = look_at(r.auth_dir)
             if there != folder || k.is_behind() {
                 folder = there
@@ -505,18 +507,15 @@ pub fn Follower.look(mut f: Follower, path: str) -> Option<Vec<u8>> needs { Desk
     f.turn = turn
     if Desk.in_force(file) { f.refused = []; return .None }
     if file == f.refused { return .None }
-    // Whoever gets these either puts them in force or can't.
+    // Whoever gets these either can't use them, or puts them in force and clears this.
     f.refused = file.clone()
     .Some(file)
 }
 
-/// Takes up a changed config, or keeps the old one and says why.
-priv fn follow_config(file: Vec<u8>) needs { Around } {
+/// Takes up a changed config, or keeps the old one, says why and answers false.
+priv fn follow_config(file: Vec<u8>) -> bool needs { Around } {
     match take_config(file) {
-        .Err(why) => Log.say("error", "", "the changed config can't be used, so the old one stays: $why"),
-        .Ok(_) => {
-            Log.say("info", "", "config read again")
-            warn_of_config()
-        },
+        .Err(why) => { Log.say("error", "", "the changed config can't be used, so the old one stays: $why"); false },
+        .Ok(_) => { Log.say("info", "", "config read again"); warn_of_config(); true },
     }
 }

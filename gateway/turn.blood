@@ -87,7 +87,8 @@ pub fn serve_turn(job: Job, mut out: Out, k: accounts.Keeper, mut note: Note) ne
                 let t = attempt(job, send, mut run, mut out, plan, k, mut note, mut sent)
                 if t.left { note.why = who_left(); return }
                 let now = gateway.seam.now_ns()
-                Desk.count(send.account, t.report.failure is .None, now)
+                mind_profile(job, mut run)
+                Desk.count(send.account, t.report.failure is .None, !(job.kind is .Count && send.provider == "codex"), now)
                 step = Desk.report(mut run, t.report, now)
                 settle_file(k, send.account)
                 if t.report.failure is .Some(f) {
@@ -100,16 +101,25 @@ pub fn serve_turn(job: Job, mut out: Out, k: accounts.Keeper, mut note: Note) ne
             .Check { probes } => {
                 let answers: Vec<router.Checked> = []
                 for p in probes { answers.push(usage_again(p, k)) }
+                mind_profile(job, mut run)
                 step = Desk.checked(mut run, answers, gateway.seam.now_ns())
             },
             .Wait { until, spread } => {
                 if !wait_until(until + random(std.num.max(spread, 0).to_u64() + 1).to_i64(), job, mut out, plan) { note.why = who_left(); return }
+                mind_profile(job, mut run)
                 step = Desk.resume(mut run, gateway.seam.now_ns())
             },
             .Done => return,
             .Fail { refusal } => return write_refusal(job, mut out, plan, refusal, mut note),
         }
     }
+}
+
+/// Tells the request whether the client's profile has changed since it was let in, which ends it before it goes
+/// out once more. To be asked after every wait.
+priv fn mind_profile(job: Job, mut run: router.Run) needs { Desk } {
+    if !job.binding.bound || !Desk.stale(job.binding) { return }
+    if run.ask.profile is .Some(p) { let now = p.clone(); now.stale = true; run.ask.profile = .Some(now) }
 }
 
 /// Who gave up on a request that was cut: the proxy, if it's stopping and its time is over.
@@ -131,7 +141,9 @@ priv fn wait_until(at: i64, job: Job, mut out: Out, plan: Plan) -> bool needs { 
 priv fn renew(job: Job, mut run: router.Run, id: str, sent: str, k: accounts.Keeper) -> router.Step needs { Around } {
     let before = k.get(id)
     let main = match Desk.seat(id) { .Some(s) => !job.by_second(s), .None => false }
-    match try k.refresh(id, sent, false, false, main) {
+    let done = try k.refresh(id, sent, false, false, main)
+    mind_profile(job, mut run)
+    match done {
         .Ok(fresh) => {
             // Somebody may have changed the account once more by now.
             let (a, turn) = k.look(id) ?? (fresh.clone(), 0)
@@ -411,9 +423,13 @@ fn read_refusal(provider: str, status: u32, headers: Vec<(str, str)>, body: Vec<
     }
 }
 
+/// Another provider's login is in the account's file by now, and nothing meant for this one may go there.
+priv fn other_login() -> Tried { failed(router.failure.Failure { text: "the account was replaced", sent: false }) }
+
 /// Tries one account. `sent` becomes the token the request went out with.
 priv fn attempt(job: Job, send: router.Send, mut run: router.Run, mut out: Out, plan: Plan, k: accounts.Keeper, mut note: Note, mut sent: str) -> Tried needs { Around } {
     let .Some(seat) = Desk.seat(send.account) else { return failed(router.failure.Failure { text: "the account was removed", sent: false }) }
+    if router.text.key(seat.provider) != send.provider { return other_login() }
     note.account = seat.id.clone()
     note.provider = seat.provider.clone()
     note.ran = send.model.clone()
@@ -426,6 +442,10 @@ priv fn attempt(job: Job, send: router.Send, mut run: router.Run, mut out: Out, 
         }
         sent = token.clone()
         if k.look(seat.id) is .Some((a, turn)) {
+            // The token may be of a login that took this one's place a moment ago.
+            if a.provider.label() != seat.provider { return other_login() }
+            // Getting it may have taken a while, in which the owner may have tied this client to another account.
+            if job.binding.bound && Desk.stale(job.binding) { return failed(router.failure.Failure { text: "the client's profile has changed", sent: false }) }
             let marks = marks_of(a, turn)
             if !marks.same(seat.marks) { Desk.token(seat.id, marks, renewal_of(a), gateway.seam.now_ns()) }
             if token == a.access_token(!job.by_second(seat)) { Desk.sends(mut run, seat.id, marks) }
@@ -843,8 +863,9 @@ fn stream(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made: Mad
         flow.next_part(mut rest)
         if rest.len() > 0 { if !give(job, headers, send.shown, rest, mut out, plan) { how = .Left; break } }
         let next = flow.continuation()
-        if next == "" || next == token { break }
+        if next == "" { break }
         token = next
+        flow.next_leg()
         legs += 1
         if legs > MOST_LEGS { feed_end(mut flow, job, headers, send.shown, mut out, plan); break }
         let tries: u64 = 0
