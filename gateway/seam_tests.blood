@@ -51,3 +51,32 @@ test "a refresh that never took place leaves no mark" {
     assert !gateway.seam.from_fault(.Claude, accounts.Fault { code: "invalid_grant", message: "no", status: 400 }).1
     assert gateway.seam.from_fault(.Antigravity, accounts.Fault { code: "invalid_grant", message: "no", status: 400 }).0.code == router.fault.GRANT_GONE
 }
+
+priv fn policy(yaml: str) -> accounts.Policy fails { settings.Refused } { gateway.seam.refresh_policy(settings.Settings.parse(std.bytes.of_str("config-version: 8\nserver: {port: 1}\n$yaml"))?) }
+test "the config's word on renewing Google's tokens reaches the keeper of logins" {
+    let none = policy("")?
+    assert !none.lazy && none.lead == 0 && !none.skip_tos
+    let all = policy("oauth: {providers: {antigravity: {refresh-mode: lazy, refresh-lead: 12m, skip-refresh-on-tos-violation: true}}}\n")?
+    assert all.lazy && all.lead == 12 * accounts.MINUTE && all.skip_tos
+    assert policy("oauth: {providers: {antigravity: {refresh-mode: proactive, refresh-lead: 1ns}}}\n")?.lead == 1
+}
+
+priv fn script(dir: str, name: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = "$dir/$name"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p), .CreateNew, 448)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "#!/bin/sh\n$text\n")?
+    p
+}
+test "a power state that can't be read is not taken for a Mac that's awake" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("pmset")?
+        defer std.r#test.TempDir.close(move d)?
+        let awake = "echo 'Current System Capabilities are: CPU Graphics Audio Network'"
+        assert gateway.ask_pmset(script(d.path(), "awake", awake)?) is .No
+        assert gateway.ask_pmset(script(d.path(), "dozing", "echo 'Current System Capabilities are: CPU Network'")?) is .Yes(_)
+        assert gateway.ask_pmset(script(d.path(), "odd", "echo hello")?) is .Unsure(_)
+        assert gateway.ask_pmset(script(d.path(), "fails", "$awake; exit 1")?) is .Unsure(_)
+        assert gateway.ask_pmset("${d.path()}/missing") is .Unsure(_)
+    }
+}

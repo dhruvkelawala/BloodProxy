@@ -4,8 +4,19 @@ namespace accounts
 
 /// Whether this machine can be trusted to stay awake for a refresh. A Mac that wakes in the night to
 /// check its mail can fall asleep again between the question and the answer, and the answer is lost.
-pub shareable service Power { fn hold_off() -> Option<str> }
-pub layer Power.Always: Power { fn hold_off() -> Option<str> { .None } }
+pub enum Hold {
+    No,
+    /// It's half asleep, for this reason.
+    Yes(str),
+    /// Nobody can say, for this reason. A refresh nobody is waiting for can wait too.
+    Unsure(str),
+}
+pub shareable service Power { fn hold_off() -> Hold }
+pub layer Power.Always: Power { fn hold_off() -> Hold { .No } }
+
+/// How long a request goes without its token because nobody can say whether the machine is awake. It's
+/// probably awake: something on it is asking.
+const UNSURE_LIMIT: i64 = 30 * SECOND
 
 /// Reads `pmset -g systemstate`: a Mac someone is using has both its screen and its network up. The
 /// proxy runs the command, because this package starts no processes. `.None` means go ahead.
@@ -20,17 +31,48 @@ pub fn read_pmset(state: str) -> Option<str> {
 }
 const CAPABILITIES: str = "Current System Capabilities are:"
 
-/// A rotation whose new token the disk wouldn't take.
-priv struct Stranded { id: str, path: str, r: Rotation }
-/// Anthropic asked for no more refreshes with this token until then.
+/// A rotation whose result this machine's disk wouldn't take or give. `next` is by the steady clock.
+priv struct Unsaved { id: str, path: str, r: Rotation, failure: Failure, tries: u32 = 0, next: i64 }
+/// A finished sign-in that the disk wouldn't take.
+priv struct Homeless { account: Account, tries: u32 = 0, next: i64 }
+/// Anthropic asked for no more refreshes with this token until then, by the steady clock.
 priv struct Block { key: str, until: i64 }
 
-priv struct Book { accounts: Vec<Account>, bad: Vec<BadFile>, stranded: Vec<Stranded>, blocks: Vec<Block> }
+priv struct Book {
+    accounts: Vec<Account>
+    bad: Vec<BadFile>
+    policy: Policy
+    unsaved: Vec<Unsaved> = []
+    homeless: Vec<Homeless> = []
+    blocks: Vec<Block> = []
+    /// Goes up whenever an account changes here, and the number it had then for each. Clocks can be set
+    /// back; this can't.
+    turn: u64 = 0
+    turns: Map<str, u64> = Map.new()
+    /// Somebody changed an account while somebody else had an older look at it, so the files may say more
+    /// than the book.
+    behind: bool = false
+    /// Since when nobody could say whether the machine is awake.
+    unsure_since: Option<i64> = .None
+    /// How far the wall clock is ahead of the steady one.
+    ahead: Option<i64> = .None
+}
+priv fn Book.at(b: Book, id: str) -> Option<u64> { b.accounts.find_index({ a => a.id == id }) }
+priv fn Book.turn_of(b: Book, id: str) -> u64 { b.turns.lookup(id) ?? 0 }
+priv fn Book.count(mut b: Book, id: str) -> u64 { b.turn += 1; b.turns.insert(id.clone(), b.turn); b.turn }
 
+/// How long after the `tries`th failure of the disk to try it again: a second, doubling to half a minute.
+priv fn disk_wait(tries: u32) -> i64 { if tries >= 5 { 30 * SECOND } else { SECOND << tries.to_i64() } }
+
+/// Milliseconds by a clock that nobody can set. It says nothing about the time of day.
+pub fn steady_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+
+/// Every login in one folder. There should be one `Keeper` for a folder in a process, for as long as it runs:
+/// a token that the disk won't take lives only here.
+///
 /// Give it back with `close`.
 pub linear struct Keeper {
     pub folder: Folder
-    pub policy: Policy
     priv book: std.sync.Shared<std.sync.Mutex<Book>>
     priv flights: std.sync.SingleFlight<str, Account, Failure>
 }
@@ -40,7 +82,7 @@ pub fn Keeper.open(dir: str, policy: Policy) -> Keeper needs { std.sys.Fs } fail
     let folder = Folder.at(dir)
     let found = folder.scan()?
     let Scan { accounts, bad } = move found
-    Keeper { folder, policy, book: std.sync.Shared.new_mutex(Book { accounts, bad, stranded: [], blocks: [] }), flights: std.sync.SingleFlight.new() }
+    Keeper { folder, book: std.sync.Shared.new_mutex(Book { accounts, bad, policy }), flights: std.sync.SingleFlight.new() }
 }
 
 pub fn Keeper.close(move k: Keeper) {
@@ -52,37 +94,71 @@ pub fn Keeper.close(move k: Keeper) {
 pub fn Keeper.all(k: Keeper) -> Vec<Account> { k.book.with_mutex({ mut b => b.accounts.clone() }) }
 pub fn Keeper.bad_files(k: Keeper) -> Vec<BadFile> { k.book.with_mutex({ mut b => b.bad.clone() }) }
 pub fn Keeper.get(k: Keeper, id: str) -> Option<Account> {
-    k.book.with_mutex({ mut b => match b.accounts.find_index({ a => a.id == id }) { .Some(i) => .Some(b.accounts[i].clone()), .None => .None } })
+    k.book.with_mutex({ mut b => match b.at(id) { .Some(i) => .Some(b.accounts[i].clone()), .None => .None } })
 }
+pub fn Keeper.policy(k: Keeper) -> Policy { k.book.with_mutex({ mut b => b.policy }) }
+/// Takes up changed settings.
+pub fn Keeper.set_policy(k: Keeper, p: Policy) { k.book.with_mutex({ mut b => b.policy = p }) }
 
 const UNKNOWN_ACCOUNT: Fault = Fault { code: "refresh_failed", message: "no such account", status: 0, retryable: false }
 
-/// Puts an account in the book in place of the one with its id. One that's gone stays gone: its file was
-/// removed while this went on.
-priv fn Keeper.put(k: Keeper, a: Account) {
-    k.book.with_mutex({ mut b =>
-        if b.accounts.find_index({ x => x.id == a.id }) is .Some(i) { b.accounts[i] = a.clone() }
+/// An account and the turn it was last changed in, for `put`.
+fn Keeper.look(k: Keeper, id: str) -> Option<(Account, u64)> {
+    k.book.with_mutex({ mut b => match b.at(id) { .Some(i) => .Some((b.accounts[i].clone(), b.turn_of(id))), .None => .None } })
+}
+
+/// Puts an account in the book in place of the one with its id, last seen in the turn `seen`. One that's
+/// gone stays gone: its file was removed while this went on.
+fn Keeper.put(k: Keeper, a: Account, mut seen: u64) {
+    seen = k.book.with_mutex({ mut b =>
+        let turn = seen
+        if b.at(a.id) is .Some(i) {
+            // The files were read meanwhile, and what they said is being replaced.
+            if b.turn_of(a.id) != seen { b.behind = true }
+            b.accounts[i] = a.clone()
+            turn = b.count(a.id)
+        }
+        turn
     })
 }
 
+/// Whether the folder should be read again although nothing in it has changed since.
+pub fn Keeper.is_behind(k: Keeper) -> bool { k.book.with_mutex({ mut b => b.behind }) }
+
 /// Reads the folder again, after a sign-in or an edit. An account whose tokens are the same keeps what's
 /// known of it.
-pub fn Keeper.reload(k: Keeper) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let began = now_ms()
-    let found = k.folder.scan()?
-    k.book.with_mutex({ mut b =>
-        let next: Vec<Account> = []
-        for a in found.accounts {
-            let mine = a.clone()
-            if b.accounts.find_index({ x => x.id == a.id }) is .Some(i) {
-                // Refreshed since the folder was read: what was read may be the file from before.
-                if b.accounts[i].standing.last_refreshed >= began { mine = b.accounts[i].clone() } else { mine.standing = carry_over(b.accounts[i], a) }
+pub fn Keeper.reload(k: Keeper) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for go in 0..4u64 {
+        let began = k.turn()
+        let found = k.folder.scan()?
+        if k.take(found, began, go == 3) { return }
+    }
+}
+fn Keeper.turn(k: Keeper) -> u64 { k.book.with_mutex({ mut b => b.turn }) }
+fn Keeper.take(k: Keeper, found: Scan, began: u64, last: bool) -> bool { k.book.with_mutex({ mut b => b.take(found, began, last) }) }
+
+/// Takes what the folder held. If an account changed since `began`, what was read may be older than what's
+/// here, and this answers false, unless it's the `last` try. Then the ones that changed stay.
+priv fn Book.take(mut b: Book, found: Scan, began: u64, last: bool) -> bool {
+    let crossed = b.turn != began
+    if crossed && !last { return false }
+    let next: Vec<Account> = []
+    let changed: Vec<str> = []
+    for a in found.accounts {
+        let mine = a.clone()
+        if b.at(a.id) is .Some(i) {
+            if b.turn_of(a.id) > began { mine = b.accounts[i].clone() } else {
+                mine.standing = carry_over(b.accounts[i], a)
+                if tokens_differ(b.accounts[i], a) { changed.push(a.id.clone()) }
             }
-            next.push(mine)
         }
-        b.accounts = next
-        b.bad = found.bad.clone()
-    })
+        next.push(mine)
+    }
+    b.accounts = next
+    b.bad = found.bad.clone()
+    b.behind = crossed
+    for id in changed { let _ = b.count(id) }
+    true
 }
 
 /// What's still true of an account once its file has been read again.
@@ -98,7 +174,7 @@ priv fn carry_over(old: Account, new: Account) -> Standing {
 pub fn Keeper.token(k: Keeper, id: str) -> str needs { std.sys.Fs, Wire, std.sys.Clock, Power } fails { Fault } {
     let .Some(a) = k.get(id) else { fail UNKNOWN_ACCOUNT }
     let now = now_ms()
-    if a.access_token() != "" && (a.is_api_key() || (a.has_valid_token(now) && (!(a.provider is .Antigravity) || a.ready_for_request(now, k.policy)))) { return a.access_token() }
+    if a.access_token() != "" && (a.is_api_key() || (a.has_valid_token(now) && (!(a.provider is .Antigravity) || a.ready_for_request(now, k.policy())))) { return a.access_token() }
     let fresh = k.refresh(id)?
     fresh.access_token()
 }
@@ -108,12 +184,15 @@ pub fn Keeper.token(k: Keeper, id: str) -> str needs { std.sys.Fs, Wire, std.sys
 ///
 /// `refused` is the access token the provider answered 401 to, if that's the reason; if the account has
 /// moved on to another one since, that's returned at once. `forced` means the owner asked: it skips the
-/// waiting times, and the check that the machine is awake.
-pub fn Keeper.refresh(k: Keeper, id: str, refused: str = "", forced: bool = false) -> Account needs { std.sys.Fs, Wire, std.sys.Clock, Power } fails { Fault } {
+/// waiting times, and the check that the machine is awake. `early` means that nobody is waiting for it.
+pub fn Keeper.refresh(k: Keeper, id: str, refused: str = "", forced: bool = false, early: bool = false) -> Account needs { std.sys.Fs, Wire, std.sys.Clock, Power } fails { Fault } {
     let .Some(before) = k.get(id) else { fail UNKNOWN_ACCOUNT }
     let tries: u32 = 0
+    // Nobody who needs a token joins a refresh that only the schedule wants, which puts itself off sooner.
+    // If both get as far as the file's lock, the second finds the new token in the file.
+    let flight = if early { "$id\0early" } else { id.clone() }
     loop {
-        let r = k.flights.run_cloned(id.clone()) { k.refresh_alone(id, before, refused, forced) } catch { std.tasks.Cancelled { .. } => fail Failure.deferred("cancelled").fault(before.provider) }
+        let r = k.flights.run_cloned(flight.clone()) { k.refresh_alone(id, before, refused, forced, early) } catch { std.tasks.Cancelled { .. } => fail Failure.deferred("cancelled").fault(before.provider) }
         match r {
             .Ok(a) => return a,
             // A forced caller may have joined one that put itself off. It starts over, and whoever else
@@ -126,42 +205,75 @@ pub fn Keeper.refresh(k: Keeper, id: str, refused: str = "", forced: bool = fals
 /// A refresh the owner asked for, whatever the schedule says.
 pub fn Keeper.force(k: Keeper, id: str) -> Account needs { std.sys.Fs, Wire, std.sys.Clock, Power } fails { Fault } { k.refresh(id, "", true)? }
 
+/// Why a refresh should wait for the machine, if it should.
+priv fn Keeper.put_off(k: Keeper, early: bool) -> Option<str> needs { std.sys.Clock, Power } {
+    let hold = Power.hold_off()
+    let now = steady_ms()
+    let since = k.book.with_mutex({ mut b =>
+        b.unsure_since = if hold is .Unsure(_) { .Some(b.unsure_since ?? now) } else { .None }
+        b.unsure_since ?? now
+    })
+    match hold { .No => .None, .Yes(why) => .Some(why.clone()), .Unsure(why) => if early || now - since < UNSURE_LIMIT { .Some(why.clone()) } else { .None } }
+}
+
+/// What's unsaved of an account: how it failed, whether it's time to try again, and whether that may ask
+/// the provider something.
+priv fn Keeper.unsaved(k: Keeper, id: str, now: i64) -> Option<(Failure, bool, bool)> {
+    k.book.with_mutex({ mut b => match b.unsaved.find_index({ u => u.id == id }) { .Some(i) => .Some((b.unsaved[i].failure.clone(), b.unsaved[i].next <= now, b.unsaved[i].r.may_ask())), .None => .None } })
+}
+
 /// The refresh itself; `flights` lets in one at a time per account, and the file lock one per machine.
-priv fn Keeper.refresh_alone(k: Keeper, id: str, before: Account, refused: str, forced: bool) -> Result<Account, Failure> needs { std.sys.Fs, Wire, std.sys.Clock, Power } {
-    let .Some(a) = k.get(id) else { return .Err(Failure.disk("missing")) }
+priv fn Keeper.refresh_alone(k: Keeper, id: str, before: Account, refused: str, forced: bool, early: bool) -> Result<Account, Failure> needs { std.sys.Fs, Wire, std.sys.Clock, Power } {
+    let .Some((a, seen)) = k.look(id) else { return .Err(Failure.disk("missing")) }
     let now = now_ms()
+    let policy = k.policy()
     let spurned = refused.bare()
     if a.is_api_key() { return .Err(Failure.disk("api-key")) }
     // Someone got there between this caller's look at the account and its turn.
     if spurned != "" { if a.access_token() != spurned && a.outer_token() != spurned && a.access_token() != "" { return .Ok(a) } }
     else if tokens_differ(before, a) && a.has_valid_token(now) { return .Ok(a) }
-    if spurned != "" { a.token_refused(spurned); k.put(a) }
-    if !forced {
+    if spurned != "" { a.token_refused(spurned); k.put(a, mut seen) }
+    let unsaved = k.unsaved(id, steady_ms())
+    // What the provider said before has no bearing on a new token that only has to be written down.
+    if unsaved is .Some((f, due, _)) { if !due && !forced { return .Err(f.clone()) } }
+    else if !forced {
         if a.on_hold() { return .Err(Failure.refused(400, ON_HOLD, ON_HOLD)) }
         if a.is_dead() || a.is_shut_by_grant() { return .Err(a.last_failure()) }
         if a.all_grants_refused() {
             let f = a.last_failure()
-            let _ = a.failed([f.clone()], now, k.policy, spurned)
-            k.put(a)
+            let _ = a.failed([f.clone()], now, policy, spurned)
+            k.put(a, mut seen)
             return .Err(f)
         }
         if a.provider is .Antigravity && a.standing.next_refresh > now && a.standing.refresh_error is .Some(_) { return .Err(a.last_failure()) }
-        if spurned == "" && a.has_valid_token(now) && !a.is_due(now, k.policy) { return .Ok(a) }
-        if Power.hold_off() is .Some(why) {
+        // With `lazy`, Google's are never due, and it's requests that renew one which is about to run out.
+        if spurned == "" && a.has_valid_token(now) && !a.is_due(now, policy) && (early || a.ready_for_request(now, policy)) { return .Ok(a) }
+    }
+    let asks = match unsaved { .Some(u) => u.2, .None => true }
+    if asks && !forced {
+        if k.put_off(early) is .Some(why) {
             a.standing.next_refresh = std.num.max(a.standing.next_refresh, later(now, CHECK_EVERY))
-            k.put(a)
+            k.put(a, mut seen)
             return .Err(Failure.deferred(why))
         }
     }
     let path = k.folder.real(id)
-    try { with_account(path) { k.refresh_locked(mut a, path, spurned, forced) }? } catch {
+    try { with_account(path) { k.refresh_locked(mut a, path, spurned, forced, mut seen) }? } catch {
         std.sys.IoError { .. } => {
             let f = Failure.disk("lock")
-            let _ = a.failed([f.clone()], now, k.policy, spurned, forced)
-            k.put(a)
+            if unsaved is .Some(_) { k.put_back(id, f) } else {
+                let _ = a.failed([f.clone()], now, policy, spurned, forced)
+                k.put(a, mut seen)
+            }
             .Err(f)
         },
     }
+}
+
+/// Counts another failure of the disk against what's unsaved of an account.
+priv fn Keeper.put_back(k: Keeper, id: str, f: Failure) needs { std.sys.Clock } {
+    let now = steady_ms()
+    k.book.with_mutex({ mut b => for i in 0..b.unsaved.len() { if b.unsaved[i].id == id { b.unsaved[i].tries += 1; b.unsaved[i].next = now + disk_wait(b.unsaved[i].tries); b.unsaved[i].failure = f.clone() } } })
 }
 
 /// The failure an account is stuck on, to give to whoever asks again.
@@ -181,52 +293,71 @@ priv fn Account.grants_due(a: Account, now: i64, forced: bool) -> Vec<Grant> {
     out
 }
 
-priv fn Keeper.refresh_locked(k: Keeper, mut a: Account, path: str, spurned: str, forced: bool) -> Result<Account, Failure> needs { std.sys.Fs, Wire, std.sys.Clock } {
-    k.rescue(a.id)
+priv fn Keeper.refresh_locked(k: Keeper, mut a: Account, path: str, spurned: str, forced: bool, mut seen: u64) -> Result<Account, Failure> needs { std.sys.Fs, Wire, std.sys.Clock } {
     let now = now_ms()
+    let policy = k.policy()
     let failures: Vec<Failure> = []
     let (fresh, moved) = (false, false)
-    for g in a.grants_due(now, forced) {
+    let todo: Vec<(Grant, Option<Unsaved>)> = []
+    let id = a.id.clone()
+    for u in k.book.with_mutex({ mut b => let mine: Vec<Unsaved> = [u.clone() for u in b.unsaved if u.id == id]; mine }) { todo.push((u.r.grant, .Some(u.clone()))) }
+    // Nothing else happens to a sign-in until its last result is in the file.
+    let rescues = todo.len()
+    if rescues == 0 { for g in a.grants_due(now, forced) { todo.push((g, .None)) } }
+    for (g, unsaved) in todo {
         let token = g.token(a.doc)
         let key = hash_hex(token)
-        if g is .Claude { if k.blocked(key, now) is .Some(until) {
+        let r = Rotation.begin(g, token, if g is .Siwc { a.siwc("access_token") } else { a.outer_token() })
+        if unsaved is .Some(u) { r = u.r.clone() }
+        if g is .Claude && (unsaved is .None || r.may_ask()) { if k.blocked(key) is .Some(left) {
             let f = Failure.refused(429, "rate_limit_exceeded", "refresh temporarily blocked")
-            f.retry_after = .Some(until - now)
+            f.retry_after = .Some(left)
+            if unsaved is .Some(_) { k.put_back(id, f) }
             failures.push(f)
             continue
         } }
-        let r = Rotation.begin(g, token, if g is .Siwc { a.siwc("access_token") } else { a.outer_token() })
+        if unsaved is .Some(_) { r.resume() }
         k.folder.run(path, mut r)
         // Whatever happened, the file as last seen is the truth about this account.
         if parse_doc(r.text) is .Some(doc) { canonical_keys(mut doc); a.doc = doc }
+        if !(r.end is .Some(.Unsaved { .. })) { k.forget_unsaved(id, g) }
         match r.end {
             .Some(.Fresh) => { fresh = true; k.unblock(key) },
             .Some(.Adopted) => moved = true,
             .Some(.Failed(f)) => {
-                if g is .Claude && f.status == 429 { k.block(key, later(now_ms(), f.retry_after ?? 5 * SECOND)) }
+                if g is .Claude && f.status == 429 { k.block(key, f.retry_after ?? 5 * SECOND) }
                 failures.push(f.clone())
             },
-            .Some(.Unsaved { failure, noted }) => {
-                if !noted { k.book.with_mutex({ mut b => b.stranded.push(Stranded { id: a.id.clone(), path: path.clone(), r: r.clone() }) }) }
-                failures.push(failure.clone())
-            },
+            .Some(.Unsaved { failure, .. }) => { k.keep_unsaved(id, path, r, failure); failures.push(failure.clone()) },
             .None => {},
         }
     }
     if fresh { k.look_up(mut a, path) }
     let done = now_ms()
     if fresh || moved {
-        a.renewed(done, k.policy, failures)
-        k.put(a)
+        a.renewed(done, policy, failures)
+        k.put(a, mut seen)
         // The sign-in that requests use is the one that matters.
         for f in failures { if f.siwc == a.uses_siwc() { return .Err(f.clone()) } }
         return .Ok(a.clone())
     }
     if failures.len() == 0 { return .Ok(a.clone()) }
-    let after = a.failed(failures, done, k.policy, spurned, forced)
+    // The disk failing again says nothing new about the account.
+    if rescues > 0 && !failures.any({ f => !(f.kind is .Disk) }) { return .Err(failures[0].clone()) }
+    let after = a.failed(failures, done, policy, spurned, forced)
     if after.save { save_shut(a, path) }
-    k.put(a)
+    k.put(a, mut seen)
     .Err(failures[0].clone())
+}
+
+priv fn Keeper.forget_unsaved(k: Keeper, id: str, g: Grant) { k.book.with_mutex({ mut b => b.unsaved.retain({ u => u.id != id || u.r.grant != g }) }) }
+priv fn Keeper.keep_unsaved(k: Keeper, id: str, path: str, r: Rotation, f: Failure) needs { std.sys.Clock } {
+    let now = steady_ms()
+    k.book.with_mutex({ mut b =>
+        let tries: u32 = match b.unsaved.find_index({ u => u.id == id && u.r.grant == r.grant }) { .Some(i) => b.unsaved[i].tries + 1, .None => 0 }
+        b.unsaved.retain({ u => u.id != id || u.r.grant != r.grant })
+        b.unsaved.push(Unsaved { id: id.clone(), path: path.clone(), r: r.clone(), failure: f.clone(), tries, next: now + disk_wait(tries) })
+    })
 }
 
 /// Writes down that the provider shut the account, so a restart doesn't try it again.
@@ -235,28 +366,46 @@ priv fn save_shut(a: Account, path: str) needs { std.sys.Fs } {
     let _ = edit_locked(path, [("disabled", .Some(flag_value(true))), ("disabled_reason", .Some(text_value(field(a.doc, "disabled_reason"))))])
 }
 
-/// Tries once more to write tokens that only memory holds. Until that works nothing else happens to the
-/// account, and once it does, the file has the newest token.
-priv fn Keeper.rescue(k: Keeper, id: str) needs { std.sys.Fs, Wire, std.sys.Clock } {
-    let mine: Vec<Stranded> = []
+/// How much longer Anthropic wants to be left alone about a token.
+priv fn Keeper.blocked(k: Keeper, key: str) -> Option<i64> needs { std.sys.Clock } {
+    let now = steady_ms()
+    k.book.with_mutex({ mut b => match b.blocks.find_index({ x => x.key == key }) { .Some(i) => if b.blocks[i].until > now { .Some(b.blocks[i].until - now) } else { .None }, .None => .None } })
+}
+priv fn Keeper.unblock(k: Keeper, key: str) { k.book.with_mutex({ mut b => b.blocks.retain({ x => x.key != key }) }) }
+priv fn Keeper.block(k: Keeper, key: str, wait: i64) needs { std.sys.Clock } { k.unblock(key); let until = later(steady_ms(), wait); k.book.with_mutex({ mut b => b.blocks.push(Block { key: key.clone(), until }) }) }
+
+/// Saves a finished sign-in. If the disk won't take it, it's kept here and saved as soon as the disk will:
+/// its code is used up, so the owner would have to start over.
+pub fn Keeper.save_login(k: Keeper, fresh: Account) -> Saved needs { std.sys.Fs, Wire, std.sys.Clock } fails { LoginError } {
+    let now = steady_ms()
+    let done = try k.folder.save_login(fresh)
     k.book.with_mutex({ mut b =>
-        let rest: Vec<Stranded> = []
-        for s in b.stranded { if s.id == id { mine.push(s.clone()) } else { rest.push(s.clone()) } }
-        b.stranded = rest
+        b.homeless.retain({ h => h.account.id != fresh.id })
+        match done { .Err(.Disk(_)) => b.homeless.push(Homeless { account: fresh.clone(), next: now + disk_wait(0) }), .Err(_) => {}, .Ok(_) => b.behind = true }
     })
-    for s in mine {
-        let r = s.r.clone()
-        r.resume()
-        k.folder.run(s.path, mut r)
-        if r.end is .Some(.Unsaved { noted: false, .. }) { k.book.with_mutex({ mut b => b.stranded.push(Stranded { id: s.id.clone(), path: s.path.clone(), r: r.clone() }) }) }
+    match done { .Ok(s) => s.clone(), .Err(e) => fail e.clone() }
+}
+
+priv fn Keeper.house_logins(k: Keeper) needs { std.sys.Fs, Wire, std.sys.Clock } {
+    let now = steady_ms()
+    let due = k.book.with_mutex({ mut b => let out: Vec<Homeless> = [h.clone() for h in b.homeless if h.next <= now]; out })
+    for h in due {
+        let done = try k.folder.save_login(h.account)
+        k.book.with_mutex({ mut b => match b.homeless.find_index({ x => x.account.id == h.account.id }) {
+            .Some(i) => if done is .Err(.Disk(_)) { b.homeless[i].tries += 1; b.homeless[i].next = now + disk_wait(b.homeless[i].tries) } else { let _ = try b.homeless.swap_remove(i); b.behind = true },
+            .None => {},
+        } })
     }
 }
 
-priv fn Keeper.blocked(k: Keeper, key: str, now: i64) -> Option<i64> {
-    k.book.with_mutex({ mut b => match b.blocks.find_index({ x => x.key == key }) { .Some(i) => if b.blocks[i].until > now { .Some(b.blocks[i].until) } else { .None }, .None => .None } })
+/// The accounts, or sign-ins not yet accounts, of which this process alone has a token.
+pub fn Keeper.only_here(k: Keeper) -> Vec<str> {
+    k.book.with_mutex({ mut b =>
+        let out: Vec<str> = [h.account.id.clone() for h in b.homeless]
+        for u in b.unsaved { if u.r.end is .Some(.Unsaved { noted: false, .. }) { out.push(u.id.clone()) } }
+        out
+    })
 }
-priv fn Keeper.unblock(k: Keeper, key: str) { k.book.with_mutex({ mut b => b.blocks.retain({ x => x.key != key }) }) }
-priv fn Keeper.block(k: Keeper, key: str, until: i64) { k.unblock(key); k.book.with_mutex({ mut b => b.blocks.push(Block { key: key.clone(), until }) }) }
 
 /// The lookups that follow a refresh. They only add detail, and the tokens are safely on disk by now, so
 /// a failure here is nobody's problem.
@@ -281,25 +430,70 @@ priv fn Keeper.look_up(k: Keeper, mut a: Account, path: str) needs { std.sys.Fs,
 
 /// The accounts due for a refresh now.
 pub fn Keeper.due(k: Keeper, now: i64) -> Vec<str> {
+    let policy = k.policy()
     let out: Vec<str> = []
-    for a in k.all() { if a.is_due(now, k.policy) { out.push(a.id.clone()) } }
+    for a in k.all() { if a.is_due(now, policy) { out.push(a.id.clone()) } }
     out
 }
 
-/// One round of keeping tokens fresh: refreshes what's due, each account on its own thread, and answers
-/// how many milliseconds to wait before the next round. Failures are in the accounts' standing.
+/// One round of keeping tokens fresh: refreshes what's due, each account on its own thread, tries again to
+/// save what the disk wouldn't take, and answers how many milliseconds to wait before the next round.
+/// Failures are in the accounts' standing.
 pub fn Keeper.tend(k: Keeper) -> i64 needs { std.sys.Fs, Wire, std.sys.Clock, Power, std.tasks.Tasks } {
-    std.tasks.par_for(k.due(now_ms())) { id => let _ = k.refresh(id) catch { Fault { .. } => return } }
-    next_wait(k.all(), now_ms(), k.policy)
+    let before = steady_ms()
+    k.mind_the_clock(before, now_ms())
+    let ids = k.due(now_ms())
+    for id in k.book.with_mutex({ mut b => let out: Vec<str> = [u.id.clone() for u in b.unsaved if u.next <= before]; out }) { if !ids.contains(id) { ids.push(id.clone()) } }
+    std.tasks.par_for(ids) { id => let _ = k.refresh(id, "", false, true) catch { Fault { .. } => return } }
+    k.house_logins()
+    let now = steady_ms()
+    // An account with something unsaved keeps the disk's times and not the provider's.
+    let rest: Vec<Account> = k.book.with_mutex({ mut b => let out: Vec<Account> = [a.clone() for a in b.accounts if !b.unsaved.any({ u => u.id == a.id })]; out })
+    let wait = next_wait(rest, now_ms(), k.policy())
+    k.book.with_mutex({ mut b =>
+        let out = wait
+        // One whose file is gone waits for it to come back.
+        for u in b.unsaved { if b.at(u.id) is .Some(_) { out = std.num.min(out, std.num.max(u.next - now, 0)) } }
+        for h in b.homeless { out = std.num.min(out, std.num.max(h.next - now, 0)) }
+        out
+    })
+}
+
+/// Only the part of a round that's about saving, without waiting for its time, for a proxy that's about to
+/// stop. Answers how long to wait before another go.
+pub fn Keeper.tend_disk(k: Keeper) -> i64 needs { std.sys.Fs, Wire, std.sys.Clock, Power } {
+    let now = steady_ms()
+    k.book.with_mutex({ mut b => { for i in 0..b.unsaved.len() { b.unsaved[i].next = now }; for i in 0..b.homeless.len() { b.homeless[i].next = now } } })
+    for id in k.only_here() { let _ = try k.refresh(id, "", false, true) }
+    k.house_logins()
+    if k.only_here().len() == 0 { 0 } else { SECOND }
+}
+
+/// When the wall clock is set back, moves the waits after a failure back with it. Otherwise a wait of five
+/// minutes would last as long as the clock was wrong.
+priv fn Keeper.mind_the_clock(k: Keeper, steady: i64, wall: i64) {
+    let ahead = wall - steady
+    k.book.with_mutex({ mut b =>
+        let back = (b.ahead ?? ahead) - ahead
+        b.ahead = .Some(ahead)
+        if back > 5 * SECOND {
+            for i in 0..b.accounts.len() {
+                let s = b.accounts[i].standing.clone()
+                if s.refresh_error is .None || s.needs_sign_in { continue }
+                b.accounts[i].standing.next_refresh = later(s.next_refresh, 0 - back)
+                b.accounts[i].standing.next_retry = later(s.next_retry, 0 - back)
+            }
+        }
+    })
 }
 
 /// Turns an account off or on, in its file and here.
 pub fn Keeper.set_disabled(k: Keeper, id: str, off: bool) -> bool needs { std.sys.Fs } {
-    let .Some(a) = k.get(id) else { return false }
+    let .Some((a, seen)) = k.look(id) else { return false }
     let changes: Vec<(str, Option<std.json.Value>)> = [("disabled", .Some(flag_value(off)))]
     if !off { changes.push(("disabled_reason", .None)) }
     match k.folder.edit(id, changes) {
-        .Ok(doc) => { canonical_keys(mut doc); a.doc = doc; a.standing = Standing { disabled: off, status: if off { .Disabled } else { .Active } }; k.put(a); true },
+        .Ok(doc) => { canonical_keys(mut doc); a.doc = doc; a.standing = Standing { disabled: off, status: if off { .Disabled } else { .Active } }; k.put(a, mut seen); true },
         .Err(_) => false,
     }
 }

@@ -1,14 +1,14 @@
 /// What the dashboard needs from the rest of the proxy.
 namespace gateway
 
-/// Live traffic, from the router and the desk. `dir` is the account folder, for a test request's token.
-pub layer Traffic.Real(dir: str): dashboard.Traffic needs { Desk, Log, pipe.Bridge, accounts.Wire, accounts.Power, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+/// Live traffic, from the router and the desk.
+pub layer Traffic.Real: dashboard.Traffic needs { Desk, Log, pipe.Bridge, accounts.Wire, accounts.Power, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn in_flight() -> dashboard.InFlight { Desk.in_flight() }
     fn live(id: str) -> dashboard.Live { Desk.live(id) }
     fn reset(id: str) -> Vec<str> { Desk.reset(id, gateway.seam.now_ns()) }
     fn release_session(session: str) -> dashboard.Released { Desk.release_session(session, gateway.seam.now_ns()) }
     fn release_account(id: str) -> dashboard.Released { Desk.release_account(id, gateway.seam.now_ns()) }
-    fn verify(id: str, model: str) fails { dashboard.Unverified } { try_out(dir, id, model)? }
+    fn verify(k: accounts.Keeper, id: str, model: str) fails { dashboard.Unverified } { try_out(k, id, model)? }
     fn take_usage(most: i64) -> Vec<str> { Desk.take_usage(most) }
     fn config_saved(file: Vec<u8>) { let _ = take_config(file) }
     fn accounts_changed() { Desk.note_accounts() }
@@ -33,18 +33,12 @@ priv fn small_model(seat: Seat) -> str {
 }
 
 /// One small request through one account, whatever the router thinks of it.
-priv fn try_out(dir: str, id: str, asked: str) needs { Desk, pipe.Bridge, accounts.Wire, accounts.Power, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { dashboard.Unverified } {
+priv fn try_out(k: accounts.Keeper, id: str, asked: str) needs { Desk, pipe.Bridge, accounts.Wire, accounts.Power, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { dashboard.Unverified } {
     let .Some(seat) = Desk.seat(id) else { fail dashboard.Unverified { status: 404, message: "no such account" } }
     let model = if asked.trim() == "" { small_model(seat) } else { asked.trim().clone() }
     if model == "" { fail dashboard.Unverified { status: 400, message: "the account offers no model" } }
     let token = seat.key.clone()
-    if token == "" { 
-        // Another keeper on the same folder is safe: a file lock lets one renew a token at a time.
-        let k = accounts.Keeper.open(dir, accounts.Policy {}) catch { std.sys.IoError { .. } => fail dashboard.Unverified { status: 502, message: "the account folder can't be read" } }
-        let got = try k.token(id)
-        accounts.Keeper.close(move k)
-        match got { .Ok(t) => token = t.clone(), .Err(f) => fail dashboard.Unverified { status: if f.status == 0 { 502 } else { f.status }, message: f.message.clone() } }
-     }
+    if token == "" { token = k.token(id) catch { accounts.Fault { status, message, .. } => fail dashboard.Unverified { status: if status == 0 { 502 } else { status }, message } } }
     let name = upstream.quoted(model, true)
     let (kind, body): (Kind, str) = match seat.provider {
         "claude" => (.Messages, "{\"model\":$name,\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}"),
@@ -63,19 +57,15 @@ priv fn shown_model(m: upstream.Served) -> dashboard.Model {
 }
 priv fn listed(models: Vec<upstream.Served>) -> str { let out: str = ""; for m in models { if out != "" { out.push(",") }; out.push(m.entry) }; "[$out]" }
 
-pub layer Catalog.Real(dir: str): dashboard.Catalog needs { Desk, pipe.Bridge, std.sys.Fs, std.sys.Clock } {
+pub layer Catalog.Real: dashboard.Catalog needs { Desk, pipe.Bridge, std.sys.Fs, std.sys.Clock } {
     fn served(id: str) -> Vec<dashboard.Model> { let out: Vec<dashboard.Model> = []; if Desk.seat(id) is .Some(s) { for m in s.offered { out.push(shown_model(m)) } }; out }
     fn channel(name: str) -> Option<str> {
         match name { "claude" => .Some(listed(upstream.served("claude"))), "codex" => .Some(listed(upstream.served("codex-pro"))), "antigravity" => .Some(ANTIGRAVITY_MODELS.clone()), "gemini" | "gemini-interactions" => .Some(GEMINI_MODELS.clone()), _ => .None }
     }
     /// Only Google's lists come from outside; the others are built in.
-    fn refresh() -> str fails { dashboard.CatalogError } { ask_again(dir)? }
-}
-
-priv fn ask_again(dir: str) -> str needs { Desk, pipe.Bridge, std.sys.Fs, std.sys.Clock } fails { dashboard.CatalogError } {
-    let k = accounts.Keeper.open(dir, accounts.Policy {}) catch { std.sys.IoError { .. } => fail dashboard.CatalogError { message: "the account folder can't be read" } }
-    let changed = refresh_catalogs(k, true)
-    accounts.Keeper.close(move k)
-    if changed { Desk.note_accounts() }
-    "{\"changed\":$changed}"
+    fn refresh(k: accounts.Keeper) -> str fails { dashboard.CatalogError } {
+        let changed = refresh_catalogs(k, true)
+        if changed { Desk.note_accounts() }
+        "{\"changed\":$changed}"
+    }
 }

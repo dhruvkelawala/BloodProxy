@@ -6,17 +6,21 @@ const WEEK: i64 = 604_800_000
 /// 2026-12-24T12:00:00Z.
 const NOON: i64 = 1_798_113_600_000
 
-/// A clock that starts at noon and moves only when someone sleeps, or a test says so.
-pub shareable service Dial { fn read() -> i64; fn turn(ms: i64) }
+/// A clock that starts at noon and moves only when someone sleeps, or a test says so. `set` changes what
+/// time it says it is, as a person or a time server might.
+pub shareable service Dial { fn read() -> i64; fn turn(ms: i64); fn wall() -> i64; fn set(ms: i64) }
 priv fn shared(t: i64) -> std.sync.Shared<std.sync.Mutex<i64>> { std.sync.Shared.new_mutex(t) }
 pub layer Dial.At(start: i64): Dial {
     let at: std.sync.Shared<std.sync.Mutex<i64>> = shared(start)
+    let off: std.sync.Shared<std.sync.Mutex<i64>> = shared(0)
     fn read() -> i64 { at.with_mutex({ mut t => t }) }
     fn turn(ms: i64) { at.with_mutex({ mut t => t += ms }) }
+    fn wall() -> i64 { at.with_mutex({ mut t => t }) + off.with_mutex({ mut t => t }) }
+    fn set(ms: i64) { off.with_mutex({ mut t => t += ms }) }
 }
 pub layer Dialled: std.sys.Clock needs { Dial } {
     fn now() -> u64 { (Dial.read() * 1_000_000).to_u64() }
-    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: Dial.read() * 1_000_000 } }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: Dial.wall() * 1_000_000 } }
     fn sleep(d: std.time.Duration) { Dial.turn(d.ns / 1_000_000) }
     fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
 }
@@ -285,7 +289,30 @@ test "files that aren't accounts are reported and never written to" {
     }
 }
 
-pub layer Dozing: accounts.Power { fn hold_off() -> Option<str> { .Some("the Mac is only half awake") } }
+pub layer Dozing: accounts.Power { fn hold_off() -> accounts.Hold { .Yes("the Mac is only half awake") } }
+/// `pmset` fails, or says something nobody can read.
+pub layer Mute: accounts.Power { fn hold_off() -> accounts.Hold { .Unsure("the Mac's power state is unknown") } }
+test "when nobody can say whether the Mac is awake, a timer waits and a request only for a while" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, Mute } {
+        setup(.Claude, "r0", GONE)?
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        for _i in 0..20u64 { let _ = k.tend(); Dial.turn(5 * accounts.SECOND) }
+        assert sent().len() == 0
+        // Nothing asked in between, so the wait starts afresh only if somebody could say.
+        assert k.token(name(.Claude))? == "access-1" && sent() == ["r0"]
+    }
+    provide { std.sys.MemFs, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, Mute } {
+        setup(.Claude, "r0", GONE)?
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        let first: Result<str, accounts.Fault> = try k.token(name(.Claude))
+        let .Err(f) = first else { assert false; return }
+        assert f.retryable && sent().len() == 0
+        Dial.turn(31 * accounts.SECOND)
+        assert k.token(name(.Claude))? == "access-1"
+    }
+}
 test "a half-asleep Mac doesn't refresh unless told to" {
     provide { std.sys.MemFs, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, Dozing } {
         setup(.Claude, "r0", SOON)?
@@ -359,5 +386,123 @@ test "tending refreshes what's due, each account once, and says when to come bac
         let new = k.token(name(.Antigravity))?
         assert k.get(name(.Antigravity)) is .Some(a) && a.access_token() == new && sent().len() == 3
         assert (try k.token("nobody.json")).is_err()
+    }
+}
+
+const FULL: std.sim.SimFsFaults = std.sim.SimFsFaults { eio_at: 0, space: 1 }
+const FINE: std.sim.SimFsFaults = std.sim.SimFsFaults { eio_at: 0, space: 0 }
+
+test "a new token that a full disk won't take is saved once there's room, by nobody's asking" {
+    // An account the provider had given up on is no different: the owner got it a new token.
+    for dead in [false, true] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(accounts.fakes.Provider { live: if dead { [] } else { ["r0"] }, refusal: "{\"error\":\"invalid_grant\",\"error_description\":\"Refresh token expired\"}" }), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+            setup(.Claude, "r0", GONE)?
+            let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            if dead {
+                assert (try k.refresh(name(.Claude), "access-0")).is_err() && k.get(name(.Claude)) is .Some(a) && a.is_dead()
+                let p = accounts.fakes.Control.look(); p.live = ["r0"]; accounts.fakes.Control.set(p)
+            }
+            let before = sent().len()
+            // Without room for the claim, the token doesn't leave.
+            let used = std.sys.Fs.read_text(path(.Claude))?.len()
+            std.sim.Disk.faults(std.sim.SimFsFaults { space: used, ..FULL })
+            assert (try k.force(name(.Claude))).is_err() && sent().len() == before
+            // With room for that and no more, the answer has nowhere to go.
+            std.sim.Disk.faults(std.sim.SimFsFaults { space: used + 40, ..FULL })
+            assert (try k.force(name(.Claude))).is_err() && sent().len() == before + 1
+            for _i in 0..30u64 { let wait = k.tend(); assert wait > 0 && wait <= 30 * accounts.SECOND; Dial.turn(wait); assert (try k.refresh(name(.Claude))).is_err() }
+            assert k.only_here() == [name(.Claude)] && on_disk(.Claude, "refresh_token") == "r0"
+            std.sim.Disk.faults(FINE)
+            Dial.turn(30 * accounts.SECOND)
+            let _ = k.tend()
+            assert on_disk(.Claude, "refresh_token") == "r0+" && sent().len() == before + 1 && k.only_here().len() == 0
+            let .Some(a) = k.get(name(.Claude)) else { assert false; return }
+            assert a.usable(accounts.now_ms()) && !a.standing.needs_sign_in && a.refresh_token() == "r0+"
+        }
+    }
+}
+
+test "a receipt that can't be read for a moment is read later, and the account isn't given up" {
+    for at in 1..9u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+            setup(.Claude, "r0", GONE)?
+            let f = accounts.Folder.at(DIR)
+            let r = accounts.Rotation.begin(.Claude, "", "")
+            // A proxy that stopped with the new token in its receipt and not in the file.
+            while !(r.step is .Save { .. }) { let h = f.perform(path(.Claude), .Claude, r); r.hear(h, NOON) }
+            let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            std.sim.Disk.faults(std.sim.SimFsFaults { read_eio_at: at, ..FINE })
+            let _ = try k.refresh(name(.Claude))
+            let .Some(a) = k.get(name(.Claude)) else { assert false; return }
+            assert !a.standing.needs_sign_in
+            std.sim.Disk.faults(FINE)
+            for _i in 0..80u64 { Dial.turn(std.num.max(k.tend(), 1000)) }
+            assert on_disk(.Claude, "refresh_token") == "r0+" && sent() == ["r0"]
+        }
+    }
+}
+
+test "a sign-in that a full disk won't take is saved once there's room" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(accounts.fakes.Provider {}), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+        std.sys.Fs.make_dir_all(DIR)?
+        std.sys.write_text("$DIR/ballast", "0123456789")?
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        let .Ok(fresh) = accounts.read_account(name(.Claude), accounts.fakes.file(.Claude, "new", SOON)) else { assert false; return }
+        std.sim.Disk.faults(std.sim.SimFsFaults { space: 11, ..FULL })
+        assert (try k.save_login(fresh)) is .Err(.Disk(_)) && k.only_here() == [name(.Claude)]
+        let _ = k.tend()
+        std.sim.Disk.faults(FINE)
+        Dial.turn(30 * accounts.SECOND)
+        let _ = k.tend()
+        assert on_disk(.Claude, "refresh_token") == "new" && k.only_here().len() == 0 && k.is_behind()
+        k.reload()?
+        assert k.get(name(.Claude)) is .Some(_) && !k.is_behind()
+    }
+}
+
+test "a clock set back hides no sign-in and stretches no wait" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+        setup(.Claude, "r0", GONE)?
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        let _ = k.refresh(name(.Claude))?
+        Dial.set(0 - accounts.HOUR)
+        accounts.write_private(path(.Claude), accounts.fakes.file(.Claude, "r1", GONE))?
+        k.reload()?
+        assert k.get(name(.Claude)) is .Some(a) && a.refresh_token() == "r1"
+        // A failed refresh is tried again in a minute, whatever time it is by then.
+        Dial.set(accounts.HOUR)
+        let _ = k.tend()
+        let n = sent().len()
+        Dial.set(0 - accounts.HOUR)
+        for _i in 0..40u64 { Dial.turn(std.num.max(k.tend(), 1)) }
+        assert sent().len() > n
+    }
+    provide { std.sys.MemFs, accounts.fakes.Control.Fake(accounts.fakes.Provider { live: ["r0"], retry_after: "60" }), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+        setup(.Claude, "r0", SOON)?
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        mishap(.Status(429))
+        assert (try k.force(name(.Claude))).is_err()
+        Dial.set(0 - accounts.HOUR)
+        Dial.turn(accounts.MINUTE)
+        assert k.force(name(.Claude))?.refresh_token() == "r0+"
+    }
+}
+
+test "settings for Google's refreshes count from the moment they're given" {
+    provide { std.sys.MemFs, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+        setup(.Antigravity, "r0", "2026-12-24T12:45:00Z")?
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        assert k.due(NOON).len() == 0
+        k.set_policy(accounts.Policy { lead: accounts.HOUR })
+        assert k.due(NOON).len() == 1
+        k.set_policy(accounts.Policy { lazy: true, lead: accounts.HOUR })
+        assert k.due(NOON).len() == 0
+        assert k.token(name(.Antigravity))? == "access-1"
     }
 }

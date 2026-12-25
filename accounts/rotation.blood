@@ -129,14 +129,15 @@ pub enum End {
     /// the owner signed in again. Nothing was sent.
     Adopted,
     Failed(Failure),
-    /// The provider gave a new token and the account file couldn't take it. If `noted`, the journal has
-    /// it and any later refresh will finish the job. If not, only this `Rotation` does: `resume` it.
+    /// There may be a new token that the account file doesn't have, because this machine's disk wouldn't
+    /// write or read. The provider has nothing to do with it. If `noted`, the journal has the token. If not,
+    /// only this `Rotation` does. Keep it, `resume` it until it ends another way, and start no other.
     Unsaved { failure: Failure, noted: bool },
 }
 
 /// Ways to get it wrong, which the tests plant to show that they'd be noticed. Always `None` elsewhere.
 @derive(Copy, Eq, Hash, Show)
-pub enum Slip { None, ReplaysUnknown, SkipsClaim, SkipsReceipt, UsesBeforeSaving, SavesBlindly, RetriesTrouble, SwapsUnchecked, SkipsMark }
+pub enum Slip { None, ReplaysUnknown, SkipsClaim, SkipsReceipt, UsesBeforeSaving, SavesBlindly, RetriesTrouble, SwapsUnchecked, SkipsMark, GivesUpReading, StartsOver, DropsUnsaved, TrustsMemory }
 
 /// It has no `Show`: it holds tokens.
 @derive(Eq, Hash)
@@ -270,7 +271,13 @@ pub fn Rotation.hear(mut r: Rotation, h: Heard, now: i64) {
 
 /// Follows the receipts from a used token to the newest one, however many refreshes back it is.
 priv fn Rotation.follow(mut r: Rotation, h: Heard, now: i64) {
-    let .Text(text) = h else { r.fail(Failure.unknown("receipt-read")); return }
+    // The receipt is there and can't be read just now. What it says is known, only not yet.
+    let .Text(text) = h else {
+        if r.slip is .GivesUpReading { r.fail(Failure.unknown("receipt-read")); return }
+        r.value = ""
+        r.stop(.Unsaved { failure: Failure.disk("receipt-read"), noted: true })
+        return
+    }
     let .Some(receipt) = text else {
         // No claim. On the first look its owner took it back; further on, this is the newest token.
         if r.value == "" { r.retry(Failure.not_sent("claim-released"), true) } else { r.noted = true; r.go(.Reopen, .Read) }
@@ -370,8 +377,17 @@ priv fn Rotation.finish(mut r: Rotation, now: i64) {
     r.claim(next)
 }
 
-/// Another go at writing what `Unsaved` left in memory.
+/// Whether another go may ask the provider something. Writing what it has already said doesn't.
+pub fn Rotation.may_ask(r: Rotation) -> bool { r.value == "" || r.noted }
+
+/// Another go at what `Unsaved` left undone. A result that's in the journal is looked up there again and not
+/// taken from memory: another process may have finished the job since, and gone on from there.
 pub fn Rotation.resume(mut r: Rotation) requires r.end is .Some(_) {
     r.end = .None
-    r.go(.Reopen, .Read)
+    r.overtaken = 0
+    if !r.may_ask() || (r.value != "" && r.slip is .TrustsMemory) { r.go(.Reopen, .Read); return }
+    r.value = ""
+    r.noted = false
+    r.tries = 0
+    r.go(.Open, .Read)
 }

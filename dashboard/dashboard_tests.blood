@@ -48,13 +48,13 @@ pub layer Dialled: std.sys.Clock needs { Stage } {
     fn sleep(d: std.time.Duration) { Stage.tick(d.ns / 1_000_000) }
     fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
 }
-pub layer Busy: dashboard.Traffic needs { Stage } {
+pub layer Busy: dashboard.Traffic needs { Stage, std.sys.Fs, std.sys.Clock, accounts.Wire, accounts.Power } {
     fn in_flight() -> dashboard.InFlight { dashboard.InFlight { count: 2, oldest: NOON - 5_000, by_provider: [("claude", 2)] } }
     fn live(id: str) -> dashboard.Live { if id == CLAUDE { Stage.look().live.clone() } else { dashboard.Live {} } }
     fn reset(_id: str) -> Vec<str> { ["m1"] }
     fn release_session(_s: str) -> dashboard.Released { dashboard.Released { removed: 1, active: true } }
     fn release_account(_id: str) -> dashboard.Released { dashboard.Released { removed: 2, active: true } }
-    fn verify(_id: str, _model: str) fails { dashboard.Unverified } { let why = Stage.look().verify; if why != "" { fail dashboard.Unverified { status: 401, message: why } } }
+    fn verify(k: accounts.Keeper, id: str, _model: str) fails { dashboard.Unverified } { let why = Stage.look().verify; if why == "renew" { let _ = k.force(id) catch { accounts.Fault { status, message, .. } => fail dashboard.Unverified { status, message } } } else if why != "" { fail dashboard.Unverified { status: 401, message: why } } }
     fn take_usage(_most: i64) -> Vec<str> { ["{\"model\":\"m1\"}"] }
     fn config_saved(_file: Vec<u8>) { Stage.count(true) }
     fn accounts_changed() { Stage.count(false) }
@@ -62,7 +62,7 @@ pub layer Busy: dashboard.Traffic needs { Stage } {
 pub layer Few: dashboard.Catalog {
     fn served(_id: str) -> Vec<dashboard.Model> { [dashboard.Model { id: "m1", kind: "claude" }] }
     fn channel(name: str) -> Option<str> { if name == "claude" { .Some("[{\"id\":\"m1\"}]") } else { .None } }
-    fn refresh() -> str fails { dashboard.CatalogError } { "{\"ok\":true}" }
+    fn refresh(_k: accounts.Keeper) -> str fails { dashboard.CatalogError } { "{\"ok\":true}" }
 }
 /// Whoever is called repeats everything it was sent.
 pub layer Parrot: dashboard.Outbound needs { Stage } {
@@ -188,6 +188,26 @@ test "no answer but a download shows a token, whatever a provider put in its err
 priv fn index_of(d: dashboard.Dashboard, k: accounts.Keeper, name: str) -> str needs { dashboard.Needs } {
     let v = accounts.parse_doc(said(d.answer(k, ask("GET", "/v8/management/credentials?name=$name")))) ?? accounts.empty_doc()
     match v.get_view("files") { .Some(f) => match f.at_view(0) { .Some(x) => accounts.field(x, "auth_index"), .None => "" }, .None => "" }
+}
+
+test "a token renewed for a test request isn't lost when the disk is full" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live, std.tasks.PoolTasks, Dialled, Stage.At(NOON), Provider, accounts.Power.Always, Busy, Few, Parrot, Written, Doors, Files, dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } { staged() { d, k =>
+        let s = Stage.look(); s.verify = "renew"; Stage.set(s)
+        // Room for the claim, and none for what the provider answers.
+        let used: u64 = 0
+        for f in ["$DIR/$CLAUDE", "$DIR/$CODEX", CONFIG, "$LOGS/main.log"] { used += (std.sys.Fs.read(f) ?? []).len() }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + 40 })
+        assert d.answer(k, ask("POST", "/v8/management/credentials/verify", "{\"name\":\"$CLAUDE\"}")).status >= 400
+        let asked = Stage.look().asked.len()
+        assert asked == 1 && k.only_here() == [CLAUDE]
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        Stage.tick(31_000)
+        let _ = k.tend()
+        assert (std.sys.Fs.read_text("$DIR/$CLAUDE") ?? "").contains("ref-c-secret") && k.only_here().len() == 0
+        let sent: u64 = 0
+        for r in Stage.look().asked { if r.body.contains("ref-a-secret") { sent += 1 } }
+        assert sent == 1
+    }? }
 }
 
 test "api-call sends the account's token and gives nobody else a sight of it" {

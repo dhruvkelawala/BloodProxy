@@ -129,11 +129,22 @@ priv fn sign_in(r: Ready, name: str, browser: bool) -> u8 needs { std.sys.Fs, st
     let proxy = r.settings.requests.proxy_url.value.trim().clone()
     provide { pipe.Wire.Through(ca, proxy) } {
         let a = l.finish(back) catch { e => return complain("sign-in failed: ${sign_in_trouble(e)}") }
-        let s = accounts.Folder.at(r.auth_dir).save_login(a) catch { e => return complain("the account couldn't be saved: $e") }
+        let s = match keep_trying(accounts.Folder.at(r.auth_dir), a) { .Ok(s) => s, .Err(e) => return complain("the account couldn't be saved: ${sign_in_trouble(e)}") }
         if s.in_the_way is .Some(b) { say("${b.id} isn't a usable account, so this one has another name.") }
         if s.leftover is .Some(id) { say("Please delete ${r.auth_dir}/$id: it's the same account under its old name.") }
         say("Signed in as ${s.account.label()}. Saved as ${s.account.id}.")
         0
+    }
+}
+
+/// Saves a sign-in. Its code is used up, so a disk that won't take it is tried until it does.
+priv fn keep_trying(f: accounts.Folder, a: accounts.Account) -> Result<accounts.Saved, accounts.LoginError> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, accounts.Wire } {
+    let told = false
+    loop {
+        let done = try f.save_login(a)
+        let .Err(.Disk(what)) = done else { return done }
+        if !told { told = true; let _ = complain("the account couldn't be saved ($what). Trying again every few seconds; Control-C gives it up") }
+        std.sys.Clock.sleep(std.time.millis(3000))
     }
 }
 
@@ -179,7 +190,7 @@ priv fn run(first: Ready) -> u8 needs { std.sys.Host, std.tasks.Tasks, pipe.Brid
     let r = match settle_config(first) { .Ok(x) => x, .Err(why) => return complain(why) }
     let s = r.settings.clone()
     std.sys.Fs.make_dir_all(r.auth_dir) catch { std.sys.IoError { .. } => return complain("can't make ${r.auth_dir}") }
-    let k = accounts.Keeper.open(r.auth_dir, accounts.Policy {}) catch { std.sys.IoError { .. } => return complain("can't read ${r.auth_dir}") }
+    let k = accounts.Keeper.open(r.auth_dir, gateway.seam.refresh_policy(s)) catch { std.sys.IoError { .. } => return complain("can't read ${r.auth_dir}") }
     defer accounts.Keeper.close(move k)
     let listener = match move listen(s) { .Ok(fd) => move fd, .Err(why) => return complain(why) }
     defer std.sys.Net.close_quiet(move listener)
@@ -194,7 +205,7 @@ priv fn run(first: Ready) -> u8 needs { std.sys.Host, std.tasks.Tasks, pipe.Brid
     defer dashboard.Dashboard.close(move d)
     provide { Desk.Live(s, ca), Front.Live, Log.Live } {
         Log.configure(s.observability.log_to_file, logs, s.observability.logs_max_total_mb, s.observability.debug)
-        provide { Wire.Configured, Power.Mac, Outbound.Curl, Notes.Logged, dashboard.Ports.Live, dashboard.ConfigFile.OnDisk(config_at), dashboard.LogFolder.OnDisk(logs), dashboard.Panel.OnDisk(panel), Traffic.Real(r.auth_dir), Catalog.Real(r.auth_dir) } {
+        provide { Wire.Configured, Power.Mac, Outbound.Curl, Notes.Logged, dashboard.Ports.Live, dashboard.ConfigFile.OnDisk(config_at), dashboard.LogFolder.OnDisk(logs), dashboard.Panel.OnDisk(panel), Traffic.Real, Catalog.Real } {
             serve_all(r, d, k, listener)
         }
     }
@@ -240,7 +251,9 @@ priv fn clerk(d: dashboard.Dashboard, k: accounts.Keeper) needs { Around, dashbo
         let ms = d.tend(k)
         let now = accounts.now_ms()
         if now - updated > 3 * accounts.HOUR { updated = now; d.update_panel() }
-        if Desk.noted().0 { seat_everyone(k) }
+        let (moved, changed) = Desk.noted()
+        if changed { k.set_policy(gateway.seam.refresh_policy(Desk.settings())) }
+        if moved { seat_everyone(k) }
         std.sys.Clock.sleep(std.time.millis(std.num.clamp(ms, 5, 50)))
     }
 }
@@ -249,13 +262,18 @@ priv fn clerk(d: dashboard.Dashboard, k: accounts.Keeper) needs { Around, dashbo
 priv fn nurse(k: accounts.Keeper) needs { Around, std.tasks.Tasks } {
     let asked = 0i64
     let next = 0i64
+    let warned = false
     while !Front.stopping() {
         let now = accounts.now_ms()
         if now >= next {
             let wait = k.tend()
             tell_tokens(k)
+            let homeless = k.only_here()
+            if homeless.len() > 0 && !warned { Log.say("error", "", "the disk won't take new tokens. They're kept in memory and saved when it does, so make room and don't stop the proxy: ${std.text.join(homeless, ", ")}") }
+            warned = homeless.len() > 0
             next = accounts.now_ms() + std.num.clamp(wait, 250, 5_000)
         }
+        wake_google(k)
         if refresh_catalogs(k, false) { seat_everyone(k) }
         if now - asked > 60_000 {
             asked = now
@@ -264,6 +282,21 @@ priv fn nurse(k: accounts.Keeper) needs { Around, std.tasks.Tasks } {
         pipe.Bridge.tidy()
         std.sys.Clock.sleep(std.time.millis(200))
     }
+    // A token that only this process has dies with it, so the disk gets a few more chances.
+    for go in 0..5u64 {
+        let left = k.only_here()
+        if left.len() == 0 { return }
+        if go == 4 { Log.say("error", "", "the disk wouldn't take new tokens, so sign in again: ${std.text.join(left, ", ")}"); return }
+        std.sys.Clock.sleep(std.time.millis(k.tend_disk()))
+    }
+}
+
+/// With `lazy`, only a request renews a Google token. An account whose models nobody knows yet gets no
+/// requests, so it's renewed once to ask for them, as in Go.
+priv fn wake_google(k: accounts.Keeper) needs { Around } {
+    if !k.policy().lazy { return }
+    let now = accounts.now_ms()
+    for a in k.all() { if a.provider is .Antigravity && !a.is_disabled() && !a.has_valid_token(now) && a.standing.next_refresh <= now && Desk.catalog(a.id) is .None && Desk.catalog_due(a.id, now) { let _ = try k.token(a.id) } }
 }
 
 /// How the files in a folder look from outside, to see whether any changed.
@@ -317,7 +350,7 @@ priv fn watch(r: Ready, k: accounts.Keeper, state: str, served: std.sync.Atomic<
                 if (try std.sys.Fs.read(r.path)) is .Ok(next) { if next != file { file = next.clone(); follow_config(next, r) } }
             }
             let there = look_at(r.auth_dir)
-            if there != folder {
+            if there != folder || k.is_behind() {
                 folder = there
                 match try k.reload() { .Ok(_) => { seat_everyone(k); Log.say("info", "", "accounts read again: ${k.all().len()}") }, .Err(_) => Log.say("warn", "", "the account folder can't be read; the accounts stay as they were") }
             }

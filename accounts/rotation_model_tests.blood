@@ -17,6 +17,8 @@ pub enum Law {
     SavedFirst,
     /// The file is always a whole account with everything the owner put in it.
     FileWhole,
+    /// A disk that can't be read for a moment doesn't make anybody sign in.
+    NoFalseAlarm,
     /// Unless an answer died with the only process that saw it, an undisturbed refresh gets a live token.
     NoneLost,
 }
@@ -51,7 +53,7 @@ pub enum Caller {
     Waiting { held: str },
     /// `trade` is the replacement of the file under way, and `mends` the spare files to see to first.
     Working { r: accounts.Rotation, trade: Option<accounts.Trade>, mends: Vec<str> },
-    /// Holds a new token the disk wouldn't take.
+    /// Has something to finish that the disk wouldn't take or give.
     Holding { r: accounts.Rotation },
 }
 
@@ -233,7 +235,10 @@ priv fn World.advance(mut w: World, m: Machine, i: u64, fate: Fate) {
         else if wrote || w.memory is .JustHeard { w.memory = .Nothing }
         if fate is .DiesAfter { w.callers[i] = .Working { r, trade: .None, mends }; w.die(i); return }
     }
-    w.tell(i, move r, move heard)
+    let unread = heard is .Failed && (r.step is .Look { .. } || r.step is .Read)
+    r.hear(heard, w.now())
+    if unread { if r.end is .Some(.Failed(f)) { if f.kind is .Unknown { w.breaks(.NoFalseAlarm) } } }
+    w.tell(i, move r)
 }
 
 /// Whoever gets the lock looks after what a crash left before anything else.
@@ -252,15 +257,14 @@ priv fn World.die(mut w: World, i: u64) {
     w.callers[i] = .Away
 }
 
-/// Hands the caller what it heard, and lets it leave if it's finished.
-priv fn World.tell(mut w: World, i: u64, move r: accounts.Rotation, move heard: accounts.Heard) {
-    r.hear(heard, w.now())
+/// Lets the caller, who has heard how its step went, leave if it's finished.
+priv fn World.tell(mut w: World, i: u64, move r: accounts.Rotation) {
     if !(r.step is .Stop) { w.callers[i] = .Working { r, trade: .None, mends: [] }; return }
     w.lock = .None
     w.memory = .Nothing
     match r.end {
         .Some(.Fresh) => { if w.saved != accounts.field(r.record(), "refresh_token") { w.breaks(.SavedFirst) }; w.callers[i] = .Away },
-        .Some(.Unsaved { noted, .. }) => w.callers[i] = if noted { .Away } else { .Holding { r } },
+        .Some(.Unsaved { .. }) => w.callers[i] = if r.slip is .DropsUnsaved { .Away } else { .Holding { r } },
         _ => w.callers[i] = .Away,
     }
 }
@@ -278,7 +282,10 @@ pub fn step(m: Machine, s: World, a: Act) -> Option<World> {
             w.lock = .Some(i)
             match std.mem.replace(mut w.callers[i], Caller.Away) {
                 .Waiting { held } => w.callers[i] = w.at_work(accounts.Rotation.begin(m.grant, held, "", m.slip)),
-                .Holding { r } => { r.resume(); w.memory = .Refused; w.callers[i] = w.at_work(r) },
+                .Holding { r } => {
+                    if m.slip is .StartsOver { r = accounts.Rotation.begin(m.grant, "", "", m.slip) } else { if !r.may_ask() { w.memory = .Refused }; r.resume() }
+                    w.callers[i] = w.at_work(r)
+                },
                 _ => return .None,
             }
         },
@@ -301,7 +308,7 @@ priv fn undisturbed(m: Machine, s: World) -> Option<Law> {
     for i in 0..2u64 {
         if w.callers[i] is .Holding { .. } {
             let .Holding { r } = std.mem.replace(mut w.callers[i], Caller.Away) else { return .Some(.NoneLost) }
-            r.resume()
+            if m.slip is .StartsOver { r = accounts.Rotation.begin(m.grant, "", "", m.slip) } else { r.resume() }
             finish(mut w, m, i, move r)
         }
     }
@@ -389,15 +396,24 @@ priv fn caught(slip: accounts.Slip, law: Law, bounds: Bounds = Bounds {}) -> ver
     verify.breaks("$slip", proof, op: .Some("refresh"), kind: .Some(.Custom("$law")))
 }
 
-test "every planted mistake is caught" {
+test "every planted mistake about the token is caught" {
     verify.assert_all_break([
         caught(.ReplaysUnknown, .NoReplay),
+        caught(.RetriesTrouble, .NoReplay, Bounds { deaths: 0, losses: 0 }),
         caught(.SkipsClaim, .NoReplay, Bounds { deaths: 0, faults: 0 }),
         caught(.SkipsMark, .NoReuse),
         caught(.SkipsReceipt, .NoneLost),
         caught(.UsesBeforeSaving, .SavedFirst),
-        caught(.SavesBlindly, .NoneLost),
+    ])
+}
+test "every planted mistake about the disk is caught" {
+    let bad = Bounds { faults: 2, arrivals: 2, deaths: 0, losses: 0 }
+    verify.assert_all_break([
+        caught(.StartsOver, .NoneLost, bad),
+        caught(.DropsUnsaved, .NoneLost, bad),
+        caught(.TrustsMemory, .NoReuse, Bounds { faults: 2, arrivals: 2 }),
+        caught(.GivesUpReading, .NoFalseAlarm, bad),
+        caught(.SavesBlindly, .NoneLost, Bounds { deaths: 0, losses: 0, faults: 0 }),
         caught(.SwapsUnchecked, .NoneLost, Bounds { deaths: 0, losses: 0, faults: 0 }),
-        caught(.RetriesTrouble, .NoReplay, Bounds { deaths: 0, losses: 0 }),
     ])
 }
