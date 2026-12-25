@@ -74,3 +74,68 @@ test "a stream that goes silent is given up too" {
 test "a silence ends the request, before and after the client has seen something" {
     for begun in [false, true] { let f = gateway.went_quiet(begun); assert f.stop && f.status == 504 && f.inside == !begun }
 }
+
+layer NoWire: accounts.Wire { fn send(_r: accounts.Request) -> accounts.Response fails { accounts.WireError } { fail .NotSent } }
+layer NoLog: gateway.Log {
+    fn say(_level: str, _id: str, _text: str) {}
+    fn configure(_to_file: bool, _folder: str, _most_mb: i64, _debug: bool) {}
+    fn adjust(_to_file: bool, _most_mb: i64, _debug: bool) {}
+    fn failure(_name: str, _text: str, _most: i64) {}
+}
+/// The provider of an answer in two parts: the first pauses, and what comes for the second is a refusal that
+/// stops half way. Counts how often it was asked.
+priv fn pause_and_stall(listener: i32, asked: std.sync.Atomic<u64>, over: std.sync.Atomic<u64>) needs { pipe.Bridge } {
+    let paused: str = "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"one\"}]},\"finishReason\":\"CONTINUATION\",\"continuationToken\":\"t\"}]}}\n\n"
+    let open: Vec<i32> = []
+    while over.load(.SeqCst) == 0 {
+        let fd = pipe.Bridge.accept(listener)
+        if fd < 0 { let _ = pipe.Bridge.wait_readable(listener, 10); continue }
+        open.push(fd)
+        let n = asked.fetch_add(1, .SeqCst)
+        let _ = pipe.Bridge.put(fd, if n == 0 { "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${paused.len()}\r\nConnection: close\r\n\r\n$paused" } else { "HTTP/1.1 503 Busy\r\nContent-Length: 100\r\n\r\n{\"error\":" }, 1_000)
+    }
+    for fd in open { pipe.Bridge.hang_up(fd) }
+}
+test "a later part whose refusal goes silent ends the answer after one hour, and isn't asked for again" {
+    let file = std.bytes.of_str("config-version: 8\n")
+    let s = settings.Settings.parse(file)?
+    provide { std.sys.Net.Live, pipe.Bridge, gateway.Front.Live, std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Live, std.tasks.PoolTasks, accounts.Power.Always, NoWire, NoLog, gateway.Desk.Live(file, s, "") } {
+        std.sys.Fs.make_dir_all("/auth")?
+        let k = accounts.Keeper.open("/auth", accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move door)
+        std.sys.Net.set_nonblocking(door, true)?
+        // The client, who is there all the time.
+        let hall = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move hall)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(hall)?), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let seat = client.borrow().raw_fd()
+        let (asked, over, hours) = (std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0))
+        let fine = std.sync.Atomic.new<u64>(0)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(door)?}/x"
+        let listener = door.borrow().raw_fd()
+        std.sys.Clock.Test.set_step(std.time.millis(240_000))
+        std.tasks.for_n_unordered(2, 2) { i =>
+            if i == 0 { pause_and_stall(listener, asked, over) } else {
+                let chat = gateway.Job { kind: .Chat, ..job() }
+                let made = gateway.Made { url: url.clone(), headers: [], body: std.bytes.of_str("{\"request\":{}}"), lane: .Google }
+                let out = gateway.Out.to(seat)
+                let note = gateway.Note {}
+                if pipe.Upstream.ask("POST", url, [], made.body, pipe.Way {}) is .Some(up) {
+                    let told = std.sys.Clock.now()
+                    if gateway.await_head(up, chat, mut out, gateway.Plan {}, mut told) is .Status(200) {
+                        let began = std.sys.Clock.now()
+                        let t = gateway.stream(chat, router.Send { account: "a", provider: "antigravity", model: "gemini-4-neon" }, k, gateway.Seat { id: "a", provider: "antigravity", index: "" }, made, up, [], mut out, gateway.Plan {}, mut note, mut told)
+                        hours.store((std.sys.Clock.now() - began) / (60 * MINUTE), .SeqCst)
+                        if t.last && !t.left { let _ = fine.fetch_add(1, .SeqCst) }
+                    }
+                    pipe.Upstream.close(move up)
+                }
+                over.store(1, .SeqCst)
+            }
+        }
+        assert asked.load(.SeqCst) == 2 && hours.load(.SeqCst) < 2 && fine.load(.SeqCst) == 1
+    }
+}
