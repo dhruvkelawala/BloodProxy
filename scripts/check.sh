@@ -27,6 +27,7 @@ for p in live flight accounts settings router upstream google dashboard pipe gat
 step "build the proxy" build gateway.main blood-cliproxy
 step "build the quota demo" build proxy.main blood-proxy
 step "the connection under sign-in and refresh" python3 tools/wire.py
+step "the config file, as its owner uses it" python3 tools/owner.py
 step "python" python
 step "shell scripts" all_scripts
 step "workflows" actionlint

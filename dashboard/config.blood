@@ -267,7 +267,7 @@ priv fn change_config(d: Dashboard, r: Request, parts: Vec<str>, yaml: bool, s: 
     let tags: Vec<str> = []
     for h in r.headers { if std.text.eq_ignore_ascii_case(h.name, "If-Match") { tags.push(h.value.clone()) } }
     if !may_write(tags, etag(file)) { return refusal(412, "precondition_failed").with("ETag", etag(file)) }
-    let .Some(id) = new_uuid() else { return no_randomness() }
+    let .Some(id) = (if d.options.server_id != "" { Option<str>.Some(d.options.server_id.clone()) } else { new_uuid() }) else { return no_randomness() }
     let change: settings.Edit = if r.method == "DELETE" { .Delete } else if yaml { .Whole { yaml: r.body.clone() } } else {
         if json_fault(r.body) is .Some(_) { return change_fault(file, parts) }
         let json = std.text.from_utf8_lossy(r.body)
@@ -281,6 +281,7 @@ priv fn change_config(d: Dashboard, r: Request, parts: Vec<str>, yaml: bool, s: 
             return (if tags.len() > 0 { refusal(412, "precondition_failed") } else { refusal(409, "config_changed") }).with("ETag", etag(now))
         },
         .Failed => return explained(500, "write_failed", "the config file can't be written"),
+        .Unusable(why) => return explained(422, "invalid_config", why),
     }
     for a in done.archived { Notes.warn(a.warning()) }
     reply(200, obj([("status", text("ok")), ("config-version", num(8)), ("server-id", text(done.server_id))])).with("ETag", etag(done.text)).with("X-CPA-SERVER-ID", done.server_id)
@@ -299,11 +300,16 @@ priv fn edit_refusal(e: settings.EditRefused) -> Response {
     reply(e.status, obj(out))
 }
 
-@derive(Copy, Eq)
-priv enum Kept { Saved, Overtaken, Failed }
+priv enum Kept {
+    Saved, Overtaken, Failed,
+    /// The proxy couldn't run with it, so nothing was written.
+    Unusable(str),
+}
 
 /// Replaces `before` with a file that has been checked, and tells whoever needs to know.
 priv fn save_config(d: Dashboard, before: Vec<u8>, after: Vec<u8>) -> Kept needs { ConfigFile, Traffic } {
+    // One that's no worse than the file as it is may be a step on the way out of trouble.
+    if Traffic.config_trouble(after) is .Some(why) { if Traffic.config_trouble(before) != .Some(why.clone()) { return .Unusable(why) } }
     let old = read_settings(before)
     let swapped = ConfigFile.swap(before, after) catch { std.sys.IoError { .. } => return .Failed }
     if !swapped { return .Overtaken }

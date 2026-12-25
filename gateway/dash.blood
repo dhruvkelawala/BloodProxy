@@ -9,19 +9,57 @@ pub layer Traffic.Real: dashboard.Traffic needs { Desk, Log, pipe.Bridge, accoun
     fn release_session(session: str) -> dashboard.Released { Desk.release_session(session, gateway.seam.now_ns()) }
     fn release_account(id: str) -> dashboard.Released { Desk.release_account(id, gateway.seam.now_ns()) }
     fn verify(k: accounts.Keeper, id: str, model: str) fails { dashboard.Unverified } { try_out(k, id, model)? }
-    fn take_usage(most: i64) -> Vec<str> { Desk.take_usage(most) }
+    fn take_usage(most: i64) -> Vec<str> { Desk.take_usage(most, accounts.steady_ms() / 1000) }
+    fn config_trouble(file: Vec<u8>) -> Option<str> { match read_config(file) { .Ok(_) => .None, .Err(why) => .Some(why) } }
     fn config_saved(file: Vec<u8>) { let _ = take_config(file) }
     fn accounts_changed() { Desk.note_accounts() }
 }
 
-/// Puts a config in force. An unusable one changes nothing and says why.
-pub fn take_config(file: Vec<u8>) -> Result<(), str> needs { Desk, std.sys.Clock } {
+/// Reads a config and says why this proxy can't run with it, if it can't. Starting, reading it again and
+/// saving it from the dashboard all go through here, so what one accepts the others do too.
+pub fn read_config(file: Vec<u8>) -> Result<settings.Settings, str> {
     let s = settings.Settings.parse(file) catch { settings.Refused { message } => return .Err(message.clone()) }
-    if s.server.tls.enable { return .Err("server.tls is on, and this proxy doesn't serve HTTPS") }
-    Desk.use_settings(s, gateway.seam.now_ns())
+    if s.server.tls.enable { return .Err("server.tls is on, and this proxy doesn't serve HTTPS. Turn it off or put a server that does in front") }
+    if s.server.port < 1 || s.server.port > 65_535 { return .Err("server.port has to be from 1 to 65535") }
+    if address_of(s) is .None { return .Err("server.host has to be an address of this machine, not a name: ${s.server.host.trim()}") }
+    // Go lets everybody in with such a list. Whoever wrote it meant to have keys.
+    if s.api_keys.len() > 0 && !s.api_keys.any({ k => accounts.trimmed(k.value) != "" }) { return .Err("access.api-keys has only blank keys in it, which would let anyone in. Put a key there, or empty the list if that's what you want") }
+    .Ok(s)
+}
+
+/// Where to listen, or `.None` when `server.host` isn't an address. No host at all means everywhere.
+pub fn address_of(s: settings.Settings) -> Option<std.sys.SocketAddr> {
+    let (host, port) = (s.server.host.trim().clone(), s.server.port.to_u16())
+    if host == "" { return .Some(std.sys.SocketAddr.unspecified_v6(port)) }
+    if host == "localhost" { return .Some(std.sys.SocketAddr.localhost(port)) }
+    .Some(std.sys.SocketAddr.parse_ip(host, port) catch { std.Malformed { .. } => return .None })
+}
+
+/// What the owner should hear about a config that can be used.
+pub fn warnings(s: settings.Settings) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.api_keys.len() == 0 { out.push("ANYONE WHO CAN REACH THIS PROXY MAY USE YOUR ACCOUNTS: access.api-keys is empty, so no key is asked for. Put a key there") }
+    for u in unheeded(s) { out.push("the config sets $u, which this proxy doesn't use") }
+    out
+}
+
+/// Puts a config in force, its settings for the log too, as Go does. An unusable one changes nothing and
+/// says why.
+pub fn take_config(file: Vec<u8>) -> Result<(), str> needs { Desk, Log, std.sys.Clock } {
+    let s = match read_config(file) { .Ok(s) => s, .Err(why) => return .Err(why) }
+    Desk.use_settings(file, s, gateway.seam.now_ns())
+    let o = s.observability
+    Log.adjust(o.log_to_file, o.logs_max_total_mb, o.debug)
     Desk.note_accounts()
     Desk.note_config()
     .Ok(())
+}
+
+/// Hands on what was noted: the owner's changes hold from the next request on, whoever sends it.
+pub fn take_up(k: accounts.Keeper) needs { Desk, std.sys.Fs, std.sys.Clock } {
+    let (moved, changed) = Desk.noted()
+    if changed { k.set_policy(gateway.seam.refresh_policy(Desk.settings())) }
+    if moved || changed { seat_everyone(k) }
 }
 
 /// The model to test an account with: a small one it has.

@@ -66,7 +66,7 @@ pub struct Usage { pub input: i64 = 0, pub output: i64 = 0, pub cached: i64 = 0,
 /// A signature Google gave out and the account it belongs to, or a tool call and its signature.
 priv struct Known { key: str, value: str }
 
-priv struct Site { plan: Plan, settings: settings.Settings, access: settings.Access }
+priv struct Site { plan: Plan, settings: settings.Settings, access: settings.Access, file: Vec<u8>, turn: u64 = 0 }
 priv struct Ring { list: Vec<Known>, at: u64 = 0 }
 priv struct Flying { id: str, provider: str, since_ms: i64 }
 /// `at_ms` is when Google said so, 0 for a catalogue kept from an earlier run.
@@ -125,7 +125,12 @@ pub shareable service Desk {
     fn admit(c: settings.Credentials) -> Result<Option<settings.Client>, settings.Denied>
     /// Whether a client's profile has changed since it was let in.
     fn stale(b: settings.Binding) -> bool
-    fn use_settings(s: settings.Settings, now: i64)
+    /// Puts a config in force: the bytes it was read from, and what they say.
+    fn use_settings(file: Vec<u8>, s: settings.Settings, now: i64)
+    /// Whether these are the bytes in force now, whoever put them there.
+    fn in_force(file: Vec<u8>) -> bool
+    /// Goes up with every config put in force.
+    fn config_turn() -> u64
 
     fn seat(id: str) -> Option<Seat>
     fn seats() -> Vec<Seat>
@@ -159,8 +164,9 @@ pub shareable service Desk {
     fn enter(id: str, provider: str, now_ms: i64)
     fn leave(id: str)
     fn in_flight() -> dashboard.InFlight
+    /// Usage records wait as long as the config says, by a clock that can't be set.
     fn put_usage(record: str, now_s: i64)
-    fn take_usage(most: i64) -> Vec<str>
+    fn take_usage(most: i64, now_s: i64) -> Vec<str>
 
     fn catalog(id: str) -> Option<google.Catalog>
     fn set_catalog(id: str, c: Option<google.Catalog>, now_ms: i64)
@@ -300,13 +306,21 @@ priv fn flying(r: Rest) -> dashboard.InFlight {
     }
     out
 }
-/// Usage records nobody asks for are dropped after a minute, as Go's are.
-priv const USAGE_SECONDS: i64 = 60
-priv fn put_use(mut r: Rest, record: str, now_s: i64) {
-    r.usage.retain({ u => u.0 > now_s - USAGE_SECONDS })
-    if r.usage.len() < 10_000 { r.usage.push((now_s, record.clone())) }
+/// Go keeps every record. An hour of them mustn't fill the memory, so here the oldest go.
+const MOST_USAGE: u64 = 100_000
+/// Drops the records nobody asked for in time, and all of them once the config wants none.
+priv fn prune_use(mut r: Rest, o: settings.Observability, now_s: i64) {
+    if !o.usage_statistics { r.usage = []; return }
+    let first = r.usage.find_index({ u => u.0 >= now_s - o.usage_queue_seconds }) ?? r.usage.len()
+    if r.usage.len() - first >= MOST_USAGE { first = r.usage.len() - MOST_USAGE + MOST_USAGE / 10 }
+    if first > 0 { r.usage = r.usage.slice(first, r.usage.len()) }
 }
-priv fn take_use(mut r: Rest, most: i64) -> Vec<str> {
+priv fn put_use(mut r: Rest, record: str, o: settings.Observability, now_s: i64) {
+    prune_use(mut r, o, now_s)
+    if o.usage_statistics { r.usage.push((now_s, record.clone())) }
+}
+priv fn take_use(mut r: Rest, most: i64, o: settings.Observability, now_s: i64) -> Vec<str> {
+    prune_use(mut r, o, now_s)
     let out: Vec<str> = []
     let rest: Vec<(i64, str)> = []
     for u in r.usage { if out.len().to_i64() < most { out.push(u.1.clone()) } else { rest.push((u.0, u.1.clone())) } }
@@ -336,14 +350,14 @@ priv fn foreign_in(r: Rest, id: str, signatures: Vec<str>) -> Vec<str> {
 }
 priv fn take_notes(mut r: Rest) -> (bool, bool) { let out = (r.accounts_changed, r.config_changed); r.accounts_changed = false; r.config_changed = false; out }
 
-priv fn new_site(s: settings.Settings, ca: str) -> Site { let plan = plan_of(s); plan.ca = ca.clone(); Site { plan, settings: s.clone(), access: s.access() } }
+priv fn new_site(file: Vec<u8>, s: settings.Settings, ca: str) -> Site { let plan = plan_of(s); plan.ca = ca.clone(); Site { plan, settings: s.clone(), access: s.access(), file: file.clone() } }
 
-priv fn shared_site(s: settings.Settings, ca: str) -> std.sync.Shared<std.sync.Mutex<Site>> { std.sync.Shared.new_mutex<Site>(new_site(s, ca)) }
+priv fn shared_site(file: Vec<u8>, s: settings.Settings, ca: str) -> std.sync.Shared<std.sync.Mutex<Site>> { std.sync.Shared.new_mutex<Site>(new_site(file, s, ca)) }
 priv fn shared_book(s: settings.Settings) -> std.sync.Shared<std.sync.Mutex<Book>> { std.sync.Shared.new_mutex<Book>(Book { router: new_router(s), seats: [], tallies: Map.new(), affinity: affinity_of(s) }) }
 priv fn shared_rest() -> std.sync.Shared<std.sync.Mutex<Rest>> { std.sync.Shared.new_mutex<Rest>(Rest {}) }
 
-pub layer Desk.Live(first: settings.Settings, ca: str): Desk {
-    let site: std.sync.Shared<std.sync.Mutex<Site>> = shared_site(first, ca)
+pub layer Desk.Live(file: Vec<u8>, first: settings.Settings, ca: str): Desk {
+    let site: std.sync.Shared<std.sync.Mutex<Site>> = shared_site(file, first, ca)
     let book: std.sync.Shared<std.sync.Mutex<Book>> = shared_book(first)
     let rest: std.sync.Shared<std.sync.Mutex<Rest>> = shared_rest()
 
@@ -351,11 +365,19 @@ pub layer Desk.Live(first: settings.Settings, ca: str): Desk {
     fn settings() -> settings.Settings { site.with_mutex({ mut s => s.settings.clone() }) }
     fn admit(c: settings.Credentials) -> Result<Option<settings.Client>, settings.Denied> { site.with_mutex({ mut s => try s.access.authenticate(c) }) }
     fn stale(b: settings.Binding) -> bool { site.with_mutex({ mut s => changed_since(s.settings, b) }) }
-    fn use_settings(s: settings.Settings, now: i64) {
-        let next = new_site(s, ca)
-        site.with_mutex({ mut x => x = next.clone() })
-        book.with_mutex({ mut b => use_config(mut b, s, now) })
+    fn use_settings(file: Vec<u8>, s: settings.Settings, now: i64) {
+        // One lock inside the other, so that two configs at once can't leave half of each in force.
+        site.with_mutex({ mut x =>
+            let next = new_site(file, s, ca)
+            next.turn = x.turn + 1
+            // A file that couldn't be given an id keeps the one this run made up.
+            if next.settings.server.id == "" { next.settings.server.id = x.settings.server.id.clone(); next.plan.server_id = x.plan.server_id.clone() }
+            x = next
+            book.with_mutex({ mut b => use_config(mut b, s, now) })
+        })
     }
+    fn in_force(file: Vec<u8>) -> bool { site.with_mutex({ mut s => s.file == file }) }
+    fn config_turn() -> u64 { site.with_mutex({ mut s => s.turn }) }
 
     fn seat(id: str) -> Option<Seat> { book.with_mutex({ mut b => match b.at(id) { .Some(i) => Option<Seat>.Some(b.seats[i].clone()), .None => Option<Seat>.None } }) }
     fn seats() -> Vec<Seat> { book.with_mutex({ mut b => b.seats.clone() }) }
@@ -385,8 +407,8 @@ pub layer Desk.Live(first: settings.Settings, ca: str): Desk {
     fn enter(id: str, provider: str, now_ms: i64) { rest.with_mutex({ mut r => r.flying.push(Flying { id: id.clone(), provider: provider.clone(), since_ms: now_ms }) }) }
     fn leave(id: str) { rest.with_mutex({ mut r => r.flying.retain({ f => f.id != id }) }) }
     fn in_flight() -> dashboard.InFlight { rest.with_mutex({ mut r => flying(r) }) }
-    fn put_usage(record: str, now_s: i64) { rest.with_mutex({ mut r => put_use(mut r, record, now_s) }) }
-    fn take_usage(most: i64) -> Vec<str> { rest.with_mutex({ mut r => take_use(mut r, most) }) }
+    fn put_usage(record: str, now_s: i64) { let o = site.with_mutex({ mut s => s.settings.observability.clone() }); rest.with_mutex({ mut r => put_use(mut r, record, o, now_s) }) }
+    fn take_usage(most: i64, now_s: i64) -> Vec<str> { let o = site.with_mutex({ mut s => s.settings.observability.clone() }); rest.with_mutex({ mut r => take_use(mut r, most, o, now_s) }) }
 
     fn catalog(id: str) -> Option<google.Catalog> { rest.with_mutex({ mut r => catalog_in(r, id) }) }
     fn set_catalog(id: str, c: Option<google.Catalog>, now_ms: i64) { rest.with_mutex({ mut r => put_catalog(mut r, id, c, now_ms) }) }

@@ -44,13 +44,11 @@ priv fn read_args(args: Vec<str>) -> Asked {
 priv fn home_path(p: str) -> str needs { std.sys.Env } { let t = p.trim(); if t == "~" || t.starts_with("~/") { "${std.sys.Env.var("HOME") ?? ""}${t[1..t.len()]}" } else { t.clone() } }
 
 /// Everything a run needs that comes from files.
-priv struct Ready { path: str, file: Vec<u8>, settings: settings.Settings, auth_dir: str }
+struct Ready { path: str, file: Vec<u8>, settings: settings.Settings, auth_dir: str }
 
-priv fn load(path: str) -> Result<Ready, str> needs { std.sys.Fs, std.sys.Env } {
+fn load(path: str) -> Result<Ready, str> needs { std.sys.Fs, std.sys.Env } {
     let file = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .Err("can't read $path") }
-    let s = settings.Settings.parse(file) catch { settings.Refused { message } => return .Err("$path: $message") }
-    if s.server.tls.enable { return .Err("$path: server.tls is on, and this proxy doesn't serve HTTPS. Turn it off or put a server that does in front") }
-    if s.server.port < 1 || s.server.port > 65_535 { return .Err("$path: server.port has to be from 1 to 65535") }
+    let s = match read_config(file) { .Ok(s) => s, .Err(why) => return .Err("$path: $why") }
     let dir = home_path(if s.oauth.auth_dir.trim() == "" { "~/.cli-proxy-api" } else { s.oauth.auth_dir.clone() })
     .Ok(Ready { path: path.clone(), file, settings: s, auth_dir: dir })
 }
@@ -69,7 +67,7 @@ pub fn main() -> u8 {
         let path = if asked.config == "" { "config.yaml" } else { asked.config.clone() }
         let ready = match load(path) { .Ok(r) => r, .Err(why) => return complain(why) }
         if asked.check {
-            for u in unheeded(ready.settings) { say("not used: $u") }
+            for w in warnings(ready.settings) { say("note: $w") }
             say("$path is fine: port ${ready.settings.server.port}, accounts in ${ready.auth_dir}")
             return 0
         }
@@ -156,25 +154,35 @@ priv fn log_folder(auth_dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
     if fine { "logs" } else { "$auth_dir/logs" }
 }
 
-/// Gives the config an id and hashes a plain management key, as Go does on its first run.
-priv fn settle_config(r: Ready) -> Result<Ready, str> needs { std.sys.Fs, std.sys.Random, std.sys.Env } {
-    let salt: [u8; 16] = [0; 16]
-    let bytes = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return .Err("the system has no randomness to give") }
-    for i in 0..16 { salt[i] = bytes[i] }
-    let p = settings.prepare(r.file, new_id(), salt) catch { settings.Refused { message } => return .Err("${r.path}: $message") }
-    if p.text == r.file { return .Ok(r.clone()) }
-    let real = std.sys.Fs.resolve(r.path) catch { std.sys.IoError { .. } => r.path.clone() }
-    let old = std.sys.Fs.stat(real) catch { std.sys.IoError { .. } => return .Err("can't read ${r.path}") }
-    accounts.write_private(real, upstream.text_of(p.text)) catch { std.sys.IoError { .. } => return .Err("can't write ${r.path}") }
-    let _ = old
-    load(r.path)
+/// Gives the config an id and hashes a plain management key, as Go does on its first run. An edit made
+/// meanwhile is kept and prepared in its turn. A file that may not be written stays as it is, and this run
+/// goes by an id of its own.
+fn settle_config(first: Ready) -> Result<Ready, str> needs { std.sys.Fs, std.sys.Random, std.sys.Env } {
+    let r = first.clone()
+    for go in 0..20u64 {
+        let salt: [u8; 16] = [0; 16]
+        let bytes = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return .Err("the system has no randomness to give") }
+        for i in 0..16 { salt[i] = bytes[i] }
+        let p = settings.prepare(r.file, new_id(), salt) catch { settings.Refused { message } => return .Err("${r.path}: $message") }
+        if p.text == r.file { return .Ok(r) }
+        let done = try dashboard.swap_file(r.path, r.file, p.text)
+        match done {
+            .Ok(true) => return load(r.path),
+            .Ok(false) => r = match load(r.path) { .Ok(x) => x, .Err(why) => return .Err(why) },
+            .Err(e) => if !is_read_only(e.kind) { return .Err("can't write ${r.path}") },
+        }
+        // Somebody who never stops writing is left to it, like a file that may not be written.
+        if done is .Err(_) || go == 19 { if r.settings.server.id == "" { r.settings.server.id = p.server_id.clone() }; return .Ok(r) }
+    }
+    .Ok(r)
 }
+priv fn is_read_only(k: std.sys.IoKind) -> bool { match k { .Denied => true, .Other { code } => code == std.os.EROFS, _ => false } }
 
 priv fn listen(s: settings.Settings) -> Result<std.os.Fd, str> needs { std.sys.Net } {
     let host = s.server.host.trim().clone()
     let port = s.server.port.to_u16()
     let options = std.sys.ListenOptions { backlog: 1024 }
-    let at = if host == "" { std.sys.SocketAddr.unspecified_v6(port) } else if host == "localhost" { std.sys.SocketAddr.localhost(port) } else { std.sys.SocketAddr.parse_ip(host, port) catch { std.Malformed { .. } => return .Err("server.host has to be an address of this machine, not a name: $host") } }
+    let .Some(at) = address_of(s) else { return .Err("server.host isn't an address: $host") }
     match try std.sys.Net.listen(at, options) {
         .Ok(fd) => .Ok(move fd),
         .Err(e) => {
@@ -200,12 +208,11 @@ priv fn run(first: Ready) -> u8 needs { std.sys.Host, std.tasks.Tasks, pipe.Brid
     if panel.trim() == "" { panel = "${std.path.parent(r.path) ?? "."}/static/management.html" } else if !panel.ends_with(".html") { panel = "$panel/management.html" }
     let password = std.sys.Env.var("MANAGEMENT_PASSWORD") ?? ""
     let ca = std.sys.Env.var("SSL_CERT_FILE") ?? ""
-    let config_at = std.sys.Fs.resolve(r.path) catch { std.sys.IoError { .. } => r.path.clone() }
-    let d = dashboard.Dashboard.open(dashboard.Options { password: password.trim().clone(), github_token: s.server.github_token.value.clone() }) catch { std.os.Errno { .. } => return complain("the system has no randomness to give") }
+    let d = dashboard.Dashboard.open(dashboard.Options { password: password.trim().clone(), server_id: s.server.id.clone() }) catch { std.os.Errno { .. } => return complain("the system has no randomness to give") }
     defer dashboard.Dashboard.close(move d)
-    provide { Desk.Live(s, ca), Front.Live, Log.Live } {
+    provide { Desk.Live(r.file, s, ca), Front.Live, Log.Live } {
         Log.configure(s.observability.log_to_file, logs, s.observability.logs_max_total_mb, s.observability.debug)
-        provide { Wire.Configured, Power.Mac, Outbound.Curl, Notes.Logged, dashboard.Ports.Live, dashboard.ConfigFile.OnDisk(config_at), dashboard.LogFolder.OnDisk(logs), dashboard.Panel.OnDisk(panel), Traffic.Real, Catalog.Real } {
+        provide { Wire.Configured, Power.Mac, Outbound.Curl, Notes.Logged, dashboard.Ports.Live, dashboard.ConfigFile.OnDisk(r.path), dashboard.LogFolder.OnDisk(logs), dashboard.Panel.OnDisk(panel), Traffic.Real, Catalog.Real } {
             serve_all(r, d, k, listener)
         }
     }
@@ -228,7 +235,7 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
     let nursed = std.sync.Atomic.new<u64>(0)
     let door = listener.borrow().raw_fd()
     Log.say("info", "", "blood-proxy $VERSION on ${if s.server.host == "" { "every address" } else { s.server.host.clone() }} port ${s.server.port}: ${k.all().len()} account(s) in ${r.auth_dir}, $workers workers")
-    for u in unheeded(s) { Log.say("warn", "", "the config sets $u, which this proxy doesn't use") }
+    for w in warnings(s) { Log.say("warn", "", w) }
     for b in k.bad_files() { Log.say("warn", "", "${b.id} isn't a usable account") }
     pipe.Bridge.listen_for_stop()
     let crews = (workers + CREW - 1) / CREW
@@ -246,32 +253,31 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
 
 /// Sign-ins under way, and the dashboard's other slow business.
 priv fn clerk(d: dashboard.Dashboard, k: accounts.Keeper) needs { Around, dashboard.Needs } {
-    let updated = 0i64
+    let updated: Option<i64> = .None
     while !Front.stopping() {
         let ms = d.tend(k)
-        let now = accounts.now_ms()
-        if now - updated > 3 * accounts.HOUR { updated = now; d.update_panel() }
-        let (moved, changed) = Desk.noted()
-        if changed { k.set_policy(gateway.seam.refresh_policy(Desk.settings())) }
-        if moved { seat_everyone(k) }
+        let now = accounts.steady_ms()
+        if now - (updated ?? now - 4 * accounts.HOUR) > 3 * accounts.HOUR { updated = .Some(now); d.update_panel() }
+        take_up(k)
         std.sys.Clock.sleep(std.time.millis(std.num.clamp(ms, 5, 50)))
     }
 }
 
 /// Keeps tokens, Google's model lists and the news on spent accounts fresh.
 priv fn nurse(k: accounts.Keeper) needs { Around, std.tasks.Tasks } {
-    let asked = 0i64
-    let next = 0i64
+    // Steady times, so that setting the clock back doesn't put everything off.
+    let next = accounts.steady_ms()
+    let asked = next - 61_000
     let warned = false
     while !Front.stopping() {
-        let now = accounts.now_ms()
+        let now = accounts.steady_ms()
         if now >= next {
             let wait = k.tend()
             tell_tokens(k)
             let homeless = k.only_here()
             if homeless.len() > 0 && !warned { Log.say("error", "", "the disk won't take new tokens. They're kept in memory and saved when it does, so make room and don't stop the proxy: ${std.text.join(homeless, ", ")}") }
             warned = homeless.len() > 0
-            next = accounts.now_ms() + std.num.clamp(wait, 250, 5_000)
+            next = accounts.steady_ms() + std.num.clamp(wait, 250, 5_000)
         }
         wake_google(k)
         if refresh_catalogs(k, false) { seat_everyone(k) }
@@ -306,19 +312,19 @@ priv fn look_at(dir: str) -> str needs { std.sys.Fs } {
     for e in all {
         if e.kind is .Dir { if !e.name.starts_with(".") && e.name != "logs" { out.push("${e.name}/{${look_at("$dir/${e.name}")}}") }; continue }
         if !std.text.lower(e.name).ends_with(".json") { continue }
-        if (try std.sys.Fs.stat("$dir/${e.name}")) is .Ok(s) { out.push("${e.name} ${s.modified.ns} ${s.len} ${s.inode};") }
+        // What a link leads to is what counts.
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$dir/${e.name}"))) is .Ok(s) { out.push("${e.name} ${s.modified.ns} ${s.len} ${s.inode};") }
     }
     out
 }
-priv fn stamp_of(path: str) -> str needs { std.sys.Fs } { let s = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return "gone" }; "${s.modified.ns} ${s.len} ${s.inode}" }
+priv fn stamp_of(path: str) -> str needs { std.sys.Fs } { let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return "gone" }; "${s.modified.ns} ${s.len} ${s.inode}" }
 
 /// Follows the config and the account folder, and hears the signals.
 priv fn watch(r: Ready, k: accounts.Keeper, state: str, served: std.sync.Atomic<u64>, crews: u64, nursed: std.sync.Atomic<u64>) needs { Around } {
     let told: u32 = 0
-    let seen = stamp_of(r.path)
-    let file = r.file.clone()
+    let config = Follower {}
     let folder = look_at(r.auth_dir)
-    let looked = accounts.now_ms()
+    let looked = accounts.steady_ms()
     let kept = ""
     let end: u64 = 0
     loop {
@@ -341,14 +347,10 @@ priv fn watch(r: Ready, k: accounts.Keeper, state: str, served: std.sync.Atomic<
             std.sys.Clock.sleep(std.time.millis(20))
             continue
         }
-        let now = accounts.now_ms()
+        let now = accounts.steady_ms()
         if now - looked >= 500 {
             looked = now
-            let at = stamp_of(r.path)
-            if at != seen {
-                seen = at
-                if (try std.sys.Fs.read(r.path)) is .Ok(next) { if next != file { file = next.clone(); follow_config(next, r) } }
-            }
+            if config.look(r.path) is .Some(file) { follow_config(file, r) }
             let there = look_at(r.auth_dir)
             if there != folder || k.is_behind() {
                 folder = there
@@ -363,6 +365,29 @@ priv fn watch(r: Ready, k: accounts.Keeper, state: str, served: std.sync.Atomic<
     }
 }
 
+/// Watches the config file. What's in force may have come from the dashboard, so that's asked of the desk
+/// and not remembered here.
+pub struct Follower {
+    stamp: str = ""
+    turn: u64 = 0
+    /// The last bytes that couldn't be used, so that they're complained about once.
+    pub refused: Vec<u8> = []
+}
+/// The file's bytes, if they aren't the ones in force. Reads the file only when it or the config in force
+/// has changed since the last look.
+pub fn Follower.look(mut f: Follower, path: str) -> Option<Vec<u8>> needs { Desk, std.sys.Fs } {
+    let (stamp, turn) = (stamp_of(path), Desk.config_turn())
+    if stamp == f.stamp && turn == f.turn { return .None }
+    let file = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    f.stamp = stamp
+    f.turn = turn
+    if Desk.in_force(file) { f.refused = []; return .None }
+    if file == f.refused { return .None }
+    // Whoever gets these either puts them in force or can't.
+    f.refused = file.clone()
+    .Some(file)
+}
+
 /// Takes up a changed config, or keeps the old one and says why.
 priv fn follow_config(file: Vec<u8>, r: Ready) needs { Around } {
     match take_config(file) {
@@ -371,7 +396,7 @@ priv fn follow_config(file: Vec<u8>, r: Ready) needs { Around } {
             let s = Desk.settings()
             Log.say("info", "", "config read again")
             if s.server.port != r.settings.server.port || s.server.host != r.settings.server.host || s.oauth.auth_dir != r.settings.oauth.auth_dir { Log.say("warn", "", "a new host, port or account folder needs a restart") }
-            for u in unheeded(s) { Log.say("warn", "", "the config sets $u, which this proxy doesn't use") }
+            for w in warnings(s) { Log.say("warn", "", w) }
         },
     }
 }
