@@ -827,6 +827,58 @@ test "claude: a refusal that may pass ends nothing, even when the access token w
     }
 }
 
+test "claude: a last try that another proxy held back comes by itself once that one has gone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), accounts.Power.Always } { provide { Dialled } {
+        for spurned in ["", "access-0"] {
+            accounts.fakes.Control.set(provider("r0"))
+            let t = std.r#test.TempDir.with_prefix("accounts")?
+            defer std.r#test.TempDir.close(move t)?
+            let (dir, id) = (t.path().clone(), "claude-me.json")
+            std.sys.write_text("$dir/$id", accounts.fakes.file(.Claude, "r0", if spurned == "" { GONE } else { "2027-12-24T12:00:00Z" }))?
+            let k = accounts.Keeper.open(dir, accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            {
+                let other = accounts.Keeper.open(dir, accounts.Policy {})?
+                defer accounts.Keeper.close(move other)
+                mishap(.Status(503))
+                assert (try other.refresh(id, spurned)).is_err() && sent().len() == 1
+                if spurned != "" { assert (try k.refresh(id, spurned)).is_err() }
+                for _i in 0..60 { Dial.turn(accounts.MINUTE); let _ = k.tend(); assert sent().len() == 1 && !standing(k).needs_sign_in }
+            }
+            for _i in 0..6 { Dial.turn(accounts.MINUTE); let _ = k.tend() }
+            assert sent() == ["r0", "r0"] && k.token(id)? == "access-1"
+        }
+    } }
+}
+
+test "claude: a clock set forward brings no last try before its time" {
+    // An hour of the access token is left, or none and only the five minutes count.
+    for (until, minutes) in [(SOON, 60i64), (GONE, 5)] {
+        for leap in [2 * accounts.HOUR, 3 * WEEK, 0 - 2 * accounts.HOUR] {
+            provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+                setup(.Claude, "r0", until)?
+                let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+                defer accounts.Keeper.close(move k)
+                mishap(.Status(503))
+                let _ = k.tend()
+                Dial.set(leap)
+                for _i in 0..minutes { let _ = k.tend(); assert (try k.force(name(.Claude))).is_err() && sent().len() == 1; Dial.turn(accounts.MINUTE) }
+                for _i in 0..7 { let _ = k.tend(); Dial.turn(accounts.MINUTE) }
+                assert sent() == ["r0", "r0"] && on_disk(.Claude, "refresh_token") == "r0+"
+            }
+        }
+    }
+    // The same when the answer was lost before this proxy started, once it has looked at it.
+    provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+        lose(.Status(503))?
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        let _ = k.tend()
+        Dial.set(WEEK)
+        for _i in 0..59 { let _ = k.tend(); assert (try k.refresh(name(.Claude))).is_err() && sent().len() == 1; Dial.turn(accounts.MINUTE) }
+    }
+}
+
 test "a sign-in that waited gives way to one that somebody else saved meanwhile" {
     for had in ["nothing", "an account"] {
         provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(accounts.fakes.Provider {}), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {

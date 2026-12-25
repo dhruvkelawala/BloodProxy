@@ -47,6 +47,10 @@ priv struct Book {
     /// Finished sign-ins that the disk wouldn't take.
     homeless: Waiting<Homeless> = Waiting {}
     blocks: Vec<Block> = []
+    /// When each Claude account's access token runs out, by the steady clock, as it looked when the token was first
+    /// seen here. And when a token whose answer was lost may have its last try. Whoever sets the clock changes neither.
+    ends: Vec<(str, i64)> = []
+    lost: Vec<(str, i64)> = []
     senders: Senders = Senders {}
     /// Receipts that the journal wouldn't take, of tokens that are in their account files.
     owed: Vec<(Grant, str, str)> = []
@@ -274,6 +278,7 @@ priv fn Keeper.refresh_alone(k: Keeper, id: str, before: Account, refused: str, 
     if spurned != "" { if a.access_token() != spurned && a.outer_token() != spurned && a.access_token(main) != "" { return .Ok(a) } }
     else if tokens_differ(before, a) && a.has_valid_token(now, main) { return .Ok(a) }
     if spurned != "" { a.token_refused(spurned); k.put(a, mut seen) }
+    k.watch(steady_ms(), now)
     let unsaved = k.unsaved(id, steady_ms())
     // What the provider said before has no bearing on a new token that only has to be written down.
     if unsaved is .Some((f, due, _)) { if !due && !forced { return .Err(f.clone()) } }
@@ -376,6 +381,8 @@ priv fn Keeper.refresh_locked(k: Keeper, mut a: Account, path: str, spurned: str
         // sent before the others can see that this one is alive.
         let own = if g is .Claude { k.presence.with_mutex({ mut p => if p.show(k.folder.dir) { p.name.clone() } else { "" } }) } else { "" }
         if g is .Claude && own == "" && r.may_ask() { failures.push(Failure.not_sent("claim")); continue }
+        if g is .Claude { let (works, waits) = k.left(hash_hex(a.outer_token()), key); r.access_left = works; r.wait_left = waits }
+        let told = r.wait_left
         let _ = k.sending.fetch_add(1, .SeqCst)
         let me = k.book.with_mutex({ mut b => b.rotations += 1; b.rotations })
         k.carry_out(Folder { dir: k.folder.dir.clone(), own }, path, id, me, mut r)
@@ -385,6 +392,7 @@ priv fn Keeper.refresh_locked(k: Keeper, mut a: Account, path: str, spurned: str
         // Before it's forgotten, so that nobody can take the claim for an open one in between.
         if r.owes() is .Some((of, receipt)) { k.book.with_mutex({ mut b => b.owed.push((g, of.clone(), receipt.clone())) }); k.pay_receipts() }
         if !(r.end is .Some(.Unsaved { .. })) { k.forget_unsaved(id, g) }
+        if g is .Claude && r.wait_left != told { if r.wait_left is .Some(ms) { k.note_lost(key, ms) } }
         match r.end {
             .Some(.Fresh) => { fresh = true; k.unblock(key); k.follow(token, g.token(a.doc)) },
             .Some(.Adopted) => moved = true,
@@ -447,9 +455,34 @@ priv fn Keeper.pay_receipts(k: Keeper) needs { std.sys.Fs } {
     }
 }
 
+/// Notes when the access tokens run out. Called often enough to see each while the clock is still what it was when the
+/// token came. A Mac's steady clock stands still while it sleeps, so after a night what's left is what was left before.
+priv fn Keeper.watch(k: Keeper, steady: i64, wall: i64) {
+    k.book.with_mutex({ mut b =>
+        let ends: Vec<(str, i64)> = []
+        for a in b.accounts {
+            let end = if a.provider is .Claude { runs_out(a.doc) } else { NEVER }
+            if end == NEVER || a.outer_token() == "" { continue }
+            let key = hash_hex(a.outer_token())
+            if ends.any({ e => e.0 == key }) { continue }
+            let at = match b.ends.find_index({ e => e.0 == key }) { .Some(i) => b.ends[i].1, .None => later(steady, later(end, 0 - wall)) }
+            ends.push((key, at))
+        }
+        b.ends = ends
+    })
+}
+/// How long an access token still works, and how long the last try of a refresh token has to wait, as far as this
+/// process has seen either begin. Both go by their hashes.
+priv fn Keeper.left(k: Keeper, access: str, refresh: str) -> (Option<i64>, Option<i64>) needs { std.sys.Clock } {
+    let now = steady_ms()
+    k.book.with_mutex({ mut b => (left_in(b.ends, access, now), left_in(b.lost, refresh, now)) })
+}
+priv fn left_in(times: Vec<(str, i64)>, key: str, now: i64) -> Option<i64> { match times.find_index({ t => t.0 == key }) { .Some(i) => .Some(std.num.max(later(times[i].1, 0 - now), 0)), .None => .None } }
+priv fn Keeper.note_lost(k: Keeper, key: str, wait: i64) needs { std.sys.Clock } { let at = later(steady_ms(), wait); k.book.with_mutex({ mut b => b.lost.retain({ t => t.0 != key }); b.lost.push((key.clone(), at)) }) }
 /// A token was replaced by a refresh, which is no news to a sign-in that waits to take its place.
 priv fn Keeper.follow(k: Keeper, old: str, new: str) {
     k.book.with_mutex({ mut b =>
+        b.lost.retain({ t => t.0 != hash_hex(old) })
         for i in 0..b.homeless.list.len() { if b.homeless.list[i].what.known.contains(old) { b.homeless.list[i].what.known.push(new.clone()) } }
     })
 }
@@ -580,6 +613,7 @@ pub fn Keeper.due(k: Keeper, now: i64, only: Option<Provider> = .None) -> Vec<st
 pub fn Keeper.tend(k: Keeper, only: Option<Provider> = .None) -> i64 needs { std.sys.Fs, Wire, std.sys.Clock, Power, std.tasks.Tasks } {
     let before = steady_ms()
     k.mind_the_clock(before, now_ms())
+    k.watch(before, now_ms())
     k.pay_receipts()
     let ids = k.due(now_ms(), only)
     for id in k.book.with_mutex({ mut b => let out: Vec<str> = [u.id.clone() for u in b.unsaved if u.next <= before && is_of(u.r.grant.provider(), only)]; out }) { if !ids.contains(id) { ids.push(id.clone()) } }

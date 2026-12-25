@@ -183,6 +183,13 @@ pub struct Rotation {
     pub access_refused: bool = false
     /// This is the last try.
     pub last: bool = false
+    /// How long the access token still works, and how long the last try has to wait, in milliseconds, by a clock
+    /// that nobody can set, for a caller that has seen both begin. `lost` and `settle` set the second.
+    ///
+    /// `.None` is for a caller that has only just started. All it has is the dates in the files and the wall clock,
+    /// so if that was set forward while no proxy ran, the last try can come too early, and nothing here can tell.
+    pub access_left: Option<i64> = .None
+    pub wait_left: Option<i64> = .None
     priv slip: Slip = .None
 }
 
@@ -255,9 +262,9 @@ pub fn Rotation.hear(mut r: Rotation, h: Heard, now: i64) {
         },
         .Mark => match h {
             .Done => r.go(.Ask, .Ask { token: r.token.clone() }),
-            .Taken => r.lost("pending", now, now),
+            .Taken => r.lost_now("pending", now),
             .Failed => r.retry(Failure.not_sent("claim"), true),
-            _ => r.lost("claim", now, now),
+            _ => r.lost_now("claim", now),
         },
         .Last => match h {
             .Done => { r.last = true; r.go(.Ask, .Ask { token: r.token.clone() }) },
@@ -267,7 +274,7 @@ pub fn Rotation.hear(mut r: Rotation, h: Heard, now: i64) {
             .Overtaken => { let f = Failure.unknown("another proxy"); f.again = true; r.fail(f) },
             .Failed => r.fail(Failure.not_sent("claim")),
             // It may count as had or not. The next look will tell.
-            _ => r.lost("claim", now, now),
+            _ => r.lost_now("claim", now),
         },
         .Undo => if h is .Done { let f = r.verdict.clone() ?? Failure.not_sent("connect"); r.retry(f, r.again) } else { r.fail(Failure.unknown(LAST)) },
         .Follow => r.follow(h, now),
@@ -289,7 +296,7 @@ pub fn Rotation.hear(mut r: Rotation, h: Heard, now: i64) {
         .Settle => { let f = r.verdict.clone() ?? Failure.unknown("transport"); r.fail(f) },
         .Release => {
             let f = r.verdict.clone() ?? Failure.not_sent("connect")
-            if h is .Done { r.retry(f, r.again) } else { r.lost("claim-release", now, now) }
+            if h is .Done { r.retry(f, r.again) } else { r.lost_now("claim-release", now) }
         },
         .Rest => { let t = r.token.clone(); r.claim(t) },
         .Over => {},
@@ -362,19 +369,27 @@ priv fn Rotation.has_run_out(r: Rotation, now: i64) -> bool {
     let doc = r.doc()
     let t = outer_token(doc)
     if t == "" || r.access_refused { return true }
-    let end = token_expiry(t) ?? (stated_expiry(doc) ?? NEVER)
+    if r.access_left is .Some(ms) { return ms <= 0 }
+    let end = runs_out(doc)
     end != NEVER && end <= now
 }
+/// When a file's access token stops working, by the token or else by the file.
+priv fn runs_out(doc: std.json.Value) -> i64 { token_expiry(outer_token(doc)) ?? (stated_expiry(doc) ?? NEVER) }
 
 /// Nobody knows what became of the token since then, and no receipt has its successor. While the access token
 /// works, that's how things stay. Afterwards an Anthropic one gets its last try. Codex's are left as Go has it.
 priv fn Rotation.lost(mut r: Rotation, stage: str, since: i64, now: i64) {
     let f = Failure.unknown(stage)
     if !(r.grant is .Claude) || r.value != "" || stage == LAST { r.fail(f); return }
-    if r.slip is .TriesEarly || (r.has_run_out(now) && (since == NEVER || later(since, LAST_WAIT) <= now)) { r.go(.Last, .Last { key: r.key.clone() }); return }
+    let left = r.wait_left ?? (if since == NEVER { 0i64 } else { std.num.clamp(later(later(since, LAST_WAIT), 0 - now), 0, LAST_WAIT) })
+    r.wait_left = .Some(left)
+    if r.slip is .TriesEarly || (r.has_run_out(now) && left <= 0) { r.go(.Last, .Last { key: r.key.clone() }); return }
     f.again = true
     r.fail(f)
 }
+
+/// The same when it has only just happened, so that the wait begins now, however long an earlier one has been over.
+priv fn Rotation.lost_now(mut r: Rotation, stage: str, now: i64) { r.wait_left = .Some(LAST_WAIT); r.lost(stage, now, now) }
 
 /// Ends with `f` once the claim says so too.
 priv fn Rotation.settle(mut r: Rotation, given: Failure, rejected: str, now: i64) {
@@ -384,7 +399,7 @@ priv fn Rotation.settle(mut r: Rotation, given: Failure, rejected: str, now: i64
     let out = empty_doc()
     if rejected != "" { put_text(mut out, "rejected", rejected) } else if r.last { if f.kind is .Unknown { f = Failure.unknown(LAST) }; put_text(mut out, "stage", LAST) } else {
         put_text(mut out, "stage", f.stage)
-        if r.grant is .Claude { f.again = true; put_text(mut out, "at", stamp(now)) }
+        if r.grant is .Claude { f.again = true; r.wait_left = .Some(LAST_WAIT); put_text(mut out, "at", stamp(now)) }
     }
     r.verdict = .Some(f.clone())
     r.go(.Settle, .Note { key: r.key.clone(), receipt: render(out) })
@@ -432,6 +447,8 @@ priv fn Rotation.finish(mut r: Rotation, now: i64) {
     let next = field(r.record(), "refresh_token")
     r.origin = next.clone()
     r.value = ""
+    r.access_left = .None
+    r.wait_left = .None
     r.claim(next)
 }
 
