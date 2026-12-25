@@ -44,8 +44,9 @@ priv struct Book {
     /// Finished sign-ins that the disk wouldn't take.
     homeless: Waiting<Account> = Waiting {}
     blocks: Vec<Block> = []
-    /// The rotations under way that may be sending the token of a claim, by a number of their own.
-    senders: Vec<(u64, str)> = []
+    senders: Senders = Senders {}
+    /// Receipts that the journal wouldn't take, of tokens that are in their account files.
+    owed: Vec<(Grant, str, str)> = []
     rotations: u64 = 0
     /// Goes up whenever an account changes here, and the number it had then for each. Clocks can be set
     /// back; this can't.
@@ -378,6 +379,8 @@ priv fn Keeper.refresh_locked(k: Keeper, mut a: Account, path: str, spurned: str
         let _ = k.sending.fetch_sub(1, .SeqCst)
         // Whatever happened, the file as last seen is the truth about this account.
         if parse_doc(r.text) is .Some(doc) { canonical_keys(mut doc); a.doc = doc }
+        // Before it's forgotten, so that nobody can take the claim for an open one in between.
+        if r.owes() is .Some((of, receipt)) { k.book.with_mutex({ mut b => b.owed.push((g, of.clone(), receipt.clone())) }); k.pay_receipts() }
         if !(r.end is .Some(.Unsaved { .. })) { k.forget_unsaved(id, g) }
         match r.end {
             .Some(.Fresh) => { fresh = true; k.unblock(key) },
@@ -411,8 +414,7 @@ priv fn Keeper.refresh_locked(k: Keeper, mut a: Account, path: str, spurned: str
     .Err(failures[0].clone())
 }
 
-/// Runs a rotation to its end. Two files may hold the same sign-in, an account and its backup, say. Then the one
-/// that comes second mustn't take the first one's claim for one that somebody left behind.
+/// Runs a rotation to its end, and says to the others here what it may be sending.
 priv fn Keeper.carry_out(k: Keeper, f: Folder, path: str, id: str, me: u64, mut r: Rotation) needs { std.sys.Fs, Wire, std.sys.Clock } {
     while !(r.step is .Stop) {
         let key: str = match r.step { .Claim { key } | .Mark { key } | .Last { key } => key.clone(), _ => "" }
@@ -423,16 +425,23 @@ priv fn Keeper.carry_out(k: Keeper, f: Folder, path: str, id: str, me: u64, mut 
         r.hear(heard, at)
     }
 }
-priv fn Keeper.sends(k: Keeper, me: u64, key: str) { k.book.with_mutex({ mut b => b.senders.retain({ s => s.0 != me }); b.senders.push((me, key.clone())) }) }
-priv fn Keeper.sent(k: Keeper, me: u64) { k.book.with_mutex({ mut b => b.senders.retain({ s => s.0 != me }) }) }
+priv fn Keeper.sends(k: Keeper, me: u64, key: str) { k.book.with_mutex({ mut b => b.senders.begin(me, key) }) }
+priv fn Keeper.sent(k: Keeper, me: u64) { k.book.with_mutex({ mut b => b.senders.end(me) }) }
 /// Makes `me` the sender of a claim's token, unless somebody here may be sending it or has an answer that the
 /// disk hasn't.
 priv fn Keeper.may_send(k: Keeper, id: str, g: Grant, me: u64, key: str) -> bool {
     k.book.with_mutex({ mut b =>
-        let taken = b.senders.any({ s => s.0 != me && s.1 == key }) || b.unsaved.any({ u => u.r.key == key && (u.id != id || u.r.grant != g) })
-        if !taken { b.senders.retain({ s => s.0 != me }); b.senders.push((me, key.clone())) }
-        !taken
+        let kept: Vec<str> = [u.r.key.clone() for u in b.unsaved if u.id != id || u.r.grant != g]
+        for o in b.owed { kept.push(o.1.clone()) }
+        b.senders.take(me, key, kept)
     })
+}
+
+/// Another go at the receipts that are owed. Until one is written, `may_send` keeps its token here.
+priv fn Keeper.pay_receipts(k: Keeper) needs { std.sys.Fs } {
+    for (g, key, receipt) in k.book.with_mutex({ mut b => b.owed.clone() }) {
+        if k.folder.pay(g, key, receipt) { k.book.with_mutex({ mut b => b.owed.retain({ o => o.1 != key }) }) }
+    }
 }
 
 priv fn Keeper.forget_unsaved(k: Keeper, id: str, g: Grant) { k.book.with_mutex({ mut b => b.unsaved.retain({ u => u.id != id || u.r.grant != g }) }) }
@@ -558,6 +567,7 @@ pub fn Keeper.due(k: Keeper, now: i64, only: Option<Provider> = .None) -> Vec<st
 pub fn Keeper.tend(k: Keeper, only: Option<Provider> = .None) -> i64 needs { std.sys.Fs, Wire, std.sys.Clock, Power, std.tasks.Tasks } {
     let before = steady_ms()
     k.mind_the_clock(before, now_ms())
+    k.pay_receipts()
     let ids = k.due(now_ms(), only)
     for id in k.book.with_mutex({ mut b => let out: Vec<str> = [u.id.clone() for u in b.unsaved if u.next <= before && is_of(u.r.grant.provider(), only)]; out }) { if !ids.contains(id) { ids.push(id.clone()) } }
     std.tasks.par_for(ids) { id => let _ = k.refresh(id, "", false, true) catch { Fault { .. } => return } }
@@ -579,6 +589,7 @@ pub fn Keeper.tend(k: Keeper, only: Option<Provider> = .None) -> i64 needs { std
 pub fn Keeper.tend_disk(k: Keeper, only: Option<Provider> = .None) -> i64 needs { std.sys.Fs, Wire, std.sys.Clock, Power } {
     let now = steady_ms()
     k.book.with_mutex({ mut b => { for i in 0..b.unsaved.len() { b.unsaved[i].next = now }; b.homeless.hurry(now) } })
+    k.pay_receipts()
     for id in k.only_here(only) { let _ = try k.refresh(id, "", false, true) }
     k.house_logins(only)
     if k.only_here(only).len() == 0 { 0 } else { SECOND }
