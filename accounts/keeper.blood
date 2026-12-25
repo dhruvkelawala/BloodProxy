@@ -44,6 +44,9 @@ priv struct Book {
     /// Finished sign-ins that the disk wouldn't take.
     homeless: Waiting<Account> = Waiting {}
     blocks: Vec<Block> = []
+    /// The rotations under way that may be sending the token of a claim, by a number of their own.
+    senders: Vec<(u64, str)> = []
+    rotations: u64 = 0
     /// Goes up whenever an account changes here, and the number it had then for each. Clocks can be set
     /// back; this can't.
     turn: u64 = 0
@@ -366,7 +369,8 @@ priv fn Keeper.refresh_locked(k: Keeper, mut a: Account, path: str, spurned: str
         let own = if g is .Claude { k.presence.with_mutex({ mut p => if p.show(k.folder.dir) { p.name.clone() } else { "" } }) } else { "" }
         if g is .Claude && own == "" && r.may_ask() { failures.push(Failure.not_sent("claim")); continue }
         let _ = k.sending.fetch_add(1, .SeqCst)
-        Folder { dir: k.folder.dir.clone(), own }.run(path, mut r)
+        let me = k.book.with_mutex({ mut b => b.rotations += 1; b.rotations })
+        k.carry_out(Folder { dir: k.folder.dir.clone(), own }, path, id, me, mut r)
         let _ = k.sending.fetch_sub(1, .SeqCst)
         // Whatever happened, the file as last seen is the truth about this account.
         if parse_doc(r.text) is .Some(doc) { canonical_keys(mut doc); a.doc = doc }
@@ -381,6 +385,8 @@ priv fn Keeper.refresh_locked(k: Keeper, mut a: Account, path: str, spurned: str
             .Some(.Unsaved { failure, .. }) => { k.keep_unsaved(id, path, r, failure); failures.push(failure.clone()) },
             .None => {},
         }
+        // Only now, so that there's no moment in which nobody seems to have a result that wasn't saved.
+        k.sent(me)
     }
     if fresh { k.look_up(mut a, path) }
     let done = now_ms()
@@ -399,6 +405,30 @@ priv fn Keeper.refresh_locked(k: Keeper, mut a: Account, path: str, spurned: str
     k.put(a, mut seen)
     for f in failures { if f.siwc == (a.uses_siwc() && !main) { return .Err(f.clone()) } }
     .Err(failures[0].clone())
+}
+
+/// Runs a rotation to its end. Two files may hold the same sign-in, an account and its backup, say. Then the one
+/// that comes second mustn't take the first one's claim for one that somebody left behind.
+priv fn Keeper.carry_out(k: Keeper, f: Folder, path: str, id: str, me: u64, mut r: Rotation) needs { std.sys.Fs, Wire, std.sys.Clock } {
+    while !(r.step is .Stop) {
+        let key: str = match r.step { .Claim { key } | .Mark { key } | .Last { key } => key.clone(), _ => "" }
+        let free = if r.step is .Last { .. } { k.may_send(id, r.grant, me, key) } else { if key != "" { k.sends(me, key) }; true }
+        if !free { r.hear(.Overtaken, now_ms()); continue }
+        let (heard, at) = f.take_step(path, r)
+        if key != "" && !(heard is .Done) { k.sent(me) }
+        r.hear(heard, at)
+    }
+}
+priv fn Keeper.sends(k: Keeper, me: u64, key: str) { k.book.with_mutex({ mut b => b.senders.retain({ s => s.0 != me }); b.senders.push((me, key.clone())) }) }
+priv fn Keeper.sent(k: Keeper, me: u64) { k.book.with_mutex({ mut b => b.senders.retain({ s => s.0 != me }) }) }
+/// Makes `me` the sender of a claim's token, unless somebody here may be sending it or has an answer that the
+/// disk hasn't.
+priv fn Keeper.may_send(k: Keeper, id: str, g: Grant, me: u64, key: str) -> bool {
+    k.book.with_mutex({ mut b =>
+        let taken = b.senders.any({ s => s.0 != me && s.1 == key }) || b.unsaved.any({ u => u.r.key == key && (u.id != id || u.r.grant != g) })
+        if !taken { b.senders.retain({ s => s.0 != me }); b.senders.push((me, key.clone())) }
+        !taken
+    })
 }
 
 priv fn Keeper.forget_unsaved(k: Keeper, id: str, g: Grant) { k.book.with_mutex({ mut b => b.unsaved.retain({ u => u.id != id || u.r.grant != g }) }) }
