@@ -33,8 +33,6 @@ const CAPABILITIES: str = "Current System Capabilities are:"
 
 /// A rotation whose result this machine's disk wouldn't take or give. `next` is by the steady clock.
 priv struct Unsaved { id: str, path: str, r: Rotation, failure: Failure, tries: u32 = 0, next: i64 }
-/// A finished sign-in that the disk wouldn't take.
-priv struct Homeless { account: Account, tries: u32 = 0, next: i64 }
 /// Anthropic asked for no more refreshes with this token until then, by the steady clock.
 priv struct Block { key: str, until: i64 }
 
@@ -43,7 +41,8 @@ priv struct Book {
     bad: Vec<BadFile>
     policy: Policy
     unsaved: Vec<Unsaved> = []
-    homeless: Vec<Homeless> = []
+    /// Finished sign-ins that the disk wouldn't take.
+    homeless: Waiting<Account> = Waiting {}
     blocks: Vec<Block> = []
     /// Goes up whenever an account changes here, and the number it had then for each. Clocks can be set
     /// back; this can't.
@@ -75,6 +74,9 @@ pub linear struct Keeper {
     pub folder: Folder
     priv book: std.sync.Shared<std.sync.Mutex<Book>>
     priv flights: std.sync.SingleFlight<str, Account, Failure>
+    /// Held by whoever adds, replaces or removes an account file, apart from a refresh. `save_login` takes
+    /// it by itself.
+    pub filing: std.sync.Shared<std.sync.Mutex<u64>>
 }
 
 /// Loads every account in `dir`. Files that aren't usable accounts are listed by `bad_files`.
@@ -82,11 +84,12 @@ pub fn Keeper.open(dir: str, policy: Policy) -> Keeper needs { std.sys.Fs } fail
     let folder = Folder.at(dir)
     let found = folder.scan()?
     let Scan { accounts, bad } = move found
-    Keeper { folder, book: std.sync.Shared.new_mutex(Book { accounts, bad, policy }), flights: std.sync.SingleFlight.new() }
+    Keeper { folder, book: std.sync.Shared.new_mutex(Book { accounts, bad, policy }), flights: std.sync.SingleFlight.new(), filing: std.sync.Shared.new_mutex<u64>(0) }
 }
 
 pub fn Keeper.close(move k: Keeper) {
-    let Keeper { book, flights, .. } = move k
+    let Keeper { book, flights, filing, .. } = move k
+    std.sync.Shared.release_mutex(move filing)
     std.sync.Shared.release_mutex(move book)
     std.sync.SingleFlight.release(move flights)
 }
@@ -375,33 +378,59 @@ priv fn Keeper.unblock(k: Keeper, key: str) { k.book.with_mutex({ mut b => b.blo
 priv fn Keeper.block(k: Keeper, key: str, wait: i64) needs { std.sys.Clock } { k.unblock(key); let until = later(steady_ms(), wait); k.book.with_mutex({ mut b => b.blocks.push(Block { key: key.clone(), until }) }) }
 
 /// Saves a finished sign-in. If the disk won't take it, it's kept here and saved as soon as the disk will:
-/// its code is used up, so the owner would have to start over.
+/// its code is used up, so the owner would have to start over. An older one that waits for the same account
+/// is dropped, now that there's a newer one.
 pub fn Keeper.save_login(k: Keeper, fresh: Account) -> Saved needs { std.sys.Fs, Wire, std.sys.Clock } fails { LoginError } {
-    let now = steady_ms()
-    let done = try k.folder.save_login(fresh)
-    k.book.with_mutex({ mut b =>
-        b.homeless.retain({ h => h.account.id != fresh.id })
-        match done { .Err(.Disk(_)) => b.homeless.push(Homeless { account: fresh.clone(), next: now + disk_wait(0) }), .Err(_) => {}, .Ok(_) => b.behind = true }
+    let done = k.filing.with_mutex({ mut turn =>
+        turn += 1
+        let done = try k.folder.save_login(fresh)
+        let now = steady_ms()
+        k.book.with_mutex({ mut b => match done {
+            .Ok(_) => { b.homeless.forget({ old => is_same_login(old, fresh) }); b.behind = true },
+            .Err(.Disk(_)) => { b.homeless.forget({ old => is_same_login(old, fresh) }); let _ = b.homeless.add(fresh, now) },
+            .Err(_) => {},
+        } })
+        done
     })
     match done { .Ok(s) => s.clone(), .Err(e) => fail e.clone() }
 }
 
+/// Whether two sign-ins are for one account. The owner may have named the file of one of them.
+priv fn is_same_login(a: Account, b: Account) -> bool {
+    if !(a.provider == b.provider) { return false }
+    if std.text.eq_ignore_ascii_case(a.id, b.id) { return true }
+    let known = false
+    for key in [BINDING, "account_uuid", "account_id", "organization_uuid", "email"] {
+        let (x, y) = (field(a.doc, key), field(b.doc, key))
+        if !std.text.eq_ignore_ascii_case(x, y) { return false }
+        if x != "" { known = true }
+    }
+    known
+}
+
+/// The owner has put another file in this account's place, or removed it. A sign-in from before that
+/// mustn't come back. For whoever holds `filing`.
+pub fn Keeper.superseded(k: Keeper, id: str) { k.book.with_mutex({ mut b => b.homeless.forget({ old => std.text.eq_ignore_ascii_case(old.id, id) }) }) }
+
 priv fn Keeper.house_logins(k: Keeper) needs { std.sys.Fs, Wire, std.sys.Clock } {
     let now = steady_ms()
-    let due = k.book.with_mutex({ mut b => let out: Vec<Homeless> = [h.clone() for h in b.homeless if h.next <= now]; out })
-    for h in due {
-        let done = try k.folder.save_login(h.account)
-        k.book.with_mutex({ mut b => match b.homeless.find_index({ x => x.account.id == h.account.id }) {
-            .Some(i) => if done is .Err(.Disk(_)) { b.homeless[i].tries += 1; b.homeless[i].next = now + disk_wait(b.homeless[i].tries) } else { let _ = try b.homeless.swap_remove(i); b.behind = true },
-            .None => {},
-        } })
-    }
+    let due = k.book.with_mutex({ mut b => b.homeless.due(now) })
+    for n in due { k.filing.with_mutex({ mut turn => turn += 1; k.house_one(n) }) }
+}
+/// Another go at a sign-in that waits, unless a newer one has taken its place since it came due.
+priv fn Keeper.house_one(k: Keeper, number: u64) needs { std.sys.Fs, Wire, std.sys.Clock } {
+    let .Some(a) = k.book.with_mutex({ mut b => b.homeless.held(number) }) else { return }
+    let done = try k.folder.save_login(a)
+    // Google may have to be asked whose an old file is, and it can be out of reach.
+    let waits = done is .Err(.Disk(_)) || done is .Err(.Wire(_))
+    let now = steady_ms()
+    k.book.with_mutex({ mut b => b.homeless.written(number, !waits, now); if !waits { b.behind = true } })
 }
 
 /// The accounts, or sign-ins not yet accounts, of which this process alone has a token.
 pub fn Keeper.only_here(k: Keeper) -> Vec<str> {
     k.book.with_mutex({ mut b =>
-        let out: Vec<str> = [h.account.id.clone() for h in b.homeless]
+        let out: Vec<str> = [a.id.clone() for a in b.homeless.all()]
         for u in b.unsaved { if u.r.end is .Some(.Unsaved { noted: false, .. }) { out.push(u.id.clone()) } }
         out
     })
@@ -454,8 +483,7 @@ pub fn Keeper.tend(k: Keeper) -> i64 needs { std.sys.Fs, Wire, std.sys.Clock, Po
         let out = wait
         // One whose file is gone waits for it to come back.
         for u in b.unsaved { if b.at(u.id) is .Some(_) { out = std.num.min(out, std.num.max(u.next - now, 0)) } }
-        for h in b.homeless { out = std.num.min(out, std.num.max(h.next - now, 0)) }
-        out
+        std.num.min(out, b.homeless.wait(now) ?? out)
     })
 }
 
@@ -463,7 +491,7 @@ pub fn Keeper.tend(k: Keeper) -> i64 needs { std.sys.Fs, Wire, std.sys.Clock, Po
 /// stop. Answers how long to wait before another go.
 pub fn Keeper.tend_disk(k: Keeper) -> i64 needs { std.sys.Fs, Wire, std.sys.Clock, Power } {
     let now = steady_ms()
-    k.book.with_mutex({ mut b => { for i in 0..b.unsaved.len() { b.unsaved[i].next = now }; for i in 0..b.homeless.len() { b.homeless[i].next = now } } })
+    k.book.with_mutex({ mut b => { for i in 0..b.unsaved.len() { b.unsaved[i].next = now }; b.homeless.hurry(now) } })
     for id in k.only_here() { let _ = try k.refresh(id, "", false, true) }
     k.house_logins()
     if k.only_here().len() == 0 { 0 } else { SECOND }

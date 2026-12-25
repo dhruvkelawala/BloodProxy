@@ -483,6 +483,32 @@ test "a sign-in that a full disk won't take is saved once there's room" {
     }
 }
 
+priv fn signed_in(refresh: str, id: str = "claude-me.json") -> accounts.Account {
+    match accounts.read_account(id, accounts.fakes.file(.Claude, refresh, SOON)) { .Ok(a) => a, .Err(_) => accounts.Account { id: "", provider: .Claude, doc: accounts.empty_doc() } }
+}
+test "a sign-in that waited doesn't come back over a newer one for the same account" {
+    for how in ["again", "refused again", "in place of another file", "uploaded"] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(accounts.fakes.Provider {}), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+            std.sys.Fs.make_dir_all(DIR)?
+            std.sys.write_text("$DIR/ballast", "0123456789")?
+            let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            std.sim.Disk.faults(std.sim.SimFsFaults { space: 11, ..FULL })
+            assert (try k.save_login(signed_in("first"))) is .Err(.Disk(_))
+            if how == "refused again" { assert (try k.save_login(signed_in("second"))) is .Err(.Disk(_)) }
+            std.sim.Disk.faults(FINE)
+            let there = if how == "in place of another file" { "$DIR/mine.json" } else { path(.Claude) }
+            if how == "again" { assert (try k.save_login(signed_in("second"))) is .Ok(_) }
+            if how == "in place of another file" { assert (try k.save_login(signed_in("second", "mine.json"))) is .Ok(_) }
+            if how == "uploaded" { accounts.write_private(there, accounts.fakes.file(.Claude, "second", SOON))?; k.superseded(name(.Claude)) }
+            Dial.turn(accounts.MINUTE)
+            let _ = k.tend()
+            assert std.sys.Fs.read_text(there)?.contains("second") && k.only_here().len() == 0
+            assert std.sys.Fs.exists(path(.Claude))? == (how != "in place of another file")
+        }
+    }
+}
+
 test "a clock set back hides no sign-in and stretches no wait" {
     provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
         setup(.Claude, "r0", GONE)?

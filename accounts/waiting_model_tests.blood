@@ -1,0 +1,95 @@
+/// Every order in which sign-ins from the page and later goes at the ones that wait can meet, explored with
+/// `pkg/verify` on the functions that ship. All of them are for one account, and a higher number is newer.
+namespace accounts.waiting_model
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Law {
+    /// The file never goes from a newer sign-in back to an older one.
+    NewestStays,
+    /// The newest sign-in is in the file or waits here. Its code is used up, so nobody else has it.
+    NoneLost,
+}
+@derive(Copy, Eq, Hash, Show) pub enum Act { SignIn, Save(bool), Note, Pick, Lock, Write(bool), Settle }
+@derive(Copy, Eq, Hash, Show) pub enum Page { Idle, Saving, Noting { ok: bool } }
+/// `number` is the queue's, and `sign_in` which one it was when it came due.
+@derive(Copy, Eq, Hash, Show) pub enum Nurse { Idle, Picked { number: u64, sign_in: u64 }, Holding { number: u64, sign_in: u64 }, Written { number: u64, ok: bool } }
+/// Mistakes to see caught.
+@derive(Copy, Eq, Hash, Show) pub enum Slip { None, LocksNothing, LooksAtNothing }
+
+@derive(Eq, Hash)
+pub struct World {
+    pub file: u64 = 0
+    pub waiting: accounts.Waiting<u64> = accounts.Waiting {}
+    pub page: Page = .Idle
+    pub nurse: Nurse = .Idle
+    pub begun: u64 = 0
+    pub faults: u64 = 0
+    pub back: bool = false
+}
+pub struct Machine { pub slip: Slip = .None }
+const SIGN_INS: u64 = 3
+const FAULTS: u64 = 3
+
+priv fn World.write(mut w: World, n: u64, ok: bool) { if ok { if n < w.file { w.back = true }; w.file = n } else { w.faults += 1 } }
+
+priv fn step(m: Machine, s: World, a: Act) -> Option<World> {
+    let w = s.clone()
+    match a {
+        .SignIn => { w.begun += 1; w.page = .Saving },
+        .Save(ok) => { w.write(w.begun, ok); w.page = .Noting { ok } },
+        .Note => {
+            let .Noting { ok } = w.page else { return .None }
+            w.waiting.forget({ _old => true })
+            if !ok { let _ = w.waiting.add(w.begun, 0) }
+            w.page = .Idle
+        },
+        .Pick => { let n = w.waiting.due(std.i64.MAX)[0]; w.nurse = .Picked { number: n, sign_in: w.waiting.held(n) ?? 0 } },
+        .Lock => {
+            let .Picked { number, sign_in } = w.nurse else { return .None }
+            w.nurse = if w.waiting.held(number) is .Some(_) || m.slip is .LooksAtNothing { .Holding { number, sign_in } } else { .Idle }
+        },
+        .Write(ok) => { let .Holding { number, sign_in } = w.nurse else { return .None }; w.write(sign_in, ok); w.nurse = .Written { number, ok } },
+        .Settle => { let .Written { number, ok } = w.nurse else { return .None }; w.waiting.written(number, ok, 0); w.nurse = .Idle },
+    }
+    .Some(w)
+}
+
+impl verify.Model<World, Act> for Machine {
+    fn init(_m: Self, mut out: Vec<World>) { out.push(World {}) }
+    fn actions(m: Self, s: World, mut out: Vec<Act>) {
+        let free = m.slip is .LocksNothing
+        match s.page {
+            .Idle => if s.begun < SIGN_INS && (free || s.nurse is .Idle | .Picked { .. }) { out.push(.SignIn) },
+            .Saving => { out.push(.Save(true)); if s.faults < FAULTS { out.push(.Save(false)) } },
+            .Noting { .. } => out.push(.Note),
+        }
+        match s.nurse {
+            .Idle => if s.waiting.due(std.i64.MAX).len() > 0 { out.push(.Pick) },
+            .Picked { .. } => if free || s.page is .Idle { out.push(.Lock) },
+            .Holding { .. } => { out.push(.Write(true)); if s.faults < FAULTS { out.push(.Write(false)) } },
+            .Written { .. } => out.push(.Settle),
+        }
+    }
+    fn step(m: Self, s: World, a: Act) -> Option<World> { step(m, s, a) }
+    fn check(_m: Self, s: World, mut broken: Vec<verify.FailureId>) {
+        if s.back { broken.push(broke(.NewestStays)) }
+        if s.page is .Idle && s.file != s.begun && !s.waiting.all().contains(s.begun) { broken.push(broke(.NoneLost)) }
+    }
+}
+impl verify.Named<Act> for Machine { fn action_name(_m: Self, a: Act) -> str { match a { .SignIn => "sign in", .Save(_) => "save", .Note => "note", .Pick => "pick", .Lock => "lock", .Write(_) => "write", .Settle => "settle" } } }
+priv fn broke(law: Law) -> verify.FailureId { verify.FailureId.invariant("house", .Custom("$law")) }
+priv fn explore(move m: Machine, name: str) -> verify.Proof<Act> { verify.spec<Machine, World, Act>(move m).try_explore(.{ name: name.clone(), max_states: .Some(1_000_000) }).verdict }
+
+test "a sign-in that waited never replaces a newer one, in the file or in memory" {
+    provide { std.sys.Host } {
+        let proof = explore(Machine {}, "waiting")
+        if proof is .Proved { stats: .Graph { states, edges, .. } } { std.sys.Stdio.eprintln("  proved over $states states, $edges edges") }
+        proof.assert_proved()
+    }
+}
+test "writing one without looking again, or without the lock, is caught" {
+    verify.assert_all_break([
+        verify.breaks("looks at nothing", explore(Machine { slip: .LooksAtNothing }, "looks at nothing"), op: .Some("house"), kind: .Some(.Custom("${Law.NewestStays}"))),
+        verify.breaks("locks nothing", explore(Machine { slip: .LocksNothing }, "locks nothing"), op: .Some("house"), kind: .Some(.Custom("${Law.NewestStays}"))),
+    ])
+}
