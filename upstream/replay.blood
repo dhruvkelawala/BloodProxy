@@ -169,24 +169,43 @@ priv fn lacking(p: Present, turn: Vec<str>) -> Vec<str> {
     out
 }
 
+/// Where in a request each thing the model said is, and each call and result, first to last. Every item is
+/// read once for it, however many turns are looked for.
+priv struct Places { said: Map<str, Vec<u64>>, calls: Map<str, Vec<u64>>, bare: u64 }
+
+priv fn note_place(mut m: Map<str, Vec<u64>>, key: str, at: u64) { let all = m.remove(key) ?? []; all.push(at); m.insert(key.clone(), all) }
+priv fn places(items: Vec<Json>) -> Places {
+    let p = Places { said: Map.new(), calls: Map.new(), bare: place_without_mark(items) }
+    for i in 0..items.len() {
+        let kind = field(items[i], "type")
+        if is_tool_call(kind) || is_tool_output(kind) { for id in both_ids(items[i].get("call_id").text()) { note_place(mut p.calls, id, i) } }
+        else { let said = said_mark(items[i]); if said != "" { note_place(mut p.said, said, i) } }
+    }
+    p
+}
+
 /// Where in the request the answer of a turn is, if it is there still. A client may have dropped or
 /// shortened what came before.
-priv fn place_of(items: Vec<Json>, mark: Json, last: u64, used: Set<u64>, mut b: Beginnings) -> Option<u64> {
+priv fn place_of(items: Vec<Json>, all: Places, mark: Json, last: u64, used: Set<u64>, mut b: Beginnings) -> Option<u64> {
     let asked = field(mark, "request_fingerprint")
     let said = field(mark, "assistant_fingerprint")
     let calls: Set<str> = Set.new()
     for c in mark.get("call_ids").items() { for id in both_ids(c.text()) { let _ = calls.insert(id.clone()) } }
     let end = if asked != "" { items.len() } else { last }
     for by_call in [true, false] {
-        if if by_call { calls.len() == 0 } else { said == "" } { continue }
-        for k in 0..end {
-            let i = end - 1 - k
-            let kind = field(items[i], "type")
-            let hit = if by_call { (is_tool_call(kind) || is_tool_output(kind)) && both_ids(items[i].get("call_id").text()).any({ id => calls.contains(id) }) } else { said_mark(items[i]) == said }
-            if hit && !used.contains(i) && (asked == "" || mark_at(mut b, items, i) == asked) { return .Some(i) }
+        // The last one it can be.
+        let best: Option<u64> = .None
+        let lists: Vec<Vec<u64>> = if by_call { [all.calls.lookup(id) ?? [] for id in calls.items_view()] } else if said == "" { [] } else { [all.said.lookup(said) ?? []] }
+        for list in lists {
+            for k in 0..list.len() {
+                let i = list[list.len() - 1 - k]
+                if i <= (best ?? 0) && best is .Some(_) { break }
+                if i < end && !used.contains(i) && (asked == "" || mark_at(mut b, items, i) == asked) { best = .Some(i); break }
+            }
         }
+        if best is .Some(_) { return best }
     }
-    if calls.len() == 0 && said == "" { .Some(place_without_mark(items)) } else { .None }
+    if calls.len() == 0 && said == "" { .Some(all.bare) } else { .None }
 }
 
 /// For a turn with neither words nor calls: before the last thing the model said, or before the talk.
@@ -209,6 +228,7 @@ pub fn put_back(body: [u8], kept: Vec<str>) -> Option<std.bytes.Bytes> {
     let starts: Vec<u64> = []
     for i in 0..kept.len() { if json(kept[i]).get("type").is(TURN_MARK) { starts.push(i) } }
     let p = present(items)
+    let all = places(items)
     let b = beginnings()
     let used: Set<u64> = Set.new()
     let added: Map<u64, Vec<str>> = Map.new()
@@ -218,7 +238,7 @@ pub fn put_back(body: [u8], kept: Vec<str>) -> Option<std.bytes.Bytes> {
         let mark = json(kept[starts[t]])
         let end = if t + 1 < starts.len() { starts[t + 1] } else { kept.len() }
         if end == starts[t] + 1 { continue }
-        let .Some(at) = place_of(items, mark, last, used, mut b) else { continue }
+        let .Some(at) = place_of(items, all, mark, last, used, mut b) else { continue }
         let _ = used.insert(at)
         if field(mark, "request_fingerprint") == "" { last = at }
         let own = lacking(p, kept.slice(starts[t] + 1, end))
