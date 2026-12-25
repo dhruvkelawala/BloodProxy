@@ -255,3 +255,42 @@ test "usage records wait as long as the config says, whether or not more come in
         assert gateway.Desk.take_usage(9, 301).len() == 0
     }
 }
+
+priv fn holder(token: str, until: str) -> accounts.Account fails { std.json.Bad } {
+    accounts.Account { id: "a.json", provider: .Codex, doc: std.json.Value.parse("{\"type\":\"codex\",\"email\":\"a@example.com\",\"access_token\":\"$token\",\"refresh_token\":\"r\",\"expired\":\"$until\",\"account_id\":\"acct\"}")? }
+}
+/// Whether the router would send a request now.
+priv fn served(n: u64) -> bool needs { gateway.Desk, std.sys.Clock } {
+    let ask = router.Ask { request: router.session.Request { headers: [], body: std.bytes.of_str("{\"input\":\"hello $n\"}"), format: "openai-response", caller_scope: "me" }, model: "gpt-6.1-sol", providers: ["codex"] }
+    let (_run, step) = gateway.Desk.begin(ask, gateway.seam.now_ns())
+    step is .Send { .. }
+}
+
+test "news of an account's token from before it was renewed changes nothing" {
+    let of = std.bytes.of_str(PLAIN)
+    let s = settings.Settings.parse(of)?
+    let (gone, far) = ("2026-01-01T00:00:00Z", "2099-01-01T00:00:00Z")
+    let (old, fresh) = (holder("one", gone)?, holder("two", far)?)
+    let why = router.failure.Failure { status: 401, text: "unauthorized", sent: false }
+    // The accounts are read, one is renewed and told of, and only then does the reader come to tell.
+    provide { std.sys.Host, gateway.Desk.Live(of, s, "") } {
+        let now = gateway.seam.now_ns()
+        let (seats, states) = gateway.everyone([(old.clone(), 1)], accounts.Folder.at("/auth"), s)
+        gateway.Desk.seat_all(seats, states, now)
+        // The router has the token from the start, so telling it the same one is no news.
+        let .Some(a) = gateway.Desk.seat("a.json") else { assert false; return }
+        assert a.marks.same(gateway.marks_of(old, 1)) && !served(1)
+        gateway.Desk.token("a.json", gateway.marks_of(fresh, 2), gateway.renewal_of(fresh), now)
+        assert served(2)
+        gateway.Desk.token("a.json", gateway.marks_of(old, 1), gateway.renewal_of(old), now)
+        gateway.Desk.no_token("a.json", 1, "unauthorized 1", why, now)
+        let .Some(b) = gateway.Desk.seat("a.json") else { assert false; return }
+        assert b.trouble == "" && served(3)
+        // The files are read again, and what was seen of them is as old.
+        gateway.Desk.seat_all(seats, states, now)
+        assert served(4)
+        // What is really newer counts.
+        gateway.Desk.token("a.json", gateway.marks_of(old, 3), gateway.renewal_of(old), now)
+        assert !served(5)
+    }
+}

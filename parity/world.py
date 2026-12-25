@@ -57,7 +57,7 @@ class World:
         self.usage = (200, {"five_hour": {"utilization": 10, "resets_at": None}, "seven_day": {"utilization": 10, "resets_at": None}}, {})
         self.minted = collections.Counter()
         self.gap = 0.0
-        self.hangs = {}             # part of an address -> seconds before anything there answers
+        self.hangs = {}             # part of an address -> seconds before anything there answers, or an event to wait for
         self.certs()
         world = self
 
@@ -146,7 +146,7 @@ class World:
             work = self.is_work(host, path)
             wait = next((s for part, s in self.hangs.items() if part in host + path), 0)
             act = self.script[host].popleft() if self.script[host] and (work or "login" in str(self.script[host][0])) else None
-        time.sleep(wait)
+        wait.wait(30) if isinstance(wait, threading.Event) else time.sleep(wait)
         if act:
             kind = act[0]
             if kind == "status": return self.reply(h, act[1], json.dumps(act[2]).encode(), extra=act[3] if len(act) > 3 else {})

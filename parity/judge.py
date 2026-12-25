@@ -388,15 +388,16 @@ def second_codex_sign_in_runs_out(p): return by_sign_in(p, codex, lambda p: p.ca
 
 
 # Both tokens are refused, and the news about the main one comes after the second one was renewed.
-@scene(logins=TWO, lasts=9 * 86_400, before=lambda w: setattr(w, "main_lasts", 10 * 86_400), only=("client", "left"))
+@scene(logins=TWO, lasts=9 * 86_400, before=lambda w: setattr(w, "main_lasts", 10 * 86_400), only=("client",))
 def two_codex_sign_ins_refused_at_once(p):
-    p.world.tokens.clear(); p.world.hangs[CODEX] = 1.5
+    p.world.tokens.clear(); held = p.world.hangs[CODEX] = threading.Event()
     with cf.ThreadPoolExecutor(1) as pool:
         first = pool.submit(codex, p); time.sleep(0.5)
         other = p.call("POST", "/v1/responses", {"model": "gpt-6.1-sol", "input": "hello"}, KEY)
-        saw("refresh-codex-two-2" in p.world.used and not first.done(), "a renewal before the other refusal")
-        p.world.hangs.clear()
-        return by_sign_in(p, lambda _: first.result(), lambda _: other)
+        saw(p.world.used == ["refresh-codex-two-2"] and not first.done(), "a renewal before the other refusal")
+        held.set(); mine = first.result(); p.world.seen.sort(key=lambda s: s["host"])  # each sign-in's requests in their order
+        out = by_sign_in(p, lambda _: mine, lambda _: other); out[-1]["status"] = p.world.used[:2]  # Go's schedule sometimes renews both once more
+        return out
 
 
 # Each of the two sign-ins in every state: its token good, run out or refused by the provider, and its refresh
@@ -422,8 +423,10 @@ def ask_all_pairs(p, *kinds):
     """What the clients got, which token each request went out with, by its host and whether it was a new one, and
     whether that sign-in was renewed meanwhile. How often, and the other one, aren't compared: when a request
     renews one, Go's schedule sometimes renews both once more."""
-    p.world.hangs.clear(); known = -1
-    while known != len(p.world.renewals): known = len(p.world.renewals); time.sleep(2)
+    p.world.hangs.clear(); seen = []
+    while len(seen) < 3 or seen[-3:] != [seen[-1]] * 3:   # until nothing is renewed and no account changes
+        files = json.loads(p.call("GET", "/v8/management/credentials", headers={"authorization": "Bearer admin-key"})["body"])["files"]
+        seen.append((len(p.world.renewals), sorted((f["name"], f["status"], f["unavailable"], f.get("requires_sign_in", False)) for f in files))); time.sleep(1.2)
     out = [{"status": sorted(set(p.world.renewals))}]
     for name in PAIRS:
         for kind in kinds:

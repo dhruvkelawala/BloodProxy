@@ -103,6 +103,9 @@ pub fn Keeper.close(move k: Keeper) needs { std.sys.Fs } {
 }
 
 pub fn Keeper.all(k: Keeper) -> Vec<Account> { k.book.with_mutex({ mut b => b.accounts.clone() }) }
+/// All of them, each with the turn it was last changed in. Of two looks at an account, the one with the later
+/// turn is the newer.
+pub fn Keeper.all_seen(k: Keeper) -> Vec<(Account, u64)> { k.book.with_mutex({ mut b => let out: Vec<(Account, u64)> = [(a.clone(), b.turn_of(a.id)) for a in b.accounts]; out }) }
 pub fn Keeper.bad_files(k: Keeper) -> Vec<BadFile> { k.book.with_mutex({ mut b => b.bad.clone() }) }
 pub fn Keeper.get(k: Keeper, id: str) -> Option<Account> {
     k.book.with_mutex({ mut b => match b.at(id) { .Some(i) => .Some(b.accounts[i].clone()), .None => .None } })
@@ -113,8 +116,8 @@ pub fn Keeper.set_policy(k: Keeper, p: Policy) { k.book.with_mutex({ mut b => b.
 
 const UNKNOWN_ACCOUNT: Fault = Fault { code: "refresh_failed", message: "no such account", status: 0, retryable: false }
 
-/// An account and the turn it was last changed in, for `put`.
-fn Keeper.look(k: Keeper, id: str) -> Option<(Account, u64)> {
+/// An account and the turn it was last changed in, for `put` and for whoever has to tell older news from newer.
+pub fn Keeper.look(k: Keeper, id: str) -> Option<(Account, u64)> {
     k.book.with_mutex({ mut b => match b.at(id) { .Some(i) => .Some((b.accounts[i].clone(), b.turn_of(id))), .None => .None } })
 }
 
@@ -335,14 +338,17 @@ priv fn Keeper.refresh_locked(k: Keeper, mut a: Account, path: str, spurned: str
     let policy = k.policy()
     let failures: Vec<Failure> = []
     let (fresh, moved) = (false, false)
-    let todo: Vec<(Grant, Option<Unsaved>)> = []
+    // Each with the refresh token it was judged by.
+    let todo: Vec<(Grant, str, Option<Unsaved>)> = []
     let id = a.id.clone()
-    for u in k.book.with_mutex({ mut b => let mine: Vec<Unsaved> = [u.clone() for u in b.unsaved if u.id == id]; mine }) { todo.push((u.r.grant, .Some(u.clone()))) }
+    for u in k.book.with_mutex({ mut b => let mine: Vec<Unsaved> = [u.clone() for u in b.unsaved if u.id == id]; mine }) { todo.push((u.r.grant, "", .Some(u.clone()))) }
     // Nothing else happens to a sign-in until its last result is in the file.
     let rescues = todo.len()
-    if rescues == 0 { for g in a.grants_due(now, forced) { todo.push((g, .None)) } }
-    for (g, unsaved) in todo {
+    if rescues == 0 { for g in a.grants_due(now, forced) { todo.push((g, g.token(a.doc), .None)) } }
+    for (g, judged, unsaved) in todo {
         let token = g.token(a.doc)
+        // The file was read for the sign-in before this one, and somebody has renewed this one meanwhile.
+        if unsaved is .None && token != judged { moved = true; continue }
         let key = hash_hex(token)
         let r = Rotation.begin(g, token, if g is .Siwc { a.siwc("access_token") } else { a.outer_token() })
         if unsaved is .Some(u) { r = u.r.clone() }

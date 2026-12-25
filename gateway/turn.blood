@@ -80,10 +80,11 @@ pub fn serve_turn(job: Job, mut out: Out, k: accounts.Keeper, mut note: Note) ne
         model: job.model.clone(), providers, count: job.kind is .Count | .GeminiCount, stream: job.stream, compact: job.kind is .Compact, by_main: job.by_main(), profile: gateway.seam.profile(job.binding, Desk.stale(job.binding)),
     }
     let (run, step) = Desk.begin(ask, gateway.seam.now_ns())
+    let sent: str = ""
     loop {
         match step {
             .Send { send } => {
-                let t = attempt(job, send, mut run, mut out, plan, k, mut note)
+                let t = attempt(job, send, mut run, mut out, plan, k, mut note, mut sent)
                 if t.left { note.why = who_left(); return }
                 let now = gateway.seam.now_ns()
                 Desk.count(send.account, t.report.failure is .None, now)
@@ -95,7 +96,7 @@ pub fn serve_turn(job: Job, mut out: Out, k: accounts.Keeper, mut note: Note) ne
                     if t.report.begun { note.why = "broke off: status ${f.status}"; return }
                 }
             },
-            .Refresh { account } => step = renew(job, mut run, account, k),
+            .Refresh { account } => step = renew(job, mut run, account, sent, k),
             .Check { probes } => {
                 let answers: Vec<router.Checked> = []
                 for p in probes { answers.push(usage_again(p, k)) }
@@ -126,21 +127,24 @@ priv fn wait_until(at: i64, job: Job, mut out: Out, plan: Plan) -> bool needs { 
     }
 }
 
-/// Gets the router's account a new token, or says why there is none.
-priv fn renew(job: Job, mut run: router.Run, id: str, k: accounts.Keeper) -> router.Step needs { Around } {
+/// Gets the router's account a new token in place of `sent`, or says why there is none.
+priv fn renew(job: Job, mut run: router.Run, id: str, sent: str, k: accounts.Keeper) -> router.Step needs { Around } {
     let before = k.get(id)
     let main = match Desk.seat(id) { .Some(s) => !job.by_second(s), .None => false }
-    let old = match before { .Some(a) => a.access_token(main), .None => "" }
-    match try k.refresh(id, old, false, false, main) {
-        .Ok(a) => Desk.refreshed(mut run, id, marks_of(a), renewal_of(a), gateway.seam.now_ns()),
+    match try k.refresh(id, sent, false, false, main) {
+        .Ok(fresh) => {
+            // Somebody may have changed the account once more by now.
+            let (a, turn) = k.look(id) ?? (fresh.clone(), 0)
+            Desk.refreshed(mut run, id, marks_of(a, turn), renewal_of(a), gateway.seam.now_ns())
+        },
         .Err(f) => {
             let provider = match before { .Some(a) => a.provider, .None => accounts.Provider.Claude }
             let (why, quiet) = gateway.seam.from_fault(provider, f)
             let next: i64 = 0
-            if k.get(id) is .Some(a) {
+            if k.look(id) is .Some((a, turn)) {
                 next = gateway.seam.ns_of_ms(a.standing.next_refresh)
                 // The account's other sign-in may have been renewed all the same.
-                Desk.token(id, marks_of(a), renewal_of(a), gateway.seam.now_ns())
+                Desk.token(id, marks_of(a, turn), renewal_of(a), gateway.seam.now_ns())
             }
             Desk.not_refreshed(mut run, router.Token { failure: .Some(why), quiet, next }, gateway.seam.now_ns())
         },
@@ -407,21 +411,23 @@ fn read_refusal(provider: str, status: u32, headers: Vec<(str, str)>, body: Vec<
     }
 }
 
-/// Tries one account.
-priv fn attempt(job: Job, send: router.Send, mut run: router.Run, mut out: Out, plan: Plan, k: accounts.Keeper, mut note: Note) -> Tried needs { Around } {
+/// Tries one account. `sent` becomes the token the request went out with.
+priv fn attempt(job: Job, send: router.Send, mut run: router.Run, mut out: Out, plan: Plan, k: accounts.Keeper, mut note: Note, mut sent: str) -> Tried needs { Around } {
     let .Some(seat) = Desk.seat(send.account) else { return failed(router.failure.Failure { text: "the account was removed", sent: false }) }
     note.account = seat.id.clone()
     note.provider = seat.provider.clone()
     note.ran = send.model.clone()
+    sent = ""
     let token = seat.key.clone()
     if token == "" {
         match try k.token(seat.id, !job.by_second(seat)) {
             .Ok(t) => token = t.clone(),
             .Err(f) => { let provider = match k.get(seat.id) { .Some(a) => a.provider, .None => accounts.Provider.Claude }; return failed(gateway.seam.from_fault(provider, f).0) },
         }
-        if k.get(seat.id) is .Some(a) {
-            let marks = marks_of(a)
-            if marks != seat.marks { Desk.token(seat.id, marks, renewal_of(a), gateway.seam.now_ns()) }
+        sent = token.clone()
+        if k.look(seat.id) is .Some((a, turn)) {
+            let marks = marks_of(a, turn)
+            if !marks.same(seat.marks) { Desk.token(seat.id, marks, renewal_of(a), gateway.seam.now_ns()) }
             if token == a.access_token(!job.by_second(seat)) { Desk.sends(mut run, seat.id, marks) }
         }
     }

@@ -28,9 +28,10 @@ pub struct Seat {
 }
 
 /// Digests of an account's tokens: the one that most requests go out with, and that of its main sign-in
-/// when the account has a second one for them.
-@derive(Eq)
-pub struct Marks { pub token: str = "", pub main: str = "" }
+/// when the account has a second one for them. `turn` is when the account last changed. Several threads bring
+/// such news, and what one saw before a token was renewed mustn't undo what another says of the new one.
+pub struct Marks { pub token: str = "", pub main: str = "", pub turn: u64 = 0 }
+pub fn Marks.same(m: Marks, n: Marks) -> bool { m.token == n.token && m.main == n.main }
 
 /// Requests an account has served, which the router doesn't count.
 pub struct Tally { pub success: i64 = 0, pub failed: i64 = 0, pub recent: Vec<dashboard.Bucket> = [], pub verified_at: i64 = -9223372036854775808 }
@@ -153,7 +154,7 @@ pub shareable service Desk {
     fn seat_all(all: Vec<Seat>, states: Vec<router.account.Account>, now: i64)
     /// Tells the router of an account's tokens, once, however many saw them change.
     fn token(id: str, marks: Marks, t: router.account.Renewal, now: i64)
-    fn no_token(id: str, trouble: str, why: router.failure.Failure, now: i64)
+    fn no_token(id: str, turn: u64, trouble: str, why: router.failure.Failure, now: i64)
     /// Tells the router that this request goes out with a token of these, if the account still has them.
     fn sends(mut run: router.Run, id: str, marks: Marks)
     /// Every model on offer, from every account that is on.
@@ -270,20 +271,19 @@ priv fn seat_them(mut b: Book, all: Vec<Seat>, states: Vec<router.account.Accoun
 priv fn tell_token(mut b: Book, id: str, marks: Marks, t: router.account.Renewal, now: i64) {
     let .Some(i) = b.at(id) else { return }
     let was = b.seats[i].marks.clone()
-    if was == marks { return }
+    if marks.turn < was.turn { return }
     b.seats[i].marks = marks.clone()
+    if was.same(marks) { return }
     b.seats[i].trouble = ""
-    // An account that was just added came with its tokens already.
-    if was.token == "" && was.main == "" { return }
     let news = t
     news.token = was.token != marks.token
     if was.main == marks.main { news.main = .None }
     b.router.token(id, news, now)
 }
 
-priv fn tell_trouble(mut b: Book, id: str, trouble: str, why: router.failure.Failure, now: i64) {
+priv fn tell_trouble(mut b: Book, id: str, turn: u64, trouble: str, why: router.failure.Failure, now: i64) {
     let .Some(i) = b.at(id) else { return }
-    if b.seats[i].trouble == trouble { return }
+    if b.seats[i].trouble == trouble || turn < b.seats[i].marks.turn { return }
     b.seats[i].trouble = trouble.clone()
     b.router.no_token(id, why, now)
 }
@@ -428,8 +428,8 @@ pub layer Desk.Live(file: Vec<u8>, first: settings.Settings, ca: str): Desk {
         rest.with_mutex({ mut r => forget_gone(mut r, all) })
     }
     fn token(id: str, marks: Marks, t: router.account.Renewal, now: i64) { book.with_mutex({ mut b => tell_token(mut b, id, marks, t, now) }) }
-    fn no_token(id: str, trouble: str, why: router.failure.Failure, now: i64) { book.with_mutex({ mut b => tell_trouble(mut b, id, trouble, why, now) }) }
-    fn sends(mut run: router.Run, id: str, marks: Marks) { book.with_mutex({ mut b => if b.at(id) is .Some(i) { if b.seats[i].marks == marks { b.router.holds_newest(mut run) } } }) }
+    fn no_token(id: str, turn: u64, trouble: str, why: router.failure.Failure, now: i64) { book.with_mutex({ mut b => tell_trouble(mut b, id, turn, trouble, why, now) }) }
+    fn sends(mut run: router.Run, id: str, marks: Marks) { book.with_mutex({ mut b => if b.at(id) is .Some(i) { if b.seats[i].marks.same(marks) { b.router.holds_newest(mut run) } } }) }
     fn offered() -> Vec<upstream.Served> { book.with_mutex({ mut b => offered_by(b) }) }
 
     fn providers(model: str) -> Vec<str> { book.with_mutex({ mut b => b.router.providers(model) }) }
