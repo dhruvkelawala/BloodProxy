@@ -34,6 +34,9 @@ pub fn clean(b: [u8]) -> std.bytes.Bytes {
     out
 }
 
+/// How far to look to tell whether something is a secret. If it is, its end is looked for however far it is.
+const LOOK: u64 = 1024
+
 @derive(Copy)
 priv struct Span { from: u64, to: u64 }
 
@@ -46,11 +49,14 @@ priv fn secret_at(b: [u8], i: u64) -> Option<Span> {
     if first {
         for s in STARTS { if begins(b, i, s.0) { let end = key_end(b, i + s.0.len()); if end - i >= s.0.len() + s.1 { return .Some(Span { from: i, to: end }) } } }
         if c == 'c' && (begins_low(b, i, "cookie")) { return cookie(b, i + 6) }
-        if past_scheme(b, i) is .Some(from) { let end = token_end(b, from); if looks_secret(b[from..end]) { return .Some(Span { from, to: end }) } }
+        if past_scheme(b, i) is .Some(from) { let end = token_end(near(b, from), from); if looks_secret(b[from..end]) { return .Some(Span { from, to: token_end(b, from) }) } }
     }
     for n in NAMES { if past_name(b, i, n) is .Some(end) { return value_after(b, end, i > 0 && b[i - 1] == '"') } }
     .None
 }
+
+/// The text up to a little past `from`.
+priv fn near(b: [u8], from: u64) -> [u8] { b[0..std.num.min(b.len(), from + LOOK)] }
 
 priv fn is_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
 priv fn begins(b: [u8], i: u64, s: str) -> bool { i + s.len() <= b.len() && b[i..i + s.len()].eq(s) }
@@ -112,9 +118,9 @@ priv fn value_after(b: [u8], end: u64, quoted: bool) -> Option<Span> {
     let given = member && from > at
     let own = past_scheme(b, from)
     if own is .Some(x) { from = x }
-    let to = value_end(b, from)
+    let to = value_end(near(b, from), from)
     if to == from || begins(b, from, HIDDEN) { return .None }
-    if given || own.is_some() || looks_secret(b[from..to]) { .Some(Span { from, to }) } else { .None }
+    if given || own.is_some() || looks_secret(b[from..to]) { .Some(Span { from, to: value_end(b, from) }) } else { .None }
 }
 
 /// Where a character that JSON escaped ends, with its slashes before it, if a token may hold it: a slash,
@@ -176,7 +182,7 @@ priv fn looks_secret(v: [u8]) -> bool {
 priv fn login_in_address(b: [u8], i: u64) -> Option<Span> {
     let from = i + 1
     for _ in 0..2 { from = slashes(b, from); if from >= b.len() || b[from] != '/' { return .None }; from += 1 }
-    for at in from..b.len() {
+    for at in from..near(b, from).len() {
         let c = b[at]
         if c == '@' { return if at > from && !begins(b, from, HIDDEN) { .Some(Span { from, to: at }) } else { .None } }
         if c <= ' ' || c == '/' || c == '?' || c == '#' || c == '"' || c == '\\' || c == '<' || c == '>' { return .None }

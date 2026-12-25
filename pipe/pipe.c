@@ -602,7 +602,9 @@ void bp_quit(int32_t code) { _exit(code); }
 int32_t bp_pid(void) { return (int32_t)getpid(); }
 
 static volatile sig_atomic_t told;
-static void on_told(int s) { (void)s; told++; }
+// The third time it's over at once, even if whoever acts on the first two is stuck, on a terminal that takes no
+// more output, say.
+static void on_told(int s) { (void)s; if (++told > 2) _exit(130); }
 // Counts SIGINT and SIGTERM from now on instead of dying of them.
 void bp_listen_for_stop(void) { struct sigaction a = { .sa_handler = on_told }; sigemptyset(&a.sa_mask); sigaction(SIGINT, &a, NULL); sigaction(SIGTERM, &a, NULL); }
 uint32_t bp_told_to_stop(void) { return (uint32_t)told; }
