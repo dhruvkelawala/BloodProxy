@@ -27,29 +27,39 @@ priv fn read_args(args: Vec<str>) -> Asked {
         let a = args[i].clone()
         i += 1
         if !a.starts_with("-") { out.words.push(a); continue }
-        while a.starts_with("-") { a = a[1..a.len()].clone() }
+        let whole = a.clone()
+        a = a[if a.starts_with("--") { 2u64 } else { 1 }..a.len()].clone()
         let (name, value) = router.text.cut(a, "=") ?? (a.clone(), "")
+        if a.contains("=") && name != "config" && !a.starts_with("-") { out.wrong = "$whole: this option takes no value"; continue }
         match name {
             "config" => { if a.contains("=") { out.config = value } else if i < args.len() { out.config = args[i].clone(); i += 1 } else { out.wrong = "--config needs a file" } },
             "check" => out.check = true,
             "no-browser" => out.browser = false,
             "version" | "v" => out.version = true,
             "help" | "h" => out.help = true,
-            _ => out.wrong = "unknown option --$name",
+            _ => out.wrong = "unknown option $whole",
         }
     }
     out
 }
 
-priv fn home_path(p: str) -> str needs { std.sys.Env } { let t = p.trim(); if t == "~" || t.starts_with("~/") { "${std.sys.Env.var("HOME") ?? ""}${t[1..t.len()]}" } else { t.clone() } }
+/// A path that may begin with the owner's home, or `.None` when nobody says where that is.
+priv fn home_path(p: str) -> Option<str> needs { std.sys.Env } {
+    let t = p.trim()
+    if t != "~" && !t.starts_with("~/") { return .Some(t.clone()) }
+    let home = (std.sys.Env.var("HOME") ?? "").trim().clone()
+    if home == "" { .None } else { .Some("$home${t[1..t.len()]}") }
+}
 
 /// Everything a run needs that comes from files.
 struct Ready { path: str, file: Vec<u8>, settings: settings.Settings, auth_dir: str }
 
-fn load(path: str) -> Result<Ready, str> needs { std.sys.Fs, std.sys.Env } {
+/// Reads the config. Only a proxy that `serves` needs a port to serve on and a key to ask for.
+fn load(path: str, serves: bool = true) -> Result<Ready, str> needs { std.sys.Fs, std.sys.Env } {
     let file = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .Err("can't read $path") }
-    let s = match read_config(file) { .Ok(s) => s, .Err(why) => return .Err("$path: $why") }
-    let dir = home_path(if s.oauth.auth_dir.trim() == "" { "~/.cli-proxy-api" } else { s.oauth.auth_dir.clone() })
+    let s = match if serves { read_config(file) } else { parse_config(file) } { .Ok(s) => s, .Err(why) => return .Err("$path: $why") }
+    let given = if s.oauth.auth_dir.trim() == "" { "~/.cli-proxy-api" } else { s.oauth.auth_dir.clone() }
+    let .Some(dir) = home_path(given) else { return .Err("the accounts are in $given, and HOME isn't set to say where that is. Set it, or give oauth.auth-dir a full path") }
     .Ok(Ready { path: path.clone(), file, settings: s, auth_dir: dir })
 }
 
@@ -59,24 +69,27 @@ pub fn main() -> u8 {
         if asked.help { say(USAGE); return 0 }
         if asked.version { say("blood-cliproxy $VERSION"); return 0 }
         if asked.wrong != "" { return complain("${asked.wrong}\n$USAGE") }
+        if asked.words.len() > 0 {
+            let most = match asked.words[0].clone() { "status" => 1u64, "login" => 2, _ => return complain("unknown command ${asked.words[0]}\n$USAGE") }
+            if asked.words.len() > most { return complain("unknown word ${asked.words[most]}\n$USAGE") }
+            if asked.check { return complain("--check goes with no command\n$USAGE") }
+        }
         let serves = asked.words.len() == 0 && !asked.check
         // A worker may block in libcurl and keeps its thread meanwhile, and only a fresh start can ask for
         // more threads. So this comes before anything else.
         if serves { pipe.Bridge.threads((WORKERS + 48).to_u32()) }
         pipe.Bridge.ready()
         let path = if asked.config == "" { "config.yaml" } else { asked.config.clone() }
-        let ready = match load(path) { .Ok(r) => r, .Err(why) => return complain(why) }
+        let ready = match load(path, asked.words.len() == 0) { .Ok(r) => r, .Err(why) => return complain(why) }
         if asked.check {
+            if !is_ours(ready.settings) { return complain(not_ours(ready.settings)) }
             for w in warnings(ready.settings) { say("note: $w") }
             say("$path is fine: port ${ready.settings.server.port}, accounts in ${ready.auth_dir}")
             return 0
         }
         if asked.words.len() == 0 { return provide { std.tasks.PoolTasks } { run(ready) } }
-        match asked.words[0].clone() {
-            "status" => status(ready),
-            "login" => if asked.words.len() == 2 { sign_in(ready, asked.words[1], asked.browser) } else { complain(USAGE) },
-            _ => complain("unknown command ${asked.words[0]}\n$USAGE"),
-        }
+        if asked.words[0] == "status" { return status(ready) }
+        if asked.words.len() == 2 { sign_in(ready, asked.words[1], asked.browser) } else { complain("sign in to what?\n$USAGE") }
     }
 }
 
@@ -85,7 +98,7 @@ priv fn status(r: Ready) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio 
     let scan = accounts.Folder.at(r.auth_dir).scan() catch { std.sys.IoError { .. } => return complain("can't read ${r.auth_dir}") }
     let now = accounts.now_ms()
     for a in scan.accounts {
-        let when = match a.token_expiry() { .Some(t) => if t == accounts.NEVER { "no end known" } else if t <= now { "token ran out ${accounts.stamp(t)}" } else { "token good until ${accounts.stamp(t)}" }, .None => "no end known" }
+        let when = if a.access_token() == "" { "no token" } else { match a.token_expiry() { .Some(t) => if t == accounts.NEVER { "no end known" } else if t <= now { "token ran out ${accounts.stamp(t)}" } else { "token good until ${accounts.stamp(t)}" }, .None => "no end known" } }
         say("${a.provider.label()}  ${a.id}  ${a.label()}  ${if a.is_disabled() { "off" } else { "on" }}  $when")
     }
     for b in scan.bad { say("not used: ${b.id}") }
@@ -113,7 +126,10 @@ priv fn sign_in_trouble(e: accounts.LoginError) -> str {
 /// Signs in and saves the account.
 priv fn sign_in(r: Ready, name: str, browser: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Env, std.sys.Process, pipe.Bridge } {
     let .Some(p) = accounts.Provider.from_text(name) else { return complain("sign in to claude, codex or antigravity, not to $name") }
-    let l = accounts.Login.begin(p, 0, false) catch { std.os.Errno { .. } => return complain("the system has no randomness to give") }
+    let l = accounts.Login.begin(p, 0, r.settings.claude.login_console) catch { std.os.Errno { .. } => return complain("the system has no randomness to give") }
+    // Whoever comes back has to find somebody here, so nothing is opened before the port is held.
+    let door = l.door() catch { e => return complain("sign-in failed: ${sign_in_trouble(e)}") }
+    defer std.sys.Net.close_quiet(move door)
     say("Open this page to sign in to $name:\n\n${l.url}\n")
     if browser {
         let c = std.sys.command(if std.os.target() is .MacOs { "/usr/bin/open" } else { "xdg-open" })
@@ -122,7 +138,7 @@ priv fn sign_in(r: Ready, name: str, browser: bool) -> u8 needs { std.sys.Fs, st
         let _ = try std.sys.run_bytes(c, 4_096)
     }
     say("Waiting for the browser to come back to port ${l.port}. Control-C gives up.")
-    let back = l.wait() catch { e => return complain("sign-in failed: ${sign_in_trouble(e)}") }
+    let .Some(back) = wait_for_browser(l, door) else { return complain("sign-in failed: ${sign_in_trouble(.TimedOut)}") }
     let ca = std.sys.Env.var("SSL_CERT_FILE") ?? ""
     let proxy = r.settings.requests.proxy_url.value.trim().clone()
     provide { pipe.Wire.Through(ca, proxy) } {
@@ -133,6 +149,36 @@ priv fn sign_in(r: Ready, name: str, browser: bool) -> u8 needs { std.sys.Fs, st
         say("Signed in as ${s.account.label()}. Saved as ${s.account.id}.")
         0
     }
+}
+
+/// The browser may be on another machine, and then it can't come back here. The owner can paste the address
+/// it ended at instead. Go offers that after the same time.
+const OFFER_AFTER: i64 = 15_000
+const LONGEST_SIGN_IN: i64 = 300_000
+
+/// Waits for the browser, or for its address on the keyboard.
+priv fn wait_for_browser(l: accounts.Login, door: std.os.Fd) -> Option<accounts.Callback> needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, pipe.Bridge } {
+    let began = accounts.steady_ms()
+    let (offered, listens) = (false, true)
+    let typed = std.bytes.Bytes.new()
+    while accounts.steady_ms() - began < LONGEST_SIGN_IN {
+        if l.look(door) is .Some(c) { return .Some(c.clone()) }
+        if !offered && accounts.steady_ms() - began >= OFFER_AFTER { offered = true; say("Is the browser on another machine? Then paste the address of the page it ended at here, though that page didn't load, and press Enter.") }
+        if !listens || pipe.Bridge.wait_readable(0, 0) != 1 { continue }
+        let n = std.sys.Stdio.read_in(mut typed) catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0 || typed.len() > 65_536 { listens = false; continue }
+        let text = std.text.from_utf8_lossy(typed.view_of())
+        if !text.contains("\n") { continue }
+        typed.clear()
+        for line in text.lines() {
+            if line.trim() == "" { continue }
+            match accounts.parse_callback(line) {
+                .Some(c) => return .Some(c.clone()),
+                .None => say("That isn't the address: it has code= and state= in it. Paste it again, or wait for the browser."),
+            }
+        }
+    }
+    .None
 }
 
 /// Saves a sign-in. Its code is used up, so a disk that won't take it is tried until it does.
@@ -178,6 +224,19 @@ fn settle_config(first: Ready) -> Result<Ready, str> needs { std.sys.Fs, std.sys
 }
 priv fn is_read_only(k: std.sys.IoKind) -> bool { match k { .Denied => true, .Other { code } => code == std.os.EROFS, _ => false } }
 
+/// Whether `server.host` is an address of this machine, by trying it with a port that's surely free.
+priv fn is_ours(s: settings.Settings) -> bool needs { std.sys.Net } {
+    if s.server.host.trim() == "" { return true }
+    let any = s.clone()
+    any.server.port = 0
+    let .Some(at) = address_of(any) else { return false }
+    match try std.sys.Net.listen(at, std.sys.ListenOptions {}) {
+        .Ok(fd) => { std.sys.Net.close_quiet(move fd); true },
+        .Err(e) => !(match e.kind { .Other { code } => code == std.os.EADDRNOTAVAIL, .Invalid => true, _ => false }),
+    }
+}
+priv fn not_ours(s: settings.Settings) -> str { "server.host is ${s.server.host.trim()}, which isn't an address of this machine" }
+
 priv fn listen(s: settings.Settings) -> Result<std.os.Fd, str> needs { std.sys.Net } {
     let host = s.server.host.trim().clone()
     let port = s.server.port.to_u16()
@@ -188,6 +247,7 @@ priv fn listen(s: settings.Settings) -> Result<std.os.Fd, str> needs { std.sys.N
         .Err(e) => {
             // A machine without IPv6 can still listen everywhere on IPv4.
             if host == "" { if move (try std.sys.Net.listen(std.sys.SocketAddr.unspecified(port), options)) is .Ok(fd) { return .Ok(move fd) } }
+            if host != "" && !is_ours(s) { return .Err(not_ours(s)) }
             .Err(if e.kind is .Other { .. } { "port $port on ${if host == "" { "this machine" } else { host }} is taken: another proxy may be running" } else { "can't listen on port $port: ${kind_name(e.kind)}" })
         },
     }

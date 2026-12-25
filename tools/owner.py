@@ -334,7 +334,49 @@ def example_keys():
         check("the page about example keys is for looking at, not for posting to", pages == [200, 200, 404], pages)
 
 
-SCENES = [example_keys, callers_behind_a_proxy, google_lists, long_bodies, wrapped_bodies, redirects, encodings, edited_while_starting, read_only, links, saved_and_put_back, unusable, no_keys, saved_with_a_warning, told_twice]
+def command_line():
+    with proxy(start=False) as p:
+        for words in (["bogus"], ["bogus", "--check"], ["status", "--check"], ["status", "extra"], ["login"], ["login", "claude", "codex"], ["--check=false"], ["--no-browser=1"], ["---check"], ["--nope"]):
+            r = p.run(*words)
+            check(f"refuses {' '.join(words)}", r.returncode == 1 and "is fine" not in r.stdout, r)
+        for words in (["--check"], ["-check"]): r = p.run(*words); check(f"takes {words[0]}", r.returncode == 0 and "is fine" in r.stdout, r)
+        (p.dir / "auth").mkdir(); (p.dir / "auth/e.json").write_text('{"type": "claude", "email": "a@example.com"}')
+        r = p.run("status"); check("an account without a token is listed as one", "no token" in r.stdout, r)
+        p.config.write_text(f"config-version: 8\nserver: {{tls: {{enable: true}}}}\noauth: {{auth-dir: '{p.dir}/auth'}}\n")
+        r = p.run("status"); check("the accounts are listed without a port, a key or a word about HTTPS", r.returncode == 0 and "1 account(s)" in r.stdout, r)
+        p.config.write_text(p.text.replace(f"'{p.dir}/auth'", "~/x"))
+        env = p.env(); del env["HOME"]
+        r = subprocess.run([BIN, "--config", p.config, "--check"], cwd=p.dir, env=env, capture_output=True, text=True, timeout=20)
+        check("~ without a HOME is no folder", r.returncode == 1 and "HOME" in r.stderr, r)
+        for host in ("no.such.host.example", "192.0.2.7"):
+            p.config.write_text(p.text.replace("host: 127.0.0.1", "host: " + host))
+            for words in ([], ["--check"]): r = p.run(*words); check(f"{host} isn't this machine {words}", r.returncode == 1 and "address of this machine" in r.stderr and "taken" not in r.stderr, r)
+        with socket.create_server(("127.0.0.1", p.port)):
+            p.config.write_text(p.text); r = p.run(); check("a taken port is called one", r.returncode == 1 and "is taken" in r.stderr, r)
+        p.config.write_text(p.text + "requests:\n  tls-handshake-timeout-seconds: 5\n  streaming: {bootstrap-retries: 2}\n  payload:\n    default-raw: [{models: [{name: '*'}], params: {a: '{bad'}}, {models: [{name: '*'}], params: {a: '1'}}]\n")
+        r = p.run("--check"); check("what does nothing is named", r.returncode == 0 and all(w in r.stdout for w in ("1 rule(s) of requests.payload.default-raw", "tls-handshake-timeout-seconds", "bootstrap-retries")), r)
+        p.config.write_text(p.text); r = p.run("--check"); check("and nothing else is", "note:" not in r.stdout, r)
+
+
+def signing_in_here():
+    """`login` holds the port before the browser opens, and takes the address by hand when the browser is elsewhere."""
+    with proxy(start=False, more="requests: {proxy-url: 'http://127.0.0.1:9'}\n") as p:
+        run = lambda typed="", *more: subprocess.run([BIN, "--config", p.config, "login", "claude", "--no-browser", *more], input=typed, cwd=p.dir, env=p.env(), capture_output=True, text=True, timeout=20)
+        with contextlib.suppress(OSError), socket.create_server(("127.0.0.1", 54545)):
+            r = run(); check("a taken port ends it before anything is opened", r.returncode == 1 and "is taken" in r.stderr and "Open this page" not in r.stdout, r)
+        for console in (True, False):
+            p.config.write_text(p.text.replace("oauth: {", "oauth: {" if console else "oauth: {providers: {claude: {oauth-include-create-api-key: false}}, "))
+            q = subprocess.Popen([BIN, "--config", p.config, "login", "claude", "--no-browser"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=p.dir, env=p.env(), text=True)
+            url = next((line for line in q.stdout if line.startswith("http")), "")
+            if not url: check("a sign-in begins", False, q.communicate()); continue
+            late = threading.Timer(15, q.kill); late.daemon = True; late.start()
+            check(f"leave to make API keys is asked for: {console}", ("create_api_key" in url) == console, url)
+            state = url.partition("&state=")[2].partition("&")[0].strip()
+            out, err = q.communicate(f"no address\nhttp://localhost:54545/callback?code=the-code&state={state}\n")
+            check("a pasted address is taken, and a wrong one asked for again", "That isn't the address" in out and "can't be reached" in err and "the-code" not in out + err, (out, err))
+
+
+SCENES = [command_line, signing_in_here, example_keys, callers_behind_a_proxy, google_lists, long_bodies, wrapped_bodies, redirects, encodings, edited_while_starting, read_only, links, saved_and_put_back, unusable, no_keys, saved_with_a_warning, told_twice]
 
 if __name__ == "__main__":
     wanted = [f for f in SCENES if len(sys.argv) < 2 or f.__name__ in sys.argv[1:]]

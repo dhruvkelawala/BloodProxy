@@ -150,24 +150,24 @@ pub fn Login.receive(l: Login, method: str, target: str) -> (Page, Option<Callba
 
 priv fn Login.is_mine(l: Login, c: Callback) -> bool { std.crypto.ct_eq(l.state, c.state) }
 
-/// Waits on this machine's callback port for the browser to come back.
-pub fn Login.wait(l: Login, limit: i64 = 300_000) -> Callback needs { std.sys.Net, std.sys.Clock } fails { LoginError } {
+/// Takes this machine's callback port. Do so before the browser opens: it's no use to anyone with the port taken.
+pub fn Login.door(l: Login) -> std.os.Fd needs { std.sys.Net } fails { LoginError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(l.port.to_u16()), std.sys.ListenOptions {}) catch { std.sys.IoError { .. } => fail .PortTaken(l.port) }
-    defer std.sys.Net.close_quiet(move listener)
-    std.sys.Net.set_nonblocking(listener, true) catch { std.sys.IoError { .. } => fail .PortTaken(l.port) }
-    let deadline = later(steady_ms(), limit)
-    while steady_ms() < deadline {
-        let conn = std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(50)); continue } }
-        defer std.sys.Net.close_quiet(move conn)
-        let head = read_head(conn, std.num.min(deadline, later(steady_ms(), 10 * SECOND)))
-        let words = head.split(" ")
-        if words.len() < 3 { continue }
-        let (page, got) = l.receive(words[0], words[1])
-        // The browser may be gone already. The sign-in goes on without its page.
-        try { std.sys.Net.set_nonblocking(conn, false)?; std.sys.Net.send(conn, page.http())?; std.sys.Net.shutdown_write(conn)? } catch { std.sys.IoError { .. } => {} }
-        if got is .Some(c) { return c.clone() }
-    }
-    fail .TimedOut
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(_) { std.sys.Net.close_quiet(move listener); fail .PortTaken(l.port) }
+    move listener
+}
+
+/// Answers whoever is at the door, if anyone is, and gives back what the browser brought.
+pub fn Login.look(l: Login, door: std.os.Fd) -> Option<Callback> needs { std.sys.Net, std.sys.Clock } {
+    let conn = std.sys.Net.accept_nonblocking(door) catch { std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(50)); return .None } }
+    defer std.sys.Net.close_quiet(move conn)
+    let head = read_head(conn, later(steady_ms(), 10 * SECOND))
+    let words = head.split(" ")
+    if words.len() < 3 { return .None }
+    let (page, got) = l.receive(words[0], words[1])
+    // The browser may be gone already. The sign-in goes on without its page.
+    try { std.sys.Net.set_nonblocking(conn, false)?; std.sys.Net.send(conn, page.http())?; std.sys.Net.shutdown_write(conn)? } catch { std.sys.IoError { .. } => {} }
+    got
 }
 
 priv fn Page.http(p: Page) -> str {

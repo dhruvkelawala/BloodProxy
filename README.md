@@ -14,12 +14,15 @@ build/blood-cliproxy status --config FILE                 # the accounts, withou
 build/blood-cliproxy --config FILE                        # run it
 ```
 
+If the browser is on another machine, sign in there, copy the address of the page that doesn't load at the end, and paste it where `login` waits.
+
 Ctrl-C stops it once open streams have finished, for as long as `server.shutdown-timeout` allows; a second Ctrl-C stops it at once. It picks up changes to the config and the account folder by itself. Give it an account folder of its own: refresh tokens work once, so sharing one with the Go proxy would sign one of them out.
 
 ## What's missing
 
 - Plugins, images, audio, video, live sessions, Responses over WebSocket, and providers other than Claude, Codex, Antigravity and Gemini API keys.
 - Models that come from a Gemini API key work only at `/v1beta`. Go also serves them to chat clients at `/v1/chat/completions`. Here `/v1/models` leaves them out.
+- It uses a Codex account's second sign-in (`use_siwc`) and renews it, but can't add one. CLIProxyAPI's dashboard can.
 - A crash can't be kept to one request. It ends the process and cuts every open stream, so run it under something that restarts it.
 - About 230 requests can be active at once; more wait in a queue.
 - JSON that nests more than 500 levels deep is refused with a 400. Go takes 10,000, but here each level costs stack, and running out of it ends the process.
@@ -57,7 +60,7 @@ Ctrl-C stops it once open streams have finished, for as long as `server.shutdown
 ```sh
 scripts/check.sh              # everything CI and the push hook run
 parity/setup.sh               # once: builds the Go proxy to compare with (macOS)
-python3 parity/judge.py       # 62 scenes against the Go proxy
+python3 parity/judge.py       # 88 scenes against the Go proxy
 parity/gateway/run.sh         # the judge, then load, fuzzing and a soak; about half an hour
 parity/router/run.sh          # Go's own tests answered by Blood; each piece has one
 ```
