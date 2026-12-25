@@ -48,7 +48,7 @@ typedef struct {
     bool chatty;        // the client sent more before its answer, so its socket can't be waited on
 } upstream;
 
-// ---- idle connections. A multi handle keeps the connection of the request it last ran, and only one
+// ---- idle connections, HTTP/2 only (see `may_serve_again`). A multi handle keeps the connection of the request it last ran, and only one
 // thread uses it at a time, which is the one way libcurl shares connections between threads safely.
 #define IDLE_MAX 64
 #define IDLE_SECONDS 90
@@ -173,6 +173,15 @@ static size_t on_header(char *p, size_t size, size_t n, void *arg) {
     return bytes;
 }
 
+// Whether the connection may serve another request. Over HTTP/2 every byte says which request it answers.
+// Over HTTP/1.1 only its place in the stream does: bytes left behind the answer, such as an answer sent
+// twice, would be the next client's. They may sit inside TLS, where libcurl doesn't tell of them, so such a
+// connection serves one request.
+static bool may_serve_again(upstream *u) {
+    long version = 0;
+    return u->key && u->done && curl_easy_getinfo(u->easy, CURLINFO_HTTP_VERSION, &version) == CURLE_OK && version == CURL_HTTP_VERSION_2_0;
+}
+
 static void turn(upstream *u);
 void bp_close(uint64_t h) {
     upstream *u = (upstream *)(uintptr_t)h;
@@ -180,7 +189,7 @@ void bp_close(uint64_t h) {
     // An answer given up half way takes its connection with it. Over HTTP/2 libcurl would only note that
     // the stream is cancelled, and nobody would send the note while the connection waits for its next use.
     if (u->key && u->multi && u->easy && !u->done) turn(u);
-    if (u->key && !u->done) { free(u->key); u->key = NULL; }
+    if (u->key && !(u->easy && may_serve_again(u))) { free(u->key); u->key = NULL; }
     if (u->multi && u->easy) curl_multi_remove_handle(u->multi, u->easy);
     if (u->easy) curl_easy_cleanup(u->easy);
     if (u->multi && u->key) { keep_idle(u->multi, u->key); u->multi = NULL; u->key = NULL; }
