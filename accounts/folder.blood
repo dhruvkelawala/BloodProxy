@@ -19,6 +19,8 @@ pub enum Trouble {
     BadWeight,
     /// It can't be read.
     Unreadable,
+    /// It's longer than `LONGEST_READ`, or would be.
+    TooLong,
 }
 
 /// A file in the folder that isn't a usable account. Nothing here ever writes to it. `mark` tells what it holds now
@@ -33,11 +35,12 @@ pub fn BadFile.why(b: BadFile) -> str {
         .OtherProvider => if b.provider == "" { "it doesn't say which provider it's for" } else { "this proxy has no accounts of type ${b.provider}" },
         .BadWeight => "its weight isn't a whole number up to a million",
         .Unreadable => "it can't be read",
+        .TooLong => "it's too long",
     }
 }
 /// Whether it says nothing about the account that goes by this name: it can't be read now, or not be understood, and
 /// neither can what is in a folder that can't be opened. A file that says it's something else is another matter.
-fn BadFile.hides(b: BadFile, id: str) -> bool { (b.trouble is .Malformed | .Unreadable) && (b.id == id || id.starts_with("${b.id}/")) }
+fn BadFile.hides(b: BadFile, id: str) -> bool { (b.trouble is .Malformed | .Unreadable | .TooLong) && (b.id == id || id.starts_with("${b.id}/")) }
 
 /// `cut_off` are the accounts whose first sign-in may have been staged and no more.
 pub struct Scan { pub accounts: Vec<Account> = [], pub bad: Vec<BadFile> = [], pub cut_off: Vec<str> = [] }
@@ -59,8 +62,16 @@ pub fn read_account(id: str, text: str) -> Result<Account, BadFile> {
     .Ok(Account { id: id.clone(), provider, doc, standing: Standing { disabled: off, status: if off { .Disabled } else { .Active } } })
 }
 
-/// A longer file isn't read as an account.
+/// The longest file that the owner may hand in, or make by an edit.
 pub const LONGEST_FILE: u64 = 4_194_304
+/// A longer file isn't read as an account, and none is written. New tokens have to fit into the owner's longest file as
+/// well. Written the way Go writes it, that can be six times as long, and an answer with tokens is no longer than it was.
+pub const LONGEST_READ: u64 = 8 * LONGEST_FILE
+/// Whether an edit may make a file this long. One that is too long already may get shorter.
+pub fn may_grow_to(len: u64, was: u64) -> bool { len <= LONGEST_FILE || len <= was }
+/// Whether a file of this length, as it would be written, has room for new tokens. That has to be known before the old
+/// one is used up.
+pub fn has_room(len: u64) -> bool { len <= LONGEST_READ - LONGEST_FILE }
 const MAX_WEIGHT: i64 = 1_000_000
 
 /// The router shares requests out by weight: a whole number up to a million.
@@ -88,8 +99,8 @@ pub fn Folder.scan(f: Folder) -> Scan needs { std.sys.Fs } fails { std.sys.IoErr
             if e.kind is .Dir { if e.name != CODEX_CLAIMS && e.name != CLAUDE_CLAIMS { dirs.push(id) }; continue }
             if first_of(id) is .Some(whose) { out.cut_off.push(whose) }
             if !std.text.lower(e.name).ends_with(".json") { continue }
-            let fit = may_be_account(f.path(id)) catch { std.sys.IoError { kind, .. } => { if kind is .NotFound && is_gone(f.path(id)) { continue }; false } }
-            if !fit { out.bad.push(BadFile { id, trouble: .Unreadable }); continue }
+            let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(f.path(id))) catch { std.sys.IoError { kind, .. } => { if !(kind is .NotFound && is_gone(f.path(id))) { out.bad.push(BadFile { id, trouble: .Unreadable }) }; continue } }
+            if !may_be_account(s) { out.bad.push(BadFile { id, trouble: if s.kind is .File { .TooLong } else { .Unreadable }, mark: "${s.len}" }); continue }
             let text = std.sys.Fs.read_text(f.path(id)) catch {
                 std.sys.IoError { kind, .. } => { if !(kind is .NotFound && is_gone(f.path(id))) { out.bad.push(BadFile { id, trouble: .Unreadable }) }; continue },
                 std.Malformed { .. } => { out.bad.push(BadFile { id, trouble: .Malformed }); continue },
@@ -101,8 +112,8 @@ pub fn Folder.scan(f: Folder) -> Scan needs { std.sys.Fs } fails { std.sys.IoErr
 }
 
 /// Whether a file can be read as an account at all. A pipe would keep whoever reads it waiting for ever, and no
-/// account is as long as some files. A disk that won't say is a failure: there may well be an account.
-pub fn may_be_account(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?; s.kind is .File && s.len <= LONGEST_FILE }
+/// account is as long as some files.
+pub fn may_be_account(s: std.sys.Stat) -> bool { s.kind is .File && s.len <= LONGEST_READ }
 
 /// Whether a file has been removed since the folder was listed. A link that leads nowhere is still there.
 priv fn is_gone(path: str) -> bool needs { std.sys.Fs } { match try std.sys.Fs.stat_os(std.path.OsPath.from_str(path)) { .Ok(_) => false, .Err(e) => e.kind is .NotFound } }
@@ -396,7 +407,9 @@ pub fn edit_locked(path: str, changes: Vec<(str, Option<std.json.Value>)>, missi
         if Provider.from_text(field(doc, "type")) is .None { return .Err(.OtherProvider) }
         for c in changes { match c.1 { .Some(v) => put(mut doc, c.0, v), .None => drop_key(mut doc, c.0) } }
         for m in missing { if !has_key(doc, m.0) { put(mut doc, m.0, m.1) } }
-        match replace(path, .Some(text.clone()), render(doc)) { .Done => return .Ok(doc), .Overtaken => {}, .Failed => return .Err(.Unreadable) }
+        let new = render(doc)
+        if new.len() > LONGEST_READ { return .Err(.TooLong) }
+        match replace(path, .Some(text.clone()), new) { .Done => return .Ok(doc), .Overtaken => {}, .Failed => return .Err(.Unreadable) }
     }
     .Err(.Unreadable)
 }

@@ -934,6 +934,14 @@ def a_limited_account_whose_file_is_cut_short(p): p.world.push(CLAUDE, limit(360
 @scene(logins=(("claude-a", "claude"),), only=("client",))
 def an_account_file_that_names_no_provider(p):
     f = p.dir / "auth/claude-a.json"; text = f.read_text(); out = [claude(p)]; f.write_text("{}"); time.sleep(1.5); out.append({"status": claude(p)["status"]}); f.write_text(text); time.sleep(1.5); return out + [claude(p)]
+# Its file is as long as one may be, and the new tokens make it longer. The account still works, after a restart too.
+def fill_up(w):
+    f = w.dir / "auth/codex-a.json"; doc = json.loads(f.read_text()); del doc["last_refresh"]; text = json.dumps({**doc, "padding": ""}, separators=(",", ":"))
+    f.write_text(text[:-2] + "p" * (4_194_304 - len(text)) + text[-2:])
+@scene(logins=(("codex-a", "codex"),), before=fill_up, only=("client",))
+def an_account_file_with_no_room_left_is_renewed(p):
+    p.world.tokens.clear(); out = [{"status": codex(p)["status"]}, {"status": len(p.world.used)}]; time.sleep(1.2); out.append(account_state(p, "name", "status")); p.stop(); p.start()
+    return out + [account_state(p, "name", "status"), {"status": codex(p)["status"]}]
 # The old login's answer comes when somebody else's is in its file. It says nothing about that one.
 @scene(logins=(("claude-a", "claude"),), only=("client",))
 def an_account_is_replaced_while_it_answers(p):

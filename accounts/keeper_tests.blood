@@ -1186,3 +1186,40 @@ test "claude: a backup doesn't take a later token's last try before its time" {
         for a in k.all() { assert !a.standing.needs_sign_in && p.live.contains(a.refresh_token()) }
     }
 }
+
+priv fn padding(what: str, len: u64) -> str { let out = what.clone(); while out.len() < len { out.push(out.clone()) }; out[0..len].clone() }
+/// An account file of just this length, most of it something nobody here knows.
+priv fn padded(p: accounts.Provider, what: str, len: u64) -> str {
+    let bare = accounts.fakes.file(p, "r0", GONE)
+    "${bare[0..bare.len() - 1]},\"zz\":\"${padding(what, len - bare.len() - 8)}\"}"
+}
+test "a renewed token is kept in a file that can be read again, however full the owner made it" {
+    for (p, what) in [(accounts.Provider.Claude, "x"), (.Codex, "x"), (.Claude, "&")] {
+        provide { std.sys.MemFs, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+            setup(p, "r0", GONE)?
+            std.sys.write_text(path(p), padded(p, what, accounts.LONGEST_FILE))?
+            assert std.sys.Fs.read_text(path(p))?.len() == accounts.LONGEST_FILE
+            { let k = accounts.Keeper.open(DIR, accounts.Policy {})?; defer accounts.Keeper.close(move k); let _ = k.refresh(name(p))? }
+            assert std.sys.Fs.read_text(path(p))?.len() > accounts.LONGEST_FILE
+            // After a restart too.
+            let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            assert k.get(name(p)) is .Some(a) && a.refresh_token() == "r0+" && k.bad_files().len() == 0
+            // Turning it off is an edit that always fits.
+            assert k.set_disabled(name(p), true) && on_disk(p, "refresh_token") == "r0+"
+        }
+    }
+}
+test "a token isn't used up when its file has no room for the next one" {
+    provide { std.sys.MemFs, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+        setup(.Claude, "r0", GONE)?
+        for (len, read) in [(accounts.LONGEST_READ - 100, true), (accounts.LONGEST_READ + 1, false)] {
+            let text = padded(.Claude, "x", len)
+            std.sys.write_text(path(.Claude), text)?
+            let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            assert k.get(name(.Claude)).is_some() == read && (try k.force(name(.Claude))).is_err() && sent().len() == 0
+            assert std.sys.Fs.read_text(path(.Claude))? == text && (read || k.bad_files()[0].why() == "it's too long")
+        }
+    }
+}

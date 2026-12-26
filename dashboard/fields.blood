@@ -110,24 +110,27 @@ priv fn merge_headers(mut doc: std.json.Value, v: std.json.Value) -> bool {
     true
 }
 
+@derive(Copy)
+priv enum Patched { Yes, TooLong, No }
 /// Rewrites one account file with a change, while nobody else can refresh it.
-priv fn patch_file(path: str, p: Patch) -> bool needs { std.sys.Fs } {
-    try { accounts.with_account(path) { patch_locked(path, p) }? } catch { std.sys.IoError { .. } => false }
+priv fn patch_file(path: str, p: Patch) -> Patched needs { std.sys.Fs } {
+    try { accounts.with_account(path) { patch_locked(path, p) }? } catch { std.sys.IoError { .. } => .No }
 }
-priv fn patch_locked(path: str, p: Patch) -> bool needs { std.sys.Fs } {
+priv fn patch_locked(path: str, p: Patch) -> Patched needs { std.sys.Fs } {
     for _go in 0..accounts.EDITS {
-        let .Text(.Some(raw)) = accounts.read_whole(path) else { return false }
-        let .Some(doc) = accounts.parse_doc(raw) else { return false }
+        let .Text(.Some(raw)) = accounts.read_whole(path) else { return .No }
+        let .Some(doc) = accounts.parse_doc(raw) else { return .No }
         let was = accounts.render(doc)
         apply_patch(p, mut doc)
         // A change that changes nothing leaves the file as it is, spacing and all.
-        if accounts.render(doc) == was { return true }
+        if accounts.render(doc) == was { return .Yes }
         // An account file that can't be read again would be a login lost.
         let text = accounts.render(doc)
-        if accounts.parse_doc(text) is .None { return false }
-        match accounts.replace(path, .Some(raw), text) { .Done => return true, .Overtaken => {}, .Failed => return false }
+        if !accounts.may_grow_to(text.len(), raw.len()) { return .TooLong }
+        if accounts.parse_doc(text) is .None { return .No }
+        match accounts.replace(path, .Some(raw), text) { .Done => return .Yes, .Overtaken => {}, .Failed => return .No }
     }
-    false
+    .No
 }
 
 priv fn set_fields(d: Dashboard, k: accounts.Keeper, r: Request) -> Response needs { Traffic, std.sys.Fs, std.sys.Clock } {
@@ -138,7 +141,7 @@ priv fn set_fields(d: Dashboard, k: accounts.Keeper, r: Request) -> Response nee
     let p = read_patch(v) catch { Unweighed { why } => return refusal(400, why) }
     let .Some(a) = find_account(k, name, "") else { return refusal(404, "auth file not found") }
     let written = k.filing.with_mutex({ mut n => n += 1; patch_file(k.folder.real(a.id), p) })
-    if !written { return refusal(500, "failed to update auth") }
+    match written { .Yes => {}, .TooLong => return refusal(400, "the account file would be too long to be read back"), .No => return refusal(500, "failed to update auth") }
     // Turning the account on this way also forgives what had turned it off.
     if a.is_disabled() && p.fields.any({ f => f.0 == "disabled" && yes_no(.Some(f.1)) == .Some(false) }) { let _ = k.set_disabled(a.id, false) }
     settle(k)
