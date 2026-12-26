@@ -5,6 +5,17 @@ test "only metered request kinds belong in the usage queue" {
     for k in [gateway.Kind.Count, .GeminiCount] { assert !k.metered() }
 }
 
+test "attempt usage records reflect each attempt's own outcome" {
+    let j = gateway.Job { id: "req-1", kind: .Messages, model: "claude-opus-5-6", body: [], headers: [], endpoint: "POST /v1/messages", client_ip: "127.0.0.1", resolved_ip: "127.0.0.1" }
+    let s1 = gateway.Seat { id: "claude-a.json", provider: "claude", index: "aaa" }
+    let s2 = gateway.Seat { id: "claude-b.json", provider: "claude", index: "bbb" }
+    let send = router.Send { account: "claude-a.json", provider: "claude", model: "claude-opus-5-6" }
+    let fail_rec = upstream.json(gateway.attempt_usage_record(j, send, s1, gateway.TryNote { asked: true, status: 429, failed: true, first_ns: 2_000_000 }, 1_000_000, 3_000_000))
+    let ok_rec = upstream.json(gateway.attempt_usage_record(j, send, s2, gateway.TryNote { asked: true, status: 200, failed: false, first_ns: 5_000_000, used: gateway.Usage { input: 9, output: 4 } }, 4_000_000, 7_000_000))
+    assert fail_rec.get("auth_id").is("claude-a.json") && fail_rec.get("failed").is_true() && fail_rec.get("latency_ms").int() == 2
+    assert ok_rec.get("auth_id").is("claude-b.json") && ok_rec.get("failed").is_false() && ok_rec.get("latency_ms").int() == 3
+}
+
 test "a packing is chosen as Go chooses it" {
     for (given, want) in [("", ("", true)), ("gzip, deflate, br, zstd", ("zstd", true)), ("gzip", ("gzip", true)), ("zstd;q=0.5, gzip", ("gzip", true)), ("*", ("zstd", true)), ("identity", ("", true)), ("gzip;q=0", ("", true)), ("gzip;q=2", ("", true)), ("identity;q=0, gzip", ("gzip", false)), ("*;q=0", ("", false)), ("br", ("", true)), (";;;=,q", ("", true))] {
         assert gateway.packing(given) == want

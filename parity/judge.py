@@ -903,6 +903,14 @@ def token_counts_leave_no_usage(p):
     p.call("POST", GEN + "countTokens", GEMINI, KEY)
     time.sleep(0.5)
     return [{"status": [first, take()]}]
+@scene(logins=(("claude-a", "claude"), ("claude-b", "claude")), only=("client",), swap=(("oauth:", "observability:\n  usage:\n    usage-statistics-enabled: true\noauth:"),))
+def retry_records_each_attempt(p):
+    p.world.push(CLAUDE, limit(120))
+    r = claude(p)
+    saw(len({w["account"] for w in p.world.work()}) == 2, "two claude accounts")
+    time.sleep(0.6)
+    rows = json.loads(p.call("GET", "/v8/management/observability/usage/queue?count=10", headers=ADMIN)["body"])
+    return [{"status": [r["status"], [[x["provider"], x["failed"]] for x in rows]]}]
 ADMIN = {"authorization": "Bearer admin-key", "content-type": "application/json"}
 # The page a provider sends the browser back to has no key to show.
 @scene(only=("client",))

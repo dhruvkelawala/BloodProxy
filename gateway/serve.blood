@@ -113,7 +113,7 @@ priv fn open_door(door: Door, mut v: Visit, a: Address, id: str, who: str, d: da
         .Model(name) => model_one(v, name, mut out),
         .GeminiList => out.json(200, gemini_list()),
         .GeminiModel(name) => gemini_one(name, mut out),
-        _ => ask_model(door, mut v, a, id, client, k, mut out, plan, mut note),
+        _ => ask_model(door, mut v, a, id, who, client, k, mut out, plan, mut note),
     }
 }
 
@@ -222,14 +222,16 @@ priv fn first_look(b: upstream.Json) -> First {
 
 /// A request for a model, from any door that has one.
 /// It takes the body out of the visit: nobody after it reads one.
-priv fn ask_model(door: Door, mut v: Visit, a: Address, id: str, client: Option<settings.Client>, k: accounts.Keeper, mut out: Out, plan: Plan, mut note: Note) needs { Around } {
+priv fn ask_model(door: Door, mut v: Visit, a: Address, id: str, who: str, client: Option<settings.Client>, k: accounts.Keeper, mut out: Out, plan: Plan, mut note: Note) needs { Around } {
     let binding = match client { .Some(c) => c.binding.clone(), .None => settings.Binding {} }
     let key = match client { .Some(c) => c.key.clone(), .None => "" }
+    let access_provider = match client { .Some(c) => c.provider.clone(), .None => "" }
     // Before anything else is said about it, a body that nests too deep is refused, as it came and again as it
     // unpacks. Where it comes plain and gets an index, the index knows, and the body isn't walked for it.
     let plain = !(door is .Gemini(_)) && !packs(value_of(v.headers, "Content-Encoding"))
     if !plain && router.json.deeper(v.body, router.json.MOST_LEVELS) { return out.refuse(400, TOO_DEEP) }
-    let job = Job { id: id.clone(), kind: .Messages, model: "", body: std.mem.take(mut v.body), headers: v.headers.clone(), scope: gateway.seam.caller_scope(key), cache_name: key, binding }
+    let endpoint = if door is .Gemini(_) { "${v.method} /v1beta/models/*action" } else { "${v.method} ${a.path}" }
+    let job = Job { id: id.clone(), kind: .Messages, model: "", body: std.mem.take(mut v.body), headers: v.headers.clone(), scope: gateway.seam.caller_scope(key), cache_name: key, binding, endpoint, client_ip: v.peer.clone(), resolved_ip: who.clone(), access_provider }
     if door is .Gemini(rest) {
         match google.api.route(rest) {
             .NoVerb => return out.refuse(404, "${a.path} not found."),
@@ -369,26 +371,30 @@ priv fn write_down(v: Visit, a: Address, id: str, who: str, out: Out, note: Note
     if note.account != "" { line.push(" account=${tame(note.account)}") }
     if note.why != "" { line.push(" | ${tame(note.why)}") }
     Log.say(if status >= 500 { "error" } else if status >= 400 { "warn" } else { "info" }, id, line)
-    let (failures, usage) = Desk.records()
+    let (failures, _usage) = Desk.records()
     let now = gateway.seam.now_ns()
     if status >= 400 && id != "" && failures > 0 {
         Log.failure(failure_name(a.path, id, now), "$line\nRequest id: $id\nProvider: ${note.provider}\nBodies and headers are not written down by this proxy.\n", failures)
     }
-    if note.account != "" && note.metered && usage { Desk.put_usage(usage_record(v, a, id, who, note, status, took, now), accounts.steady_ms() / 1000) }
     let _ = plan
 }
 
-/// A record for the dashboard's usage queue, with the fields of Go's that this proxy knows.
-priv fn usage_record(v: Visit, a: Address, id: str, who: str, note: Note, status: u32, took: u64, now: i64) -> str needs { Desk } {
-    let seat = Desk.lean_seat(note.account)
-    let u = note.used
-    let started = now - took.to_i64()
+/// A record for the dashboard's usage queue for one metered upstream attempt.
+pub fn attempt_usage_record(job: Job, send: router.Send, seat: Seat, tr: TryNote, started: i64, now: i64) -> str {
+    let u = tr.used
+    let took = if now > started { (now - started) / 1_000_000 } else { 0 }
+    let ttft = if tr.first_ns > started { (tr.first_ns - started) / 1_000_000 } else { 0 }
     let d = upstream.doc("{}")
     let _ = d.put("timestamp", accounts.stamp(started / 1_000_000))
-    let _ = d.put_int("latency_ms", (took / 1_000_000).to_i64())
-    let _ = d.put_int("ttft_ms", if note.first_ns > started { (note.first_ns - started) / 1_000_000 } else { 0 })
-    for (name, value) in [("auth_index", match seat { .Some(s) => s.index.clone(), .None => "" }), ("auth_id", note.account.clone()), ("provider", note.provider.clone()), ("model", if note.ran == "" { note.model.clone() } else { note.ran.clone() }), ("alias", note.model.clone()), ("endpoint", "${v.method} ${a.path}"), ("client_ip", v.peer.clone()), ("resolved_client_ip", who.clone()), ("user_agent", value_of(v.headers, "User-Agent")), ("request_id", id.clone())] { let _ = d.put(name, value) }
+    let _ = d.put_int("latency_ms", took)
+    let _ = d.put_int("ttft_ms", ttft)
+    for (name, value) in [
+        ("auth_index", seat.index.clone()), ("auth_id", seat.id.clone()), ("provider", seat.provider.clone()),
+        ("model", if send.model == "" { job.model.clone() } else { send.model.clone() }), ("alias", job.model.clone()),
+        ("endpoint", job.endpoint.clone()), ("client_ip", job.client_ip.clone()), ("resolved_client_ip", job.resolved_ip.clone()),
+        ("user_agent", value_of(job.headers, "User-Agent")), ("request_id", job.id.clone()),
+    ] { let _ = d.put(name, value) }
     let _ = d.put_raw("tokens", "{\"input_tokens\":${u.input},\"output_tokens\":${u.output},\"reasoning_tokens\":${u.reasoning},\"cached_tokens\":${u.cached},\"total_tokens\":${u.input.saturating_add(u.output)}}")
-    let _ = d.put_bool("failed", status >= 400 || note.why != "")
+    let _ = d.put_bool("failed", tr.failed)
     d.str()
 }

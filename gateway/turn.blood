@@ -24,6 +24,21 @@ pub struct Job {
     pub binding: settings.Binding = settings.Binding {}
     /// The older `/v1/completions`, whose answers are chat answers in another shape.
     pub legacy: bool = false
+    pub endpoint: str = ""
+    pub client_ip: str = ""
+    pub resolved_ip: str = ""
+    pub access_provider: str = ""
+}
+
+/// What one upstream attempt came to, for its own usage record.
+pub struct TryNote {
+    pub asked: bool = false
+    pub first_ns: i64 = 0
+    pub status: u32 = 0
+    pub failed: bool = false
+    pub fail_code: str = ""
+    pub fail_body: str = ""
+    pub used: Usage = Usage {}
 }
 
 /// What the log says of a request.
@@ -574,11 +589,40 @@ priv fn count_here(job: Job, send: router.Send, mut out: Out) -> Tried needs { A
 
 /// Sends a request that is made and brings its answer to the client.
 priv fn carry(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, seat: Seat, made: Made, mut out: Out, plan: Plan, mut note: Note) -> Tried needs { Around } {
+    let started = gateway.seam.now_ns()
+    note.used = Usage {}
+    let tr = TryNote {}
+    let r = carry_once(job, send, mut run, k, seat, made, mut out, plan, mut note, mut tr)
+    if tr.asked && job.kind.metered() && plan.usage_statistics {
+        tr.used = note.used
+        if r.left {
+            tr.failed = true
+            tr.status = 499
+            tr.fail_code = "request_scoped"
+            tr.fail_body = "context canceled"
+        } else if r.report.failure is .Some(f) {
+            tr.failed = true
+            if tr.status == 0 || (tr.status >= 200 && tr.status <= 299) {
+                tr.status = if f.status == 0 || f.cut_short { 500 } else { f.status }
+            }
+            if tr.fail_body == "" { tr.fail_body = upstream.without_secrets(f.text) }
+        } else {
+            tr.failed = false
+            tr.status = 200
+            tr.fail_body = ""
+        }
+        Desk.put_usage(attempt_usage_record(job, send, seat, tr, started, gateway.seam.now_ns()), accounts.steady_ms() / 1000)
+    }
+    r
+}
+
+priv fn carry_once(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, seat: Seat, made: Made, mut out: Out, plan: Plan, mut note: Note, mut tr: TryNote) -> Tried needs { Around } {
     let told = std.sys.Clock.now()
     // The body is sent from where it lies. `made` is only lent to this function, so nobody can change or take its
     // body before `up` is closed, which is at every way out of here.
     let .Some(up) = pipe.Upstream.ask_lent("POST", made.url, for_wire(made.headers, seat.headers), made.body, way_for(seat.proxy)) else { return failed(router.failure.Failure { text: "the request couldn't be made", sent: false }) }
     defer pipe.Upstream.close(move up)
+    tr.asked = true
     let status: u32 = 0
     match await_head(up, job, mut out, plan, mut told) {
         .Status(s) => status = s,
@@ -586,14 +630,17 @@ priv fn carry(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keep
         .Broke(QUIET) => return failed(went_quiet(false)),
         .Broke(code) => return failed(router.failure.Failure { text: "Post \"${made.url.split("?")[0]}\": ${wire_words(code, false, up.error())}" }),
     }
+    tr.first_ns = gateway.seam.now_ns()
+    tr.status = status
     let headers = up.headers()
     if status < 200 || status > 299 {
         let body = match read_all(up, job, mut out, plan, mut told) { .All(b) => b.clone(), .Gone => { out.cut(); return left() }, .Cut { code: QUIET, .. } => return failed(went_quiet(false)), .Cut { had, .. } => had.clone() }
+        tr.fail_body = upstream.without_secrets(upstream.text_of(body))
         if job.kind is .Search { return failed(router.failure.Failure { status, text: upstream.without_secrets(upstream.text_of(body)) }) }
         made.recalled.refused(status, upstream.text_of(body))
         return failed(read_refusal(seat.provider, status, headers, body, gateway.seam.now_ns()))
     }
-    note.first_ns = gateway.seam.now_ns()
+    note.first_ns = tr.first_ns
     if job.stream { return stream(job, send, mut run, k, seat, made, up, headers, mut out, plan, mut note, mut told) }
     let body: Vec<u8> = []
     match read_all(up, job, mut out, plan, mut told) {
@@ -1051,7 +1098,7 @@ fn stream(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, 
         }
         if missing is .Some(_) { break }
     }
-    if how is .Left { out.cut(); return left() }
+    if how is .Left { note.used = flow.used(); out.cut(); return left() }
     let broke: Option<str> = match how { .Broke(code) => .Some(wire_words(code, true, up.error())), _ => .None }
     let text = std.bytes.Bytes.new()
     let now = gateway.seam.now_ns()
