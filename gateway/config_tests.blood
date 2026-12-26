@@ -307,6 +307,40 @@ test "in-flight tracking updates the active provider without resetting its start
     }
 }
 
+test "a refused token that gets renewed does not count as a failure" {
+    let of = std.bytes.of_str(PLAIN)
+    let s = settings.Settings.parse(of)?
+    let far = "2099-01-01T00:00:00Z"
+    let first = holder("one", far)?
+    let fresh = holder("two", far)?
+    provide { std.sys.Host, gateway.Desk.Live(of, s, "") } {
+        let now = gateway.seam.now_ns()
+        let (seats, states) = gateway.everyone([(first.clone(), 1)], accounts.Folder.at("/auth"), s)
+        gateway.Desk.seat_all(seats, states, now)
+        let ask = router.Ask { request: router.session.Request { headers: [], body: std.bytes.of_str("{\"input\":\"hi\"}"), format: "openai-response", caller_scope: "me" }, model: "gpt-6.1-sol", providers: ["codex"] }
+        let (run, step, who) = gateway.Desk.begin(move ask, true, now)
+        assert step is .Send { .. }
+        let refused = router.Report { failure: .Some(router.failure.Failure { status: 401, text: "unauthorized" }) }
+        let next = gateway.Desk.report(mut run, refused, who, true, now)
+        assert next is .Refresh { .. }
+        assert gateway.Desk.live("a.json").failed == 0 && gateway.Desk.live("a.json").success == 0
+        let retry = gateway.Desk.refreshed(mut run, "a.json", gateway.marks_of(fresh, 2), gateway.renewal_of(fresh), now + 1_000_000)
+        assert retry is .Send { .. }
+        let done = gateway.Desk.report(mut run, router.Report {}, who, true, now + 2_000_000)
+        assert done is .Done
+        let live = gateway.Desk.live("a.json")
+        assert live.success == 1 && live.failed == 0
+        // If renewal fails instead, the held 401 does count as a failure.
+        let ask2 = router.Ask { request: router.session.Request { headers: [], body: std.bytes.of_str("{\"input\":\"hi2\"}"), format: "openai-response", caller_scope: "me" }, model: "gpt-6.1-sol", providers: ["codex"] }
+        let (run2, step2, who2) = gateway.Desk.begin(move ask2, true, now + 3_000_000)
+        assert step2 is .Send { .. }
+        assert gateway.Desk.report(mut run2, refused, who2, true, now + 3_000_000) is .Refresh { .. }
+        assert gateway.Desk.live("a.json").failed == 0
+        let _end = gateway.Desk.not_refreshed(mut run2, who2, router.Token { failure: .Some(router.failure.Failure { status: 400, code: "invalid_grant", text: "bad refresh", refreshed: true }) }, now + 4_000_000)
+        assert gateway.Desk.live("a.json").failed == 1
+    }
+}
+
 priv fn holder(token: str, until: str) -> accounts.Account fails { std.json.Bad } {
     accounts.Account { id: "a.json", provider: .Codex, doc: std.json.Value.parse("{\"type\":\"codex\",\"email\":\"a@example.com\",\"access_token\":\"$token\",\"refresh_token\":\"r\",\"expired\":\"$until\",\"account_id\":\"acct\"}")? }
 }

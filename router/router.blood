@@ -826,23 +826,26 @@ priv fn Router.plain(mut r: Router, run: Run, now: i64) -> Pick {
 pub struct Report { pub failure: Option<router.failure.Failure> = .None, pub ran_as: str = "", pub begun: bool = false }
 
 /// Tells the router how the last `Send` went.
-pub fn Router.report(mut r: Router, mut run: Run, report: Report, now: i64) -> Step {
-    if run.over || run.send.account == "" { return .Done }
+pub fn Router.report(mut r: Router, mut run: Run, report: Report, now: i64) -> Step { r.report_marked(mut run, report, now).0 }
+
+/// Tells the router how the last `Send` went, and whether the outcome counted on the account.
+pub fn Router.report_marked(mut r: Router, mut run: Run, report: Report, now: i64) -> (Step, bool) {
+    if run.over || run.send.account == "" { return (.Done, false) }
     if report.ran_as != "" { run.send.model = report.ran_as.clone() }
     let .Some(f) = report.failure else {
-        r.mark(mut run, .None, .None, false, [], now)
+        let counted = r.mark(mut run, .None, .None, false, [], now)
         run.over = true
-        return .Done
+        return (.Done, counted)
     }
     if report.begun { run.begun = true; return r.judge(mut run, f, now) }
     let (wants, broken) = r.wants_token(mut run, f, now)
-    if broken is .Some(e) { return r.end_round(mut run, e, now) }
+    if broken is .Some(e) { return (r.end_round(mut run, e, now), false) }
     if wants {
         run.held = .Some(f.clone())
         let i = r.still(run) ?? return r.judge(mut run, f, now)
         // Another request already fetched one in place of the token that was refused.
-        if version_seen(run, r.accounts[i]) > run.version { return r.again(mut run, now) }
-        return .Refresh { account: run.send.account.clone() }
+        if version_seen(run, r.accounts[i]) > run.version { return (r.again(mut run, now), false) }
+        return (.Refresh { account: run.send.account.clone() }, false)
     }
     r.judge(mut run, f, now)
 }
@@ -894,28 +897,31 @@ priv fn Router.again(mut r: Router, mut run: Run, now: i64) -> Step {
 pub struct Token { pub until: i64 = 0, pub next: i64 = 0, pub rotated: bool = false, pub failure: Option<router.failure.Failure> = .None, pub quiet: bool = false }
 
 /// The end of a `Refresh`.
-pub fn Router.refreshed(mut r: Router, mut run: Run, token: Token, now: i64) -> Step {
-    if run.over { return .Done }
+pub fn Router.refreshed(mut r: Router, mut run: Run, token: Token, now: i64) -> Step { r.refreshed_marked(mut run, token, now).0 }
+
+/// The end of a `Refresh`, and whether the held failure counted on the account.
+pub fn Router.refreshed_marked(mut r: Router, mut run: Run, token: Token, now: i64) -> (Step, bool) {
+    if run.over { return (.Done, false) }
     // The account was removed meanwhile, or is another provider's now. Whatever became of the old one's token says
     // nothing about it.
     let .Some(i) = r.still(run) else {
-        let f = run.held.clone() ?? return .Done
+        let f = run.held.clone() ?? return (.Done, false)
         run.held = .None
         return r.judge(mut run, f, now)
     }
     if token.failure is .None && !token.quiet {
         // Another request that waited for the same refresh has told already.
-        if version_seen(run, r.accounts[i]) > run.version { return r.again(mut run, now) }
+        if version_seen(run, r.accounts[i]) > run.version { return (r.again(mut run, now), false) }
         let main = run.ask.by_main && r.accounts[i].main is .Some(_)
         r.token(run.send.account, router.account.Renewal { until: token.until, next: token.next, rotated: token.rotated, token: !main, main: if main { .Some(token.until) } else { .None } }, now)
-        return r.again(mut run, now)
+        return (r.again(mut run, now), false)
     }
     if token.quiet { r.accounts[i].refresh_at = router.account.later(r.accounts[i].refresh_at, router.account.later(token.next, now + router.account.SECOND)); r.look_at(i, now) }
     if token.failure is .Some(why) {
         if !token.quiet { r.no_token(run.send.account, why, now) }
         if run.send.provider == GOOGLE && why.code == router.fault.GRANT_GONE { run.free = !run.marks.bound && !run.marks.signed }
     }
-    let f = run.held.clone() ?? return .Done
+    let f = run.held.clone() ?? return (.Done, false)
     run.held = .None
     r.judge(mut run, f, now)
 }
@@ -941,23 +947,26 @@ pub fn Router.token(mut r: Router, account: str, t: router.account.Renewal, now:
 
 priv fn refusal(run: Run, f: router.failure.Failure, now: i64) -> router.refusal.Refusal { router.refusal.Refusal { kind: .Provider, failure: f.clone(), provider: run.send.provider.clone() } }
 
-/// Records an outcome on the account and on the conversation.
-priv fn Router.mark(mut r: Router, mut run: Run, fault: Option<router.fault.Fault>, retry_after: Option<i64>, whole: bool, headers: Vec<router.text.Header>, now: i64) {
+/// Records an outcome on the account and on the conversation. True when it counted on the account.
+priv fn Router.mark(mut r: Router, mut run: Run, fault: Option<router.fault.Fault>, retry_after: Option<i64>, whole: bool, headers: Vec<router.text.Header>, now: i64) -> bool {
+    let counted = false
     if r.at(run.send.account) is .Some(i) {
         let on = r.accounts[i].runs_on()
         if run.version < version_seen(run, r.accounts[i]) {
             // An answer to a token since replaced says nothing, unless Google refused the account itself.
             let about_account = on == GOOGLE && r.accounts[i].can_refresh && run.grant == r.accounts[i].grant && (match fault { .Some(f) => f.terms() || router.google.validation(f.status, f.code, f.message), .None => false })
-            if !about_account { return }
+            if !about_account { return false }
         }
         router.recovery.overtaken(mut r.checks, run.send.account)
         let p = r.policy(r.accounts[i])
         let was_blocked = !r.config.sticky && r.accounts[i].block("", false, now).blocked()
         let o = router.account.Outcome { model: run.send.model.clone(), fault: fault.clone(), retry_after, whole, seq: run.send.attempt, signals: router.failure.rejected_signals(run.send.provider, headers), main: run.ask.by_main }
-        if !r.accounts[i].record_outcome(move o, p, r.clock, now) { return }
+        if !r.accounts[i].record_outcome(move o, p, r.clock, now) { return false }
+        counted = true
         if !r.config.sticky { r.look(on, run.send.account, if whole || was_blocked != r.accounts[i].block("", false, now).blocked() { "" } else { router.model.key(run.send.model) }, now) }
     }
     if r.config.sticky && !run.ask.count { r.affinity.settle(mut run.thread, run.ask.request, run.send.account, run.send.provider, fault, now) }
+    counted
 }
 
 /// Google asks for a longer wait than any request will sit through.
@@ -1001,7 +1010,7 @@ pub fn Router.tested(mut r: Router, account: str, model: str, seq: u64, failure:
 }
 
 /// Decides what a failure means for the request, the account and the conversation.
-priv fn Router.judge(mut r: Router, mut run: Run, f: router.failure.Failure, now: i64) -> Step {
+priv fn Router.judge(mut r: Router, mut run: Run, f: router.failure.Failure, now: i64) -> (Step, bool) {
     let on = run.send.provider.clone()
     let id = run.send.account.clone()
     let long = on == GOOGLE && (f.retry_after ?? 0) > LONG_WAIT
@@ -1012,19 +1021,20 @@ priv fn Router.judge(mut r: Router, mut run: Run, f: router.failure.Failure, now
     if run.renewed && !f.inside { if run.before is .Some(b) { if b.failure.inside { e.failure.inside = true; e.bare = true } } }
     e.go_on = rule is .Some(_) && !stops && ((on == GOOGLE && router.google.may_continue(f)) || (!f.stop && !final_for(on, f, false)))
     let neutral = fault.code != router.fault.FORCED && ((run.ask.count && no_counting(f, run.send.model)) || (run.ask.compact && !run.ask.stream && no_compacting(f, fault)))
-    if !neutral && !local { r.mark(mut run, .Some(fault), f.retry_after, whole, f.headers, now) }
+    let counted = false
+    if !neutral && !local { counted = r.mark(mut run, .Some(fault), f.retry_after, whole, f.headers, now) }
     if !neutral { if f.retry_after is .Some(d) { if d > 0 { e.until = router.account.plus(now, d) } } }
-    if run.begun { return stop(mut run, e) }
+    if run.begun { return (stop(mut run, e), counted) }
     let ends = e.stops() || final_for(on, f, e.go_on) || stops
     if ends || (!e.go_on && rule is .None && invalid(e)) { e.failure.inside = false; e.bare = false }
     if f.sent { keep(mut run.upstream, e) } else if run.before is .Some(b) { keep(mut run.upstream, b) }
-    if ends { e.stop = true; return r.end_round(mut run, e, now) }
+    if ends { e.stop = true; return (r.end_round(mut run, e, now), counted) }
     if rule is .None {
         let compact_fault = run.ask.compact && !run.ask.stream && !scoped && !specific(f) && (router.fault.request_fault(f.status, f.shown()) || f.status == 400 || f.status == 404 || f.status == 405 || f.status == 409 || f.status == 413 || f.status == 422 || f.status == 501)
-        if compact_fault || invalid(e) { return r.end_round(mut run, e, now) }
+        if compact_fault || invalid(e) { return (r.end_round(mut run, e, now), counted) }
     }
     run.last = .Some(e)
-    r.next(mut run, now)
+    (r.next(mut run, now), counted)
 }
 
 priv fn ruled(f: router.fault.Fault, rule: Option<router.rule.Action>) -> str {

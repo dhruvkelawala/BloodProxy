@@ -890,6 +890,10 @@ def in_flight_follows_fallback_provider(p):
         stats = json.loads(p.call("GET", "/v8/management/observability/requests/in-flight", headers=ADMIN)["body"])
         r = ans.result()
     return [{"status": [r["status"], stats["in_flight"], stats["by_provider"]]}]
+@scene(logins=(("claude-a", "claude"), ("codex-a", "codex")), only=("client",))
+def refused_token_renewal_not_counted_as_failure(p):
+    p.world.tokens.clear()
+    return [claude(p), codex(p), account_state(p, "name", "success", "failed", "status")]
 ADMIN = {"authorization": "Bearer admin-key", "content-type": "application/json"}
 # The page a provider sends the browser back to has no key to show.
 @scene(only=("client",))
