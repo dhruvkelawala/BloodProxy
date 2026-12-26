@@ -53,6 +53,8 @@ priv struct Book {
     unsaved: Vec<Unsaved> = []
     /// Finished sign-ins that the disk wouldn't take.
     homeless: Waiting<Homeless> = Waiting {}
+    /// The latest of those that were saved after all, by `login_key`, with the account that each became.
+    housed: Vec<(str, str)> = []
     blocks: Vec<Block> = []
     /// When each Claude account's access token runs out, by the steady clock, as it looked when the token was first
     /// seen here. And when a token whose answer was lost may have its last try. Whoever sets the clock changes neither.
@@ -564,6 +566,25 @@ pub fn Keeper.save_login(k: Keeper, fresh: Account) -> Saved needs { std.sys.Fs,
     match done { .Ok(s) => s.clone(), .Err(e) => fail e.clone() }
 }
 
+/// What a finished sign-in goes by, for `became`. It gives nothing away.
+pub fn login_key(a: Account) -> str { hash_hex(mark_of(a.doc, a.provider)) }
+/// What has become of a sign-in that the disk wouldn't take.
+pub enum Became {
+    Waits,
+    /// It's in this account's file.
+    Saved(str),
+    /// A newer one, or the owner, has taken its place. It won't be saved.
+    Replaced,
+}
+pub fn Keeper.became(k: Keeper, key: str) -> Became {
+    k.book.with_mutex({ mut b =>
+        if b.homeless.all().any({ h => login_key(h.login) == key }) { Became.Waits }
+        else { match b.housed.find_index({ x => x.0 == key }) { .Some(i) => .Saved(b.housed[i].1.clone()), .None => .Replaced } }
+    })
+}
+/// More than anybody waits to hear of at once.
+const MOST_HOUSED: u64 = 64
+
 /// Whether two sign-ins are for one account. The owner may have named the file of one of them.
 priv fn is_same_login(a: Account, b: Account) -> bool {
     if !(a.provider == b.provider) { return false }
@@ -595,7 +616,11 @@ priv fn Keeper.house_one(k: Keeper, number: u64, only: Option<Provider>) needs {
     // Google may have to be asked whose an old file is, and it can be out of reach.
     let waits = done is .Err(.Disk(_)) || done is .Err(.Wire(_))
     let now = steady_ms()
-    k.book.with_mutex({ mut b => b.homeless.written(number, !waits, now); if !waits { b.behind = true } })
+    k.book.with_mutex({ mut b =>
+        b.homeless.written(number, !waits, now)
+        if !waits { b.behind = true }
+        if done is .Ok(.Some(s)) { if b.housed.len() >= MOST_HOUSED { b.housed = b.housed.slice(1, b.housed.len()) }; b.housed.push((login_key(h.login), s.account.id.clone())) }
+    })
 }
 
 priv fn is_of(p: Provider, only: Option<Provider>) -> bool { match only { .Some(x) => x == p, .None => true } }

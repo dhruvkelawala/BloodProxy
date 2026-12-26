@@ -25,6 +25,8 @@ pub struct Session {
     working: bool = false
     /// The account is being saved, and nothing can stop that now.
     saving: bool = false
+    /// The disk wouldn't take it yet. This is what `accounts` knows it by.
+    late: str = ""
     came: Option<accounts.Callback> = .None
     target: Option<Target> = .None
     outcome: Option<Outcome> = .None
@@ -181,6 +183,10 @@ priv fn auth_url(d: Dashboard, k: accounts.Keeper, r: Request, s: Seat) -> Respo
     reply(200, obj(out))
 }
 
+const NOT_SAVED_YET: str = "signed in, but the account folder can't be written. The account is kept in memory and saved as soon as it can, so make room and don't stop the proxy"
+/// Why a sign-in that waited for the disk came to nothing.
+const REPLACED: str = "a newer sign-in to this account, or a change to its file, took this one's place before it could be saved"
+
 priv fn status_error(status: u32, why: str) -> Response { reply(status, obj([("status", text("error")), ("error", text(why))])) }
 
 priv fn sign_in_status(d: Dashboard, k: accounts.Keeper, r: Request, s: Seat) -> Response needs { Traffic } {
@@ -189,6 +195,7 @@ priv fn sign_in_status(d: Dashboard, k: accounts.Keeper, r: Request, s: Seat) ->
     if !state_ok(state) { return status_error(400, "invalid state") }
     let .Some(x) = find_session(d, state, s.now) else { return status_error(200, "unknown or expired state") }
     if x.status != "" { return status_error(200, x.status) }
+    if x.late != "" { return reply(200, obj([("status", text("wait")), ("pending", text("save")), ("message", text(NOT_SAVED_YET))])) }
     if !x.done { return reply(200, obj([("status", text("wait"))])) }
     let out: Vec<(str, std.json.Value)> = [("status", text("ok"))]
     if x.outcome is .Some(o) {
@@ -282,14 +289,26 @@ priv fn browser_back(d: Dashboard, name: str, r: Request, now: i64) -> Response 
     Response { status: 200, headers: [accounts.head("Content-Type", "text/html; charset=utf-8")], body: std.bytes.of_str(THANKS) }
 }
 
-/// Changes a sign-in, if it's still there and still waiting.
-priv fn settle_session(d: Dashboard, state: str, now: i64, status: str, outcome: Option<Outcome>) -> u32 {
+/// Leaves a sign-in waiting for the disk, however long that takes. Answers its port, which nobody needs any more.
+priv fn hold_session(d: Dashboard, state: str, key: str) -> u32 {
+    d.logins.with_mutex({ mut all =>
+        match all.find_index({ s => s.login.state == state && !s.done }) { .Some(i) => { all[i].late = key.clone(); let p = all[i].port; all[i].port = 0; p }, .None => 0u32 }
+    })
+}
+
+/// Takes a sign-in on that waited for the disk. Of several who try, one gets it.
+priv fn claim_late(d: Dashboard, state: str) -> bool {
+    d.logins.with_mutex({ mut all => match all.find_index({ s => s.login.state == state && s.late != "" }) { .Some(i) => { all[i].late = ""; true }, .None => false } })
+}
+
+/// Changes a sign-in, if it's still there and still waiting. One that worked is known for `life` longer.
+priv fn settle_session(d: Dashboard, state: str, now: i64, status: str, outcome: Option<Outcome>, life: i64 = DONE_LIFE) -> u32 {
     d.logins.with_mutex({ mut all =>
         match all.find_index({ s => s.login.state == state && !s.done }) {
             .Some(i) => {
                 all[i].status = status.clone()
                 all[i].saving = false
-                if status == "" { all[i].done = true; all[i].until = now + DONE_LIFE } else { all[i].until = now + SESSION_LIFE }
+                if status == "" { all[i].done = true; all[i].until = now + life } else { all[i].until = now + SESSION_LIFE }
                 all[i].outcome = outcome.clone()
                 let p = all[i].port
                 all[i].port = 0
@@ -311,9 +330,25 @@ priv fn take_ready(d: Dashboard) -> Option<Session> {
 }
 /// Trades one code for tokens and saves the account, if a code has come. The provider may take long, so
 /// several threads may do this, each with a sign-in of its own.
-pub fn Dashboard.finish_next(d: Dashboard, k: accounts.Keeper) -> bool needs { Needs } { match take_ready(d) { .Some(s) => { finish_sign_in(d, k, s); true }, .None => false } }
-/// Whether a sign-in's code is being traded, which works only once.
-pub fn Dashboard.at_stake(d: Dashboard) -> bool { d.logins.with_mutex({ mut all => all.any({ s => s.working && s.waits() }) }) }
+pub fn Dashboard.finish_next(d: Dashboard, k: accounts.Keeper) -> bool needs { Needs } {
+    finish_late(d, k)
+    match take_ready(d) { .Some(s) => { finish_sign_in(d, k, s); true }, .None => false }
+}
+/// Whether a sign-in's code is being traded, which works only once. One that waits for the disk is the keeper's.
+pub fn Dashboard.at_stake(d: Dashboard) -> bool { d.logins.with_mutex({ mut all => all.any({ s => s.working && s.waits() && s.late == "" }) }) }
+
+/// Tells the sign-ins that waited for the disk what came of them.
+priv fn finish_late(d: Dashboard, k: accounts.Keeper) needs { Needs } {
+    for s in d.logins.with_mutex({ mut all => let late: Vec<Session> = [s.clone() for s in all if s.late != "" && s.waits()]; late }) {
+        let state = s.login.state.clone()
+        let end = k.became(s.late)
+        if end is .Waits || !claim_late(d, state) { continue }
+        // Nobody may be looking just then, so it's known for longer than others.
+        let _ = match end { .Saved(id) => settle_session(d, state, accounts.now_ms(), "", s.shown(adopt(k, s, id)), SESSION_LIFE), _ => settle_session(d, state, accounts.now_ms(), REPLACED, .None) }
+    }
+}
+/// The page follows only some of them any further.
+priv fn Session.shown(s: Session, o: Outcome) -> Option<Outcome> { if s.target is .None && !(s.login.provider is .Codex) { .None } else { .Some(o.clone()) } }
 
 /// The part of `tend` that never waits for a provider: open ports, and sign-ins whose time is up.
 pub fn Dashboard.mind(d: Dashboard) -> i64 needs { Ports, std.sys.Clock } {
@@ -343,7 +378,11 @@ priv fn finish_sign_in(d: Dashboard, k: accounts.Keeper, s: Session) needs { Nee
     // Anthropic's page shows `code#state` to copy.
     if s.login.provider is .Claude { came.code = came.code.split("#")[0].clone() }
     let end = exchange_and_save(d, k, s, came)
-    let port = match end { .Ok(o) => settle_session(d, state, accounts.now_ms(), "", if s.target is .None && !(s.login.provider is .Codex) { .None } else { .Some(o.clone()) }), .Err(why) => { Notes.warn("${s.login.provider.label()} sign-in: $why"); settle_session(d, state, accounts.now_ms(), why, .None) } }
+    let port = match end {
+        .Saved(o) => settle_session(d, state, accounts.now_ms(), "", s.shown(o)),
+        .Late(key) => hold_session(d, state, key),
+        .Failed(why) => { Notes.warn("${s.login.provider.label()} sign-in: $why"); settle_session(d, state, accounts.now_ms(), why, .None) },
+    }
     if port != 0 { Ports.close(port) }
 }
 
@@ -363,25 +402,31 @@ priv fn failure_text(p: accounts.Provider, e: accounts.LoginError) -> str {
     }
 }
 
-priv fn exchange_and_save(d: Dashboard, k: accounts.Keeper, s: Session, came: accounts.Callback) -> Result<Outcome, str> needs { Needs } {
+priv enum End { Saved(Outcome), Late(str), Failed(str) }
+priv fn exchange_and_save(d: Dashboard, k: accounts.Keeper, s: Session, came: accounts.Callback) -> End needs { Needs } {
     let p = s.login.provider
-    let fresh = s.login.finish(came) catch { e => return .Err(failure_text(p, e)) }
+    let fresh = s.login.finish(came) catch { e => return .Failed(failure_text(p, e)) }
     if s.target is .Some(t) {
-        if !is_target(t, fresh) { return .Err("Authenticated account does not match target credential") }
+        if !is_target(t, fresh) { return .Failed("Authenticated account does not match target credential") }
         fresh.id = t.id.clone()
     }
     // From here on it can't be cancelled; if it already was, nothing is saved.
     let claimed = d.logins.with_mutex({ mut all => match all.find_index({ x => x.login.state == s.login.state && x.waits() }) { .Some(i) => { all[i].saving = true; true }, .None => false } })
-    if !claimed { return .Err("cancelled") }
-    let kept = try k.save_login(fresh)
-    let saved = match kept { .Ok(x) => x.account.clone(), .Err(e) => { if e is .Disk(_) { Notes.warn("a ${p.label()} sign-in couldn't be saved. It's kept in memory and saved as soon as the disk takes it, so don't stop the proxy before then") }; return .Err(failure_text(p, e)) } }
-    let out = Outcome { id: saved.id.clone() }
-    settle(k)
-    match k.get(saved.id) {
-        .None => out.adopt_error = "Credential saved to storage, but was not registered in active runtime",
-        .Some(live) => if s.target is .Some(t) { if t.verify { if (try verify_account(k, live, t.model)) is .Err(e) { out.verify_error = shown_about(saved, e.message) } } },
+    if !claimed { return .Failed("cancelled") }
+    match try k.save_login(fresh) {
+        .Ok(x) => .Saved(adopt(k, s, x.account.id)),
+        .Err(.Disk(_)) => { Notes.warn("a ${p.label()} sign-in couldn't be saved. It's kept in memory and saved as soon as the disk takes it, so don't stop the proxy before then"); .Late(accounts.login_key(fresh)) },
+        .Err(e) => .Failed(failure_text(p, e)),
     }
-    .Ok(out)
+}
+
+/// Puts an account that has just been saved to work, and tries it if the owner wanted that.
+priv fn adopt(k: accounts.Keeper, s: Session, id: str) -> Outcome needs { Needs } {
+    let out = Outcome { id: id.clone() }
+    settle(k)
+    let .Some(a) = k.get(id) else { out.adopt_error = "Credential saved to storage, but was not registered in active runtime"; return out }
+    if s.target is .Some(t) { if t.verify { if (try verify_account(k, a, t.model)) is .Err(e) { out.verify_error = shown_about(a, e.message) } } }
+    out
 }
 
 /// Whether a sign-in is for the account it was meant for.

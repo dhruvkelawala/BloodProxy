@@ -811,3 +811,49 @@ test "an account that goes on without its file is listed, with what's wrong with
         assert d.answer(k, ask("DELETE", "/v8/management/credentials?name=$CLAUDE")).status == 200 && k.get(CLAUDE) is .None
     }? }
 }
+
+/// A provider that gives every sign-in tokens of its own.
+layer Numbered: accounts.Wire needs { accounts.Wire, Stage } {
+    fn send(req: accounts.Request) -> accounts.Response fails { accounts.WireError } { let r = accounts.Wire.send(req)?; r.body = r.body.replace("ref-c-secret", "ref-c-secret-${Stage.look().asked.len()}"); r }
+}
+/// Everything the disk has now, so that it's full.
+priv fn no_room() needs { std.sim.Disk } { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 }) }
+priv fn room() needs { std.sim.Disk } { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 }) }
+/// Signs in to Codex and answers what the page asks after it by.
+priv fn signed_in(d: dashboard.Dashboard, k: accounts.Keeper, more: str = "") -> str needs { dashboard.Needs } {
+    let state = part(d.answer(k, ask("GET", "/v8/management/oauth/auth-url?provider=codex$more")), "state")
+    let _ = d.answer(k, ask("GET", "/codex/callback?code=code-secret&state=$state", "", ""))
+    for _i in 0..3 { let _ = d.tend(k) }
+    state
+}
+priv fn state_of(d: dashboard.Dashboard, k: accounts.Keeper, state: str) -> dashboard.Response needs { dashboard.Needs } { d.answer(k, ask("GET", "/v8/management/oauth/status?state=$state")) }
+
+test "a sign-in that the disk took late says that it waits, and in the end what became of it" {
+    for how in ["saved", "a later one", "an upload"] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live, std.tasks.PoolTasks, Dialled, Stage.At(NOON), Provider, accounts.Power.Always, Busy, Few, Parrot, Written, Doors, Files, dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } { provide { Numbered } { staged() { d, k =>
+            no_room()
+            let first = signed_in(d, k)
+            let waits = state_of(d, k, first)
+            assert part(waits, "status") == "wait" && part(waits, "pending") == "save" && part(waits, "message").contains("don't stop the proxy") && !gives_away(whole(waits))
+            assert k.only_here().len() == 1 && !d.at_stake() && k.all().len() == 2
+            // It can't be cancelled any more, and waits for as long as it takes.
+            assert said(d.answer(k, ask("DELETE", "/v8/management/oauth/session?state=$first"))).contains("\"cancelled\":false")
+            for _i in 0..4 { Stage.tick(1_200_000); let _ = k.tend(); let _ = d.tend(k); assert part(state_of(d, k, first), "pending") == "save" }
+            let second = if how == "a later one" { signed_in(d, k) } else { "" }
+            room()
+            let id = k.only_here()[0].clone()
+            if how == "an upload" { assert d.answer(k, ask("POST", "/v8/management/credentials?name=$id", "{\"type\":\"codex\",\"access_token\":\"x\",\"refresh_token\":\"y\"}")).status == 200 }
+            Stage.tick(31_000)
+            let _ = k.tend()
+            let _ = d.tend(k)
+            assert k.only_here().len() == 0 && k.get(id).is_some()
+            let end = state_of(d, k, first)
+            if how == "saved" { assert part(end, "status") == "ok" && part(end, "auth_id") == id && said(end).contains("\"adopted\":true") }
+            else { assert part(end, "status") == "error" && part(end, "error").contains("took this one's place") }
+            if how == "a later one" { assert part(state_of(d, k, second), "status") == "ok" && k.get(id) is .Some(a) && a.refresh_token() == "ref-c-secret-2" }
+            Stage.tick(600_000)
+            assert part(state_of(d, k, first), "error") != "unknown or expired state"
+            for n in Stage.look().notes { assert !gives_away(n) }
+        }? } }
+    }
+}
