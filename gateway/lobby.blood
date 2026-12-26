@@ -209,10 +209,8 @@ priv fn Guest.pack(mut g: Guest, broken: u32, unread: bool, now_ns: i64) -> Parc
 }
 
 /// Takes a parcel apart.
-fn Parcel.visit(move p: Parcel) -> Visit needs { pipe.Bridge } {
-    let name: [u8; 64] = [0; 64]
-    let n = pipe.Bridge.peer(p.fd, mut name).to_u64()
-    let peer = std.text.from_utf8_lossy(name[0..std.num.min(n, 64)])
+fn Parcel.visit(move p: Parcel) -> Visit needs { std.os.Libc, pipe.Bridge } {
+    let peer = pipe.sockets.peer(p.fd)
     let v = Visit { fd: p.fd, peer, method: "GET", target: "/", headers: [], body: [], modern: true, keep: false, broken: p.broken, unread: p.unread, at_ns: p.at_ns }
     if p.head.len() == 0 { return v }
     let h = p.head[0]
@@ -251,6 +249,7 @@ priv fn turned_away(g: Guest) -> bool needs { Desk } {
 /// with somebody free. So the workers in use are about as many as the requests at once, and the rest, most of
 /// them, never hold a request's memory at all. What no group can take waits for the others.
 pub struct Line {
+    bell: pipe.sockets.Bell = pipe.sockets.Bell {}
     groups: Vec<Group>
     far: std.sync.Channel<Parcel>
     /// Connections that are with a worker, or on their way to one or back.
@@ -318,12 +317,12 @@ const AT_ONCE: u64 = 8_192
 /// have to grow to the size of such a request.
 ///
 /// Nobody is overtaken: while a request waits for a worker, this one goes back to be behind it.
-fn next_at_once(fd: i32, mut rest: Vec<u8>, asked: u64, line: Line) -> Option<Parcel> needs { Desk, Front, pipe.Bridge, std.sys.Clock } {
+fn next_at_once(fd: i32, mut rest: Vec<u8>, asked: u64, line: Line) -> Option<Parcel> needs { Desk, Front, pipe.Bridge, std.os.Libc, pipe.sockets.Socket, std.sys.Clock } {
     if asked > AT_ONCE || line.far.len() > 0 { return .None }
     if rest.len() == 0 {
         if pipe.Bridge.wait_readable(fd, STAYS_MS) != 1 { return .None }
         let buf: [u8; 8_192] = [0; 8_192]
-        let n = pipe.Bridge.take(fd, mut buf)
+        let n = pipe.sockets.take(fd, mut buf)
         // The end of a connection can be read again, and the lobby knows what to do about it.
         if n <= 0 { return .None }
         rest = buf[0..n.to_u64()].to_vec()
@@ -339,9 +338,9 @@ fn next_at_once(fd: i32, mut rest: Vec<u8>, asked: u64, line: Line) -> Option<Pa
 
 /// Runs until the proxy stops. `out` takes the requests; it's closed at the end, which sends the workers
 /// home.
-pub fn lobby(listener: i32, out: Line) needs { Desk, Front, pipe.Bridge, std.sys.Clock } {
+pub fn lobby(listener: i32, out: Line) needs { Desk, Front, pipe.Bridge, std.os.Libc, pipe.sockets.Socket, std.sys.Clock } {
     let guests: Vec<Guest> = []
-    let ready: Vec<u8> = []
+    let fds: Vec<std.os.PollFd> = []
     let buf: [u8; 65_536] = [0; 65_536]
     let plan = Desk.plan()
     let planned = 0i64
@@ -354,16 +353,16 @@ pub fn lobby(listener: i32, out: Line) needs { Desk, Front, pipe.Bridge, std.sys
             let _ = out.out.fetch_sub(1, .SeqCst)
             let now = accounts.steady_ms()
             if b.keep { let g = guest(b.fd, b.rest, now); g.cleared = b.cleared; guests.push(g) }
-            else { pipe.Bridge.say_done(b.fd); let g = guest(b.fd, [], now); g.phase = .Parting; guests.push(g) }
+            else { pipe.sockets.say_done(b.fd); let g = guest(b.fd, [], now); g.phase = .Parting; guests.push(g) }
         }
         if door < 0 && guests.len() == 0 && out.out.load(.SeqCst) == 0 { Front.stop(std.sys.Clock.now()); break }
-        let fds: Vec<i32> = [door]
-        for g in guests { fds.push(g.fd) }
-        ready.clear()
-        for _f in fds { ready.push(0) }
+        fds.clear()
+        fds.push(pipe.sockets.watch(door))
+        for g in guests { fds.push(pipe.sockets.watch(g.fd)) }
+        fds.push(pipe.sockets.watch(out.bell.reader))
         // Requests that came along with the last one are waiting already.
         let waiting = guests.any({ g => g.rx.len() > 0 && g.phase is .Idle })
-        let _ = pipe.Bridge.poll(fds, mut ready.items.slice_mut(0, fds.len()), if waiting { 0 } else { 250 })
+        pipe.sockets.wait(mut fds.items.slice_mut(0, fds.len()), if waiting { 0 } else { 250 })
         let now = accounts.steady_ms()
         if now - planned > 500 { plan = Desk.plan(); planned = now }
         let all = std.mem.replace(mut guests, [])
@@ -372,10 +371,10 @@ pub fn lobby(listener: i32, out: Line) needs { Desk, Front, pipe.Bridge, std.sys
             i += 1
             let one = move g
             // Nobody is hung up on who may be about to ask. An answer from here is the last on its connection.
-            if door < 0 && one.phase is .Idle && one.rx.len() == 0 && ready[i] == 0 && now - one.since > LAST_WORD_MS { pipe.Bridge.hang_up(one.fd); continue }
-            if attend(mut one, ready[i] == 1, mut buf, plan.max_body, now, out) { guests.push(move one) }
+            if door < 0 && one.phase is .Idle && one.rx.len() == 0 && fds[i].revents == 0 && now - one.since > LAST_WORD_MS { pipe.sockets.hang_up(one.fd); continue }
+            if attend(mut one, fds[i].revents != 0, mut buf, plan.max_body, now, out) { guests.push(move one) }
         }
-        if ready[0] == 1 {
+        if fds[0].revents != 0 {
             for _n in 0..256u64 {
                 let fd = pipe.Bridge.accept(door)
                 if fd < 0 { break }
@@ -386,30 +385,30 @@ pub fn lobby(listener: i32, out: Line) needs { Desk, Front, pipe.Bridge, std.sys
             let at: u64 = 0
             for i in 1..guests.len() { if guests[i].since < guests[at].since { at = i } }
             let fd = guests[at].fd
-            pipe.Bridge.hang_up(fd)
+            pipe.sockets.hang_up(fd)
             guests.retain({ g => g.fd != fd })
         }
     }
     // Whoever comes now hears so at once and can try again, instead of waiting for an answer nobody will give.
     pipe.Bridge.shut_door(listener)
-    for b in Front.returned() { pipe.Bridge.hang_up(b.fd) }
-    for g in guests { pipe.Bridge.hang_up(g.fd) }
+    for b in Front.returned() { pipe.sockets.hang_up(b.fd) }
+    for g in guests { pipe.sockets.hang_up(g.fd) }
     out.close()
 }
 
 /// Reads what a connection has for us. False once it is a worker's, or closed.
-priv fn attend(mut g: Guest, readable: bool, mut buf: [u8; 65_536], max_body: u64, now: i64, out: Line) -> bool needs { Desk, pipe.Bridge, std.sys.Clock } {
+priv fn attend(mut g: Guest, readable: bool, mut buf: [u8; 65_536], max_body: u64, now: i64, out: Line) -> bool needs { Desk, pipe.Bridge, std.os.Libc, pipe.sockets.Socket, std.sys.Clock } {
     // It sends nothing more, but may still be waiting for the answer to what it sent.
     let over = false
     if readable {
         for _n in 0..64u64 {
-            let n = pipe.Bridge.take(g.fd, mut buf)
+            let n = pipe.sockets.take(g.fd, mut buf)
             if n == -1 { break }
             if n == 0 && g.rx.len() > 0 && g.phase != Phase.Parting { over = true; break }
-            if n <= 0 { pipe.Bridge.hang_up(g.fd); return false }
+            if n <= 0 { pipe.sockets.hang_up(g.fd); return false }
             if g.phase is .Parting {
                 g.drained += n.to_u64()
-                if g.drained > MOST_DRAINED { pipe.Bridge.hang_up(g.fd); return false }
+                if g.drained > MOST_DRAINED { pipe.sockets.hang_up(g.fd); return false }
                 continue
             }
             g.since = now
@@ -428,13 +427,13 @@ priv fn attend(mut g: Guest, readable: bool, mut buf: [u8; 65_536], max_body: u6
         .Wait => {
             let quiet = now - g.since
             let late = match g.phase { .Idle => false, .Head => quiet > HEAD_MS, .Body => quiet > BODY_MS, .Parting => quiet > PARTING_MS }
-            if late || over { pipe.Bridge.hang_up(g.fd) }
+            if late || over { pipe.sockets.hang_up(g.fd) }
             !late && !over
         },
-        .Close => { pipe.Bridge.hang_up(g.fd); false },
+        .Close => { pipe.sockets.hang_up(g.fd); false },
         .Ready => { hand_over(g.pack(0, unread, gateway.seam.now_ns()), out); false },
         .Broken(status) => { hand_over(g.pack(status, true, gateway.seam.now_ns()), out); false },
     }
 }
 
-priv fn hand_over(move v: Parcel, out: Line) needs { pipe.Bridge } { let fd = v.fd; pipe.Bridge.in_line(1); let _ = out.out.fetch_add(1, .SeqCst); if !out.put(move v) { let _ = out.out.fetch_sub(1, .SeqCst); pipe.Bridge.in_line(-1); pipe.Bridge.hang_up(fd) } }
+priv fn hand_over(move v: Parcel, out: Line) needs { std.os.Libc, pipe.Bridge } { let fd = v.fd; pipe.Bridge.in_line(1); let _ = out.out.fetch_add(1, .SeqCst); if !out.put(move v) { let _ = out.out.fetch_sub(1, .SeqCst); pipe.Bridge.in_line(-1); pipe.sockets.hang_up(fd) } }

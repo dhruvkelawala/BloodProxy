@@ -18,7 +18,7 @@ priv fn begin_answer(up: pipe.Upstream, listener: i32) -> i32 needs { pipe.Bridg
 }
 
 test "a provider that never answers is given up after an hour, and not before" {
-    provide { std.sys.Net.Live, pipe.Bridge, gateway.Front.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, pipe.Bridge, std.os.Libc, pipe.sockets.Socket, gateway.Front.Live, std.sys.Clock.Test } {
         let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move door)
         std.sys.Net.set_nonblocking(door, true)?
@@ -35,14 +35,14 @@ test "a provider that never answers is given up after an hour, and not before" {
     }
 }
 test "an answer that stops half way is given up an hour after its last byte, with what came" {
-    provide { std.sys.Net.Live, pipe.Bridge, gateway.Front.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, pipe.Bridge, std.os.Libc, pipe.sockets.Socket, gateway.Front.Live, std.sys.Clock.Test } {
         let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move door)
         std.sys.Net.set_nonblocking(door, true)?
         let .Some(up) = ask(std.sys.Net.local_port(door)?) else { assert false; return }
         defer pipe.Upstream.close(move up)
         let fd = begin_answer(up, door.borrow().raw_fd())
-        defer pipe.Bridge.hang_up(fd)
+        defer pipe.sockets.hang_up(fd)
         std.sys.Clock.Test.set_step(std.time.millis(240_000))
         let began = std.sys.Clock.now()
         let out = gateway.Out.to(-1)
@@ -54,14 +54,14 @@ test "an answer that stops half way is given up an hour after its last byte, wit
 test "a stream that goes silent is given up too" {
     let file = std.bytes.of_str("config-version: 8\n")
     let s = settings.Settings.parse(file)?
-    provide { std.sys.Net.Live, pipe.Bridge, gateway.Front.Live, std.sys.Clock.Test, gateway.Desk.Live(file, s, "") } {
+    provide { std.sys.Net.Live, pipe.Bridge, std.os.Libc, pipe.sockets.Socket, gateway.Front.Live, std.sys.Clock.Test, gateway.Desk.Live(file, s, "") } {
         let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move door)
         std.sys.Net.set_nonblocking(door, true)?
         let .Some(up) = ask(std.sys.Net.local_port(door)?) else { assert false; return }
         defer pipe.Upstream.close(move up)
         let fd = begin_answer(up, door.borrow().raw_fd())
-        defer pipe.Bridge.hang_up(fd)
+        defer pipe.sockets.hang_up(fd)
         std.sys.Clock.Test.set_step(std.time.millis(240_000))
         let began = std.sys.Clock.now()
         let out = gateway.Out.to(-1)
@@ -85,7 +85,7 @@ layer NoLog: gateway.Log {
 }
 /// The provider of an answer in two parts: the first pauses, and what comes for the second is a refusal that
 /// stops half way. Counts how often it was asked.
-priv fn pause_and_stall(listener: i32, asked: std.sync.Atomic<u64>, over: std.sync.Atomic<u64>) needs { pipe.Bridge } {
+priv fn pause_and_stall(listener: i32, asked: std.sync.Atomic<u64>, over: std.sync.Atomic<u64>) needs { pipe.Bridge, std.os.Libc } {
     let paused: str = "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"one\"}]},\"finishReason\":\"CONTINUATION\",\"continuationToken\":\"t\"}]}}\n\n"
     let open: Vec<i32> = []
     while over.load(.SeqCst) == 0 {
@@ -95,12 +95,12 @@ priv fn pause_and_stall(listener: i32, asked: std.sync.Atomic<u64>, over: std.sy
         let n = asked.fetch_add(1, .SeqCst)
         let _ = pipe.Bridge.put(fd, if n == 0 { "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${paused.len()}\r\nConnection: close\r\n\r\n$paused" } else { "HTTP/1.1 503 Busy\r\nContent-Length: 100\r\n\r\n{\"error\":" }, 1_000)
     }
-    for fd in open { pipe.Bridge.hang_up(fd) }
+    for fd in open { pipe.sockets.hang_up(fd) }
 }
 test "a later part whose refusal goes silent ends the answer after one hour, and isn't asked for again" {
     let file = std.bytes.of_str("config-version: 8\n")
     let s = settings.Settings.parse(file)?
-    provide { std.sys.Net.Live, pipe.Bridge, gateway.Front.Live, std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Live, std.tasks.PoolTasks, accounts.Power.Always, NoWire, NoLog, gateway.Desk.Live(file, s, "") } {
+    provide { std.sys.Net.Live, pipe.Bridge, std.os.Libc, pipe.sockets.Socket, gateway.Front.Live, std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Live, std.tasks.PoolTasks, accounts.Power.Always, NoWire, NoLog, gateway.Desk.Live(file, s, "") } {
         std.sys.Fs.make_dir_all("/auth")?
         let k = accounts.Keeper.open("/auth", accounts.Policy {})?
         defer accounts.Keeper.close(move k)

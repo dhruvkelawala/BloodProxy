@@ -68,7 +68,7 @@ fn load(path: str, serves: bool = true) -> Result<Ready, str> needs { std.sys.Fs
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, pipe.Bridge, std.os.Libc, std.sys.ProcSys, Keeping } {
+    provide { std.sys.Host, pipe.Bridge, std.os.Libc, pipe.sockets.Socket, std.sys.ProcSys, Keeping } {
         let asked = read_args(std.os.args())
         if asked.help { say(USAGE); return 0 }
         if asked.version { say("blood-cliproxy $VERSION"); return 0 }
@@ -82,6 +82,7 @@ pub fn main() -> u8 {
         // A worker may block in libcurl and keeps its thread meanwhile, and only a fresh start can ask for
         // more threads. So this comes before anything else.
         if serves { pipe.Bridge.threads((WORKERS + 48).to_u32()) }
+        std.sys.Process.ignore_sigpipe()
         pipe.Bridge.ready()
         let path = if asked.config == "" { "config.yaml" } else { asked.config.clone() }
         let ready = match load(path, asked.words.len() == 0) { .Ok(r) => r, .Err(why) => return complain(why) }
@@ -263,7 +264,7 @@ priv fn listen(s: settings.Settings) -> Result<std.os.Fd, str> needs { std.sys.N
 }
 priv fn kind_name(k: std.sys.IoKind) -> str { match k { .Denied => "not allowed", .Invalid => "no such address", _ => "the system refused" } }
 
-priv fn run(first: Ready) -> u8 needs { std.sys.Host, std.tasks.Tasks, pipe.Bridge, std.os.Libc, Keeping } {
+priv fn run(first: Ready) -> u8 needs { std.sys.Host, std.tasks.Tasks, pipe.Bridge, std.os.Libc, pipe.sockets.Socket, std.sys.ProcSys, Keeping } {
     let r = match settle_config(first) { .Ok(x) => x, .Err(why) => return complain(why) }
     let s = r.settings.clone()
     accounts.make_private_dir(r.auth_dir) catch { std.sys.IoError { .. } => return complain("can't make ${r.auth_dir}") }
@@ -294,7 +295,7 @@ priv fn crew(n: u64, from: u64, line: Line, d: dashboard.Dashboard, k: accounts.
     std.tasks.for_n_unordered(n, n) { i => worker(line, from + i, d, k) }
 }
 
-priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener: std.os.Fd, inherited: Inherited) -> u8 needs { Around, std.os.Libc, Keeping, dashboard.Needs } {
+priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener: std.os.Fd, inherited: Inherited) -> u8 needs { Around, std.sys.Stdio, std.sys.ProcSys, Keeping, dashboard.Needs } {
     for a in k.all() { if a.provider is .Antigravity { if saved_catalog(a) is .Some(c) { Desk.set_catalog(a.id, .Some(c), 0) } } }
     seat_everyone(k)
     let s = r.settings
@@ -305,7 +306,10 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
     if before is .Some(text) { if !Desk.restore_threads(text, gateway.seam.now_ns()) { Log.say("warn", "", "the saved threads couldn't be read; clients have to start theirs over") } }
     // The host may allow fewer threads than asked for.
     let workers = std.num.max(std.num.min(WORKERS, std.num.min(std.tasks.Tasks.width(), std.tasks.Tasks.carrier_limit()).saturating_sub(24)), 4)
+    let bell = pipe.sockets.Bell.open() catch { std.os.Errno { .. } => return complain("cannot wake the lobby") }
+    defer bell.close()
     let line = Line.open(workers)
+    line.bell = bell
     let door = listener.borrow().raw_fd()
     // Its own name and the one it encrypts with come first; the rest is about what it unpacks.
     let v: [u8; 200] = [0; 200]
@@ -320,7 +324,7 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
     // Whatever may wait for somebody else has a place of its own, so that it keeps nothing but itself waiting.
     std.tasks.for_n_unordered(crews + PLACES, crews + PLACES) { i =>
         match i {
-            0 => watch(r, d, k, state, threads, crews, ends, inherited.life),
+            0 => watch(r, d, k, state, threads, crews, ends, bell, inherited.life),
             1 => { nurse(k, .Claude, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
             2 => { nurse(k, .Codex, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
             3 => { nurse(k, .Antigravity, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
@@ -497,7 +501,7 @@ pub fn parting(past: i64, done: bool, at_stake: bool) -> Parting {
 }
 
 /// Follows the config and the account folder, and hears the signals until the very end.
-priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, threads: str, crews: u64, ends: Ends, life: i32) needs { Around, std.os.Libc, Keeping } {
+priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, threads: str, crews: u64, ends: Ends, bell: pipe.sockets.Bell, life: i32) needs { Around, std.sys.ProcSys, Keeping } {
     let told: u32 = 0
     let config = Follower {}
     let folder = look_at(r.auth_dir)
@@ -509,14 +513,14 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, 
     loop {
         let now_told = pipe.Bridge.told_to_stop()
         let heard = now_told > told
-        if (heard && Front.stopping()) || now_told > told + 1 { limits.save(); notes.save(); Log.say("warn", "", "told twice: stopping now"); pipe.Bridge.quit(130) }
+        if (heard && Front.stopping()) || now_told > told + 1 { limits.save(); notes.save(); Log.say("warn", "", "told twice: stopping now"); pipe.sockets.quit(130) }
         told = now_told
         if heard {
             let grace = std.num.clamp(Desk.plan().drain_s, 0, 1_000_000_000)
             end = accounts.steady_ms() + grace * 1_000
             Log.say("info", "", if grace > 0 { "stopping: open answers have $grace s to finish" } else { "stopping" })
             Front.stop(end.to_u64() * 1_000_000)
-            pipe.Bridge.ring()
+            bell.ring()
         }
         let now = accounts.steady_ms()
         if !Front.leaving() {
@@ -524,7 +528,7 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, 
             if why != 0 {
                 Log.say("info", "", if why == 1 { "a newer proxy has taken over; open answers finish here" } else { "the keeper is gone; open answers finish here" })
                 Front.leave()
-                pipe.Bridge.ring()
+                bell.ring()
             }
         } else if Front.stopping() && end == 0 { end = now }
         // Until the last answer here is over, whoever serves now has to know at once what it teaches.
@@ -541,7 +545,7 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, 
             Log.say("info", "", "stopped")
             // Whoever is waiting for a download or a list has nothing to lose, and isn't waited for.
             for _n in 0..15u64 { if ends.others.load(.SeqCst) == OTHERS && how is .Leave && ends.crews.load(.SeqCst) == crews && ends.keepers.load(.SeqCst) == KEEPERS { return }; std.sys.Clock.sleep(std.time.millis(20)) }
-            pipe.Bridge.quit(0)
+            pipe.sockets.quit(0)
         }
         if now - looked >= 500 {
             looked = now

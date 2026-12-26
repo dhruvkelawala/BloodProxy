@@ -1,0 +1,87 @@
+namespace pipe.sockets
+
+/// std.os.peer_addr only accepts IPv4. A dual-stack listener also reports IPv4 peers
+/// as mapped IPv6 addresses. Trust lists and log entries need their IPv4 spelling.
+pub fn peer(fd: i32) -> str needs { std.os.Libc } {
+    let addr = std.os.sockaddr_in(0, 0)
+    let n = std.os.SockLen { len: 128 }
+    if (try std.os.Libc.getpeername(fd, mut addr, mut n)) is .Err(_) { return "" }
+    let .Ok(a) = try std.os.sockaddr_decode(addr, n.len) else { return "" }
+    peer_text(a)
+}
+
+pub fn peer_text(a: std.sys.SocketAddr) -> str {
+    match a {
+        .V4 { ip, .. } => ip.text(),
+        .V6 { ip, .. } => {
+            let b = ip.octets()
+            for i in 0..10u64 { if b[i] != 0 { return ip.text() } }
+            let tail = std.sys.Ipv4Addr.from_octets([b[12], b[13], b[14], b[15]])
+            if b[10] == 255 && b[11] == 255 { return tail.text() }
+            // inet_ntop also uses dotted decimal for IPv4-compatible addresses.
+            if b[10] == 0 && b[11] == 0 && (b[12] != 0 || b[13] != 0) { return "::${tail.text()}" }
+            ip.text()
+        },
+    }
+}
+
+// std.os.recv is read(2) on Unix. Force a nonblocking read even on a blocking socket.
+pub shareable extern service Socket {
+    fn poll(@ptr mut fds: [std.os.PollFd], count: std.ffi.CNfds, ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn recv(fd: i32, mut out: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv"
+}
+
+pub fn take(fd: i32, mut out: [u8]) -> i64 needs { Socket } {
+    let dont_wait: i32 = if std.os.linux() { 0x40 } else { 0x80 }
+    loop {
+        match try Socket.recv(fd, mut out, dont_wait) {
+            .Ok(n) => return n,
+            .Err(e) => if e.code != std.os.EINTR { return if e.code == std.os.EAGAIN { -1 } else { -2 } },
+        }
+    }
+}
+pub fn hang_up(fd: i32) needs { std.os.Libc } { std.sys.close_raw(fd) }
+pub fn say_done(fd: i32) needs { std.os.Libc } { let _ = try std.os.Libc.shutdown(fd, std.os.SHUT_WR) }
+pub fn quit(status: i32) needs { std.sys.ProcSys } { std.sys.ProcSys._exit(status) }
+
+/// Workers share the write end. A full pipe is already a wakeup. Both ends live
+/// until every worker has left, even if the lobby itself has stopped.
+@derive(Copy)
+pub struct Bell { pub reader: i32 = -1, pub writer: i32 = -1 }
+
+pub fn Bell.open() -> Bell needs { std.sys.ProcSys, std.os.Libc } fails { std.os.Errno } {
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe(mut ends)?
+    let b = Bell { reader: ends.read, writer: ends.write }
+    errdefer b.close()
+    for fd in [b.reader, b.writer] {
+        std.sys.close_on_exec(fd)?
+        std.os.fcntl_nonblocking(fd, true)?
+    }
+    b
+}
+pub fn Bell.close(b: Bell) needs { std.os.Libc } { std.sys.close_raw(b.reader); std.sys.close_raw(b.writer) }
+pub fn Bell.ring(b: Bell) needs { std.os.Libc } {
+    loop {
+        match try std.os.Libc.write(b.writer, "r") {
+            .Err(e) if e.code == std.os.EINTR => continue,
+            _ => return,
+        }
+    }
+}
+
+pub fn watch(fd: i32) -> std.os.PollFd { std.os.PollFd { fd, events: std.os.POLLIN, revents: 0 } }
+
+/// The last entry is the bell. The lobby needs a single snapshot including EOF
+/// and errors for *all* its guests before applying idle deadlines. Poll.wait
+/// batches 64 on Darwin and 512 on Linux. Libc.poll's fixed batch holds 16.
+pub fn wait(mut fds: [std.os.PollFd], ms: i32) needs { Socket, std.os.Libc } {
+    if fds.len() == 0 { return }
+    let count = std.ffi.CNfds.from_u64(fds.len())
+    if (try Socket.poll(mut fds, count, ms)) is .Err(_) { return }
+    let bell = fds[fds.len() - 1]
+    if bell.revents != 0 {
+        let junk: [u8; 256] = [0; 256]
+        while (std.os.Libc.read(bell.fd, mut junk) ?? 0) > 0 {}
+    }
+}

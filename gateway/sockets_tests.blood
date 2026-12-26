@@ -1,0 +1,45 @@
+namespace gateway.sockets
+
+test "dual stack peer addresses keep their spelling" {
+    for (ip, text) in [("::1", "::1"), ("::ffff:127.0.0.1", "127.0.0.1"), ("::1:2", "::0.1.0.2"), ("2001:db8::a", "2001:db8::a")] {
+        assert pipe.sockets.peer_text(.V6 { ip: std.sys.Ipv6Addr.parse(ip)?, port: 12 }) == text
+    }
+}
+
+test "a read never waits, a half-close lets the reply in and closing releases the number" {
+    provide { std.sys.Host, pipe.Bridge, std.os.Libc, pipe.sockets.Socket } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move door)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(door)?), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let fd = pipe.Bridge.accept(door.borrow().raw_fd())
+        let me = client.borrow().raw_fd()
+        let b: [u8; 4] = [0; 4]
+        assert pipe.sockets.peer(fd) == "127.0.0.1" && pipe.sockets.take(me, mut b) == -1 && pipe.sockets.take(fd, mut b) == -1
+        pipe.sockets.say_done(fd)
+        assert pipe.Bridge.wait_readable(me, 1000) == 1 && pipe.sockets.take(me, mut b) == 0
+        std.sys.Net.send(client, "x")?
+        assert pipe.Bridge.wait_readable(fd, 1000) == 1 && pipe.sockets.take(fd, mut b) == 1 && b[0] == 'x'
+        pipe.sockets.hang_up(fd)
+        assert pipe.sockets.take(fd, mut b) == -2 && pipe.sockets.peer(fd) == ""
+    }
+}
+
+test "a ring before the wait survives, drains and never hides another ready socket" {
+    provide { std.os.Libc, std.sys.ProcSys, pipe.sockets.Socket } {
+        let bell = pipe.sockets.Bell.open()?
+        defer bell.close()
+        let other = pipe.sockets.Bell.open()?
+        defer other.close()
+        let fds: Vec<std.os.PollFd> = []
+        for _n in 0..72u64 { fds.push(pipe.sockets.watch(if _n == 71 { other.reader } else { -1 })) }
+        fds.push(pipe.sockets.watch(bell.reader))
+        bell.ring()
+        bell.ring()
+        other.ring()
+        pipe.sockets.wait(mut fds.items.slice_mut(0, fds.len()), 0)
+        assert fds[71].revents != 0 && fds[72].revents != 0
+        pipe.sockets.wait(mut fds.items.slice_mut(0, fds.len()), 0)
+        assert fds[72].revents == 0 && fds[71].revents != 0
+    }
+}

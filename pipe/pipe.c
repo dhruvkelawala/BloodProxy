@@ -628,34 +628,10 @@ uint32_t bp_curl_version(uint8_t *out, size_t cap) { pthread_once(&once, init_cu
 // Before anything else: a write to a closed socket is an error and not a signal, and as many files may
 // be open as the system lets us.
 void bp_ready(void) {
-    signal(SIGPIPE, SIG_IGN);
     struct rlimit r;
     if (getrlimit(RLIMIT_NOFILE, &r)) return;
     rlim_t want = r.rlim_max == RLIM_INFINITY || r.rlim_max > 10240 ? 10240 : r.rlim_max;
     if (r.rlim_cur < want) { r.rlim_cur = want; setrlimit(RLIMIT_NOFILE, &r); }
-}
-
-static int bell[2] = { -1, -1 };
-static pthread_once_t bell_once = PTHREAD_ONCE_INIT;
-static void make_bell(void) { if (socketpair(AF_UNIX, SOCK_STREAM, 0, bell)) bell[0] = bell[1] = -1; }
-
-// Ends the current or the next `bp_poll` early.
-void bp_ring(void) { pthread_once(&bell_once, make_bell); char c = 1; if (bell[1] >= 0) (void)send(bell[1], &c, 1, MSG_DONTWAIT); }
-
-// Waits until one of the sockets has bytes, a connection or an end to report, `bp_ring` is called, or
-// `wait_ms` pass. `out` gets a 1 for each socket that is ready.
-int32_t bp_poll(const int32_t *fds, size_t n, uint8_t *out, size_t cap, uint32_t wait_ms) {
-    pthread_once(&bell_once, make_bell);
-    if (cap < n) return -1;
-    struct pollfd *p = calloc(n + 1, sizeof *p);
-    if (!p) return -1;
-    for (size_t i = 0; i < n; i++) p[i] = (struct pollfd){ .fd = fds[i], .events = POLLIN };
-    p[n] = (struct pollfd){ .fd = bell[0], .events = POLLIN };
-    int got = poll(p, (nfds_t)(n + 1), (int)wait_ms);
-    for (size_t i = 0; i < n; i++) out[i] = got > 0 && p[i].revents != 0;
-    if (got > 0 && p[n].revents) { char junk[256]; while (recv(bell[0], junk, sizeof junk, MSG_DONTWAIT) > 0) {} }
-    free(p);
-    return got;
 }
 
 // Requests waiting for a worker, and whether answers under way have to end now.
@@ -689,37 +665,6 @@ int32_t bp_put(int32_t fd, const uint8_t *p, size_t n, uint32_t stall_ms) {
 
 // 1 when the client has closed its side.
 int32_t bp_gone(int32_t fd) { bool bytes = false; return hung_up(fd, &bytes); }
-
-// The address of the socket's other end, without its port.
-uint32_t bp_peer(int32_t fd, uint8_t *out, size_t cap) {
-    struct sockaddr_storage a; socklen_t n = sizeof a; char text[INET6_ADDRSTRLEN] = "";
-    if (getpeername(fd, (struct sockaddr *)&a, &n)) return 0;
-    if (a.ss_family == AF_INET) inet_ntop(AF_INET, &((struct sockaddr_in *)&a)->sin_addr, text, sizeof text);
-    else if (a.ss_family == AF_INET6) {
-        struct in6_addr *x = &((struct sockaddr_in6 *)&a)->sin6_addr;
-        if (IN6_IS_ADDR_V4MAPPED(x)) inet_ntop(AF_INET, &x->s6_addr[12], text, sizeof text); else inet_ntop(AF_INET6, x, text, sizeof text);
-    }
-    return give(text, out, cap);
-}
-
-// Whether address `ip` is `net`, or in it when that is written with a `/`. -1 when `ip` is no address.
-int32_t bp_in_net(const uint8_t *ip, size_t ip_n, const uint8_t *net, size_t net_n) {
-    char a[64] = "", b[80] = ""; uint8_t x[16] = {0}, y[16] = {0};
-    if (ip_n >= sizeof a || net_n >= sizeof b) return -1;
-    memcpy(a, ip, ip_n); memcpy(b, net, net_n);
-    int fam = strchr(a, ':') ? AF_INET6 : AF_INET;
-    if (inet_pton(fam, a, x) != 1) return -1;
-    char *slash = strchr(b, '/'); long bits = fam == AF_INET ? 32 : 128;
-    if (slash) { *slash = 0; char *end; long v = strtol(slash + 1, &end, 10); if (*end || end == slash + 1 || v < 0 || v > bits) return 0; bits = v; }
-    if ((strchr(b, ':') ? AF_INET6 : AF_INET) != fam || inet_pton(fam, b, y) != 1) return 0;
-    for (long i = 0; i < bits; i++) if ((x[i / 8] ^ y[i / 8]) & (0x80 >> (i % 8))) return 0;
-    return 1;
-}
-
-// Ends the process now, leaving everything as it is.
-void bp_quit(int32_t code) { _exit(code); }
-
-int32_t bp_pid(void) { return (int32_t)getpid(); }
 
 static volatile sig_atomic_t told;
 // The third time it's over at once, even if whoever acts on the first two is stuck, on a terminal that takes no
@@ -758,14 +703,3 @@ int32_t bp_accept(int32_t listener) {
 
 // Stops listening: whoever comes from now on is refused. The number stays taken until its owner closes it.
 void bp_shut_door(int32_t listener) { int n = open("/dev/null", O_RDONLY | O_CLOEXEC); if (n >= 0) { dup2(n, listener); close(n); } }
-
-// Bytes read; 0 at the end, -1 when there are none yet, -2 when the connection broke.
-int64_t bp_take(int32_t fd, uint8_t *out, size_t cap) {
-    ssize_t n;
-    do n = recv(fd, out, cap, MSG_DONTWAIT); while (n < 0 && errno == EINTR);
-    if (n >= 0) return n;
-    return errno == EAGAIN || errno == EWOULDBLOCK ? -1 : -2;
-}
-
-void bp_hang_up(int32_t fd) { close(fd); }
-void bp_say_done(int32_t fd) { shutdown(fd, SHUT_WR); }
