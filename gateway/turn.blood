@@ -63,7 +63,7 @@ fn Job.format(j: Job) -> str { match j.kind { .Messages | .Count => "claude", .R
 /// The providers whose answers this proxy can turn into what each kind of client expects.
 fn Kind.served_by(k: Kind) -> Vec<str> {
     match k {
-        .Messages | .Count | .Responses => ["claude", "codex"], .Compact | .Search => ["codex"], .Chat => ["codex", "claude", "antigravity"], .Gemini | .GeminiCount => ["antigravity", "gemini"],
+        .Messages | .Count | .Responses | .Compact => ["claude", "codex"], .Search => ["codex"], .Chat => ["codex", "claude", "antigravity"], .Gemini | .GeminiCount => ["antigravity", "gemini"],
     }
 }
 
@@ -323,7 +323,7 @@ pub fn has_usage(u: upstream.Json) -> bool {
 // One try.
 
 /// A request ready for a provider.
-struct Made { url: str, headers: Vec<(str, str)>, body: Vec<u8>, lane: Lane, gather: bool = false, envelope: Vec<google.request.Envelope> = [], names: google.names.Names = google.names.Names {}, ran_as: str = "", recalled: Recalled = Recalled {} }
+struct Made { url: str, headers: Vec<(str, str)>, body: Vec<u8>, lane: Lane, summary: bool = false, dropped: u64 = 0, gather: bool = false, envelope: Vec<google.request.Envelope> = [], names: google.names.Names = google.names.Names {}, ran_as: str = "", recalled: Recalled = Recalled {} }
 
 priv fn from_sending(move s: upstream.Sending, lane: Lane) -> Made {
     let upstream.Sending { url, headers, body, .. } = move s
@@ -349,7 +349,14 @@ fn make(job: Job, send: router.Send, seat: Seat, token: str, rules: Option<setti
         let shape = upstream.Shape { selection: selection(seat, send.model), caller, counting, stream: job.stream || !(job.kind is .Messages | .Count), agent: AGENT }
         return match job.kind {
             .Chat => from_sending(ruled(upstream.claude_chat(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, rules, job, send.model, who, shape), .ClaudeChat),
-            .Responses => from_sending(ruled(upstream.claude_responses(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, rules, job, send.model, who, shape), .ClaudeResponses),
+            .Responses | .Compact => {
+                let (sent, summary, dropped) = upstream.claude_responses_turn(job.headers, job.body, send.model, who, shape, job.kind is .Compact) catch {
+                    upstream.Refused { status, message } => fail refused(status.to_u32(), message)
+                }
+                shape.stream = !summary
+                let s = ruled(move sent, rules, job, send.model, who, shape)
+                Made { summary, dropped, ..from_sending(s, .ClaudeResponses) }
+            },
             _ => {
                 let s = ruled(upstream.claude_native_of(job.headers, job.body, job.index, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, rules, job, send.model, who, shape)
                 let r = if counting { Recalled {} } else { recall_thread(job, seat, shape, mut s)? }
@@ -616,6 +623,7 @@ priv fn attempt(job: Job, send: router.Send, seat: Seat, mut run: router.Run, mu
     if job.kind is .Count && seat.provider == "codex" { return count_here(job, send, seat, mut out) }
     if job.kind is .Search { return carry(job, send, mut run, k, seat, search_made(job, send, seat, token), email, token, mut out, plan, mut note) }
     let mine = make(job, send, seat, token, if plan.has_payload { .Some(Desk.settings().requests.payload) } else { .None }) catch { e => return failed(e) }
+    if mine.dropped > 0 { Log.say("warn", job.id, "claude compaction: dropped ${mine.dropped} non-CPA compaction item(s)") }
     let t: u64 = 0
     loop {
         t += 1
@@ -699,7 +707,7 @@ priv fn carry_once(job: Job, send: router.Send, mut run: router.Run, k: accounts
         return failed(read_refusal(seat.provider, status, headers, body, gateway.seam.now_ns()))
     }
     note.first_ns = tr.first_ns
-    if job.stream { return stream(job, send, mut run, k, seat, made, up, headers, mut out, plan, mut note, mut tr, mut told) }
+    if job.stream && !made.summary { return stream(job, send, mut run, k, seat, made, up, headers, mut out, plan, mut note, mut tr, mut told) }
     let body: Vec<u8> = []
     match read_all(up, job, mut out, plan, mut told, value_of(headers, "Content-Encoding")) {
         .All(b) => body = b.clone(),
@@ -734,7 +742,24 @@ priv fn whole(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keep
             done = upstream.whole_as_is(body).view_of().to_vec()
         },
         .ClaudeChat => { let w = upstream.claude_chat_whole(body, job.body, job.model, s) catch { f => return failed(gateway.seam.from_stream(seat.provider, f, headers, false, now)) }; note.used = use_of(w.usage, false); tr.response_model = w.model.clone(); tr.upstream_service_tier = w.service_tier.clone(); done = w.body.view_of().to_vec() },
-        .ClaudeResponses => { let w = upstream.claude_responses_whole(body, job.body, job.model, s) catch { f => return failed(gateway.seam.from_stream(seat.provider, f, headers, false, now)) }; note.used = use_of(w.usage, false); tr.response_model = w.model.clone(); tr.upstream_service_tier = w.service_tier.clone(); done = w.body.view_of().to_vec() },
+        .ClaudeResponses => {
+            if made.summary {
+                let usage = upstream.claude_message_usage(body)
+                note.used = use_of(usage, false)
+                tr.response_model = upstream.json(body).get("model").text().trim().clone()
+                tr.upstream_service_tier = upstream.json(body).get("usage.service_tier").text().trim().clone()
+                let answer = upstream.compaction_answer(body, send.model, s, usage, job.stream) catch {
+                    f => return failed(gateway.seam.from_stream(seat.provider, f, headers, false, now))
+                }
+                done = std.bytes.Bytes.into_vec(move answer)
+            } else {
+                let w = upstream.claude_responses_whole(body, job.body, job.model, s) catch { f => return failed(gateway.seam.from_stream(seat.provider, f, headers, false, now)) }
+                note.used = use_of(w.usage, false)
+                tr.response_model = w.model.clone()
+                tr.upstream_service_tier = w.service_tier.clone()
+                done = w.body.view_of().to_vec()
+            }
+        },
         .Codex => {
             if job.kind is .Search { done = upstream.whole_as_is(body).view_of().to_vec() }
             else if job.kind is .Compact { let w = upstream.codex_compact(body); note.used = use_of(w.usage, true); done = w.body.view_of().to_vec() }
@@ -778,13 +803,17 @@ priv fn whole(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keep
     let recalled = made.recalled.clone()
     recalled.keep(if made.lane is .Claude { upstream.json(done).get("id").text() } else { "" }, output)
     if job.kind is .Messages && job.thread.is_some() { Desk.own_thread(job.scope, upstream.json(done).get("id").text(), seat.id, now) }
-    if send.shown != "" { done = std.bytes.of_str(shown_in(upstream.text_of(done), send.shown)) }
-    if job.legacy { done = std.bytes.of_str(to_completion(upstream.text_of(done))) }
-    let h: Vec<(str, str)> = [("Content-Type", "application/json")]
-    for x in passed(plan, headers) { if !std.text.eq_ignore_ascii_case(x.0, "content-type") { h.push((x.0.clone(), x.1.clone())) } }
     let t = Tried { report: router.Report { ran_as: ran } }
     t.step = .Some(tell_router(job, mut run, .Some(seat.lean()), t.report, k))
-    out.whole(200, h, done)
+    // A streaming compaction waits for the whole summary before its first event.
+    if job.stream { give_last(job, headers, send.shown, done, mut out, plan) }
+    else {
+        if send.shown != "" { done = std.bytes.of_str(shown_in(upstream.text_of(done), send.shown)) }
+        if job.legacy { done = std.bytes.of_str(to_completion(upstream.text_of(done))) }
+        let h: Vec<(str, str)> = [("Content-Type", "application/json")]
+        for x in passed(plan, headers) { if !std.text.eq_ignore_ascii_case(x.0, "content-type") { h.push((x.0.clone(), x.1.clone())) } }
+        out.whole(200, h, done)
+    }
     if out.gone { return left() }
     t
 }
@@ -1143,7 +1172,7 @@ priv fn give(job: Job, headers: Vec<(str, str)>, shown: str, text: std.bytes.Byt
     if shown != "" { hand(job, headers, shown_in_events(text, shown), false, mut out, plan) } else { hand(job, headers, text, false, mut out, plan) }
 }
 /// The same for the last of it, with the answer's end.
-priv fn give_last(job: Job, headers: Vec<(str, str)>, shown: str, text: std.bytes.Bytes, mut out: Out, plan: Plan) needs { ToClient, std.sys.Clock } {
+priv fn give_last(job: Job, headers: Vec<(str, str)>, shown: str, text: [u8], mut out: Out, plan: Plan) needs { ToClient, std.sys.Clock } {
     let _ = if job.legacy { hand(job, headers, to_completion_events(text), true, mut out, plan) }
         else if shown != "" { hand(job, headers, shown_in_events(text, shown), true, mut out, plan) } else { hand(job, headers, text, true, mut out, plan) }
 }
