@@ -90,12 +90,12 @@ test "a lost answer isn't asked for again while the access token works, not afte
                     for forced in [false, true] {
                         let r: Result<accounts.Account, accounts.Fault> = try k.refresh(name(p), "", forced)
                         let .Err(f) = r else { assert false; return }
-                        // Anthropic's gets a last try later, so it's too early to call it over.
-                        assert f.retryable == (p is .Claude) && f.code == "refresh_outcome_unknown"
+                        // It gets a last try later, so it's too early to call it over.
+                        assert f.retryable && f.code == "refresh_outcome_unknown"
                     }
                     let a = k.get(name(p)) ?? accounts.Account { id: "", provider: p, doc: accounts.empty_doc() }
                     // The access token has an hour left, so requests go on, and nothing is due until then.
-                    assert a.standing.needs_sign_in == !(p is .Claude) && a.usable(NOON) && !a.is_due(NOON, accounts.Policy {})
+                    assert !a.standing.needs_sign_in && a.usable(NOON) && !a.is_due(NOON, accounts.Policy {})
                     Dial.turn(accounts.MINUTE)
                 }
                 assert sent() == ["r0"] && std.sys.Fs.read_text(path(p))? == before
@@ -104,98 +104,116 @@ test "a lost answer isn't asked for again while the access token works, not afte
     }
 }
 
-priv fn standing(k: accounts.Keeper) -> accounts.Standing { match k.get(name(.Claude)) { .Some(a) => a.standing.clone(), .None => accounts.Standing {} } }
-/// A Claude account whose refresh went wrong like this an hour before its access token ran out.
-priv fn lose(m: accounts.fakes.Mishap) needs { std.sys.Fs, accounts.Wire, accounts.fakes.Control, std.sys.Clock, accounts.Power } fails { std.sys.IoError } {
-    setup(.Claude, "r0", SOON)?
+/// The two whose tokens work once.
+const BOTH: [accounts.Provider; 2] = [.Claude, .Codex]
+priv fn grant(p: accounts.Provider) -> accounts.Grant { if p is .Codex { .Codex } else { .Claude } }
+priv fn journal(p: accounts.Provider) -> str { if p is .Codex { ".codex-refresh" } else { ".claude-refresh" } }
+priv fn claim_of(p: accounts.Provider) -> str { accounts.claim_key(if p is .Codex { accounts.codex.CLIENT } else { accounts.claude.CLIENT }, "r0") }
+/// Its new access tokens last long enough to be due in four hours: Codex's are renewed four days before they run out.
+priv fn lifetime(p: accounts.Provider) -> i64 { p.lead() + 4 * accounts.HOUR }
+priv fn lasting(p: accounts.Provider) -> accounts.fakes.Provider { accounts.fakes.Provider { live: ["r0"], lasts: (lifetime(p) / accounts.SECOND).to_u64() } }
+priv fn standing(k: accounts.Keeper, p: accounts.Provider = .Claude) -> accounts.Standing { match k.get(name(p)) { .Some(a) => a.standing.clone(), .None => accounts.Standing {} } }
+/// An account whose refresh went wrong like this an hour before its access token ran out.
+priv fn lose(m: accounts.fakes.Mishap, p: accounts.Provider) needs { std.sys.Fs, accounts.Wire, accounts.fakes.Control, std.sys.Clock, accounts.Power } fails { std.sys.IoError } {
+    setup(p, "r0", SOON)?
     let k = accounts.Keeper.open(DIR, accounts.Policy {})?
     defer accounts.Keeper.close(move k)
     mishap(m)
-    assert (try k.refresh(name(.Claude))).is_err() && sent() == ["r0"]
+    assert (try k.refresh(name(p))).is_err() && sent() == ["r0"]
 }
 
-test "claude: a passing server error costs no sign-in: once the access token has run out, the token gets a last try" {
-    for m in [accounts.fakes.Mishap.Status(503), .LostGoing] {
-        provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
-            lose(m)?
-            let k = accounts.Keeper.open(DIR, accounts.Policy {})?
-            defer accounts.Keeper.close(move k)
-            // Not a minute early, whoever insists.
-            for _i in 0..59 { let _ = k.tend(); assert (try k.force(name(.Claude))).is_err() && sent().len() == 1 && !standing(k).needs_sign_in; Dial.turn(accounts.MINUTE) }
-            for _i in 0..3 { Dial.turn(accounts.MINUTE); let _ = k.tend() }
-            assert sent() == ["r0", "r0"] && on_disk(.Claude, "refresh_token") == "r0+" && k.token(name(.Claude))? == "access-1" && !standing(k).unavailable
-            // The next one is a refresh like any other.
-            Dial.turn(5 * accounts.HOUR)
-            let _ = k.tend()
-            assert sent() == ["r0", "r0", "r0+"]
-        }
-    }
-}
-
-test "claude: the last try is the last, whatever comes of it" {
-    // The provider had used the token up, or the second answer is lost as well.
-    for (first, second) in [(accounts.fakes.Mishap.LostComing, Option<accounts.fakes.Mishap>.None), (.StatusAfter(502), .None), (.Status(500), .Some(.Status(500))), (.LostGoing, .Some(.LostComing)), (.Garbage, .Some(.Garbage))] {
-        provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
-            lose(first)?
-            Dial.turn(2 * accounts.HOUR)
-            if second is .Some(m) { mishap(m) }
-            for _restart in 0..3 {
+test "a passing server error costs no sign-in: once the access token has run out, the token gets a last try" {
+    for p in BOTH {
+        for m in [accounts.fakes.Mishap.Status(503), .LostGoing] {
+            provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(lasting(p)), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+                lose(m, p)?
                 let k = accounts.Keeper.open(DIR, accounts.Policy {})?
                 defer accounts.Keeper.close(move k)
-                for _i in 0..5 { let _ = k.tend(); assert (try k.force(name(.Claude))).is_err(); Dial.turn(10 * accounts.MINUTE) }
-                // Now it's time to ask for a sign-in.
-                assert sent() == ["r0", "r0"] && standing(k).needs_sign_in
+                // Not a minute early, whoever insists.
+                for _i in 0..59 { let _ = k.tend(); assert (try k.force(name(p))).is_err() && sent().len() == 1 && !standing(k, p).needs_sign_in; Dial.turn(accounts.MINUTE) }
+                for _i in 0..3 { Dial.turn(accounts.MINUTE); let _ = k.tend() }
+                assert sent() == ["r0", "r0"] && on_disk(p, "refresh_token") == "r0+" && k.token(name(p))? == "access-1" && !standing(k, p).unavailable
+                // The next one is a refresh like any other.
+                Dial.turn(5 * accounts.HOUR)
+                let _ = k.tend()
+                assert sent() == ["r0", "r0", "r0+"]
             }
         }
     }
 }
 
-test "claude: a last try that nobody read is still to come" {
-    for m in [accounts.fakes.Mishap.NotSent, .Status(429)] {
-        provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
-            lose(.Status(503))?
-            Dial.turn(2 * accounts.HOUR)
-            for _i in 0..3 { mishap(m) }
+test "the last try is the last, whatever comes of it" {
+    for p in BOTH {
+        // The provider had used the token up, or the second answer is lost as well.
+        for (first, second) in [(accounts.fakes.Mishap.LostComing, Option<accounts.fakes.Mishap>.None), (.StatusAfter(502), .None), (.Status(500), .Some(.Status(500))), (.LostGoing, .Some(.LostComing)), (.Garbage, .Some(.Garbage))] {
+            provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(lasting(p)), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+                lose(first, p)?
+                Dial.turn(2 * accounts.HOUR)
+                if second is .Some(m) { mishap(m) }
+                for _restart in 0..3 {
+                    let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+                    defer accounts.Keeper.close(move k)
+                    for _i in 0..5 { let _ = k.tend(); assert (try k.force(name(p))).is_err(); Dial.turn(10 * accounts.MINUTE) }
+                    // Now it's time to ask for a sign-in.
+                    assert sent() == ["r0", "r0"] && standing(k, p).needs_sign_in
+                }
+            }
+        }
+    }
+}
+
+test "a last try that nobody read is still to come" {
+    for p in BOTH {
+        for m in [accounts.fakes.Mishap.NotSent, .Status(429)] {
+            provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(lasting(p)), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+                lose(.Status(503), p)?
+                Dial.turn(2 * accounts.HOUR)
+                for _i in 0..3 { mishap(m) }
+                let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+                defer accounts.Keeper.close(move k)
+                for _i in 0..40 { let _ = k.tend(); assert !standing(k, p).needs_sign_in; Dial.turn(accounts.MINUTE) }
+                assert on_disk(p, "refresh_token") == "r0+"
+            }
+        }
+    }
+}
+
+test "what lost the answer has five minutes to pass, and a refused access token is as good as one that ran out" {
+    for p in BOTH {
+        provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(lasting(p)), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+            lose(.Status(503), p)?
             let k = accounts.Keeper.open(DIR, accounts.Policy {})?
             defer accounts.Keeper.close(move k)
-            for _i in 0..40 { let _ = k.tend(); assert !standing(k).needs_sign_in; Dial.turn(accounts.MINUTE) }
-            assert on_disk(.Claude, "refresh_token") == "r0+"
+            assert (try k.refresh(name(p), "access-0")).is_err() && sent().len() == 1
+            Dial.turn(4 * accounts.MINUTE)
+            assert (try k.refresh(name(p), "access-0")).is_err() && sent().len() == 1
+            Dial.turn(accounts.MINUTE)
+            assert k.refresh(name(p), "access-0")?.access_token() == "access-1" && sent() == ["r0", "r0"]
         }
     }
 }
 
-test "claude: what lost the answer has five minutes to pass, and a refused access token is as good as one that ran out" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
-        lose(.Status(503))?
-        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
-        defer accounts.Keeper.close(move k)
-        assert (try k.refresh(name(.Claude), "access-0")).is_err() && sent().len() == 1
-        Dial.turn(4 * accounts.MINUTE)
-        assert (try k.refresh(name(.Claude), "access-0")).is_err() && sent().len() == 1
-        Dial.turn(accounts.MINUTE)
-        assert k.refresh(name(.Claude), "access-0")?.access_token() == "access-1" && sent() == ["r0", "r0"]
-    }
-}
-
-test "claude: no last try while another proxy on the folder is alive and may have the answer" {
-    provide { std.sys.Host, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, accounts.Power.Always } {
-        let t = std.r#test.TempDir.with_prefix("accounts")?
-        defer std.r#test.TempDir.close(move t)?
-        let (dir, id) = (t.path().clone(), "claude-me.json")
-        std.sys.write_text("$dir/$id", accounts.fakes.file(.Claude, "r0", "2020-01-01T00:00:00Z"))?
-        let k = accounts.Keeper.open(dir, accounts.Policy {})?
-        defer accounts.Keeper.close(move k)
-        {
-            let other = accounts.Keeper.open(dir, accounts.Policy {})?
-            defer accounts.Keeper.close(move other)
-            mishap(.Status(503))
-            assert (try other.force(id)).is_err() && sent().len() == 1
-            // As if that had been years ago.
-            let receipt = "$dir/.claude-refresh/${accounts.claim_key(accounts.claude.CLIENT, "r0")}/receipt"
-            std.sys.write_text(receipt, "{\"stage\":\"response-status\",\"at\":\"2020-01-01T00:00:00Z\"}")?
-            assert (try k.force(id)).is_err() && sent().len() == 1
+test "no last try while another proxy on the folder is alive and may have the answer" {
+    for p in BOTH {
+        provide { std.sys.Host, accounts.fakes.Control.Fake(lasting(p)), accounts.fakes.Wired, accounts.Power.Always } {
+            let t = std.r#test.TempDir.with_prefix("accounts")?
+            defer std.r#test.TempDir.close(move t)?
+            let (dir, id) = (t.path().clone(), name(p))
+            std.sys.write_text("$dir/$id", accounts.fakes.file(p, "r0", "2020-01-01T00:00:00Z"))?
+            let k = accounts.Keeper.open(dir, accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            {
+                let other = accounts.Keeper.open(dir, accounts.Policy {})?
+                defer accounts.Keeper.close(move other)
+                mishap(.Status(503))
+                assert (try other.force(id)).is_err() && sent().len() == 1
+                // As if that had been years ago.
+                let receipt = "$dir/${journal(p)}/${claim_of(p)}/receipt"
+                std.sys.write_text(receipt, "{\"stage\":\"response-status\",\"at\":\"2020-01-01T00:00:00Z\"}")?
+                assert (try k.force(id)).is_err() && sent().len() == 1
+            }
+            assert k.force(id)?.refresh_token() == "r0+" && sent() == ["r0", "r0"]
         }
-        assert k.force(id)?.refresh_token() == "r0+" && sent() == ["r0", "r0"]
     }
 }
 
@@ -210,44 +228,48 @@ priv fn all_at_once(k: accounts.Keeper) needs { std.sys.Fs, accounts.Wire, std.s
     std.tasks.for_n_unordered(ids.len(), ids.len()) { i => std.sys.Clock.sleep(std.time.millis(i.to_i64() * 120)); let _ = try k.refresh(ids[i]) }
 }
 /// A folder on the real disk with two files that hold the same sign-in, which has run out: an account and its backup.
-priv fn twins(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    for id in ["claude-me.json", "claude-me-backup.json"] { std.sys.write_text("$dir/$id", accounts.fakes.file(.Claude, "r0", "2020-01-01T00:00:00Z"))? }
+const BACKUP: str = "backup.json"
+priv fn twins(dir: str, p: accounts.Provider) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for id in [name(p), BACKUP] { std.sys.write_text("$dir/$id", accounts.fakes.file(p, "r0", "2020-01-01T00:00:00Z"))? }
 }
 
-test "claude: two files with one sign-in send its token once, however they overlap" {
-    provide { std.sys.Host, std.tasks.PoolTasks, accounts.fakes.Control.Fake(provider("r0")), Slowly, accounts.Power.Always } {
-        for _go in 0..3 {
-            accounts.fakes.Control.set(provider("r0"))
-            let t = std.r#test.TempDir.with_prefix("accounts")?
-            defer std.r#test.TempDir.close(move t)?
-            let dir = t.path().clone()
-            twins(dir)?
-            let k = accounts.Keeper.open(dir, accounts.Policy {})?
-            defer accounts.Keeper.close(move k)
-            all_at_once(k)
-            assert sent() == ["r0"]
-            // Whoever came second finds the answer the next time.
-            for _i in 0..3 { let _ = k.tend(); for a in k.all() { let _ = try k.force(a.id) } }
-            assert !k.all().any({ a => a.standing.needs_sign_in }) && accounts.fakes.Control.look().used.len() == sent().len()
-        }
-    }
-}
-
-test "claude: of two files with one lost sign-in, one gets the last try" {
-    provide { std.sys.Host, std.tasks.PoolTasks, accounts.fakes.Control.Fake(provider("r0")), Slowly, accounts.Power.Always } {
+/// Two files with one sign-in, refreshed at once, three times over.
+priv fn overlap(p: accounts.Provider) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, accounts.fakes.Control, accounts.Wire, accounts.Power, std.test.Asserts } fails { std.sys.IoError } {
+    for _go in 0..3 {
+        accounts.fakes.Control.set(lasting(p))
         let t = std.r#test.TempDir.with_prefix("accounts")?
-        defer std.r#test.TempDir.close(move t)?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
         let dir = t.path().clone()
-        twins(dir)?
-        let claim = "$dir/.claude-refresh/${accounts.claim_key(accounts.claude.CLIENT, "r0")}"
-        std.sys.Fs.make_dir_all("$claim/sending")?
-        std.sys.write_text("$claim/receipt", "{\"stage\":\"transport\",\"at\":\"2020-01-01T00:00:00Z\"}")?
+        twins(dir, p)?
         let k = accounts.Keeper.open(dir, accounts.Policy {})?
         defer accounts.Keeper.close(move k)
         all_at_once(k)
         assert sent() == ["r0"]
-        for a in k.all() { let _ = try k.force(a.id) }
-        for a in k.all() { assert !a.standing.needs_sign_in && a.refresh_token().starts_with("r0+") }
+        // Whoever came second finds the answer the next time.
+        for _i in 0..3 { let _ = k.tend(); for a in k.all() { let _ = try k.force(a.id) } }
+        assert !k.all().any({ a => a.standing.needs_sign_in }) && accounts.fakes.Control.look().used.len() == sent().len()
+    }
+}
+test "claude: two files with one sign-in send its token once, however they overlap" { provide { std.sys.Host, std.tasks.PoolTasks, accounts.fakes.Control.Fake(lasting(.Claude)), Slowly, accounts.Power.Always } { overlap(.Claude)? } }
+test "codex: two files with one sign-in send its token once, however they overlap" { provide { std.sys.Host, std.tasks.PoolTasks, accounts.fakes.Control.Fake(lasting(.Codex)), Slowly, accounts.Power.Always } { overlap(.Codex)? } }
+
+test "of two files with one lost sign-in, one gets the last try" {
+    for p in BOTH {
+        provide { std.sys.Host, std.tasks.PoolTasks, accounts.fakes.Control.Fake(lasting(p)), Slowly, accounts.Power.Always } {
+            let t = std.r#test.TempDir.with_prefix("accounts")?
+            defer std.r#test.TempDir.close(move t)?
+            let dir = t.path().clone()
+            twins(dir, p)?
+            let claim = "$dir/${journal(p)}/${claim_of(p)}"
+            std.sys.Fs.make_dir_all("$claim/sending")?
+            std.sys.write_text("$claim/receipt", "{\"stage\":\"transport\",\"at\":\"2020-01-01T00:00:00Z\"}")?
+            let k = accounts.Keeper.open(dir, accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            all_at_once(k)
+            assert sent() == ["r0"]
+            for a in k.all() { let _ = try k.force(a.id) }
+            for a in k.all() { assert !a.standing.needs_sign_in && a.refresh_token().starts_with("r0+") }
+        }
     }
 }
 
@@ -275,6 +297,52 @@ test "claude: only an answer that proves the token unused lets it be sent again"
         assert (no.failure.kind is .Unknown) != unused
     }
     assert accounts.claude.proves_unused(accounts.Response { status: 403, headers: [accounts.head("CF-Mitigated", "challenge")], body: "<html>" })
+}
+
+test "codex: only an answer that proves the token unused lets it be sent again" {
+    // Whether it's unused, final, or anybody's guess.
+    let proof: Vec<(u32, str, str)> = [
+        (429, "", "unused"), (429, "{\"error\":{\"type\":\"rate_limit_error\"}}", "unused"), (400, "{\"error\":\"invalid_request\"}", "unused"), (400, "{\"error\":{\"code\":\"unsupported_grant_type\"}}", "unused"),
+        (403, "{\"error\":{\"code\":\"unsupported_country_region_territory\"}}", "unused"),
+        (400, "{\"error\":\"invalid_grant\"}", "over"), (401, "{\"error\":{\"code\":\"refresh_token_reused\"}}", "over"), (429, "{\"error\":\"refresh_token_reused\"}", "over"), (401, "", "over"),
+        (400, "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"token_already_exchanged\"}}", ""), (400, "<html>", ""), (403, "blocked", ""), (400, "{\"error\":null}", ""), (408, "{\"error\":\"invalid_request\"}", ""), (409, "{\"error\":\"invalid_request\"}", ""),
+        (500, "{\"error\":\"invalid_request\"}", ""), (503, "{\"error\":\"temporarily_unavailable\"}", ""), (302, "", ""), (204, "", ""), (0, "", ""),
+    ]
+    for (status, body, how) in proof {
+        let r = accounts.Response { status, body: body.clone() }
+        for no in [accounts.codex.read_refresh(r, NOON), accounts.codex.read_siwc_refresh(r, "issued", "", NOON)] {
+            let .No(x) = no else { assert false; return }
+            assert (if x.rejected != "" { "over" } else if x.failure.kind is .Unknown { "" } else { "unused" }) == how && x.failure.is_final(.Codex) == (how == "over" || how == "")
+        }
+    }
+    // A challenge is a page of Cloudflare's, whatever its status.
+    for status in [401u32, 403, 503] {
+        let .No(x) = accounts.codex.read_refresh(accounts.Response { status, headers: [accounts.head("CF-Mitigated", "challenge")], body: "<html>" }, NOON) else { assert false; return }
+        assert x.failure.kind is .Refused && !x.failure.is_final(.Codex)
+    }
+}
+
+test "codex: a refusal that says nothing against the token costs no sign-in, on either of an account's two" {
+    for status in [429u32, 503] {
+        for main in [true, false] {
+            let live = if main { "r0" } else { "s0" }
+            provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(openai([live.clone()])), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+                two_sign_ins(if main { SOON } else { "2027-12-24T12:00:00Z" }, if main { "2027-12-24T12:00:00Z" } else { "2026-12-24T12:04:00Z" })?
+                {
+                    let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+                    defer accounts.Keeper.close(move k)
+                    mishap(.Status(status))
+                    let _ = k.tend()
+                    assert sent() == [live.clone()] && !codex(k).standing.needs_sign_in && k.token(name(.Codex), main)? == (if main { "access-0" } else { "siwc-0" })
+                }
+                // A restart changes nothing about it.
+                let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+                defer accounts.Keeper.close(move k)
+                for _i in 0..75 { Dial.turn(accounts.MINUTE); let _ = k.tend() }
+                assert sent() == [live.clone(), live] && !codex(k).standing.needs_sign_in && k.token(name(.Codex), main)? == (if main { "access-1" } else { "siwc-1" })
+            }
+        }
+    }
 }
 
 test "a 5xx is an answer lost, whether or not the provider had acted" {
@@ -840,55 +908,59 @@ test "claude: a refusal that may pass ends nothing, even when the access token w
     }
 }
 
-test "claude: a last try that another proxy held back comes by itself once that one has gone" {
-    provide { std.sys.Host, std.tasks.PoolTasks, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), accounts.Power.Always } { provide { Dialled } {
-        for spurned in ["", "access-0"] {
-            accounts.fakes.Control.set(provider("r0"))
-            let t = std.r#test.TempDir.with_prefix("accounts")?
-            defer std.r#test.TempDir.close(move t)?
-            let (dir, id) = (t.path().clone(), "claude-me.json")
-            std.sys.write_text("$dir/$id", accounts.fakes.file(.Claude, "r0", if spurned == "" { GONE } else { "2027-12-24T12:00:00Z" }))?
-            let k = accounts.Keeper.open(dir, accounts.Policy {})?
-            defer accounts.Keeper.close(move k)
-            {
-                let other = accounts.Keeper.open(dir, accounts.Policy {})?
-                defer accounts.Keeper.close(move other)
-                mishap(.Status(503))
-                assert (try other.refresh(id, spurned)).is_err() && sent().len() == 1
-                if spurned != "" { assert (try k.refresh(id, spurned)).is_err() }
-                for _i in 0..60 { Dial.turn(accounts.MINUTE); let _ = k.tend(); assert sent().len() == 1 && !standing(k).needs_sign_in }
+test "a last try that another proxy held back comes by itself once that one has gone" {
+    for p in BOTH {
+        provide { std.sys.Host, std.tasks.PoolTasks, accounts.fakes.Control.Fake(lasting(p)), accounts.fakes.Wired, Dial.At(NOON), accounts.Power.Always } { provide { Dialled } {
+            for spurned in ["", "access-0"] {
+                accounts.fakes.Control.set(lasting(p))
+                let t = std.r#test.TempDir.with_prefix("accounts")?
+                defer std.r#test.TempDir.close(move t)?
+                let (dir, id) = (t.path().clone(), name(p))
+                std.sys.write_text("$dir/$id", accounts.fakes.file(p, "r0", if spurned == "" { GONE } else { "2027-12-24T12:00:00Z" }))?
+                let k = accounts.Keeper.open(dir, accounts.Policy {})?
+                defer accounts.Keeper.close(move k)
+                {
+                    let other = accounts.Keeper.open(dir, accounts.Policy {})?
+                    defer accounts.Keeper.close(move other)
+                    mishap(.Status(503))
+                    assert (try other.refresh(id, spurned)).is_err() && sent().len() == 1
+                    if spurned != "" { assert (try k.refresh(id, spurned)).is_err() }
+                    for _i in 0..60 { Dial.turn(accounts.MINUTE); let _ = k.tend(); assert sent().len() == 1 && !standing(k, p).needs_sign_in }
+                }
+                for _i in 0..6 { Dial.turn(accounts.MINUTE); let _ = k.tend() }
+                assert sent() == ["r0", "r0"] && k.token(id)? == "access-1"
             }
-            for _i in 0..6 { Dial.turn(accounts.MINUTE); let _ = k.tend() }
-            assert sent() == ["r0", "r0"] && k.token(id)? == "access-1"
-        }
-    } }
+        } }
+    }
 }
 
-test "claude: a clock set forward brings no last try before its time" {
-    // An hour of the access token is left, or none and only the five minutes count.
-    for (until, minutes) in [(SOON, 60i64), (GONE, 5)] {
-        for leap in [2 * accounts.HOUR, 3 * WEEK, 0 - 2 * accounts.HOUR] {
-            provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
-                setup(.Claude, "r0", until)?
-                let k = accounts.Keeper.open(DIR, accounts.Policy {})?
-                defer accounts.Keeper.close(move k)
-                mishap(.Status(503))
-                let _ = k.tend()
-                Dial.set(leap)
-                for _i in 0..minutes { let _ = k.tend(); assert (try k.force(name(.Claude))).is_err() && sent().len() == 1; Dial.turn(accounts.MINUTE) }
-                for _i in 0..7 { let _ = k.tend(); Dial.turn(accounts.MINUTE) }
-                assert sent() == ["r0", "r0"] && on_disk(.Claude, "refresh_token") == "r0+"
+test "a clock set forward brings no last try before its time" {
+    for p in BOTH {
+        // An hour of the access token is left, or none and only the five minutes count.
+        for (until, minutes) in [(SOON, 60i64), (GONE, 5)] {
+            for leap in [2 * accounts.HOUR, 3 * WEEK, 0 - 2 * accounts.HOUR] {
+                provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(lasting(p)), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+                    setup(p, "r0", until)?
+                    let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+                    defer accounts.Keeper.close(move k)
+                    mishap(.Status(503))
+                    let _ = k.tend()
+                    Dial.set(leap)
+                    for _i in 0..minutes { let _ = k.tend(); assert (try k.force(name(p))).is_err() && sent().len() == 1; Dial.turn(accounts.MINUTE) }
+                    for _i in 0..7 { let _ = k.tend(); Dial.turn(accounts.MINUTE) }
+                    assert sent() == ["r0", "r0"] && on_disk(p, "refresh_token") == "r0+"
+                }
             }
         }
-    }
-    // The same when the answer was lost before this proxy started, once it has looked at it.
-    provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
-        lose(.Status(503))?
-        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
-        defer accounts.Keeper.close(move k)
-        let _ = k.tend()
-        Dial.set(WEEK)
-        for _i in 0..59 { let _ = k.tend(); assert (try k.refresh(name(.Claude))).is_err() && sent().len() == 1; Dial.turn(accounts.MINUTE) }
+        // The same when the answer was lost before this proxy started, once it has looked at it.
+        provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(lasting(p)), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+            lose(.Status(503), p)?
+            let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            let _ = k.tend()
+            Dial.set(WEEK)
+            for _i in 0..59 { let _ = k.tend(); assert (try k.refresh(name(p))).is_err() && sent().len() == 1; Dial.turn(accounts.MINUTE) }
+        }
     }
 }
 
@@ -898,20 +970,22 @@ pub layer Napping: accounts.Power needs { Dial } {
     fn slept() -> i64 { Dial.wall() - Dial.read() }
 }
 
-test "claude: the time that the machine slept counts for the last try" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, Napping } {
-        // An hour of the access token is left when the answer is lost, and then the lid is closed.
-        setup(.Claude, "r0", SOON)?
-        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
-        defer accounts.Keeper.close(move k)
-        mishap(.Status(503))
-        let _ = k.tend()
-        Dial.set(30 * accounts.MINUTE)
-        let _ = k.tend()
-        assert (try k.force(name(.Claude))).is_err() && sent().len() == 1
-        Dial.set(8 * accounts.HOUR)
-        for _i in 0..3 { let _ = k.tend(); Dial.turn(accounts.MINUTE) }
-        assert sent() == ["r0", "r0"] && on_disk(.Claude, "refresh_token") == "r0+" && !standing(k).needs_sign_in
+test "the time that the machine slept counts for the last try" {
+    for p in BOTH {
+        provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(lasting(p)), accounts.fakes.Wired, Dial.At(NOON), Dialled, Napping } {
+            // An hour of the access token is left when the answer is lost, and then the lid is closed.
+            setup(p, "r0", SOON)?
+            let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            mishap(.Status(503))
+            let _ = k.tend()
+            Dial.set(30 * accounts.MINUTE)
+            let _ = k.tend()
+            assert (try k.force(name(p))).is_err() && sent().len() == 1
+            Dial.set(8 * accounts.HOUR)
+            for _i in 0..3 { let _ = k.tend(); Dial.turn(accounts.MINUTE) }
+            assert sent() == ["r0", "r0"] && on_disk(p, "refresh_token") == "r0+" && !standing(k, p).needs_sign_in
+        }
     }
 }
 
@@ -1025,20 +1099,22 @@ test "codex: when the token of a refused sign-in runs out, nobody looks again an
     }
 }
 
-test "claude: an answer that got into its file and not into the journal isn't asked for again by the file's twin" {
-    // Each write in turn fails, and the ones after it work again.
-    for at in 1..30u64 {
-        provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
-            setup(.Claude, "r0", GONE)?
-            std.sys.write_text("$DIR/backup.json", std.sys.Fs.read_text(path(.Claude))?)?
-            let k = accounts.Keeper.open(DIR, accounts.Policy {})?
-            defer accounts.Keeper.close(move k)
-            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, ..FINE })
-            let _ = try k.refresh(name(.Claude))
-            let _ = try k.refresh("backup.json")
-            std.sim.Disk.faults(FINE)
-            for _i in 0..10 { Dial.turn(accounts.MINUTE); let _ = k.tend(); let _ = try k.refresh("backup.json") }
-            assert sent() == ["r0"] && k.get("backup.json") is .Some(b) && b.refresh_token() == "r0+" && !b.standing.needs_sign_in
+test "an answer that got into its file and not into the journal isn't asked for again by the file's twin" {
+    for p in BOTH {
+        // Each write in turn fails, and the ones after it work again.
+        for at in 1..30u64 {
+            provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(lasting(p)), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+                setup(p, "r0", GONE)?
+                std.sys.write_text("$DIR/backup.json", std.sys.Fs.read_text(path(p))?)?
+                let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+                defer accounts.Keeper.close(move k)
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, ..FINE })
+                let _ = try k.refresh(name(p))
+                let _ = try k.refresh("backup.json")
+                std.sim.Disk.faults(FINE)
+                for _i in 0..10 { Dial.turn(accounts.MINUTE); let _ = k.tend(); let _ = try k.refresh("backup.json") }
+                assert sent() == ["r0"] && k.get("backup.json") is .Some(b) && b.refresh_token() == "r0+" && !b.standing.needs_sign_in
+            }
         }
     }
 }
@@ -1063,75 +1139,83 @@ pub layer BrokenReceipt(fail_read: bool): std.sys.Fs needs { std.sys.Fs, account
     ..
 }
 
-test "claude: a receipt still owed at the end is no reason for a second file to send the token after a restart" {
-    provide { std.sys.MemFs, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
-        setup(.Claude, "r0", GONE)?
-        std.sys.write_text("$DIR/backup.json", std.sys.Fs.read_text(path(.Claude))?)?
-        provide { BrokenReceipt(false) } {
+test "a receipt still owed at the end is no reason for a second file to send the token after a restart" {
+    for p in BOTH {
+        provide { std.sys.MemFs, accounts.fakes.Control.Fake(lasting(p)), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+            setup(p, "r0", GONE)?
+            std.sys.write_text("$DIR/backup.json", std.sys.Fs.read_text(path(p))?)?
+            provide { BrokenReceipt(false) } {
+                let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+                defer accounts.Keeper.close(move k)
+                let a = k.refresh(name(p))?
+                assert a.refresh_token() == "r0+" && k.only_here().len() == 0
+            }
+            let b = accounts.Keeper.open(DIR, accounts.Policy {})?
+            defer accounts.Keeper.close(move b)
+            let _ = try b.refresh("backup.json")
+            assert sent().len() == 1
+        }
+    }
+}
+
+test "a receipt stays owed while the journal can't be read" {
+    for p in BOTH {
+        provide { std.sys.MemFs, accounts.fakes.Control.Fake(lasting(p)), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+            setup(p, "r0", GONE)?
+            std.sys.write_text("$DIR/backup.json", std.sys.Fs.read_text(path(p))?)?
             let k = accounts.Keeper.open(DIR, accounts.Policy {})?
             defer accounts.Keeper.close(move k)
-            let a = k.refresh(name(.Claude))?
-            assert a.refresh_token() == "r0+" && k.only_here().len() == 0
+            provide { BrokenReceipt(true) } {
+                let a = k.refresh(name(p))?
+                assert a.refresh_token() == "r0+" && Dial.read() == NOON + 1
+            }
+            let _ = try k.refresh("backup.json")
+            assert sent().len() == 1
         }
-        let b = accounts.Keeper.open(DIR, accounts.Policy {})?
-        defer accounts.Keeper.close(move b)
-        let _ = try b.refresh("backup.json")
-        assert sent().len() == 1
     }
 }
 
-test "claude: a receipt stays owed while the journal can't be read" {
-    provide { std.sys.MemFs, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
-        setup(.Claude, "r0", GONE)?
-        std.sys.write_text("$DIR/backup.json", std.sys.Fs.read_text(path(.Claude))?)?
-        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
-        defer accounts.Keeper.close(move k)
-        provide { BrokenReceipt(true) } {
-            let a = k.refresh(name(.Claude))?
-            assert a.refresh_token() == "r0+" && Dial.read() == NOON + 1
+test "an account file says which token its own took the place of" {
+    for p in BOTH {
+        provide { std.sys.MemFs, accounts.fakes.Control.Fake(lasting(p)), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+            setup(p, "r0", GONE)?
+            std.sys.write_text("$DIR/backup.json", std.sys.Fs.read_text(path(p))?)?
+            let f = accounts.Folder.at(DIR)
+            let r = accounts.Rotation.begin(grant(p), "r0", "access-0")
+            while !(r.step is .Stop) {
+                let outcome = if r.step is .Note { .. } { accounts.Heard.Failed } else { f.perform(path(p), grant(p), r) }
+                r.hear(outcome, NOON)
+            }
+            assert r.owes().is_some() && sent().len() == 1 && on_disk(p, "refresh_token") == "r0+"
+            let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            let _ = try k.refresh("backup.json")
+            assert sent().len() == 1
         }
-        let _ = try k.refresh("backup.json")
-        assert sent().len() == 1
     }
 }
 
-test "claude: an account file says which token its own took the place of" {
-    provide { std.sys.MemFs, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
-        setup(.Claude, "r0", GONE)?
-        std.sys.write_text("$DIR/backup.json", std.sys.Fs.read_text(path(.Claude))?)?
-        let f = accounts.Folder.at(DIR)
-        let r = accounts.Rotation.begin(.Claude, "r0", "access-0")
-        while !(r.step is .Stop) {
-            let outcome = if r.step is .Note { .. } { accounts.Heard.Failed } else { f.perform(path(.Claude), .Claude, r) }
-            r.hear(outcome, NOON)
+test "a backup that meets a refresh under way isn't given up" {
+    for p in BOTH {
+        provide { std.sys.Host, std.tasks.PoolTasks, accounts.fakes.Control.Fake(accounts.fakes.Provider { live: ["r0"], lasts: 1 }), Slowly, accounts.Power.Always } {
+            let t = std.r#test.TempDir.with_prefix("accounts")?
+            defer std.r#test.TempDir.close(move t)?
+            let dir = t.path().clone()
+            twins(dir, p)?
+            let k = accounts.Keeper.open(dir, accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            let (one, two) = (name(p), BACKUP)
+            let _ = k.refresh(one)?
+            std.sys.Clock.sleep(std.time.millis(1_100))
+            // The backup still has the first token. Its receipt leads to the second, which is being used just then.
+            std.tasks.for_n_unordered(2, 2) { i => std.sys.Clock.sleep(std.time.millis(i.to_i64() * 120)); let _ = try k.refresh(if i == 0 { one } else { two }) }
+            assert k.get(two) is .Some(b) && !b.standing.needs_sign_in
+            for _i in 0..2 { let _ = try k.force(two) }
+            let p = accounts.fakes.Control.look()
+            assert p.used.len() == p.sent.len() && p.sent.len() >= 3
+            for a in k.all() { assert !a.standing.needs_sign_in }
+            assert k.get(two) is .Some(b) && p.live.contains(b.refresh_token())
         }
-        assert r.owes().is_some() && sent().len() == 1 && on_disk(.Claude, "refresh_token") == "r0+"
-        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
-        defer accounts.Keeper.close(move k)
-        let _ = try k.refresh("backup.json")
-        assert sent().len() == 1
-    }
-}
-
-test "claude: a backup that meets a refresh under way isn't given up" {
-    provide { std.sys.Host, std.tasks.PoolTasks, accounts.fakes.Control.Fake(accounts.fakes.Provider { live: ["r0"], lasts: 1 }), Slowly, accounts.Power.Always } {
-        let t = std.r#test.TempDir.with_prefix("accounts")?
-        defer std.r#test.TempDir.close(move t)?
-        let dir = t.path().clone()
-        twins(dir)?
-        let k = accounts.Keeper.open(dir, accounts.Policy {})?
-        defer accounts.Keeper.close(move k)
-        let (one, two) = ("claude-me.json", "claude-me-backup.json")
-        let _ = k.refresh(one)?
-        std.sys.Clock.sleep(std.time.millis(1_100))
-        // The backup still has the first token. Its receipt leads to the second, which is being used just then.
-        std.tasks.for_n_unordered(2, 2) { i => std.sys.Clock.sleep(std.time.millis(i.to_i64() * 120)); let _ = try k.refresh(if i == 0 { one } else { two }) }
-        assert k.get(two) is .Some(b) && !b.standing.needs_sign_in
-        for _i in 0..2 { let _ = try k.force(two) }
-        let p = accounts.fakes.Control.look()
-        assert p.used.len() == p.sent.len() && p.sent.len() >= 3
-        for a in k.all() { assert !a.standing.needs_sign_in }
-        assert k.get(two) is .Some(b) && p.live.contains(b.refresh_token())
     }
 }
 
@@ -1150,47 +1234,51 @@ test "a sign-in from a time when the folder couldn't be read gives way to a late
     }
 }
 
-test "claude: the wait for the last try belongs to the token that was sent" {
-    provide { std.sys.MemFs, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
-        setup(.Claude, "r0", GONE)?
-        let f = accounts.Folder.at(DIR)
-        let r = accounts.Rotation.begin(.Claude, "r0", "access-0")
-        while !(r.step is .Save { .. }) {
-            assert !(r.step is .Stop)
-            let h = f.perform(path(.Claude), .Claude, r)
-            r.hear(h, Dial.read())
+test "the wait for the last try belongs to the token that was sent" {
+    for p in BOTH {
+        provide { std.sys.MemFs, accounts.fakes.Control.Fake(lasting(p)), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+            setup(p, "r0", GONE)?
+            let f = accounts.Folder.at(DIR)
+            let r = accounts.Rotation.begin(grant(p), "r0", "access-0")
+            while !(r.step is .Save { .. }) {
+                assert !(r.step is .Stop)
+                let h = f.perform(path(p), grant(p), r)
+                r.hear(h, Dial.read())
+            }
+            Dial.turn(lifetime(p) + accounts.HOUR)
+            let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            mishap(.Status(503))
+            let _ = try k.refresh(name(p))
+            assert sent().len() == 2 && on_disk(p, "refresh_token") == "r0+"
+            Dial.set(2 * accounts.HOUR)
+            let _ = try k.refresh(name(p))
+            assert sent().len() == 2
         }
-        Dial.turn(9 * accounts.HOUR)
-        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
-        defer accounts.Keeper.close(move k)
-        mishap(.Status(503))
-        let _ = try k.refresh(name(.Claude))
-        assert sent().len() == 2 && on_disk(.Claude, "refresh_token") == "r0+"
-        Dial.set(2 * accounts.HOUR)
-        let _ = try k.refresh(name(.Claude))
-        assert sent().len() == 2
     }
 }
 
-test "claude: a backup doesn't take a later token's last try before its time" {
-    provide { std.sys.MemFs, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
-        setup(.Claude, "r0", GONE)?
-        std.sys.write_text("$DIR/backup.json", std.sys.Fs.read_text(path(.Claude))?)?
-        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
-        defer accounts.Keeper.close(move k)
-        // The account goes on to the second token, and the answer to its refresh is lost while the access token works.
-        let _ = k.refresh(name(.Claude))?
-        mishap(.Status(503))
-        assert (try k.force(name(.Claude))).is_err() && sent() == ["r0", "r0+"]
-        // Only the clock on the wall goes on.
-        Dial.set(9 * accounts.HOUR)
-        for _i in 0..3 { let _ = try k.force("backup.json"); assert sent().len() == 2 }
-        // Once the time has really passed, one of the two files has the last try.
-        Dial.turn(9 * accounts.HOUR)
-        for _i in 0..3 { let _ = try k.force("backup.json"); let _ = try k.force(name(.Claude)) }
-        let p = accounts.fakes.Control.look()
-        assert p.sent.slice(0, 3) == ["r0", "r0+", "r0+"] && p.used.len() == p.sent.len() - 1
-        for a in k.all() { assert !a.standing.needs_sign_in && p.live.contains(a.refresh_token()) }
+test "a backup doesn't take a later token's last try before its time" {
+    for p in BOTH {
+        provide { std.sys.MemFs, accounts.fakes.Control.Fake(lasting(p)), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+            setup(p, "r0", GONE)?
+            std.sys.write_text("$DIR/backup.json", std.sys.Fs.read_text(path(p))?)?
+            let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            // The account goes on to the second token, and the answer to its refresh is lost while the access token works.
+            let _ = k.refresh(name(p))?
+            mishap(.Status(503))
+            assert (try k.force(name(p))).is_err() && sent() == ["r0", "r0+"]
+            // Only the clock on the wall goes on.
+            Dial.set(lifetime(p) + accounts.HOUR)
+            for _i in 0..3 { let _ = try k.force("backup.json"); assert sent().len() == 2 }
+            // Once the time has really passed, one of the two files has the last try.
+            Dial.turn(lifetime(p) + accounts.HOUR)
+            for _i in 0..3 { let _ = try k.force("backup.json"); let _ = try k.force(name(p)) }
+            let p = accounts.fakes.Control.look()
+            assert p.sent.slice(0, 3) == ["r0", "r0+", "r0+"] && p.used.len() == p.sent.len() - 1
+            for a in k.all() { assert !a.standing.needs_sign_in && p.live.contains(a.refresh_token()) }
+        }
     }
 }
 

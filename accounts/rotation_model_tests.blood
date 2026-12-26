@@ -144,7 +144,7 @@ priv fn file_for(g: accounts.Grant, token: str) -> str {
     accounts.put_text(mut doc, "access_token", "access-${if g is .Siwc { MAIN } else { token }}")
     if g is .Siwc {
         let s = accounts.empty_doc()
-        for (k, v) in [("refresh_token", token.clone()), ("access_token", "access-$token"), ("client_id", "issued")] { accounts.put_text(mut s, k, v) }
+        for (k, v) in [("refresh_token", token.clone()), ("access_token", "access-$token"), ("client_id", "issued"), ("expires_at", accounts.stamp(3_600_000))] { accounts.put_text(mut s, k, v) }
         accounts.put(mut doc, "siwc", s)
     }
     accounts.put_text(mut doc, "note", "kept")
@@ -234,7 +234,7 @@ priv fn Lore.text(mut l: Lore, t: str) -> u16 {
     l.tokens_in.push(token)
     l.whole.push(is_whole(l.grant, t))
     let doc = accounts.parse_doc(t) ?? accounts.empty_doc()
-    let end = accounts.stated_expiry(doc) ?? 0
+    let end = std.num.max(l.grant.runs_out(doc), 0)
     let n_end: u8 = 0
     while n_end < 9 && time_of(n_end) < end { n_end += 1 }
     l.ends.push(n_end)
@@ -250,7 +250,7 @@ priv fn Lore.rotation(mut l: Lore, r: accounts.Rotation) -> u16 {
         ending: match r.end { .None => .None, .Some(.Fresh) => .Fresh, .Some(.Unsaved { .. }) => .Unsaved, .Some(.Failed(f)) => if f.kind is .Unknown { .Unknown } else { .Other }, _ => .Other },
         about: l.text(r.key), origin: l.token(r.origin), gets: l.token(accounts.field(r.record(), "refresh_token")), may_ask: r.may_ask(), last: r.last,
     }
-    if look.origin != NONE && r.key == accounts.claim_key(accounts.claude.CLIENT, r.origin) { l.keys[look.origin.to_u64()] = look.about }
+    if look.origin != NONE && r.key == accounts.claim_key(l.grant.client(r.doc()), r.origin) { l.keys[look.origin.to_u64()] = look.about }
     match r.step {
         .Claim { key } | .Mark { key } | .Look { key } | .Last { key } | .Drop { key } | .Unlast { key } | .Forget { key } => look.key = l.text(key),
         .Note { key, receipt } => { look.key = l.text(key); look.receipt = l.text(receipt) },
@@ -605,7 +605,7 @@ priv fn verdict(l: Lore, s: World) -> Option<Law> fails { Unlearned } {
         let key = s.find_claim(l, token)
         let alone = !(s.callers[0] is .Holding { .. }) && !(s.callers[1] is .Holding { .. })
         let open = match key { .Some(at) => !s.claims[at].last && (s.claims[at].receipt == NONE || s.lost < s.late), .None => false }
-        if !(l.grant is .Claude) || !alone || !open || s.late < l.ends[s.file.to_u64()] || has(s.spent, token) || has(s.tried, token) { return .None }
+        if !alone || !open || s.late < l.ends[s.file.to_u64()] || has(s.spent, token) || has(s.tried, token) { return .None }
         return match undisturbed(l, s, 0)? { .Some(law) => .Some(if law is .NoneLost { .SecondChance } else { law }), .None => .None }
     }
     let law = undisturbed(l, s, 0)?
@@ -754,17 +754,15 @@ test "every planted mistake about the token is caught" {
         caught(.UsesBeforeSaving, .SavedFirst),
     ])
 }
-test "every planted mistake about the last try is caught" {
-    verify.assert_all_break([
-        // Before the access token has run out, twice at the end, and while another proxy has the answer.
-        caught(.TriesEarly, .NothingToLose),
-        caught(.TriesTwice, .LastIsLast),
-        caught(.IgnoresOthers, .NothingToLose, Bounds { faults: 2 }),
-    ])
-}
+/// Before the access token has run out, twice at the end, and while another proxy has the answer.
+priv fn caught_at_last(grant: accounts.Grant) -> Vec<verify.BreakVerdict> { [caught(.TriesEarly, .NothingToLose, Bounds {}, grant), caught(.TriesTwice, .LastIsLast, Bounds {}, grant), caught(.IgnoresOthers, .NothingToLose, Bounds { faults: 2 }, grant)] }
+test "every planted mistake about the last try is caught" { verify.assert_all_break(caught_at_last(.Claude)) }
+test "and about that of a Codex token" { verify.assert_all_break(caught_at_last(.Codex)) }
+test "and about that of its second sign-in" { verify.assert_all_break(caught_at_last(.Siwc)) }
 test "and so are the same ones about Codex's second sign-in" {
     verify.assert_all_break([
         caught(.ReplaysUnknown, .NoReplay, Bounds {}, .Siwc),
+        caught(.RetriesTrouble, .NoReplay, Bounds { deaths: 0, losses: 0 }, .Siwc),
         caught(.SkipsClaim, .NoReplay, Bounds { deaths: 0, faults: 0 }, .Siwc),
         caught(.SkipsReceipt, .NoneLost, Bounds {}, .Siwc),
         caught(.UsesBeforeSaving, .SavedFirst, Bounds {}, .Siwc),

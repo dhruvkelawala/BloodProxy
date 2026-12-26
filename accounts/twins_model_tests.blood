@@ -177,7 +177,7 @@ priv fn go(m: Machine, mut w: World, i: u64, fails: bool, loses: bool) {
             r.hear(heard, w.now())
             w.lands(i, r)
         },
-        .Asked { r, next } => { let mine = r.clone(); mine.hear(if next == "lost" { .Cut(.Unknown) } else if next == "busy" { if m.is_codex() { .Cut(.NotSent) } else { .Answer(accounts.Response { status: 429, body: "slow down" }) } } else { .Answer(answer(next)) }, w.now()); w.lands(i, mine) },
+        .Asked { r, next } => { let mine = r.clone(); mine.hear(if next == "lost" { .Cut(.Unknown) } else if next == "busy" { .Answer(accounts.Response { status: 429, body: "slow down" }) } else { .Answer(answer(next)) }, w.now()); w.lands(i, mine) },
         .Ended(r) => { if m.slip is .LeavesFirst { w.leave(i, r) } else { w.note(m, i, r) }; w.flights[i] = .Noted(r.clone()) },
         .Noted(r) => {
             if m.slip is .LeavesFirst { w.note(m, i, r) } else { w.leave(i, r) }
@@ -224,10 +224,10 @@ impl verify.Model<World, Act> for Machine {
         for i in 0..2u64 {
             if rests(s, i) { if s.starts[i] < STARTS && !is_shut(m, s, i) { out.push(.Start(i)) }; continue }
             out.push(.Go(i))
-            // Turned away unread, the token is as good as before. Of Codex only a request that never left says so.
+            // Turned away unread, the token is as good as before.
             if m.apart && s.refusals < m.refusals { if s.flights[i] is .Busy(r) { if r.step is .Ask { .. } { out.push(.Refuse(i)) } } }
             if s.faults >= m.faults { continue }
-            if s.flights[i] is .Busy(r) { if r.step is .Ask { .. } { out.push(.Lose(i)) } else if !(r.step is .Read | .Look { .. } | .Rest { .. }) && !(m.is_codex() && r.step is .Drop { .. }) { out.push(.Fail(i)) } }
+            if s.flights[i] is .Busy(r) { if r.step is .Ask { .. } { out.push(.Lose(i)) } else if !(r.step is .Read | .Look { .. } | .Rest { .. }) { out.push(.Fail(i)) } }
         }
         if s.owed.len() > 0 && !(m.slip is .NeverPays) { out.push(.Pay) }
         if m.apart && !s.moved { out.push(.Move) }
@@ -257,7 +257,7 @@ impl verify.Model<World, Act> for Machine {
 impl verify.Named<Act> for Machine { fn action_name(_m: Self, a: Act) -> str { match a { .Start(_) => "start", .Go(_) => "go", .Fail(_) => "fail", .Lose(_) => "lose", .Refuse(_) => "refuse", .Pay => "pay", .Later => "later", .Move => "move" } } }
 priv fn broke(law: Law) -> verify.FailureId { verify.FailureId.invariant("twins", .Custom("$law")) }
 priv fn explore(move m: Machine, name: str) -> verify.Proof<Act> { verify.spec<Machine, World, Act>(move m).try_explore(.{ name: name.clone(), max_states: .Some(1_000_000) }).verdict }
-priv fn caught(slip: Slip, law: Law) -> verify.BreakVerdict { verify.breaks("$slip", explore(Machine { slip }, "$slip"), op: .Some("twins"), kind: .Some(.Custom("$law"))) }
+priv fn caught(slip: Slip, law: Law, grant: accounts.Grant) -> verify.BreakVerdict { verify.breaks("$slip", explore(Machine { slip, grant }, "$slip"), op: .Some("twins"), kind: .Some(.Custom("$law"))) }
 
 test "two files with one sign-in in one process: its token goes out once, and both get the next one" {
     provide { std.sys.Host } {
@@ -267,9 +267,10 @@ test "two files with one sign-in in one process: its token goes out once, and bo
         proof.assert_proved()
     }
 }
-test "every planted mistake about two files with one sign-in is caught" {
-    verify.assert_all_break([caught(.SeesNobody, .Once), caught(.ForgetsKept, .Once), caught(.LeavesFirst, .Once), caught(.OwesNothing, .Once), caught(.DropsKept, .Once), caught(.NeverPays, .BothRenewed)])
-}
+test "codex: the same for two files with one of its sign-ins" { provide { std.sys.Host } { explore(Machine { grant: .Codex }, "twins").assert_proved() } }
+priv fn all_caught(g: accounts.Grant) -> Vec<verify.BreakVerdict> { [caught(.SeesNobody, .Once, g), caught(.ForgetsKept, .Once, g), caught(.LeavesFirst, .Once, g), caught(.OwesNothing, .Once, g), caught(.DropsKept, .Once, g), caught(.NeverPays, .BothRenewed, g)] }
+test "every planted mistake about two files with one sign-in is caught" { verify.assert_all_break(all_caught(.Claude)) }
+test "and with one of Codex's" { verify.assert_all_break(all_caught(.Codex)) }
 
 priv fn moves(grant: accounts.Grant, faults: u64 = 2, refusals: u64 = 1) needs { std.sys.Stdio, std.test.Asserts } {
     let proof = explore(Machine { apart: true, grant, faults, refusals }, "moved")
@@ -278,8 +279,6 @@ priv fn moves(grant: accounts.Grant, faults: u64 = 2, refusals: u64 = 1) needs {
     proof.assert_proved()
 }
 test "claude: the accounts move to a copy of their folder in the middle of a refresh: the token goes out once, and the copy gets the next one" { provide { std.sys.Host } { moves(.Claude) } }
-/// Codex's tokens get no last try, so whoever takes one for lost too soon loses the login. When a claim can't be taken
-/// back it's left as Go has it, and that isn't looked at here.
 test "codex: the same, on a failing disk" { provide { std.sys.Host } { moves(.Codex) } }
 /// A refresh gives up after three.
 test "codex: the same, when nothing gets through for a while" { provide { std.sys.Host } { moves(.Codex, 0, 3) } }

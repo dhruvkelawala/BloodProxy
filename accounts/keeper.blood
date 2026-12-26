@@ -46,7 +46,7 @@ priv struct Owed { place: u64, grant: Grant, key: str, receipt: str }
 /// A finished sign-in that the disk wouldn't take, or that waits for somebody who has the account (`busy`), with what
 /// the folder held when it began to wait and what this process has got for that since. `targeted` as for `save_login`.
 priv struct Homeless { login: Account, before: Before, busy: bool = false, targeted: bool = false }
-/// Anthropic asked for no more refreshes with this token until then, by the steady clock.
+/// The provider asked for no more refreshes with this token until then, by the steady clock.
 priv struct Block { key: str, until: i64 }
 
 struct Book {
@@ -66,7 +66,7 @@ struct Book {
     /// Suspended Google logins whose files don't say so yet.
     suspended: Waiting<Suspension> = Waiting {}
     blocks: Vec<Block> = []
-    /// When each Claude account's access token runs out, by the steady clock, as it looked when the token was first
+    /// When each access token of a sign-in whose refresh token works once runs out, by the steady clock, as it looked when the token was first
     /// seen here. And when a token whose answer was lost may have its last try. Whoever sets the clock changes neither.
     ends: Vec<(str, i64)> = []
     lost: Vec<(str, i64)> = []
@@ -481,7 +481,7 @@ priv fn Keeper.refresh_locked(k: Keeper, f: Folder, mut a: Account, path: str, s
         let key = hash_hex(token)
         let r = Rotation.begin(g, token, if g is .Siwc { a.siwc("access_token") } else { a.outer_token() })
         if unsaved is .Some(u) { r = u.r.clone() }
-        if g is .Claude && (unsaved is .None || r.may_ask()) { if k.blocked(key) is .Some(left) {
+        if g.single_use() && (unsaved is .None || r.may_ask()) { if k.blocked(key) is .Some(left) {
             let e = Failure.refused(429, "rate_limit_exceeded", "refresh temporarily blocked")
             e.retry_after = .Some(left)
             if unsaved is .Some(_) { k.put_back(id, f.place, e) }
@@ -489,13 +489,14 @@ priv fn Keeper.refresh_locked(k: Keeper, f: Folder, mut a: Account, path: str, s
             continue
         } }
         if unsaved is .Some(_) { r.resume() }
-        r.access_refused = a.standing.rejected_access != "" && a.standing.rejected_access == a.outer_token()
+        let access = g.access(a.doc)
+        r.access_refused = access != "" && (access == a.standing.rejected_access || (g is .Siwc && access == a.standing.rejected_siwc_access))
         let me = k.enter(f)
         // A result that only this process has must not be put at risk by another one's last try, so nothing is
         // sent before the others can see that this one is alive.
-        let own = if g is .Claude { k.presence.with_mutex({ mut p => let _ = p.show(f); p.name(f.place) }) } else { "" }
-        if g is .Claude && own == "" && r.may_ask() { k.sent(me); failures.push(Failure.not_sent("claim")); continue }
-        if g is .Claude { let (works, waits) = k.left(hash_hex(a.outer_token()), key); r.access_left = works; r.wait_left = waits }
+        let own = if g.single_use() { k.presence.with_mutex({ mut p => let _ = p.show(f); p.name(f.place) }) } else { "" }
+        if g.single_use() && own == "" && r.may_ask() { k.sent(me); failures.push(Failure.not_sent("claim")); continue }
+        if g.single_use() { let (works, waits) = k.left(hash_hex(access), key); r.access_left = works; r.wait_left = waits }
         let told = r.wait_left
         let _ = k.sending.fetch_add(1, .SeqCst)
         k.carry_out(Folder { own, ..f.clone() }, path, id, me, mut r)
@@ -507,12 +508,12 @@ priv fn Keeper.refresh_locked(k: Keeper, f: Folder, mut a: Account, path: str, s
         if !(r.end is .Some(.Unsaved { .. })) { k.forget_unsaved(id, f.place, g) }
         // It may have gone on from a receipt, and then what it was told is about a later token.
         if r.token != "" { key = hash_hex(r.token) }
-        if g is .Claude && r.wait_left != told { if r.wait_left is .Some(ms) { k.note_lost(key, ms) } }
+        if r.wait_left != told { if r.wait_left is .Some(ms) { k.note_lost(key, ms) } }
         match r.end {
             .Some(.Fresh) => { fresh = true; k.unblock(key); k.follow(token, g.token(a.doc)) },
             .Some(.Adopted) => moved = true,
             .Some(.Failed(e)) => {
-                if g is .Claude && e.status == 429 { k.block(key, e.retry_after ?? 5 * SECOND) }
+                if g.single_use() && e.status == 429 { k.block(key, e.retry_after ?? 5 * SECOND) }
                 failures.push(e.clone())
             },
             .Some(.Unsaved { failure, .. }) => { k.keep_unsaved(id, path, f.place, r, failure); failures.push(failure.clone()) },
@@ -638,12 +639,14 @@ priv fn Keeper.watch(k: Keeper, passed: i64, wall: i64) {
     k.book.with_mutex({ mut b =>
         let ends: Vec<(str, i64)> = []
         for a in b.accounts {
-            let end = if a.provider is .Claude { runs_out(a.doc) } else { NEVER }
-            if end == NEVER || a.outer_token() == "" { continue }
-            let key = hash_hex(a.outer_token())
-            if ends.any({ e => e.0 == key }) { continue }
-            let at = match b.ends.find_index({ e => e.0 == key }) { .Some(i) => b.ends[i].1, .None => later(passed, later(end, 0 - wall)) }
-            ends.push((key, at))
+            for g in a.grants() {
+                let end = g.runs_out(a.doc)
+                if end == NEVER || g.access(a.doc) == "" { continue }
+                let key = hash_hex(g.access(a.doc))
+                if ends.any({ e => e.0 == key }) { continue }
+                let at = match b.ends.find_index({ e => e.0 == key }) { .Some(i) => b.ends[i].1, .None => later(passed, later(end, 0 - wall)) }
+                ends.push((key, at))
+            }
         }
         b.ends = ends
     })
@@ -686,7 +689,7 @@ priv fn save_shut(a: Account, path: str) -> bool needs { std.sys.Fs } {
     edit_locked(path, [("disabled", .Some(flag_value(true))), ("disabled_reason", .Some(text_value(field(a.doc, "disabled_reason"))))]) is .Ok(_)
 }
 
-/// How much longer Anthropic wants to be left alone about a token.
+/// How much longer the provider wants to be left alone about a token.
 priv fn Keeper.blocked(k: Keeper, key: str) -> Option<i64> needs { std.sys.Clock } {
     let now = steady_ms()
     k.book.with_mutex({ mut b => match b.blocks.find_index({ x => x.key == key }) { .Some(i) => if b.blocks[i].until > now { .Some(b.blocks[i].until - now) } else { .None }, .None => .None } })

@@ -62,20 +62,50 @@ pub fn rejection(status: u32, body: str) -> Option<str> {
     if status == 401 || t.contains("status 401") || t.contains("401 unauthorized") || t.contains("request failed (401)") { .Some("401 unauthorized") } else { .None }
 }
 
-/// OpenAI's other errors, a 500 say, don't prove the token went unused, so they count as unknown.
-priv fn refused(r: accounts.Response, siwc: bool) -> accounts.Reply {
+/// Whether a refusal without one of the final names proves that the refresh token is still good.
+///
+/// - 429: a rate limit turns a request away before anyone reads what's in it.
+/// - `cf-mitigated`: Cloudflare stopped the request to challenge the caller, and OpenAI never saw it.
+/// - Another 4xx only if its `error` is one of OAuth's names for a fault of the request and not of the token (RFC 6749,
+///   5.2), or OpenAI's for a country that it doesn't serve.
+///
+/// That's less than `claude.proves_unused` takes for proof. OpenAI has names of its own for a token that was used, and gives
+/// out new ones, and to send such a token again can end the sign-in that came from it. A token about which nothing is proved
+/// isn't lost: it has its last try. As with Anthropic, a 5xx, a 408, a page or a redirect prove nothing.
+pub fn proves_unused(r: accounts.Response) -> bool {
+    if r.status == 429 || r.header("cf-mitigated") != "" { return true }
+    if r.status < 400 || r.status > 499 || r.status == 401 || r.status == 408 || r.status == 409 || r.status == 425 || r.status == 499 { return false }
+    let doc = accounts.parse_doc(r.body) ?? return false
+    let name = accounts.field(doc, "error")
+    if name == "" { name = accounts.field(accounts.section(doc, "error"), "code") }
+    for w in ABOUT_THE_REQUEST { if name == w { return true } }
+    false
+}
+const ABOUT_THE_REQUEST: [str; 5] = ["invalid_request", "unauthorized_client", "unsupported_grant_type", "invalid_scope", "unsupported_country_region_territory"]
+
+/// A Cloudflare challenge is a 403, or a 401, with a page of its own, so it's told apart before the words are looked at.
+priv fn refused(r: accounts.Response, siwc: bool, now: i64) -> accounts.Reply {
+    if r.header("cf-mitigated") != "" { return unused(r, siwc, now) }
     if rejection(r.status, r.body) is .Some(code) {
         let f = accounts.Failure.refused(r.status, code, if siwc { "OpenAI OAuth token request failed (${r.status}): ${r.body.bare()}" } else { "token refresh failed with status ${r.status}: ${r.body}" })
         f.siwc = siwc
         return .No(accounts.Refusal { failure: f, rejected: code })
     }
+    if proves_unused(r) { return unused(r, siwc, now) }
     let f = accounts.Failure.unknown("response-status")
+    f.siwc = siwc
+    .No(accounts.Refusal { failure: f })
+}
+/// It's kept by its status alone. What a challenge or a limit says of itself isn't about the login.
+priv fn unused(r: accounts.Response, siwc: bool, now: i64) -> accounts.Reply {
+    let f = accounts.Failure.refused(if r.status == 401 { 403 } else { r.status }, "", "")
+    if r.status == 429 { f.retry_after = .Some(accounts.claude.retry_after(r, now)) }
     f.siwc = siwc
     .No(accounts.Refusal { failure: f })
 }
 
 pub fn read_refresh(r: accounts.Response, now: i64) -> accounts.Reply {
-    if r.status != 200 { return refused(r, false) }
+    if r.status != 200 { return refused(r, false, now) }
     match read_tokens(r.body, now) { .Some(value) => .Fresh { value }, .None => .No(accounts.Refusal { failure: accounts.Failure.unknown("response-decode") }) }
 }
 
@@ -124,7 +154,7 @@ pub fn read_siwc_tokens(body: str, client: str, device: str, now: i64) -> Option
 }
 
 pub fn read_siwc_refresh(r: accounts.Response, client: str, device: str, now: i64) -> accounts.Reply {
-    if r.status != 200 { return refused(r, true) }
+    if r.status != 200 { return refused(r, true, now) }
     if read_siwc_tokens(r.body, client, device, now) is .Some(value) { return .Fresh { value } }
     let f = accounts.Failure.unknown("response-decode")
     f.siwc = true

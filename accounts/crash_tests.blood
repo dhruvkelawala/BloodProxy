@@ -25,9 +25,9 @@ priv fn once(p: accounts.Provider) -> bool needs { std.sys.Fs, accounts.Wire, st
 }
 
 /// What must hold once the power is back: the file is whole, nothing was sent twice, and the account can be
-/// refreshed. There are two ways out of the last one, and in both the owner has to sign in again: `lost`,
-/// when the provider's answer died with the process, and `blocked`, when the claim says that the token was
-/// about to be sent and it never was. Then the token is still good, and only the provider knows.
+/// refreshed. There are two ways out of the last one, and in both the account waits until its access token has run out
+/// and the last try is due: `lost`, when the provider's answer died with the process, and `blocked`, when the claim says
+/// that the token was about to be sent and it never was. Then the token is still good, and only the provider knows.
 priv fn judge(who: accounts.Provider, p: accounts.fakes.Provider, before: str) -> str needs { std.sys.Fs, accounts.Wire, std.sys.Clock, accounts.Power, accounts.fakes.Control } {
     if before != "r0" && before != "r0+" { return "the file is $before" }
     let works = once(who)
@@ -51,8 +51,8 @@ priv fn cut(p: accounts.Provider, n: u64, before: bool, seed: u64) -> (str, bool
     }
 }
 
-/// Every cut there is, twice on either side of each write. Answers the writes after which the owner has to
-/// sign in again: with the answer lost, and with the token never sent.
+/// Every cut there is, twice on either side of each write. Answers the writes after which the account has to
+/// wait: with the answer lost, and with the token never sent.
 priv fn every_cut(p: accounts.Provider) -> (Vec<u64>, Vec<u64>) needs { std.sys.Stdio } {
     let (lost, blocked): (Vec<u64>, Vec<u64>) = ([], [])
     let cuts: u64 = 0
@@ -66,12 +66,12 @@ priv fn every_cut(p: accounts.Provider) -> (Vec<u64>, Vec<u64>) needs { std.sys.
             }
         }
     }
-    std.sys.Stdio.eprintln("  ${p.label()}: $cuts power cuts; the owner has to sign in again after ${lost.len() + blocked.len()}: ${lost.len()} with the answer lost, ${blocked.len()} with the token never sent")
+    std.sys.Stdio.eprintln("  ${p.label()}: $cuts power cuts; it comes to a last try after ${lost.len() + blocked.len()}: ${lost.len()} with the answer lost, ${blocked.len()} with the token never sent")
     assert cuts > 100 && lost.len() > 0
     (lost, blocked)
 }
 
-test "power lost at any write of a Claude refresh: a new sign-in only from the mark to the receipt" {
+test "power lost at any write of a Claude refresh: it comes to a last try only from the mark to the receipt" {
     provide { std.sys.Host } {
         let (lost, blocked) = every_cut(.Claude)
         // The mark has to be on disk before the token is sent, so a cut in its two writes looks like one after.
@@ -85,59 +85,61 @@ test "power lost at any write of a Codex refresh: the same, from the claim on" {
     provide { std.sys.Host } { let (lost, blocked) = every_cut(.Codex); assert blocked.len() <= 28; for n in lost { assert n > blocked[blocked.len() - 1] } }
 }
 
-/// The power goes at the `n`th change to the disk during a Claude account's last try. Whatever the disk kept,
+/// The power goes at the `n`th change to the disk during an account's last try. Whatever the disk kept,
 /// the token isn't sent a third time.
-priv fn cut_last(n: u64, before: bool, seed: u64) -> (str, bool) {
+priv fn cut_last(p: accounts.Provider, n: u64, before: bool, seed: u64) -> (str, bool) {
     provide { std.sim.SimDisk, std.sys.SimFs, accounts.fakes.Control.Fake(accounts.fakes.Provider { live: ["r0"], profile_fails: true, mishaps: [.Status(503)] }), accounts.fakes.Wired, accounts.keeper_tests.Dial.At(1_798_113_600_000), accounts.keeper_tests.Dialled, accounts.Power.Always } {
-        setup(.Claude) catch { std.sys.IoError { .. } => return ("setup failed", false) }
-        let _ = once(.Claude)
+        setup(p) catch { std.sys.IoError { .. } => return ("setup failed", false) }
+        let _ = once(p)
         accounts.keeper_tests.Dial.turn(2 * accounts.HOUR)
         let _ = std.sim.Disk.run(.Cut { at: n, before }) catch { std.sys.IoError { .. } => return ("no cut", false) }
-        let _ = once(.Claude)
+        let _ = once(p)
         let hit = match std.sim.Disk.run(.CutState) catch { std.sys.IoError { .. } => .Done } { .Cut { hit, .. } => hit, _ => false }
         let _ = std.sim.Disk.run(.CutCrash { seed }) catch { std.sys.IoError { .. } => return ("no crash", false) }
-        for _i in 0..4 { let _ = once(.Claude); accounts.keeper_tests.Dial.turn(accounts.HOUR) }
+        for _i in 0..4 { let _ = once(p); accounts.keeper_tests.Dial.turn(accounts.HOUR) }
         let sent = accounts.fakes.Control.look().sent
         let tries: u64 = 0
         for t in sent { if t == "r0" { tries += 1 } }
-        let now = token_on_disk()
+        let now = token_on_disk(p)
         (if tries > 2 { "sent $tries times" } else if now != "r0" && !now.starts_with("r0+") { "the file is $now" } else if now == "r0" { "lost" } else { "" }, hit)
     }
 }
-test "power lost at any write of the last try: never a third" {
+priv fn every_last_cut(p: accounts.Provider) needs { std.test.Asserts, std.sys.Stdio } {
     let (cuts, lost) = (0u64, 0u64)
     for n in 1..60u64 { for before in [true, false] { for seed in 0..4u64 {
-        let (verdict, hit) = cut_last(n, before, seed)
+        let (verdict, hit) = cut_last(p, n, before, seed)
         if hit { cuts += 1 }
-        if verdict == "lost" { lost += 1 } else if verdict != "" { provide { std.sys.Host } { std.sys.Stdio.eprintln("cut at $n (before: $before, seed $seed): $verdict") }; assert false }
+        if verdict == "lost" { lost += 1 } else if verdict != "" { std.sys.Stdio.eprintln("cut at $n (before: $before, seed $seed): $verdict"); assert false }
     } } }
     // Between the mark and the receipt a cut costs the last try, as it would the first one of any refresh.
-    provide { std.sys.Host } { std.sys.Stdio.eprintln("  $cuts power cuts, $lost of them cost the sign-in") }
+    std.sys.Stdio.eprintln("  $cuts power cuts, $lost of them cost the sign-in")
     assert cuts > 60 && lost > 0 && lost * 2 < cuts
 }
+test "claude: power lost at any write of the last try: never a third" { provide { std.sys.Host } { every_last_cut(.Claude) } }
+test "codex: power lost at any write of the last try: never a third" { provide { std.sys.Host } { every_last_cut(.Codex) } }
 
 /// The `n`th write or flush fails, once. The process lives on, so whatever the provider gave it isn't lost.
-priv fn hiccup(n: u64) -> str {
+priv fn hiccup(p: accounts.Provider, n: u64) -> str {
     provide { std.sim.SimDisk, std.sys.SimFs, accounts.fakes.Control.Fake(accounts.fakes.Provider { live: ["r0"], profile_fails: true }), accounts.fakes.Wired, accounts.keeper_tests.Dial.At(1_798_113_600_000), accounts.keeper_tests.Dialled, accounts.Power.Always } {
-        setup(.Claude) catch { std.sys.IoError { .. } => return "setup failed" }
+        setup(p) catch { std.sys.IoError { .. } => return "setup failed" }
         let k = accounts.Keeper.open(DIR, accounts.Policy {}) catch { std.sys.IoError { .. } => return "not opened" }
         defer accounts.Keeper.close(move k)
         let base = std.sim.SimFsFaults { eio_at: 0, space: 0 }
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: n, ..base })
-        let first: Result<accounts.Account, accounts.Fault> = try k.force("claude-me.json")
+        let first: Result<accounts.Account, accounts.Fault> = try k.force(name(p))
         // Nobody gets a token that isn't on disk.
-        if first is .Ok(a) { if a.refresh_token() != token_on_disk() { return "used before it was saved" } }
+        if first is .Ok(a) { if a.refresh_token() != token_on_disk(p) { return "used before it was saved" } }
         std.sim.Disk.faults(base)
         accounts.keeper_tests.Dial.turn(accounts.HOUR)
-        let _ = k.force("claude-me.json") catch { accounts.Fault { code, .. } => return "still failing: $code" }
-        let p = accounts.fakes.Control.look()
-        for i in 0..p.sent.len() { for j in 0..i { if p.sent[i] == p.sent[j] { return "sent ${p.sent[i]} twice" } } }
-        if p.live.contains(token_on_disk()) { "" } else { "lost: ${token_on_disk()}" }
+        let _ = k.force(name(p)) catch { accounts.Fault { code, .. } => return "still failing: $code" }
+        let end = accounts.fakes.Control.look()
+        for i in 0..end.sent.len() { for j in 0..i { if end.sent[i] == end.sent[j] { return "sent ${end.sent[i]} twice" } } }
+        if end.live.contains(token_on_disk(p)) { "" } else { "lost: ${token_on_disk(p)}" }
     }
 }
 
 test "one failed write, wherever it falls, costs nothing but another try" {
-    for n in 1..40u64 { let v = hiccup(n); if v != "" { provide { std.sys.Host } { std.sys.Stdio.eprintln("failure at $n: $v") }; assert false } }
+    for p in [accounts.Provider.Claude, .Codex] { for n in 1..40u64 { let v = hiccup(p, n); if v != "" { provide { std.sys.Host } { std.sys.Stdio.eprintln("${p.label()}, failure at $n: $v") }; assert false } } }
 }
 
 test "many threads and three proxies at once send one refresh, and the files are private" {
