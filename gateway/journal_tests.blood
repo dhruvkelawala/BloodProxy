@@ -293,7 +293,7 @@ test "a journal that somebody else holds makes nobody wait, and nothing is lost 
         let early = accounts.with_file_lock(path, { => j.follow() })?
         assert !early && !std.sys.Fs.exists(path)? && accounts.steady_ms() - began < 1_000
         remember("two")
-        assert j.follow() && j.follow()
+        assert !j.follow() && j.follow()
         provide { gateway.Desk.Live(file, s, "") } {
             let again = gateway.Journal { path: path.clone() }
             assert again.follow() && known("one") && known("two")
@@ -311,9 +311,41 @@ test "what is on its way into the file already counts as newer than what a peer 
         let peer = gateway.Change { kind: "turn", slot: accounts.hash_hex("session"), at: now(), items: turn.clone() }
         gateway.Desk.learn(peer)
         assert gateway.Desk.turns("session", now()).is_empty()
-        gateway.Desk.replay_written()
+        assert gateway.Desk.replay_written()
         gateway.Desk.learn(peer)
         assert !gateway.Desk.turns("session", now()).is_empty()
+    }
+}
+
+test "the last look at the journal writes everything, whatever came while a batch waited for the lock" {
+    let file = std.bytes.of_str("config-version: 8\nserver: {port: 1}\n")
+    let s = settings.Settings.parse(file)?
+    provide { std.sys.Host, gateway.Log.Live, gateway.Desk.Live(file, s, "") } {
+        let d = std.r#test.TempDir.with_prefix("replay")?
+        defer std.r#test.TempDir.close(move d)?
+        let path = "${d.path()}/state"
+        let j = gateway.Journal { path: path.clone() }
+        remember("one")
+        let early = accounts.with_file_lock(path, { => j.follow() })?
+        assert !early
+        remember("two")
+        j.settle(1_000)
+        provide { gateway.Desk.Live(file, s, "") } {
+            let again = gateway.Journal { path: path.clone() }
+            assert again.follow() && known("one") && known("two")
+        }
+    }
+}
+
+test "thousands of a peer's records don't push out what was learned here a moment ago" {
+    let file = std.bytes.of_str("config-version: 8\nserver: {port: 1}\n")
+    let s = settings.Settings.parse(file)?
+    provide { std.sys.Host, gateway.Desk.Live(file, s, "") } {
+        remember("mine")
+        let _ = gateway.Desk.drain_replay()
+        for i in 0..5_000u64 { gateway.Desk.learn(gateway.Change { kind: "call", slot: accounts.hash_hex("peer $i"), at: now(), items: [signature()] }) }
+        assert !known("mine")
+        assert gateway.Desk.replay_written() && known("mine")
     }
 }
 
