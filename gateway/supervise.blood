@@ -1,0 +1,148 @@
+/// The system calls behind gateway.keeper.step. A pid stays in the state
+/// until waitpid returns it, even after SIGKILL or across an exec.
+namespace gateway
+
+priv fn spawn(h: Home, ready: i32) -> i32 needs { std.sys.ProcSys, std.os.Libc } {
+    let args: Vec<str> = [h.exe.clone()]
+    let env = std.sys.inherited_env()
+    env.retain({ e => !e.starts_with("$GIVEN=") && !e.starts_with("$KEPT=") })
+    // Darwin can close a CLOEXEC descriptor even after a dup2(fd,fd)
+    // spawn action. The keeper alone spawns. Lend these numbers for the
+    // duration of this one call, restoring all three on every return.
+    defer { if ready >= 0 { for fd in [h.door, h.life.read, ready] { let _ = try std.sys.close_on_exec(fd) } } }
+    if ready < 0 {
+        args.push("--keep")
+        args.push("--check")
+    } else {
+        env.push("$GIVEN=${h.door},${h.life.read},$ready")
+        for fd in [h.door, h.life.read, ready] {
+            if (try std.os.Libc.fcntl(fd, std.os.F_SETFD, 0)) is .Err(_) { return -1 }
+        }
+    }
+    args.push("--config")
+    args.push(h.config.clone())
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    if std.sys.ProcSys.attrs_init(mut attrs) != 0 { return -1 }
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    if std.sys.ProcSys.attrs_pgroup(mut attrs, 0) != 0 || std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETPGROUP) != 0 { return -1 }
+    let pid = std.sys.SpawnPid { value: -1 }
+    let rc = std.sys.ProcSys.spawn_attrs(mut pid, h.exe, .None, .Some(attrs), args, env) ?? -1
+    if rc == 0 { pid.value } else { -1 }
+}
+
+priv fn start(h: Home, job: gateway.keeper.Job, mut reader: i32) -> gateway.keeper.Event needs { std.sys.ProcSys, std.os.Libc } {
+    let pid = -1i32
+    if job is .Check { pid = spawn(h, -1) }
+    else {
+        let .Ok(p) = try pair() else { return .Failed }
+        pid = spawn(h, p.write)
+        std.sys.close_raw(p.write)
+        if pid > 0 { reader = p.read } else { std.sys.close_raw(p.read) }
+    }
+    if pid > 0 { .Started(pid) } else { .Failed }
+}
+
+priv fn renew_keeper(h: Home, s: gateway.keeper.State) needs { Supervisor } {
+    let text = "${h.door},${h.life.read},${h.life.write},${s.worker}"
+    for p in s.old { text.push(",$p") }
+    let env = std.sys.Env.snapshot()
+    let .Ok(next) = try std.sys.EnvMap.set(move env, KEPT, text) else { return }
+    let files = [h.door, h.life.read, h.life.write]
+    defer { for fd in [h.door, h.life.read, h.life.write] { let _ = try std.sys.close_on_exec(fd) } }
+    for fd in files { if (try std.os.Libc.fcntl(fd, std.os.F_SETFD, 0)) is .Err(_) { return } }
+    let _ = try std.sys.exec_replace(h.exe, [h.exe.clone(), "--keep", "--config", h.config.clone()], next)
+}
+
+priv fn signal(pid: i32, sig: i32) needs { std.sys.Process } {
+    if pid > 0 { let _ = try std.sys.Process.kill(pid.to_u64(), sig) }
+}
+
+priv fn report(note: gateway.keeper.Note, code: u8) needs { Log } {
+    match note {
+        .Quiet => {},
+        .Changed => Log.say("info", "", "the new version serves now, and the old one finishes its answers"),
+        .Stayed => Log.say("error", "", "the new version didn't start, so the old one stays"),
+        .Unfit => Log.say("error", "", "the new version or the config isn't fit to run, so the old one stays"),
+        .Full => Log.say("error", "", "too many old versions are still finishing answers, so the old one stays"),
+        .Missed => Log.say("error", "", "the new version can't be run, so the old one stays"),
+        .Finished => Log.say("info", "", "the old version has finished its last answer and left"),
+        .Crash => Log.say("error", "", "the proxy ended by itself (exit $code) and is started again"),
+        .GaveUp => Log.say("error", "", "the proxy won't start any more"),
+    }
+}
+
+priv fn reap() -> Option<gateway.keeper.Event> needs { std.sys.ProcSys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    loop {
+        match try std.sys.ProcSys.wait(-1, mut status, std.sys.WNOHANG) {
+            .Err(e) => if e.code != std.os.EINTR { return .None },
+            .Ok(pid) => {
+                if pid <= 0 { return .None }
+                let sig = status.value & 127
+                let code = if sig == 0 { (status.value >> 8) & 255 } else { 128 + sig }
+                return .Some(.Gone(pid, code.to_u8()))
+            },
+        }
+    }
+}
+
+priv fn heard(bits: u32, sig: i32) -> bool { (bits & (1u32 << sig.to_u32())) != 0 }
+priv fn stops(bits: u32) -> bool { heard(bits, std.os.SIGTERM) || heard(bits, std.os.SIGINT) }
+
+/// Drain the wakeups before collecting signal bits, then reap before
+/// believing a ready byte. An already dead candidate cannot displace anybody.
+priv fn next_event(calls: i32, reader: i32, alarm: i64) -> gateway.keeper.Event needs { Supervisor } {
+    let p = std.os.poll_batch(calls, std.os.POLLIN)
+    p.items[1] = std.os.PollFd { fd: reader, events: std.os.POLLIN, revents: 0 }
+    let junk: [u8; 256] = [0; 256]
+    loop {
+        while (std.os.Libc.read(calls, mut junk) ?? 0) > 0 {}
+        let bits = Keeping.calls()
+        if stops(bits) { return .Stop }
+        if heard(bits, std.os.SIGHUP) { return .Hup }
+        if reap() is .Some(e) { return e }
+        let now = accounts.steady_ms()
+        if alarm >= 0 && now >= alarm { return .Alarm }
+        if p.items[1].revents != 0 {
+            let n = std.os.Libc.read(reader, mut junk) ?? -1
+            if n >= 0 { return if n == 1 && junk[0] == 'r' { .Ready } else { .Closed } }
+        }
+        let ms = if alarm < 0 { -1i32 } else { std.num.min(30_000, alarm - now).to_i32() }
+        let _ = try std.os.Libc.poll(mut p, std.ffi.CNfds.from_u64(2), ms)
+    }
+}
+
+fn supervise(move h: Home, move state: gateway.keeper.State, move event: gateway.keeper.Event) -> u8 needs { Supervisor, Log } {
+    let .Ok(calls) = try pair() else { return 1 }
+    defer std.sys.close_raw(calls.read)
+    defer std.sys.close_raw(calls.write)
+    for fd in [calls.read, calls.write] { if (try std.os.fcntl_nonblocking(fd, true)) is .Err(_) { return 1 } }
+    if Keeping.hear(calls.write) != 0 || Keeping.block(0) != 0 { return 1 }
+    let reader = -1i32
+    loop {
+        let (next, o) = gateway.keeper.step(move state, event, accounts.steady_ms())
+        state = next
+        h.release(o.release)
+        if reader >= 0 && (state.child == 0 || state.cancelling) { std.sys.close_raw(reader); reader = -1 }
+        signal(o.kill, std.sys.SIGKILL)
+        signal(o.retire, std.os.SIGUSR1)
+        if o.stop {
+            signal(state.worker, std.os.SIGTERM)
+            for pid in state.old { signal(pid, std.os.SIGTERM) }
+        }
+        report(o.note, state.status)
+        if o.exit { return state.status }
+        if o.start { event = start(h, state.job, mut reader); continue }
+        if o.replace {
+            // A stop already in the pipe takes priority. One arriving after
+            // the mask changes waits for the new image to install its handlers.
+            event = .ExecFailed
+            if Keeping.block(1) == 0 {
+                if gateway.keeper.commit(stops(Keeping.calls())) { renew_keeper(h, state) } else { event = .Stop }
+                let _ = Keeping.block(0)
+            }
+            continue
+        }
+        event = next_event(calls.read, reader, state.alarm())
+    }
+}

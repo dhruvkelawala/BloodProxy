@@ -216,12 +216,28 @@ def crash(k):
     check(f"after a crash it's back ({took:.2f} s), and nobody was refused meanwhile", back and not refused, (back, refused[:2], k.said()[-300:]))
 
 
+def free(port):
+    with socket.socket() as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", port))
+            s.listen()
+            return True
+        except OSError: return False
+
+
+def another_port():
+    while True:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        if port not in owner.HANDS_OFF: return port
+
+
 def port(k):
     k.net.gap = 0.6
     end, old = k.later(), k.p.port
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        new = s.getsockname()[1]
+    new = another_port()
     k.p.config.write_text(k.p.config.read_text().replace(f"port: {old}", f"port: {new}"))
     k.update(NEW)
     k.net.gap = 0
@@ -229,6 +245,68 @@ def port(k):
     got = end()
     check("and an answer from the old one is whole", got == "whole", got)
     k.p.port = new
+    check("the previous port is free when the old worker drains", owner.until(lambda: free(old), 5))
+
+    # A good bind and a failed worker must release the candidate, not the original.
+    failed = another_port()
+    good = k.p.config.read_text()
+    k.p.config.write_text(good.replace(f"port: {new}", f"port: {failed}"))
+    auth, away = k.p.dir / "auth", k.p.dir / "away"
+    auth.rename(away)
+    auth.write_text("")
+    try: stays = k.update(STAYS)
+    finally:
+        auth.unlink()
+        away.rename(auth)
+        k.p.config.write_text(good)
+    check("a failed start gives the candidate port back", stays and free(failed) and k.answer() == "whole")
+
+
+def restrict(k):
+    """Test the actual listener. A wildcard socket cannot masquerade as loopback."""
+    new = another_port()
+    local = k.p.config.read_text().replace(f"port: {k.p.port}", f"port: {new}")
+    k.p.config.write_text(local.replace("host: 127.0.0.1", 'host: ""'))
+    assert k.update(NEW)
+    k.p.port = new
+    assert owner.until(lambda: len(k.workers()) == 1, 10)
+    mine = k.workers()
+
+    def accepts(host):
+        try:
+            with socket.create_connection((host, new), timeout=1): return True
+        except OSError: return False
+
+    other = "::1" if accepts("::1") else "127.0.0.2"
+    assert accepts(other)
+    k.p.config.write_text(local)
+    at = len(k.said())
+    k.proc.send_signal(signal.SIGHUP)
+    assert owner.until(lambda: NEW in k.said()[at:] or STAYS in k.said()[at:], 10)
+    if NEW in k.said()[at:]:
+        ok = owner.until(lambda: not accepts(other), 5) and k.workers() != mine
+    else:
+        ok = k.workers() == mine and accepts(other)
+    check("a loopback update either binds loopback or explicitly keeps the old worker", ok and k.answer() == "whole")
+
+
+def stop_during_check(k):
+    marker = k.p.dir / "checking"
+    slow = k.p.dir / "slow-check"
+    slow.write_text("#!/bin/sh\necho $$ > checking\nexec sleep 2\n")
+    slow.chmod(0o755)
+    k.put(slow)
+    k.proc.send_signal(signal.SIGHUP)
+    assert owner.until(lambda: marker.exists() and marker.read_text().strip(), 5)
+    child = int(marker.read_text())
+    check("a checker has its own process group", os.getpgid(child) == child)
+    k.put(owner.BIN)
+    k.proc.terminate()
+    stopped = owner.until(lambda: k.proc.poll() is not None, 5)
+    if not stopped: k.proc.terminate(); k.proc.wait(10)
+    try: os.kill(child, 0); gone = False
+    except ProcessLookupError: gone = True
+    check("a stop during a passing check survives exec and reaps the checker", stopped and gone and not k.workers())
 
 
 def orphan(k):
@@ -256,6 +334,10 @@ def main():
         try:
             check("the keeper starts the proxy", owner.until(lambda: p.call("GET", "/healthz")[0] == 200, 20), k.said())
             for part in (updates, long_answer, unfit, threads, crash, port, orphan, stop): part(k)
+            k.start()
+            assert owner.until(lambda: p.call("GET", "/healthz")[0] == 200, 10)
+            restrict(k)
+            stop_during_check(k)
             check("no secret is in what they said", not re.search(re.escape(headers["authorization"][7:]), k.said()))
         finally:
             for pid in k.workers():

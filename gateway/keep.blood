@@ -1,40 +1,151 @@
-/// The keeper, a process in front of the proxy that holds its port, and what the proxy hears from it. See `keep.c`.
+/// Files passed through exec. Keep the format readable by earlier keepers.
 namespace gateway
 
 pub shareable extern service Keeping {
-    /// The socket that the keeper this process was before an update has open, or -1.
-    fn kept_door() -> i32 = "bp_kept_door"
-    fn port_of(fd: i32) -> i32 = "bp_port_of"
-    fn own_path(mut out: [u8]) -> u32 = "bp_own_path"
-    fn keep(door: i32, exe: [u8], config: [u8]) -> i32 = "bp_keep"
-    /// The socket that this process's keeper has given it, or -1.
-    fn given_door() -> i32 = "bp_given_door"
-    fn say_ready() = "bp_say_ready"
-    /// 1 when a newer proxy has taken over, 2 when the keeper is gone, and 0 otherwise.
-    fn told_to_leave() -> i32 = "bp_told_to_leave"
+    fn hear(fd: i32) -> i32 = "bp_hear"
+    fn calls() -> u32 = "bp_calls"
+    fn block(on: i32) -> i32 = "bp_block"
+    fn hear_leave() -> i32 = "bp_hear_leave"
+    fn leaving() -> i32 = "bp_leaving"
+    fn unset(name: std.ffi.CStr) -> i32 = "unsetenv"
 }
 
-/// How long a new keeper waits for its port. Whoever holds it may be an older proxy that is just leaving.
-const PORT_WAIT_MS: i64 = 20_000
+const KEPT: str = "BLOOD_PROXY_KEPT"
+const GIVEN: str = "BLOOD_PROXY_DOOR"
+@derive(Copy)
+struct Inherited { door: i32 = -1, life: i32 = -1, tell: i32 = -1 }
 
-/// Keeps the proxy running with this config until it's told to stop.
-fn keep(r: Ready) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, Keeping } {
-    let v: [u8; 4_096] = [0; 4_096]
-    let exe = std.text.from_utf8_lossy(v[0..Keeping.own_path(mut v).to_u64()])
-    if exe == "" { return complain("the system won't say where this program is") }
-    let kept = Keeping.kept_door()
-    if kept >= 0 && Keeping.port_of(kept).to_i64() == r.settings.server.port { return kept_going(kept, exe, r.path) }
-    let end = accounts.steady_ms() + PORT_WAIT_MS
+fn numbers(text: str) -> Vec<i32> {
+    let out: Vec<i32> = []
+    if text.len() > 1024 { return [] }
+    for word in text.split(",") {
+        let n = std.num.parse_u64(word) ?? 2_147_483_648
+        if n > 2_147_483_647 || out.len() >= gateway.keeper.MOST_OLD + 4 { return [] }
+        out.push(n.to_i32())
+    }
+    out
+}
+
+priv fn inherited(name: str) -> Vec<i32> needs { std.sys.Env, Keeping, std.os.Libc } {
+    let .Some(text) = std.sys.Env.var(name) else { return [] }
+    let _ = Keeping.unset(if name == GIVEN { c"BLOOD_PROXY_DOOR" } else { c"BLOOD_PROXY_KEPT" })
+    let v = numbers(text)
+    if (name == GIVEN && v.len() != 3) || (name == KEPT && v.len() < 4) { return [] }
+    for i in 0..3u64 { if (try std.sys.close_on_exec(v[i])) is .Err(_) { return [] } }
+    v
+}
+
+fn given_door() -> Inherited needs { std.sys.Env, Keeping, std.os.Libc } {
+    let v = inherited(GIVEN)
+    if v.len() != 3 || Keeping.hear_leave() != 0 { return Inherited {} }
+    Inherited { door: v[0], life: v[1], tell: v[2] }
+}
+
+fn say_ready(fd: i32) needs { std.os.Libc } {
+    if fd < 0 { return }
+    defer std.sys.close_raw(fd)
     loop {
-        match move listen(r.settings) {
-            .Ok(fd) => { defer std.sys.Net.close_quiet(move fd); return kept_going(fd.borrow().raw_fd(), exe, r.path) },
-            .Err(why) => {
-                // Better the old port than none.
-                if kept >= 0 { let _ = complain("$why. The old port stays"); return kept_going(kept, exe, r.path) }
-                if accounts.steady_ms() >= end || !why.contains("is taken") { return complain(why) }
-            },
+        match try std.os.Libc.write(fd, "r") {
+            .Err(e) if e.code == std.os.EINTR => continue,
+            _ => return,
         }
-        std.sys.Clock.sleep(std.time.millis(2))
     }
 }
-priv fn kept_going(door: i32, exe: str, config: str) -> u8 needs { Keeping } { std.num.clamp(Keeping.keep(door, exe, config), 0, 255).to_u8() }
+
+fn told_to_leave(life: i32) -> i32 needs { Keeping, std.os.Libc } {
+    if Keeping.leaving() != 0 { return 1 }
+    if life < 0 { return 0 }
+    let p = std.os.poll_batch(life, std.os.POLLIN)
+    let n = std.os.Libc.poll(mut p, std.ffi.CNfds.from_u64(1), 0) ?? 0
+    if n > 0 && (p.items[0].revents & (std.os.POLLHUP | std.os.POLLIN)) != 0 { 2 } else { 0 }
+}
+
+/// Prefer argv[0] to self_path, which resolves a link the owner can retarget.
+priv fn executable() -> str needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.arg0_bytes() is .Some(raw) {
+        let path = raw.to_str() ?? ""
+        if path.contains("/") { return path }
+    }
+    std.sys.Process.self_path() ?? ""
+}
+
+const PORT_WAIT_MS: i64 = 20_000
+bundle Supervisor = { std.sys.Host, std.os.Libc, std.sys.ProcSys, Keeping }
+
+fn keep(r: Ready) -> u8 needs { Supervisor } {
+    let exe = executable()
+    if exe == "" { return complain("the system won't say where this program is") }
+    let v = inherited(KEPT)
+    let before = gateway.keeper.State {}
+    let life = std.sys.PipePair { read: -1, write: -1 }
+    let door = -1i32
+    if v.len() >= 4 {
+        door = v[0]
+        life.read = v[1]
+        life.write = v[2]
+        before.worker = v[3]
+        for i in 4..v.len() { if v[i] > 0 { before.old.push(v[i]) } }
+    } else {
+        life = pair() catch { std.os.Errno { .. } => return complain("cannot make the keeper's pipe") }
+    }
+    defer std.sys.close_raw(life.read)
+    defer std.sys.close_raw(life.write)
+    let previous = door
+    let event = gateway.keeper.Event.Begin
+    if door < 0 || !serves_here(door, r.settings) {
+        let end = accounts.steady_ms() + PORT_WAIT_MS
+        loop {
+            match move listen(r.settings) {
+                .Ok(fd) => {
+                    door = std.os.into_raw(move fd)
+                    if previous >= 0 { event = .Move }
+                    break
+                },
+                .Err(why) => {
+                    if previous >= 0 {
+                        let _ = complain("$why. The requested address needs a restart")
+                        event = .NoDoor
+                        break
+                    }
+                    if accounts.steady_ms() >= end || !why.contains("is taken") { return complain(why) }
+                },
+            }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+    }
+    let ctx = Home { exe, config: r.path.clone(), door, previous: if previous != door { previous } else { -1 }, life }
+    provide { Log.Live } { supervise(move ctx, move before, event) }
+}
+
+/// Compare the kernel's address, including family and port, even in a worker.
+/// The config can change after the check, or between a crash and a restart.
+fn serves_here(fd: i32, s: settings.Settings) -> bool needs { std.os.Libc } {
+    let .Some(want) = address_of(s) else { return false }
+    let a = std.os.sockaddr_in(0, 0)
+    let n = std.os.SockLen { len: 128 }
+    if (try std.os.Libc.getsockname(fd, mut a, mut n)) is .Err(_) { return false }
+    let .Ok(bound) = try std.os.sockaddr_decode(a, n.len) else { return false }
+    gateway.keeper.matches(bound, want, s.server.host.trim() == "")
+}
+
+struct Home { exe: str, config: str, door: i32, previous: i32, life: std.sys.PipePair }
+
+fn Home.release(mut h: Home, which: gateway.keeper.Release) needs { std.os.Libc } {
+    match which {
+        .Neither => return,
+        .Candidate => { std.sys.close_raw(h.door); h.door = h.previous },
+        .Previous => std.sys.close_raw(h.previous),
+        .Both => { std.sys.close_raw(h.previous); std.sys.close_raw(h.door); h.door = -1 },
+    }
+    h.previous = -1
+}
+
+fn pair() -> std.sys.PipePair needs { std.sys.ProcSys, std.os.Libc } fails { std.os.Errno } {
+    let p = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe(mut p)?
+    errdefer std.sys.close_raw(p.read)
+    errdefer std.sys.close_raw(p.write)
+    std.sys.close_on_exec(p.read)?
+    std.sys.close_on_exec(p.write)?
+    p
+}

@@ -1,0 +1,152 @@
+/// The keeper has one worker, at most one child being tried, and any number
+/// finishing their answers (up to the limit of the inherited wire format).
+namespace gateway.keeper
+
+pub const MOST_OLD: u64 = 32
+@derive(Copy, Eq, Hash, Show) pub enum Job { Idle, First, Retry, Update, Check }
+@derive(Copy, Eq, Hash, Show) pub enum Event {
+    Begin, Move, NoDoor, Hup, Stop, Alarm, Started(i32), Failed, Ready, Closed, Gone(i32, u8), ExecFailed,
+}
+@derive(Copy, Eq, Hash, Show) pub enum Note { Quiet, Changed, Stayed, Unfit, Full, Missed, Finished, Crash, GaveUp }
+
+@derive(Eq, Hash)
+pub struct State {
+    pub worker: i32 = 0
+    pub old: Vec<i32> = []
+    pub job: Job = .Idle
+    pub child: i32 = 0
+    pub cancelling: bool = false
+    pub deadline: i64 = 0
+    pub switching: bool = false
+    pub pending: bool = false
+    pub failures: u8 = 0
+    pub since: i64 = 0
+    pub again: i64 = -1
+    pub stopping: bool = false
+    pub status: u8 = 0
+}
+
+@derive(Copy, Eq, Hash, Show) pub enum Release { Neither, Previous, Candidate, Both }
+
+/// The wildcard default also permits the IPv4 fallback used on machines
+/// without IPv6. An explicit address always requires the same family.
+pub fn matches(bound: std.sys.SocketAddr, want: std.sys.SocketAddr, fallback: bool) -> bool {
+    bound == want || (fallback && bound == std.sys.SocketAddr.unspecified(want.port()))
+}
+
+/// Called after blocking signals and taking the last batch of notifications.
+pub fn commit(stop: bool) -> bool { !stop }
+
+pub struct Orders {
+    pub release: Release = .Neither
+    pub start: bool = false
+    pub replace: bool = false
+    pub retire: i32 = 0
+    pub kill: i32 = 0
+    pub stop: bool = false
+    pub exit: bool = false
+    pub note: Note = .Quiet
+}
+
+/// A check can overlap a crash. Don't lose the restart while waiting for
+/// the verdict, or spin on a deadline that can't be acted on yet.
+pub fn State.alarm(s: State) -> i64 {
+    if s.cancelling || s.stopping { return -1 }
+    if s.job is .Idle { s.again } else { s.deadline }
+}
+
+priv fn retry(mut s: State, now: i64, steady: bool) {
+    s.failures = if steady { 0 } else { std.num.min(s.failures + 1, 6) }
+    s.again = now + match s.failures { 0 => 0, 1 => 1_000, 2 => 2_000, 3 => 4_000, _ => 8_000 }
+}
+
+priv fn begin(mut s: State, mut o: Orders, job: Job, now: i64) {
+    s.job = job
+    s.deadline = now + 30_000
+    if !(job is .Check) { s.since = now; s.again = -1 }
+    o.start = true
+}
+
+/// Only waitpid (Gone) or a failed spawn (no child) can finish a failed
+/// attempt. Killing a child never spends the obligation to wait for it.
+priv fn finished(mut s: State, mut o: Orders, code: u8, now: i64) {
+    let job = s.job
+    let cancelled = s.cancelling
+    s.job = .Idle
+    s.child = 0
+    s.cancelling = false
+    if s.stopping { return }
+    if s.switching { o.release = .Candidate; s.switching = false }
+    if job is .Check {
+        if !cancelled && code == 0 { o.replace = true } else { o.note = .Unfit }
+    } else if s.worker != 0 {
+        o.note = .Stayed
+    } else {
+        s.status = code
+        if job is .First { s.stopping = true; return }
+        retry(mut s, now, false)
+        if s.failures > 5 { s.stopping = true; o.note = .GaveUp }
+    }
+}
+
+/// Pure transition. A start gets Started or Failed immediately. A successful
+/// exec resumes with Begin and the same workers, an unsuccessful one with ExecFailed.
+pub fn step(move s: State, event: Event, now: i64) -> (State, Orders) {
+    let o = Orders {}
+    match event {
+        .Stop => { s.stopping = true; o.stop = true },
+        .Gone(pid, code) => {
+            if pid == s.child { finished(mut s, mut o, code, now) }
+            else if pid == s.worker {
+                s.worker = 0
+                s.status = code
+                if !s.stopping { retry(mut s, now, now - s.since > 10_000); o.note = .Crash }
+            } else {
+                s.old.retain({ p => p != pid })
+                if !s.stopping { o.note = .Finished }
+            }
+        },
+        .Begin | .Move => {
+            s.switching = event is .Move
+            begin(mut s, mut o, if s.worker == 0 { .First } else { .Update }, now)
+        },
+        .NoDoor => {
+            if s.worker != 0 { o.note = .Stayed }
+            else { s.status = 1; s.stopping = true }
+        },
+        .ExecFailed => o.note = .Missed,
+        .Started(pid) => s.child = pid,
+        .Failed => finished(mut s, mut o, 1, now),
+        .Hup => s.pending = true,
+        .Alarm | .Closed => if s.child != 0 && (event is .Closed || now >= s.deadline) { s.cancelling = true; o.kill = s.child },
+        .Ready => if s.child != 0 && !(s.job is .Check) && !s.cancelling && !s.stopping {
+            if s.worker != 0 {
+                o.retire = s.worker
+                s.old.push(s.worker)
+                o.note = .Changed
+            }
+            if s.switching { o.release = .Previous; s.switching = false }
+            s.worker = s.child
+            s.child = 0
+            s.job = .Idle
+            s.again = -1
+        },
+    }
+    if s.stopping {
+        o.release = .Both
+        s.switching = false
+        s.again = -1
+        s.pending = false
+        if s.child != 0 && !s.cancelling { s.cancelling = true; o.kill = s.child }
+        o.exit = s.worker == 0 && s.child == 0 && s.old.len() == 0
+    } else if s.job is .Idle && !o.replace {
+        if s.again >= 0 && s.again <= now { begin(mut s, mut o, .Retry, now) }
+        else if s.pending {
+            s.pending = false
+            // Never let an update displace a worker we can't carry through exec.
+            if s.old.len() >= MOST_OLD { o.note = .Full }
+            else { begin(mut s, mut o, .Check, now) }
+        }
+    }
+    (s, o)
+}

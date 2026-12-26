@@ -1,0 +1,141 @@
+/// Three reusable process numbers allow an old worker to finish while its
+/// successor dies and a third process is being checked or starting. Only the
+/// clock comparisons matter. Explore either side of "steady" and each alarm.
+namespace gateway.keeper
+
+@derive(Copy, Eq, Hash, Show) pub enum Law { Covered, ReadyFirst, FitFirst, Waited, Ends, Address, Ports, StopWins }
+@derive(Copy, Eq, Hash, Show) pub enum Fault { None, NoRetry, Early, Unfit, Lost, Ignored, PortOnly, Leaked, DroppedStop }
+@derive(Copy, Eq, Hash, Show) pub enum Act { Event(Event), Steady, Exec, Rebind, Restricted, Occupied, StopAtExec }
+@derive(Eq, Hash)
+pub struct World {
+    pub s: State
+    pub children: Vec<i32> = []
+    pub open: u64 = 1
+    pub replacing: bool = false
+    pub stopped: bool = false
+    pub done: bool = false
+    pub broken: Option<Law> = .None
+}
+pub struct KeeperModel { pub fault: Fault = .None }
+
+priv fn tracked(s: State, pid: i32) -> bool { s.worker == pid || s.child == pid || s.old.contains(pid) }
+priv fn advance(m: KeeperModel, before: World, a: Act) -> World {
+    let w = before.clone()
+    let e = match a {
+        .Event(x) => x,
+        .Steady => Event.Gone(w.s.worker, 1),
+        .StopAtExec => if commit(true) || m.fault is .DroppedStop { Event.Begin } else { Event.Stop },
+        .Exec | .Rebind | .Restricted | .Occupied => {
+            let bound = std.sys.SocketAddr.unspecified(80)
+            let want = match a {
+                .Rebind => std.sys.SocketAddr.unspecified(81),
+                .Restricted | .Occupied => std.sys.SocketAddr.localhost(80),
+                _ => bound,
+            }
+            w.s = State { worker: w.s.worker, old: w.s.old.clone() }
+            let reuse = if m.fault is .PortOnly { bound.port() == want.port() } else { matches(bound, want, false) }
+            if reuse {
+                if want != bound { w.broken = .Some(.Address) }
+                Event.Begin
+            } else if a is .Occupied { Event.NoDoor }
+            else { w.open += 1; Event.Move }
+        },
+    }
+    if e is .Started(pid) { w.children.push(pid) }
+    if e is .Gone(pid, _) { w.children.retain({ p => p != pid }) }
+    if e is .Stop { w.stopped = true }
+    let now = if a is .Steady { 10_001i64 } else if e is .Alarm { w.s.alarm() } else { 0 }
+    let (s, o) = step(w.s.clone(), e, now)
+    match m.fault {
+        .None | .PortOnly | .DroppedStop => {},
+        .Leaked => if o.release is .Previous { o.release = .Neither },
+        .NoRetry => if o.note is .Crash { s.again = -1 },
+        .Early => if s.job is .Update && e is .Started(_) { o.retire = s.worker },
+        .Unfit => if o.note is .Unfit { o.replace = true },
+        .Lost => if o.retire != 0 { s.old = [] },
+        .Ignored => if e is .Stop { o.stop = false },
+    }
+    if o.release is .Both { w.open = 0 }
+    if o.release is .Previous | .Candidate {
+        if (o.release is .Previous) != (e is .Ready) { w.broken = .Some(.Ports) }
+        w.open = w.open.saturating_sub(1)
+    }
+    if e is .NoDoor && o.start { w.broken = .Some(.Address) }
+    if w.open != (if s.stopping { 0 } else if s.switching { 2 } else { 1 }) { w.broken = .Some(.Ports) }
+    if a is .StopAtExec && (!s.stopping || o.start || o.replace) { w.broken = .Some(.StopWins) }
+    w.replacing = o.replace
+    w.done = o.exit
+    if o.retire != 0 && (!(e is .Ready) || o.retire != before.s.worker || s.worker != before.s.child) { w.broken = .Some(.ReadyFirst) }
+    if s.worker != 0 && s.worker != before.s.worker && (!(e is .Ready) || before.s.cancelling || before.s.job is .Check) { w.broken = .Some(.ReadyFirst) }
+    let passed = match e { .Gone(pid, 0) => pid == before.s.child && before.s.job is .Check && !before.s.cancelling, _ => false }
+    if o.replace && !passed { w.broken = .Some(.FitFirst) }
+    // Stop signals every server and cancels the outstanding attempt. From
+    // then on only waits are needed. Assuming signalled children exit, each
+    // wait strictly decreases the number left and the last one must finish.
+    if w.stopped {
+        if e is .Stop && (!o.stop || (s.child != 0 && !before.s.cancelling && o.kill != s.child)) { w.broken = .Some(.Ends) }
+        if !s.stopping || o.start || o.replace || o.exit != w.children.is_empty() || (before.stopped && w.children.len() >= before.children.len()) { w.broken = .Some(.Ends) }
+    }
+    // Fold absolute times back to zero. Elapse a whole deadline only on Alarm.
+    s.since = 0
+    s.deadline = if s.job is .Idle { 0 } else { 30_000 }
+    if s.again >= 0 { s.again = std.num.max(0, s.again - now) }
+    w.s = s
+    w
+}
+impl verify.Model<World, Act> for KeeperModel {
+    fn init(_m: Self, mut out: Vec<World>) { let (s, _) = step(State {}, .Begin, 0); out.push(World { s }) }
+    fn actions(_m: Self, w: World, mut out: Vec<Act>) {
+        if w.done { return }
+        if w.replacing {
+            out.push(.StopAtExec)
+            out.push(.Exec)
+            out.push(.Rebind)
+            out.push(.Restricted)
+            out.push(.Occupied)
+            out.push(.Event(.ExecFailed))
+            return
+        }
+        if !(w.s.job is .Idle) && w.s.child == 0 {
+            out.push(.Event(.Failed))
+            for pid in 1i32..=3i32 { if !tracked(w.s, pid) { out.push(.Event(.Started(pid))); break } }
+            return
+        }
+        for pid in w.children {
+            out.push(.Event(.Gone(pid, 1)))
+            if !w.stopped {
+                out.push(.Event(.Gone(pid, 0)))
+                if pid == w.s.worker { out.push(.Steady) }
+            }
+        }
+        if w.stopped { return }
+        out.push(.Event(.Stop))
+        out.push(.Event(.Hup))
+        if w.s.alarm() >= 0 { out.push(.Event(.Alarm)) }
+        if w.s.child != 0 && !(w.s.job is .Check) { out.push(.Event(.Ready)); out.push(.Event(.Closed)) }
+    }
+    fn step(m: Self, w: World, a: Act) -> Option<World> { .Some(advance(m, w, a)) }
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        if w.broken is .Some(law) { broken.push(violation(law)) }
+        if !w.s.stopping && w.s.worker == 0 && (w.open == 0 || (w.s.job is .Idle && w.s.again < 0 && !w.replacing)) { broken.push(violation(.Covered)) }
+        let count = w.s.old.len() + (if w.s.worker == 0 { 0u64 } else { 1 }) + (if w.s.child == 0 { 0u64 } else { 1 })
+        if count != w.children.len() || (w.done && count != 0) || w.children.any({ p => !tracked(w.s, p) }) { broken.push(violation(.Waited)) }
+    }
+}
+impl verify.Named<Act> for KeeperModel { fn action_name(_m: Self, a: Act) -> str { "$a" } }
+priv fn violation(l: Law) -> verify.FailureId { verify.FailureId.invariant("keeper", .Custom("$l")) }
+priv fn proof(f: Fault) -> verify.Proof<Act> { verify.spec<KeeperModel, World, Act>(KeeperModel { fault: f }).try_explore(.{ name: "keeper $f", max_states: .Some(500_000) }).verdict }
+
+test "the keeper covers crashes, waits for readiness, checks replacements, reaps every child and stops" {
+    provide { std.sys.Host } {
+        let p = proof(.None)
+        if p is .Proved { stats: .Graph { states, edges, .. } } { std.sys.Stdio.eprintln("proved over $states states, $edges edges") }
+        p.assert_proved()
+    }
+}
+
+test "each keeper law catches its own mistake" {
+    for (fault, law) in [(Fault.NoRetry, Law.Covered), (.Early, .ReadyFirst), (.Unfit, .FitFirst), (.Lost, .Waited), (.Ignored, .Ends), (.PortOnly, .Address), (.Leaked, .Ports), (.DroppedStop, .StopWins)] {
+        verify.assert_all_break([verify.breaks("$fault", proof(fault), op: .Some("keeper"), kind: .Some(.Custom("$law")))])
+    }
+}

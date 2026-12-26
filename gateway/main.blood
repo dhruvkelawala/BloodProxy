@@ -68,7 +68,7 @@ fn load(path: str, serves: bool = true) -> Result<Ready, str> needs { std.sys.Fs
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, pipe.Bridge, Keeping } {
+    provide { std.sys.Host, pipe.Bridge, std.os.Libc, std.sys.ProcSys, Keeping } {
         let asked = read_args(std.os.args())
         if asked.help { say(USAGE); return 0 }
         if asked.version { say("blood-cliproxy $VERSION"); return 0 }
@@ -263,13 +263,15 @@ priv fn listen(s: settings.Settings) -> Result<std.os.Fd, str> needs { std.sys.N
 }
 priv fn kind_name(k: std.sys.IoKind) -> str { match k { .Denied => "not allowed", .Invalid => "no such address", _ => "the system refused" } }
 
-priv fn run(first: Ready) -> u8 needs { std.sys.Host, std.tasks.Tasks, pipe.Bridge, Keeping } {
+priv fn run(first: Ready) -> u8 needs { std.sys.Host, std.tasks.Tasks, pipe.Bridge, std.os.Libc, Keeping } {
     let r = match settle_config(first) { .Ok(x) => x, .Err(why) => return complain(why) }
     let s = r.settings.clone()
     accounts.make_private_dir(r.auth_dir) catch { std.sys.IoError { .. } => return complain("can't make ${r.auth_dir}") }
     let k = accounts.Keeper.open(r.auth_dir, gateway.seam.refresh_policy(s)) catch { std.sys.IoError { .. } => return complain("can't read ${r.auth_dir}") }
     defer accounts.Keeper.close(move k)
-    let given = Keeping.given_door()
+    let inherited = given_door()
+    let given = inherited.door
+    if given >= 0 && !serves_here(given, s) { return complain("the config no longer matches the inherited listener") }
     let listener = match move (if given >= 0 { Result<std.os.Fd, str>.Ok(std.os.from_raw(given)) } else { listen(s) }) { .Ok(fd) => move fd, .Err(why) => return complain(why) }
     defer std.sys.Net.close_quiet(move listener)
     if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(_) { return complain("the system refused the socket") }
@@ -283,7 +285,7 @@ priv fn run(first: Ready) -> u8 needs { std.sys.Host, std.tasks.Tasks, pipe.Brid
     provide { Desk.Live(r.file, s, ca), Front.Live, Log.Live } {
         Log.configure(s.observability.log_to_file, logs, s.observability.logs_max_total_mb, s.observability.debug)
         provide { Wire.Configured, Power.Mac, Outbound.Curl, Notes.Logged, dashboard.Ports.Live, dashboard.ConfigFile.OnDisk(r.path), dashboard.LogFolder.OnDisk(logs), dashboard.Panel.OnDisk(panel), Traffic.Real, Catalog.Real } {
-            serve_all(r, d, k, listener)
+            serve_all(r, d, k, listener, inherited)
         }
     }
 }
@@ -292,7 +294,7 @@ priv fn crew(n: u64, from: u64, line: Line, d: dashboard.Dashboard, k: accounts.
     std.tasks.for_n_unordered(n, n) { i => worker(line, from + i, d, k) }
 }
 
-priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener: std.os.Fd) -> u8 needs { Around, Keeping, dashboard.Needs } {
+priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener: std.os.Fd, inherited: Inherited) -> u8 needs { Around, std.os.Libc, Keeping, dashboard.Needs } {
     for a in k.all() { if a.provider is .Antigravity { if saved_catalog(a) is .Some(c) { Desk.set_catalog(a.id, .Some(c), 0) } } }
     seat_everyone(k)
     let s = r.settings
@@ -312,13 +314,13 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
     for w in warnings(s) { Log.say("warn", "", w) }
     for b in k.bad_files() { Log.say("warn", "", "${b.id} isn't a usable account") }
     pipe.Bridge.listen_for_stop()
-    Keeping.say_ready()
+    say_ready(inherited.tell)
     let crews = (workers + CREW - 1) / CREW
     let ends = Ends { crews: std.sync.Atomic.new<u64>(0), keepers: std.sync.Atomic.new<u64>(0), signers: std.sync.Atomic.new<u64>(0), others: std.sync.Atomic.new<u64>(0) }
     // Whatever may wait for somebody else has a place of its own, so that it keeps nothing but itself waiting.
     std.tasks.for_n_unordered(crews + PLACES, crews + PLACES) { i =>
         match i {
-            0 => watch(r, d, k, state, threads, crews, ends),
+            0 => watch(r, d, k, state, threads, crews, ends, inherited.life),
             1 => { nurse(k, .Claude, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
             2 => { nurse(k, .Codex, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
             3 => { nurse(k, .Antigravity, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
@@ -495,7 +497,7 @@ pub fn parting(past: i64, done: bool, at_stake: bool) -> Parting {
 }
 
 /// Follows the config and the account folder, and hears the signals until the very end.
-priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, threads: str, crews: u64, ends: Ends) needs { Around, Keeping } {
+priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, threads: str, crews: u64, ends: Ends, life: i32) needs { Around, std.os.Libc, Keeping } {
     let told: u32 = 0
     let config = Follower {}
     let folder = look_at(r.auth_dir)
@@ -518,7 +520,7 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, 
         }
         let now = accounts.steady_ms()
         if !Front.leaving() {
-            let why = Keeping.told_to_leave()
+            let why = told_to_leave(life)
             if why != 0 {
                 Log.say("info", "", if why == 1 { "a newer proxy has taken over; open answers finish here" } else { "the keeper is gone; open answers finish here" })
                 Front.leave()

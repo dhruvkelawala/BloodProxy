@@ -1,0 +1,77 @@
+namespace gateway.keeper
+
+test "a steady worker restarts immediately, quick crashes back off to eight seconds and six failures end the wait" {
+    let (s, o) = step(State { worker: 1 }, .Gone(1, 137), 10_001)
+    assert o.start && s.job is .Retry && s.failures == 0
+    let now = 10_001i64
+    for delay in [1_000i64, 2_000, 4_000, 8_000, 8_000] {
+        let (waiting, pause) = step(move s, .Failed, now)
+        assert !pause.start && !pause.exit && waiting.alarm() == now + delay
+        now += delay
+        let (next, go) = step(move waiting, .Alarm, now)
+        assert go.start && next.job is .Retry
+        s = next
+    }
+    let (done, give_up) = step(move s, .Failed, now)
+    assert give_up.exit && give_up.note is .GaveUp && done.status == 1
+    let (soon, _) = step(State { worker: 1 }, .Gone(1, 1), 10_000)
+    assert soon.alarm() == 11_000
+}
+
+test "a timed out check can never approve an update even if a clean exit raced the kill" {
+    let (s, o) = step(State { worker: 4 }, .Hup, 51)
+    assert o.start && s.alarm() == 30_051
+    let (checking, _) = step(move s, .Started(3), 51)
+    let (late, kill) = step(move checking, .Alarm, 30_051)
+    assert kill.kill == 3 && !kill.exit
+    let (kept, tried) = step(move late, .Gone(3, 0), 30_052)
+    assert !tried.replace && kept.worker == 4 && kept.job is .Idle
+}
+
+test "a full list of old workers refuses another handover until one leaves" {
+    let s = State { worker: 45 }
+    for i in 1..=MOST_OLD { s.old.push(i.to_i32()) }
+    let (full, o) = step(move s, .Hup, 0)
+    assert !o.start && o.note is .Full
+    let (room, _) = step(move full, .Gone(3, 0), 0)
+    let (checking, go) = step(move room, .Hup, 0)
+    assert go.start && checking.job is .Check
+}
+
+test "an explicit bind must match the address, family and port" {
+    let all = std.sys.SocketAddr.unspecified(80)
+    let both = std.sys.SocketAddr.unspecified_v6(80)
+    let local = std.sys.SocketAddr.localhost(80)
+    assert matches(local, local, false)
+    assert !matches(all, local, false) && !matches(both, all, false)
+    assert !matches(all, both, false) && matches(all, both, true)
+    assert !matches(all, std.sys.SocketAddr.unspecified(81), false)
+    assert !matches(local, std.sys.SocketAddr.localhost(81), false)
+}
+
+test "the keeper never gives a worker to an unavailable address, and keeps the old door when startup fails" {
+    let (old, refused) = step(State { worker: 9 }, .NoDoor, 0)
+    assert !refused.start && old.worker == 9 && refused.release is .Neither
+    let (trying, _) = step(move old, .Move, 1)
+    let (still, rollback) = step(move trying, .Failed, 2)
+    assert rollback.release is .Candidate && still.worker == 9 && !still.switching
+    assert commit(false) && !commit(true)
+}
+
+test "inherited numbers fit the syscall argument and the old keeper format" {
+    assert gateway.numbers("5,6,7,102,123") == [5,6,7,102,123]
+    for bad in ["", "-1", "1,2,", "3,4,x", "2147483648", "18446744073709551616"] { assert gateway.numbers(bad).is_empty() }
+}
+
+test "stopping while a worker starts cancels it and waits for the last process" {
+    let (trying, _) = step(State { worker: 1, old: [2] }, .Move, 0)
+    let (started, _) = step(move trying, .Started(3), 0)
+    let (stopped, stop) = step(move started, .Stop, 1)
+    assert stop.stop && stop.kill == 3 && !stop.exit && stop.release is .Both
+    let (waiting, late) = step(move stopped, .Ready, 2)
+    assert late.retire == 0 && waiting.worker == 1
+    let (left, _) = step(move waiting, .Gone(1, 0), 3)
+    let (last, _) = step(move left, .Gone(3, 137), 4)
+    let (_, done) = step(move last, .Gone(2, 0), 5)
+    assert done.exit
+}
