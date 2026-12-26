@@ -1,0 +1,191 @@
+/// `.env` file parsing, matching Go's `joho/godotenv`.
+///
+/// Nothing here reads files or the process environment; callers pass the file's bytes in.
+/// Neither `DotEnv` nor `DotEnvError` ever prints a value or line from the file.
+namespace settings
+
+/// Files larger than this are refused so outside data cannot fill memory.
+pub const MAX_DOTENV_BYTES: u64 = 1_048_576
+priv const MAX_DOTENV_EXPANDED: u64 = 4_194_304
+
+/// Values parsed from a `.env` file. No `Show` of values: entries may hold secrets.
+pub struct DotEnv {
+    priv values: Map<str, str> = Map.new()
+}
+
+impl std.Show for DotEnv { fn show(x: Self, mut out: str) { out.push(if x.values.len() == 0 { "(empty dotenv)" } else { "(hidden dotenv)" }) } }
+
+/// Why a `.env` file was refused. Never holds any text or value from the file.
+@derive(Eq, Show)
+pub struct DotEnvError { pub message: str }
+
+pub fn DotEnv.empty() -> DotEnv { DotEnv { values: Map.new() } }
+pub fn DotEnv.get(d: DotEnv, name: str) -> Option<str> { d.values.lookup(name) }
+pub fn DotEnv.len(d: DotEnv) -> u64 { d.values.len() }
+
+priv fn is_hspace(b: u8) -> bool { b == ' ' || b == '\t' }
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c }
+priv fn is_key_byte(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' }
+priv fn is_var_byte(b: u8) -> bool { (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
+
+/// Parses a `.env` file. If any entry is malformed, the whole file is refused without returning partial values.
+pub fn DotEnv.parse(raw: [u8]) -> DotEnv fails { DotEnvError } {
+    if raw.len > MAX_DOTENV_BYTES { fail DotEnvError { message: "file exceeds maximum size" } }
+    let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail DotEnvError { message: "invalid UTF-8" } }
+    let s = text.replace("\r\n", "\n")
+    let n = s.len()
+    let values: Map<str, str> = Map.new()
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_space(s.byte(i)) { i += 1 }
+        if i >= n { break }
+        if s.byte(i) == '#' {
+            while i < n && s.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if s[i..n].starts_with("export") && i + 6 < n && is_hspace(s.byte(i + 6)) {
+            i += 6
+            while i < n && is_hspace(s.byte(i)) { i += 1 }
+        }
+        let key_start = i
+        while i < n {
+            let c = s.byte(i)
+            if c == '=' || c == ':' || is_hspace(c) { break }
+            if !is_key_byte(c) { fail DotEnvError { message: "invalid variable name" } }
+            i += 1
+        }
+        let key = s[key_start..i].clone()
+        if key == "" { fail DotEnvError { message: "empty variable name" } }
+        while i < n && is_hspace(s.byte(i)) { i += 1 }
+        if i >= n || (s.byte(i) != '=' && s.byte(i) != ':') { fail DotEnvError { message: "missing separator" } }
+        i += 1
+        while i < n && is_hspace(s.byte(i)) { i += 1 }
+        let val: str = ""
+        if i < n && s.byte(i) != '\n' {
+            let q = s.byte(i)
+            if q == '\'' {
+                i += 1
+                let start = i
+                while i < n && s.byte(i) != '\'' { i += 1 }
+                if i >= n { fail DotEnvError { message: "unterminated quoted value" } }
+                val = s[start..i].clone()
+                i += 1
+                i = skip_after_quote(s, i)?
+            } else if q == '"' {
+                i += 1
+                let start = i
+                let closed = false
+                while i < n {
+                    let c = s.byte(i)
+                    if c == '\\' && i + 1 < n {
+                        let d = std.text.decode_char(s, i + 1)
+                        i += 1 + d.len
+                        continue
+                    }
+                    if c == '"' { closed = true; break }
+                    i += 1
+                }
+                if !closed { fail DotEnvError { message: "unterminated quoted value" } }
+                val = expand_value(s[start..i], values, true)?
+                i += 1
+                i = skip_after_quote(s, i)?
+            } else {
+                let start = i
+                while i < n && s.byte(i) != '\n' { i += 1 }
+                let raw_line: view str = s[start..i]
+                let end = unquoted_end(raw_line)
+                val = expand_value(raw_line[0..end], values, false)?
+            }
+        }
+        total += key.len() + val.len()
+        if total > MAX_DOTENV_EXPANDED { fail DotEnvError { message: "expanded values exceed maximum size" } }
+        values.insert(move key, move val)
+    }
+    DotEnv { values: move values }
+}
+
+/// Only horizontal whitespace and an optional `#` comment may follow a closing quote on the same line.
+priv fn skip_after_quote(s: str, from: u64) -> u64 fails { DotEnvError } {
+    let n = s.len()
+    let i = from
+    while i < n && is_hspace(s.byte(i)) { i += 1 }
+    if i >= n || s.byte(i) == '\n' { return i }
+    if s.byte(i) == '#' {
+        while i < n && s.byte(i) != '\n' { i += 1 }
+        return i
+    }
+    fail DotEnvError { message: "unexpected characters after quoted value" }
+}
+
+/// Cuts an unquoted value at the first `#` preceded by horizontal whitespace, then trims trailing spaces.
+priv fn unquoted_end(line: view str) -> u64 {
+    let end = line.len()
+    let i: u64 = 1
+    while i < end {
+        if line.byte(i) == '#' && is_hspace(line.byte(i - 1)) { end = i; break }
+        i += 1
+    }
+    while end > 0 && is_hspace(line.byte(end - 1)) { end -= 1 }
+    end
+}
+
+/// Expands `$VAR` / `${VAR}` (from earlier entries in the same `.env` file) and, when `quoted`, double-quote escapes.
+priv fn expand_value(src: view str, values: Map<str, str>, quoted: bool) -> str fails { DotEnvError } {
+    let out: str = ""
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let c = src.byte(i)
+        if c == '\\' && i + 1 < n {
+            let next = src.byte(i + 1)
+            if quoted {
+                if next == 'n' { out.push("\n"); i += 2 }
+                else if next == 'r' { out.push("\r"); i += 2 }
+                else if next == 't' { out.push("\t"); i += 2 }
+                else {
+                    let d = std.text.decode_char(src, i + 1)
+                    out.push_scalar(d.c)
+                    i += 1 + d.len
+                }
+                if out.len() > MAX_DOTENV_BYTES { fail DotEnvError { message: "expanded value exceeds maximum size" } }
+                continue
+            } else if next == '$' {
+                out.push("$")
+                i += 2
+                continue
+            }
+        }
+        if c == '$' && i + 1 < n {
+            let next = src.byte(i + 1)
+            if next == '{' {
+                let j = i + 2
+                while j < n && is_var_byte(src.byte(j)) { j += 1 }
+                if j > i + 2 && j < n && src.byte(j) == '}' {
+                    let name = src[i + 2..j].clone()
+                    if values.lookup(name) is .Some(v) {
+                        if out.len() + v.len() > MAX_DOTENV_BYTES { fail DotEnvError { message: "expanded value exceeds maximum size" } }
+                        out.push(v)
+                    }
+                    i = j + 1
+                    continue
+                }
+            } else if next != '(' && is_var_byte(next) {
+                let j = i + 1
+                while j < n && is_var_byte(src.byte(j)) { j += 1 }
+                let name = src[i + 1..j].clone()
+                if values.lookup(name) is .Some(v) {
+                    if out.len() + v.len() > MAX_DOTENV_BYTES { fail DotEnvError { message: "expanded value exceeds maximum size" } }
+                    out.push(v)
+                }
+                i = j
+                continue
+            }
+        }
+        let d = std.text.decode_char(src, i)
+        out.push_scalar(d.c)
+        i += d.len
+        if out.len() > MAX_DOTENV_BYTES { fail DotEnvError { message: "expanded value exceeds maximum size" } }
+    }
+    out
+}

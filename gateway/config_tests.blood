@@ -690,3 +690,58 @@ test "a flat config starts, settles in place, warns on unused settings, and stil
         }
     }
 }
+
+pub layer FixedEnv(entries: Vec<(str, str)>): std.sys.Env {
+    fn var(name: str) -> Option<str> { for e in entries { if e.0 == name { return .Some(e.1.clone()) } }; .None }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        for e in entries { if e.0 == name { let b = std.bytes.Bytes.new(); b.push_str(e.1); return .Some(move b) } }
+        .None
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test" }
+}
+
+test "dotenv feeds env_var, load and log_folder while real env (even empty) wins, and bad files warn quietly" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("dotenv")?
+        defer std.r#test.TempDir.close(move d)?
+        // Missing .env is silent.
+        let (none, warn0) = gateway.load_dotenv("${d.path()}/missing.env")
+        assert none.len() == 0 && warn0 == ""
+        // Valid .env supplies values without ever modifying the file.
+        let env_path = "${d.path()}/.env"
+        let text: str = "MANAGEMENT_PASSWORD=from-dotenv\nWRITABLE_PATH=${d.path()}/wp\nHOME=${d.path()}/home\nSSL_CERT_FILE=/ca.pem\n"
+        std.sys.write_text(env_path, text)?
+        let (dot, warn1) = gateway.load_dotenv(env_path)
+        assert warn1 == "" && std.sys.Fs.read_text(env_path)? == text
+        // Real env wins over .env, even when set to empty string.
+        provide { FixedEnv([("MANAGEMENT_PASSWORD", "from-env"), ("SSL_CERT_FILE", ""), ("writable_path", "${d.path()}/lower")]) } {
+            assert gateway.env_var("MANAGEMENT_PASSWORD", dot) == "from-env"
+            assert gateway.env_var("SSL_CERT_FILE", dot) == ""
+            assert gateway.env_var("HOME", dot) == "${d.path()}/home"
+            // WRITABLE_PATH from .env wins over lowercase writable_path from real env, as in Go.
+            assert gateway.log_folder("${d.path()}/auth", dot) == "${d.path()}/wp/logs"
+        }
+        // When unset in real env, .env supplies MANAGEMENT_PASSWORD, SSL_CERT_FILE and HOME for ~ expansion.
+        provide { FixedEnv([]) } {
+            assert gateway.env_var("MANAGEMENT_PASSWORD", dot) == "from-dotenv"
+            assert gateway.env_var("SSL_CERT_FILE", dot) == "/ca.pem"
+            let cfg = "${d.path()}/config.yaml"
+            std.sys.write_text(cfg, "host: 127.0.0.1\nport: 4000\nauth-dir: ~/accounts\napi-keys: [k]\n")?
+            let .Ok(r) = gateway.load(cfg, true, dot) else { assert false; return }
+            assert r.auth_dir == "${d.path()}/home/accounts"
+        }
+        // Malformed .env, directory .env and oversized .env warn without leaking any secret.
+        let secret: str = "hunter2-secret-value"
+        let bad = "${d.path()}/bad.env"
+        std.sys.write_text(bad, "BADLINE\nMANAGEMENT_PASSWORD=$secret\n")?
+        let (d_bad, w_bad) = gateway.load_dotenv(bad)
+        assert d_bad.len() == 0 && w_bad != "" && !w_bad.contains("hunter2")
+        let dir_env = "${d.path()}/dir.env"
+        std.sys.Fs.make_dir_all(dir_env)?
+        let (d_dir, w_dir) = gateway.load_dotenv(dir_env)
+        assert d_dir.len() == 0 && w_dir != ""
+    }
+}

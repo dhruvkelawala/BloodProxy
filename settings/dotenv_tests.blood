@@ -1,0 +1,125 @@
+namespace settings
+
+priv fn parse_env(s: str) -> DotEnv fails { DotEnvError } { DotEnv.parse(std.bytes.of_str(s))? }
+
+priv fn env_err(s: str) -> str {
+    let _ = parse_env(s) catch { e => return e.message }
+    "accepted"
+}
+
+test "dotenv parses Go godotenv syntax: assignments, export, quotes, escapes and comments" {
+    let src: str = """
+        # comment line
+
+          # indented comment
+        PLAIN=abc123
+        export EXPORTED=exp123
+        export	TAB_EXP=tabval
+        export_var=keep_name
+          SPACED = hello world  
+        YAML_STYLE: yamlval
+        YAML_QUOTED: "colon-q"
+        WITH_EQ=a=b=c
+        EMPTY=
+        EMPTY_Q=""
+        SINGLE='a b # c'
+        SINGLE_ESC='a\\"b'
+        DOUBLE="a b # c" # trailing comment
+        DOUBLE_ESC="a\\"b\\\\c\\td"
+        DOUBLE_NL="line1\\nline2\\r"
+        DOUBLE_UNKNOWN="a\\zb"
+        UNQUOTED_COMMENT=hello # world
+        UNQUOTED_HASH=hello#world
+        HASH_START= # not a comment
+        SPACED_Q="  keep  "
+        FOO.BAR=dotkey
+        1DIGIT=digitkey
+        DUP=first
+        DUP=second
+        """
+    let d = parse_env(src)?
+    assert d.get("PLAIN") == .Some("abc123")
+    assert d.get("EXPORTED") == .Some("exp123")
+    assert d.get("TAB_EXP") == .Some("tabval")
+    assert d.get("export_var") == .Some("keep_name")
+    assert d.get("SPACED") == .Some("hello world")
+    assert d.get("YAML_STYLE") == .Some("yamlval")
+    assert d.get("YAML_QUOTED") == .Some("colon-q")
+    assert d.get("WITH_EQ") == .Some("a=b=c")
+    assert d.get("EMPTY") == .Some("")
+    assert d.get("EMPTY_Q") == .Some("")
+    assert d.get("SINGLE") == .Some("a b # c")
+    assert d.get("SINGLE_ESC") == .Some("a\\\"b")
+    assert d.get("DOUBLE") == .Some("a b # c")
+    assert d.get("DOUBLE_ESC") == .Some("a\"b\\c\td")
+    assert d.get("DOUBLE_NL") == .Some("line1\nline2\r")
+    assert d.get("DOUBLE_UNKNOWN") == .Some("azb")
+    assert d.get("UNQUOTED_COMMENT") == .Some("hello")
+    assert d.get("UNQUOTED_HASH") == .Some("hello#world")
+    assert d.get("HASH_START") == .Some("# not a comment")
+    assert d.get("SPACED_Q") == .Some("  keep  ")
+    assert d.get("FOO.BAR") == .Some("dotkey")
+    assert d.get("1DIGIT") == .Some("digitkey")
+    assert d.get("DUP") == .Some("second")
+    assert d.get("MISSING") is .None
+}
+
+test "dotenv handles CRLF, multiline quotes and variable expansion as Go does" {
+    let d = parse_env("A=one\r\nB=$${A}2\r\nC=$$B-3\r\nD=\"$$A-$${B}\"\r\nE='literal $${A}'\r\nF=\"\\$$A\"\r\nG=\\$$A\r\nH=$${LATER}-x\r\nLATER=foo\r\nlower=hi\r\nI=$${lower}!\r\nJ=$$(cmd)\r\nMULTI=\"first\nsecond\"\r\nMSINGLE='s1\ns2'\r\n")?
+    assert d.get("B") == .Some("one2")
+    assert d.get("C") == .Some("one2-3")
+    assert d.get("D") == .Some("one-one2")
+    assert d.get("E") == .Some("literal $${A}")
+    assert d.get("F") == .Some("$$A")
+    assert d.get("G") == .Some("$$A")
+    assert d.get("H") == .Some("-x")
+    assert d.get("I") == .Some("$${lower}!")
+    assert d.get("J") == .Some("$$(cmd)")
+    assert d.get("MULTI") == .Some("first\nsecond")
+    assert d.get("MSINGLE") == .Some("s1\ns2")
+}
+
+test "dotenv refuses malformed or oversized files without revealing any secret" {
+    let secret: str = "hunter2-dotenv-secret"
+    let bad: Vec<str> = [
+        "NOT_AN_ASSIGNMENT\nMANAGEMENT_PASSWORD=$secret\n",
+        "MANAGEMENT_PASSWORD=$secret\nBADLINE\n",
+        "FOO-BAR=$secret\n",
+        "export\nMANAGEMENT_PASSWORD=$secret\n",
+        "MANAGEMENT_PASSWORD=\"$secret\n",
+        "MANAGEMENT_PASSWORD='$secret\n",
+        "MANAGEMENT_PASSWORD='$secret' extra\n",
+        "=$secret\n",
+    ]
+    for s in bad {
+        let msg = env_err(s)
+        assert msg != "accepted" && !msg.contains("hunter2") && !msg.contains("MANAGEMENT_PASSWORD")
+    }
+    // UTF-8 BOM is rejected just as Go's godotenv rejects it.
+    let bom: Vec<u8> = [0xef, 0xbb, 0xbf]
+    bom.append_copy(std.bytes.of_str("MANAGEMENT_PASSWORD=$secret\n"))
+    let bom_err: str = match try DotEnv.parse(bom) { .Ok(_) => "accepted", .Err(e) => e.message }
+    assert bom_err != "accepted" && !bom_err.contains("hunter2")
+    // Oversized files and exponential variable expansions are refused cleanly.
+    let big: Vec<u8> = []
+    for _ in 0..MAX_DOTENV_BYTES + 1 { big.push('A') }
+    assert (try DotEnv.parse(big)) is .Err(_)
+    let bomb: str = "A0=0123456789abcdef\n"
+    for k in 1..=20u64 { bomb.push("A$k=$${A${k - 1}}$${A${k - 1}}\n") }
+    assert (try DotEnv.parse(std.bytes.of_str(bomb))) is .Err(_)
+    // Show never prints any value.
+    let ok = parse_env("MANAGEMENT_PASSWORD=$secret\n")?
+    assert !"$ok".contains("hunter2") && !"$ok".contains("MANAGEMENT_PASSWORD")
+}
+
+test "dotenv handles arbitrary and malformed bytes without a trap" {
+    let sample: Vec<u8> = std.bytes.of_str("export A=\"$${B}\\n\" # c\r\nB='x'\n")
+    for i in 0..sample.len() {
+        let _ = try DotEnv.parse(sample.slice(0, i))
+        for b in [0u8, '\n', '\r', '"', '\'', '\\', '$', '{', '}', '#', '=', ':', 0x80, 0xff] {
+            let cut = sample.clone()
+            cut[i] = b
+            let _ = try DotEnv.parse(cut)
+        }
+    }
+}
