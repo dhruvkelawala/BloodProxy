@@ -239,38 +239,62 @@ priv fn turned_away(g: Guest) -> bool needs { Desk } {
 
 /// How requests reach the workers. Every worker keeps the memory of the largest request it has served, and a
 /// queue wakes whoever has waited longest, so with one queue a single client would go round all of them.
-/// Here the first few get the work while one of them is free, and the others only what those can't take.
+/// Here the workers stand in groups, each twice the size of the one before, and a request goes to the first group
+/// with somebody free. So the workers in use are about as many as the requests at once, and the rest, most of
+/// them, never hold a request's memory at all. What no group can take waits for the others.
 pub struct Line {
-    /// For the first few, `few` of them. Nothing ever waits here: `taken` counts what was put in until it's served.
-    near: std.sync.Channel<Parcel>
+    groups: Vec<Group>
     far: std.sync.Channel<Parcel>
-    few: u64
-    taken: std.sync.Atomic<u64>
 }
-pub fn Line.open(few: u64) -> Line { Line { near: std.sync.Channel.unbounded<Parcel>(), far: std.sync.Channel.unbounded<Parcel>(), few, taken: std.sync.Atomic.new<u64>(0) } }
-pub fn Line.release(move l: Line) { let Line { near, far, .. } = move l; std.sync.Channel.release(move near); std.sync.Channel.release(move far) }
-/// Only the lobby puts anything in, so a place it sees free stays free.
-fn Line.has_place(l: Line) -> bool { l.taken.load(.SeqCst) < l.few }
+/// Nothing ever waits in a group: `taken` counts what was put in until it's served, and is never more than `size`.
+struct Group { visits: std.sync.Channel<Parcel>, size: u64, taken: std.sync.Atomic<u64> }
+fn Group.has_place(g: Group) -> bool { g.taken.load(.SeqCst) < g.size }
+fn Group.put(g: Group, move v: Parcel) -> bool { let _ = g.taken.fetch_add(1, .SeqCst); g.visits.try_send(move v) is .Ok(_) }
+fn Group.leave(g: Group) { let _ = g.taken.fetch_sub(1, .SeqCst) }
+
+/// A line for `workers` workers. One in four of them, and one at least, are in no group and take what waits.
+pub fn Line.open(workers: u64) -> Line {
+    let groups = Vec.new_linear<Group>()
+    let (grouped, used): (u64, u64) = (workers.saturating_sub(std.num.max(workers / 4, 1)), 0)
+    while used < grouped {
+        let size = std.num.min(std.num.max(used, 2), grouped - used)
+        groups.push_linear(Group { visits: std.sync.Channel.unbounded<Parcel>(), size, taken: std.sync.Atomic.new<u64>(0) })
+        used += size
+    }
+    Line { groups, far: std.sync.Channel.unbounded<Parcel>() }
+}
+pub fn Line.release(move l: Line) {
+    let Line { groups, far } = move l
+    Vec.drain_with(move groups, { move g: Group => let Group { visits, .. } = move g; std.sync.Channel.release(move visits) })
+    std.sync.Channel.release(move far)
+}
+/// The group worker `index` is in, or nothing for one who only takes what waits.
+fn Line.group_of(l: Line, index: u64) -> Option<u64> {
+    let end: u64 = 0
+    for i in 0..l.groups.len() { end += l.groups[i].size; if index < end { return .Some(i) } }
+    .None
+}
+/// The first group with somebody free. Only the lobby puts anything in, so a place it sees free stays free.
+fn Line.free(l: Line) -> Option<u64> {
+    for i in 0..l.groups.len() { if l.groups[i].has_place() { return .Some(i) } }
+    .None
+}
 /// Puts a request in, behind those that wait already.
 fn Line.put(l: Line, move v: Parcel) -> bool {
     l.move_up()
-    if !l.has_place() || l.far.len() > 0 { return l.far.try_send(move v) is .Ok(_) }
-    l.put_near(move v)
+    if l.far.len() > 0 { return l.far.try_send(move v) is .Ok(_) }
+    match l.free() { .Some(i) => l.groups[i].put(move v), .None => l.far.try_send(move v) is .Ok(_) }
 }
-priv fn Line.put_near(l: Line, move v: Parcel) -> bool {
-    let _ = l.taken.fetch_add(1, .SeqCst)
-    l.near.try_send(move v) is .Ok(_)
-}
-/// One of the first few is done with a request.
-fn Line.leave(l: Line) { let _ = l.taken.fetch_sub(1, .SeqCst) }
-/// Gives the first few what still waits for the others. A worker who is done wakes the lobby, so that's soon.
+/// A worker of `group` is done with a request.
+fn Line.leave(l: Line, group: u64) { l.groups[group].leave() }
+/// Gives the groups what still waits for the others. A worker who is done wakes the lobby, so that's soon.
 fn Line.move_up(l: Line) {
-    while l.has_place() {
-        match l.far.try_recv() { .Ok(v) => { if !l.put_near(move v) { return } }, .Err(_) => return }
+    while l.free() is .Some(i) {
+        match l.far.try_recv() { .Ok(v) => { if !l.groups[i].put(move v) { return } }, .Err(_) => return }
     }
 }
 /// Nothing more will come, and whoever has waited in vain goes home.
-fn Line.close(l: Line) { std.sync.Channel.close(l.near); std.sync.Channel.close(l.far) }
+fn Line.close(l: Line) { for i in 0..l.groups.len() { std.sync.Channel.close(l.groups[i].visits) }; std.sync.Channel.close(l.far) }
 
 /// Runs until the proxy stops. `out` takes the requests; it's closed at the end, which sends the workers
 /// home.

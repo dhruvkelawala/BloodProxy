@@ -19,31 +19,72 @@ test "a chunked body is kept once, not as it came and as it is" {
     assert g.look(0) is .Ready && g.body.len() == 5_000_000
 }
 
-/// Any order of requests coming, being taken and being done, with two first workers and one other.
-test "no request waits while one of the first workers is free, none is overtaken, and each is served once" {
+/// Any order of requests coming, being taken and being done, with eight workers in groups of 2, 2 and 2, and two
+/// who take what waits.
+test "no request waits while a worker of a group is free, none is overtaken, and each is served once" {
     let seed: u64 = 88_172_645_463_325_252
-    for _round in 0..300u64 {
-        let l = Line.open(2)
-        let (sent, served, near, far): (i32, u64, u64, u64) = (0, 0, 0, 0)
+    for _round in 0..400u64 {
+        let l = Line.open(8)
+        assert l.groups.len() == 3 && l.groups[0].size == 2 && l.groups[1].size == 2 && l.groups[2].size == 2
+        let (sent, served, far): (i32, u64, u64) = (0, 0, 0)
+        let busy: [u64; 3] = [0, 0, 0]
         let seen: Set<i32> = Set.new()
-        // The newest that one of the first few took. Whatever still waits for the others came later.
+        // The newest that a group took, and that each took. Whatever still waits for the others came later.
         let newest: i32 = -1
-        for _step in 0..120u64 {
+        let last: [i32; 3] = [-1, -1, -1]
+        for _step in 0..160u64 {
             seed = seed ^ (seed << 13)
             seed = seed ^ (seed >> 7)
             seed = seed ^ (seed << 17)
+            let g = (seed / 7) % 3
             match seed % 5 {
-                0 | 1 => { assert l.put(Parcel { fd: sent }); sent += 1 },
-                2 => if near < 2 { if l.near.try_recv() is .Ok(p) { assert seen.insert(p.fd) && p.fd > newest; newest = p.fd; near += 1; served += 1 } },
-                3 => if far < 1 { if l.far.try_recv() is .Ok(p) { assert seen.insert(p.fd) && p.fd > newest; far += 1; served += 1 } },
-                _ => if near > 0 && seed % 2 == 0 { near -= 1; l.leave() } else if far > 0 { far -= 1 },
+                0 | 1 => {
+                    // A group gets it only when nothing waits, and then the first with somebody free does.
+                    let waited = l.far.len() > 0
+                    let first = [l.groups[0].visits.len() + busy[0], l.groups[1].visits.len() + busy[1], l.groups[2].visits.len() + busy[2]]
+                    let lens = [l.groups[0].visits.len(), l.groups[1].visits.len(), l.groups[2].visits.len()]
+                    assert l.put(Parcel { fd: sent })
+                    if !waited {
+                        let want: u64 = if first[0] < 2 { 0 } else if first[1] < 2 { 1 } else if first[2] < 2 { 2 } else { 3 }
+                        for i in 0..3u64 { assert l.groups[i].visits.len() == lens[i] + (if i == want { 1 } else { 0 }) }
+                    }
+                    sent += 1
+                },
+                2 => if busy[g] < 2 { if l.groups[g].visits.try_recv() is .Ok(p) { assert seen.insert(p.fd) && p.fd > last[g]; last[g] = p.fd; newest = std.num.max(newest, p.fd); busy[g] += 1; served += 1 } },
+                3 => if far < 2 { if l.far.try_recv() is .Ok(p) { assert seen.insert(p.fd) && p.fd > newest; far += 1; served += 1 } },
+                _ => if busy[g] > 0 && seed % 2 == 0 { busy[g] -= 1; l.leave(g) } else if far > 0 { far -= 1 },
             }
-            // What is given to the first few has somebody free to take it, always.
-            assert l.near.len() + near <= 2
+            // What is given to a group has somebody free to take it, always.
+            for i in 0..3u64 { assert l.groups[i].visits.len() + busy[i] <= 2 }
             // The lobby's next turn, which every worker who is done brings about.
-            if seed % 3 == 0 { l.move_up(); assert l.far.len() == 0 || l.near.len() + near == 2 }
+            if seed % 3 == 0 { l.move_up(); assert l.far.len() == 0 || (l.groups[0].visits.len() + busy[0] == 2 && l.groups[1].visits.len() + busy[1] == 2 && l.groups[2].visits.len() + busy[2] == 2) }
         }
-        assert served + l.near.len() + l.far.len() == sent.to_u64()
+        assert served + l.groups[0].visits.len() + l.groups[1].visits.len() + l.groups[2].visits.len() + l.far.len() == sent.to_u64()
+        Line.release(move l)
+    }
+}
+
+test "the groups of workers double, leave one worker in four out, and each worker knows his own" {
+    for workers in [1u64, 2, 3, 4, 5, 8, 16, 60, 100, 232, 512] {
+        let l = Line.open(workers)
+        let (total, before): (u64, u64) = (0, 0)
+        for i in 0..l.groups.len() {
+            let size = l.groups[i].size
+            assert size > 0 && (i == 0 || i + 1 == l.groups.len() || size == std.num.max(before, 2))
+            for w in before..before + size { assert l.group_of(w) == Option<u64>.Some(i) }
+            before += size
+            total += size
+        }
+        // Somebody is always left to take what waits, and nobody is in two places.
+        assert total < workers || workers == 1 && total == 0
+        assert total == workers - std.num.max(workers / 4, 1)
+        for w in total..workers + 3 { assert l.group_of(w) is .None }
+        // With nobody taking anything, the groups fill in order and the rest waits.
+        for n in 0..total + 5 { assert l.put(Parcel { fd: n.to_i32() }) }
+        for i in 0..l.groups.len() { assert l.groups[i].visits.len() == l.groups[i].size }
+        assert l.far.len() == 5
+        l.close()
+        assert !l.put(Parcel { fd: -1 })
         Line.release(move l)
     }
 }
