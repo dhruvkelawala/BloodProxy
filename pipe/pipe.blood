@@ -15,6 +15,8 @@ pub shareable extern service Bridge {
     fn threads(n: u32) = "bp_threads"
     fn wait_readable(fd: i32, wait_ms: u32) -> i32 = "bp_wait_readable"
     fn ask(line: [u8], headers: [u8], body: [u8], unpack: u32, connect_ms: u32) -> u64 = "bp_ask"
+    /// As `ask`, sending from `body` where it lies. It has to stay there, unchanged, until `close`.
+    fn ask_lent(line: [u8], headers: [u8], body: [u8], unpack: u32, connect_ms: u32) -> u64 = "bp_ask_lent"
     /// Closes connections to providers that have been idle for long.
     fn tidy() = "bp_tidy"
     /// Call it once, before any socket is used.
@@ -74,7 +76,14 @@ pub fn is_one_line(s: str) -> bool { for i in 0..s.len() { let c = s.byte(i); if
 
 /// Starts an ordinary request, on a kept connection when there is one. `.None` when it can't be made.
 /// It's never sent twice, and redirects come back as they are.
-pub fn Upstream.ask(method: str, url: str, headers: Vec<(str, str)>, body: [u8], way: Way) -> Option<Upstream> needs { Bridge } {
+pub fn Upstream.ask(method: str, url: str, headers: Vec<(str, str)>, body: [u8], way: Way) -> Option<Upstream> needs { Bridge } { ask(method, url, headers, body, way, false) }
+
+/// The same without a copy of `body`: libcurl sends from the caller's bytes. The caller keeps them where they are
+/// and as they are until it has called `Upstream.close`. A borrow that outlasts the request does that: `body` can
+/// then be neither changed nor given away meanwhile.
+pub fn Upstream.ask_lent(method: str, url: str, headers: Vec<(str, str)>, body: [u8], way: Way) -> Option<Upstream> needs { Bridge } { ask(method, url, headers, body, way, true) }
+
+priv fn ask(method: str, url: str, headers: Vec<(str, str)>, body: [u8], way: Way, lent: bool) -> Option<Upstream> needs { Bridge } {
     let lines: str = "Expect:\n"
     for h in headers {
         if !is_one_line(h.0) || !is_one_line(h.1) { return .None }
@@ -85,7 +94,8 @@ pub fn Upstream.ask(method: str, url: str, headers: Vec<(str, str)>, body: [u8],
     if !headers.any({ h => std.text.eq_ignore_ascii_case(h.0, "accept") }) { lines.push("Accept:\n") }
     let proxy: str = if is_direct(way.proxy) { "" } else { way.proxy.trim().clone() }
     for s in [method.clone(), url.clone(), way.ca.clone(), proxy.clone()] { if !is_one_line(s) { return .None } }
-    let h = Bridge.ask("$method\n$url\n${way.ca}\n$proxy\n", lines, body, if way.unpack { 1 } else { 0 }, way.connect_ms)
+    let (line, unpack): (str, u32) = ("$method\n$url\n${way.ca}\n$proxy\n", if way.unpack { 1 } else { 0 })
+    let h = if lent { Bridge.ask_lent(line, lines, body, unpack, way.connect_ms) } else { Bridge.ask(line, lines, body, unpack, way.connect_ms) }
     if h == 0 { .None } else { .Some(Upstream { h }) }
 }
 

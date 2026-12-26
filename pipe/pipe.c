@@ -254,7 +254,9 @@ static bool same_word(const char *a, const char *b) { return !strcasecmp(a, b); 
 // Starts an ordinary request, on a kept connection when there is one. `line` holds four lines: the
 // method, the address, a CA bundle or nothing, and a proxy's address or nothing for a direct connection.
 // With `unpack` the answer may come compressed and is given out plain. Returns 0 on failure.
-uint64_t bp_ask(const uint8_t *line, size_t line_n, const uint8_t *headers, size_t headers_n, const uint8_t *body, size_t body_n, uint32_t unpack, uint32_t connect_ms) {
+// With `lent`, `body` isn't copied: libcurl sends from the caller's own bytes, which have to stay where
+// they are and as they are until `bp_close` has returned. That is as long as the copy is kept.
+static uint64_t ask(const uint8_t *line, size_t line_n, const uint8_t *headers, size_t headers_n, const uint8_t *body, size_t body_n, uint32_t unpack, uint32_t connect_ms, bool lent) {
     pthread_once(&once, init_curl);
     char *all = copy(line, line_n), *rest = all, *lines = copy(headers, headers_n), *more_lines = lines, *one;
     const char *method = all ? strsep(&rest, "\n") : NULL, *url = rest ? strsep(&rest, "\n") : NULL, *ca = rest ? strsep(&rest, "\n") : NULL, *proxy = rest ? strsep(&rest, "\n") : NULL;
@@ -262,7 +264,7 @@ uint64_t bp_ask(const uint8_t *line, size_t line_n, const uint8_t *headers, size
     bool ok = u && lines && proxy;
     if (ok) {
         u->url = copy((const uint8_t *)url, strlen(url));
-        u->body = copy(body, body_n);
+        if (!lent) u->body = copy(body, body_n);
         // Scheme and authority: what comes before the path.
         const char *host = strstr(url, "://");
         size_t place = host ? (size_t)(host + 3 - url) + strcspn(host + 3, "/?#") : strlen(url);
@@ -271,7 +273,7 @@ uint64_t bp_ask(const uint8_t *line, size_t line_n, const uint8_t *headers, size
         if (u->key) snprintf(u->key, room, "%.*s\n%s\n%s", (int)place, url, ca, proxy);
         u->easy = curl_easy_init();
         if (u->key) { u->multi = take_idle(u->key); if (!u->multi) u->multi = curl_multi_init(); }
-        ok = u->url && u->body && u->key && u->easy && u->multi;
+        ok = u->url && (lent || u->body) && u->key && u->easy && u->multi;
     }
     if (ok) while ((one = strsep(&more_lines, "\n"))) if (*one) {
         struct curl_slist *more = curl_slist_append(u->headers, one);
@@ -315,13 +317,22 @@ uint64_t bp_ask(const uint8_t *line, size_t line_n, const uint8_t *headers, size
     if (bodied) {
         SET(CURLOPT_POST, 1L);
         SET(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_n);
-        SET(CURLOPT_POSTFIELDS, u->body);
+        // An empty slice may come as no address at all, and libcurl takes that for "read the body from a callback".
+        SET(CURLOPT_POSTFIELDS, !lent ? u->body : body_n ? (const char *)body : "");
     }
     if (ok && !same_word(method, bodied ? "POST" : "GET") && !same_word(method, "HEAD")) SET(CURLOPT_CUSTOMREQUEST, method);
     ok = ok && curl_multi_add_handle(u->multi, u->easy) == CURLM_OK;
     free(lines); free(all);
     if (!ok) { bp_close((uint64_t)(uintptr_t)u); return 0; }
     return (uint64_t)(uintptr_t)u;
+}
+
+uint64_t bp_ask(const uint8_t *line, size_t line_n, const uint8_t *headers, size_t headers_n, const uint8_t *body, size_t body_n, uint32_t unpack, uint32_t connect_ms) {
+    return ask(line, line_n, headers, headers_n, body, body_n, unpack, connect_ms, false);
+}
+
+uint64_t bp_ask_lent(const uint8_t *line, size_t line_n, const uint8_t *headers, size_t headers_n, const uint8_t *body, size_t body_n, uint32_t unpack, uint32_t connect_ms) {
+    return ask(line, line_n, headers, headers_n, body, body_n, unpack, connect_ms, true);
 }
 
 // Turns a request that hasn't started into one that is sent once, on its own connection, with `method`,
