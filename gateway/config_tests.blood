@@ -476,3 +476,54 @@ test "threads in a form that only a newer worker knows aren't overwritten, looke
         }
     }
 }
+
+test "the browser opener never blocks, reaps quick or failed exits, and leaves a foreground browser alive" {
+    assert gateway.opener_program() == (if std.os.target() is .MacOs { "/usr/bin/open" } else { "xdg-open" })
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("opener")?
+        defer std.r#test.TempDir.close(move d)?
+        // Missing program returns .None cleanly.
+        let missing = gateway.open_browser("${d.path()}/no-such-opener", "https://example.com")
+        assert missing is .None
+        gateway.leave_opener(move missing)
+        // Fast exit (0) and immediate failure (1) are reaped without blocking.
+        for (name, code) in [("fast", "0"), ("fail", "1")] {
+            let script = "${d.path()}/$name.sh"
+            lay(script, std.bytes.of_str("#!/bin/sh\nexit $code\n"), 493)?
+            let opener = gateway.open_browser(script, "https://example.com")
+            assert opener is .Some(_)
+            for _i in 0..100u64 {
+                opener = gateway.reap_opener(move opener)
+                if opener is .None { break }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+            assert opener is .None
+            gateway.leave_opener(move opener)
+        }
+        // Foreground opener stays alive during reap and after leave_opener (detached).
+        let stop = "${d.path()}/stop"
+        let pid_file = "${d.path()}/pid"
+        let front = "${d.path()}/front.sh"
+        lay(front, std.bytes.of_str("#!/bin/sh\necho $$$$ > '$pid_file'\nwhile [ ! -f '$stop' ]; do sleep 0.05; done\n"), 493)?
+        let opener = gateway.open_browser(front, "https://example.com")
+        assert opener is .Some(_)
+        let pid: u64 = 0
+        for _i in 0..100u64 {
+            let text = std.sys.Fs.read_text(pid_file) catch { _ => "" }
+            if text.trim() != "" { pid = std.num.parse_u64(text.trim()) ?? 0; break }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        assert pid > 0
+        opener = gateway.reap_opener(move opener)
+        assert opener is .Some(_)
+        gateway.leave_opener(move opener)
+        std.sys.Clock.sleep(std.time.millis(100))
+        let alive = (try std.sys.Process.kill(pid, 0)) is .Ok(_)
+        let _ = try std.sys.write_text(stop, "1")
+        for _i in 0..100u64 {
+            if (try std.sys.Process.kill(pid, 0)) is .Err(_) { break }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        assert alive
+    }
+}

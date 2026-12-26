@@ -134,6 +134,35 @@ priv fn sign_in_trouble(e: accounts.LoginError) -> str {
     }
 }
 
+/// The system program that opens a sign-in page in the owner's browser.
+pub fn opener_program() -> str { if std.os.target() is .MacOs { "/usr/bin/open" } else { "xdg-open" } }
+
+/// Starts the browser opener detached in its own session with null stdio, so it neither blocks
+/// waiting for the browser, steals stdin, holds pipes, nor dies on timeout or when login ends.
+pub fn open_browser(program: str, url: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    c.args = [url.clone()]
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }
+    match move (try std.sys.spawn_io(c, opts)) { .Ok(child) => .Some(move child), .Err(_) => .None }
+}
+
+/// Reaps the opener once it exits, without blocking or disturbing one that stays in front.
+pub fn reap_opener(move opener: Option<std.sys.IoChild>) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let .Some(c) = move opener else { return .None }
+    if (try c.try_wait()) is .Ok(.Some(_)) { let _ = try c.close_exit(); return .None }
+    .Some(move c)
+}
+
+/// Reaps an opener that has already exited, or detaches one still running so the browser stays open.
+pub fn leave_opener(move opener: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    let .Some(c) = move opener else { return }
+    if (try c.try_wait()) is .Ok(.Some(_)) { let _ = try c.close_exit(); return }
+    match move c.detach() {
+        .Ok(_) => {},
+        .Err(e) => { let std.sys.IoDetachError { child, .. } = move e; let _ = try child.close_exit() },
+    }
+}
+
 /// Signs in and saves the account.
 priv fn sign_in(r: Ready, name: str, browser: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Env, std.sys.Process, std.os.Libc, pipe.Bridge } {
     let .Some(p) = accounts.Provider.from_text(name) else { return complain("sign in to claude, codex or antigravity, not to $name") }
@@ -141,15 +170,11 @@ priv fn sign_in(r: Ready, name: str, browser: bool) -> u8 needs { std.sys.Fs, st
     // Whoever comes back has to find somebody here, so nothing is opened before the port is held.
     let door = l.door() catch { e => return complain("sign-in failed: ${sign_in_trouble(e)}") }
     defer std.sys.Net.close_quiet(move door)
+    let _ = try std.sys.close_on_exec(door.borrow().raw_fd())
     say("Open this page to sign in to $name:\n\n${l.url}\n")
-    if browser {
-        let c = std.sys.command(if std.os.target() is .MacOs { "/usr/bin/open" } else { "xdg-open" })
-        c.args = [l.url.clone()]
-        c.timeout_ns = 10_000_000_000
-        let _ = try std.sys.run_bytes(c, 4_096)
-    }
+    let opener: Option<std.sys.IoChild> = if browser { open_browser(opener_program(), l.url) } else { .None }
     say("Waiting for the browser to come back to port ${l.port}. Control-C gives up.")
-    let .Some(back) = wait_for_browser(l, door) else { return complain("sign-in failed: ${sign_in_trouble(.TimedOut)}") }
+    let .Some(back) = wait_for_browser(l, door, move opener) else { return complain("sign-in failed: ${sign_in_trouble(.TimedOut)}") }
     let ca = std.sys.Env.var("SSL_CERT_FILE") ?? ""
     let proxy = r.settings.requests.proxy_url.value.trim().clone()
     provide { pipe.Wire.Through(ca, proxy) } {
@@ -168,11 +193,13 @@ const OFFER_AFTER: i64 = 15_000
 const LONGEST_SIGN_IN: i64 = 300_000
 
 /// Waits for the browser, or for its address on the keyboard.
-priv fn wait_for_browser(l: accounts.Login, door: std.os.Fd) -> Option<accounts.Callback> needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.os.Libc, pipe.Bridge } {
+priv fn wait_for_browser(l: accounts.Login, door: std.os.Fd, move opener: Option<std.sys.IoChild>) -> Option<accounts.Callback> needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, pipe.Bridge } {
+    defer leave_opener(move opener)
     let began = accounts.steady_ms()
     let (offered, listens) = (false, true)
     let typed = std.bytes.Bytes.new()
     while accounts.steady_ms() - began < LONGEST_SIGN_IN {
+        opener = reap_opener(move opener)
         if l.look(door) is .Some(c) { return .Some(c.clone()) }
         if !offered && accounts.steady_ms() - began >= OFFER_AFTER { offered = true; say("Is the browser on another machine? Then paste the address of the page it ended at here, though that page didn't load, and press Enter.") }
         if !listens || pipe.sockets.wait_readable(0, 0) != 1 { continue }

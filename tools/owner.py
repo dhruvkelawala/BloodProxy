@@ -514,6 +514,64 @@ def signing_in_here():
             state = url.partition("&state=")[2].partition("&")[0].strip()
             out, err = q.communicate(f"no address\nhttp://localhost:54545/callback?code=the-code&state={state}\n")
             check("a pasted address is taken, and a wrong one asked for again", "That isn't the address" in out and "can't be reached" in err and "the-code" not in out + err, (out, err))
+        if sys.platform == "linux":
+            # Opener that stays in front, returns at once, fails, or is absent: login must wait right away,
+            # never kill the browser, leave no zombie behind while waiting, and not leak the callback port or pipes.
+            for mode in ("front", "fast", "fail", "missing"):
+                d = p.dir / f"open-{mode}"; d.mkdir()
+                pid_file, url_file, stop_file = d / "pid", d / "url", d / "stop"
+                if mode != "missing":
+                    opener = d / "xdg-open"
+                    if mode == "front":
+                        opener.write_text(f"#!/bin/sh\necho $$ > '{pid_file}'\nprintf '%s' \"$1\" > '{url_file}'\nwhile [ ! -f '{stop_file}' ]; do sleep 0.05; done\n")
+                    elif mode == "fast":
+                        opener.write_text(f"#!/bin/sh\necho $$ > '{pid_file}'\nprintf '%s' \"$1\" > '{url_file}'\nexit 0\n")
+                    else:
+                        opener.write_text(f"#!/bin/sh\necho $$ > '{pid_file}'\nexit 1\n")
+                    opener.chmod(0o755)
+                env = p.env()
+                env["PATH"] = str(d) if mode == "missing" else f"{d}:{env['PATH']}"
+                t0 = time.monotonic()
+                q = subprocess.Popen([BIN, "--config", p.config, "login", "claude"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=p.dir, env=env, text=True)
+                url, waiting = "", False
+                late = threading.Timer(15, q.kill); late.daemon = True; late.start()
+                try:
+                    for line in q.stdout:
+                        if line.startswith("http"): url = line.strip()
+                        if "Waiting for the browser" in line: waiting = True; break
+                    ready_s = time.monotonic() - t0
+                    check(f"login starts waiting right away when xdg-open is {mode}", waiting and ready_s < 4.0 and bool(url), (waiting, ready_s))
+                    if mode in ("fast", "fail"):
+                        until(lambda: pid_file.exists() and pid_file.read_text().strip(), 3)
+                        opid = int(pid_file.read_text().strip())
+                        def reaped():
+                            stat = pathlib.Path(f"/proc/{opid}/stat")
+                            return not stat.exists() or stat.read_text().split()[2] != "Z"
+                        check(f"no zombie left while waiting when xdg-open is {mode}", until(reaped, 3), opid)
+                    if mode == "front":
+                        check("xdg-open received the sign-in URL", until(lambda: url_file.exists() and url_file.read_text() == url, 3))
+                    state = url.partition("&state=")[2].partition("&")[0].strip()
+                    out, err = q.communicate(f"http://localhost:54545/callback?code=the-code&state={state}\n", timeout=10)
+                    check(f"login finishes cleanly when xdg-open is {mode}", "can't be reached" in err and "the-code" not in out + err, (out, err))
+                    # Callback port must be free right after login exits (not leaked to the browser).
+                    port_free = False
+                    try:
+                        with socket.create_server(("127.0.0.1", 54545)): port_free = True
+                    except OSError: pass
+                    check(f"callback port is free after login exits ({mode})", port_free)
+                    if mode == "front":
+                        opid = int(pid_file.read_text().strip())
+                        alive = False
+                        try: os.kill(opid, 0); alive = True
+                        except ProcessLookupError: pass
+                        pgid = os.getpgid(opid) if alive else -1
+                        check("browser stays alive in its own session after login exits", alive and pgid == opid, (alive, pgid, opid))
+                        stop_file.write_text("1")
+                        until(lambda: not pathlib.Path(f"/proc/{opid}").exists(), 3)
+                finally:
+                    late.cancel()
+                    stop_file.write_text("1")
+                    if q.poll() is None: q.kill(); q.wait()
 
 
 SCENES = [command_line, which_curl, signing_in_here, example_keys, callers_behind_a_proxy, google_lists, long_bodies, quiet_after_a_rush, wrapped_bodies, redirects, encodings, edited_while_starting, edited_while_saving, many_at_once, read_only, links, saved_and_put_back, unusable, broken_and_edited, put_back_at_once, config_in_chunks, odd_account_files, nobody_reads_the_log, no_keys, saved_with_a_warning, told_twice]
