@@ -23,7 +23,8 @@ def work(pid):
 
 def main():
     a = argparse.ArgumentParser(); a.add_argument("bins", nargs="+"); a.add_argument("--kind", choices=("large", "small"), default="large")
-    a.add_argument("--clients", type=int, default=1); a.add_argument("--runs", type=int, default=5); a.add_argument("--n", type=int, default=200); a = a.parse_args()
+    a.add_argument("--clients", type=int, default=1); a.add_argument("--runs", type=int, default=5); a.add_argument("--n", type=int, default=200); p = a; a = a.parse_args()
+    if min(a.clients, a.runs, a.n) < 1: p.error("--clients, --runs and --n have to be at least 1")
     d, nets, ps = pathlib.Path(tempfile.mkdtemp(prefix="score-")), [], []
     load = d / "load"
     subprocess.run(["go", "build", "-o", load, HERE / "load.go"], check=True)
