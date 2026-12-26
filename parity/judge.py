@@ -430,6 +430,27 @@ def by_sign_in(p, *calls):
 
 
 TWO = (("codex-two", "codex"),)
+
+
+def without_second_sign_in(w):
+    file = w.dir / "auth/codex-two.json"
+    doc = json.loads(file.read_text())
+    del doc["siwc"]
+    file.write_text(json.dumps(doc))
+
+
+# Compare the local error. Go also renews the main sign-in and then blocks it.
+# The router test checks that this proxy leaves it usable.
+@scene(logins=TWO, before=without_second_sign_in, only=("client", "provider"))
+def missing_second_codex_sign_in(p):
+    main = codex(p)
+    saw(main["status"] == 200, "a working main sign-in")
+    before = len(p.world.work())
+    other = p.call("POST", "/v1/responses", {"model": "gpt-6.1-sol", "input": "hello"})
+    saw(len(p.world.work()) == before, "a local refusal without borrowing the main sign-in")
+    return [main, {"status": other["status"], "body": other["body"]}]
+
+
 updates = [{"type": "message", "role": "user", "content": "a"}, {"type": "configuration_update", "reasoning": {"effort": "low"}}, {"type": "message", "role": "user", "content": "b"}]
 @scene(logins=TWO, only=("client", "left"))
 def second_codex_sign_in(p):
