@@ -1,0 +1,57 @@
+/// When a connection counts as dead: checked for what the kernel may report, at times that nobody has to wait for.
+namespace pipe.pulse
+
+const MS: u64 = 1_000_000
+
+/// Looks every quarter of a second from `from` to `to` (in ms) at the same facts, and tells the first thing that isn't fine, and when.
+priv fn hold(mut p: pipe.Pulse, f: pipe.Facts, from: u64, to: u64) -> Option<(u64, pipe.Beat)> {
+    let t = from
+    while t <= to { let b = p.look(f, t * MS); if b != .Fine { return .Some((t, b)) }; t += 250 }
+    .None
+}
+const SENT: pipe.Facts = pipe.Facts { got: 100, open: 0, sent: 900, whole: true }
+/// The same with a PING behind it: confirmed by the kernel over there, and not yet answered.
+const ASKED: pipe.Facts = pipe.Facts { got: 100, open: 0, sent: 939, whole: true }
+
+test "a request that nobody confirms is given up after three seconds, and nobody has it" {
+    let p = pipe.Pulse.of_request()
+    assert hold(mut p, pipe.Facts { got: 100, open: 900, sent: 2_700, whole: true }, 0, 60_000) == .Some((3_000, .Dead { taken: false }))
+}
+test "a request that is only half confirmed has not been taken, and the network gets more time" {
+    let p = pipe.Pulse.of_request()
+    assert p.look(pipe.Facts { got: 100, open: 900, sent: 900, whole: false }, 0) == .Fine
+    assert hold(mut p, pipe.Facts { got: 100, open: 400, sent: 900, whole: false }, 250, 60_000) == .Some((10_250, .Dead { taken: false }))
+}
+test "a long upload that moves is never given up" {
+    let p = pipe.Pulse.of_request()
+    for i in 0..400u64 { assert p.look(pipe.Facts { got: 100, open: 100_000 - ((i + 29) / 30).to_i64(), sent: 200_000, whole: false }, i * 250 * MS) == .Fine }
+}
+test "whoever took the request and doesn't answer a PING is dead, and had the request" {
+    let p = pipe.Pulse.of_request()
+    // Its last bytes are confirmed after the first look, and it says that it has room for more.
+    assert p.look(pipe.Facts { got: 80, open: 900, sent: 900, whole: true }, 0) == .Fine
+    assert hold(mut p, SENT, 0, 60_000) == .Some((2_000, .Ask))
+    // The PING on its way, and confirmed.
+    assert p.look(pipe.Facts { open: 39, ..ASKED }, 2_100 * MS) == .Fine
+    assert hold(mut p, ASKED, 2_250, 60_000) == .Some((7_000, .Dead { taken: true }))
+}
+test "a provider that answers each PING may think for an hour, and isn't asked more than four times a minute" {
+    let p = pipe.Pulse.of_request()
+    let (f, asked) = (SENT, 0u64)
+    for i in 0..14_400u64 {
+        match p.look(f, i * 250 * MS) { .Fine => {}, .Ask => { asked += 1; f.got += 17; f.sent += 39 }, .Dead { .. } => assert false }
+    }
+    assert asked > 200 && asked <= 241
+}
+test "a PING that never left proves nothing" {
+    let p = pipe.Pulse.of_request()
+    assert hold(mut p, SENT, 0, 60_000) == .Some((2_000, .Ask))
+    assert hold(mut p, SENT, 2_250, 3_600_000) == .None
+}
+test "under an answer that has begun the network may stumble for longer, and nobody asks again" {
+    let p = pipe.Pulse.of_answer()
+    assert hold(mut p, pipe.Facts { open: 40, ..SENT }, 0, 60_000) == .Some((10_000, .Dead { taken: true }))
+    let q = pipe.Pulse.of_answer()
+    assert hold(mut q, SENT, 0, 60_000) == .Some((2_000, .Ask))
+    assert hold(mut q, ASKED, 2_250, 60_000) == .Some((12_000, .Dead { taken: true }))
+}

@@ -814,6 +814,15 @@ def claude_refuses_a_request_unseen(p): return after(p, CLAUDE, claude, "refuse"
 def google_ends_a_stream_before_it_begins(p):
     ask = lambda: p.call("POST", GEN + "streamGenerateContent?alt=sse", GEMINI)
     p.world.push_google(("cut", [])); return [ask(), ask(), rests(p)]
+# Three sessions at once leave three connections. Nobody listens on them any more, as after a change of network, and
+# nobody says so. The next requests may not wait for minutes, nor each find out by itself.
+@scene(**ONE_CLAUDE, before=over_http2)
+def connections_die_without_a_word(p):
+    p.world.gap = 0.3; p.world.push(CLAUDE, ("deaf",), ("deaf",), ("deaf",)); ids = [f"{i}" * 8 + "-2222-4333-8444-555555555555" for i in (1, 2, 3)]
+    with cf.ThreadPoolExecutor(3) as pool: out = list(pool.map(lambda s: claude(p, s), ids))
+    saw(not p.world.script[CLAUDE], "the end of its connections"); long = [{"role": "user", "content": "hello " * 50_000}]
+    def quick(s): t = time.time(); r = claude(p, s, messages=long); return {**r, "whole": r["whole"] and time.time() - t < 15}
+    return out + [quick(s) for s in ids] + [rests(p)]
 # Claude knows its models by their own names, whatever the owner calls them here.
 def only_real_names(w):
     answer = w.answer

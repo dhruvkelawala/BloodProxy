@@ -1,0 +1,91 @@
+/// Tells a connection that has died without a word from a provider that is busy. A model may think for half an hour
+/// before its first byte, so silence alone proves nothing: the connection is asked. The kernel knows whether the other
+/// side confirms what was sent, and an HTTP/2 PING has to be answered by the provider itself, whatever it's doing.
+namespace pipe
+
+/// What the kernel knows of a request's connection.
+@derive(Copy, Eq) pub struct Facts {
+    /// Bytes that came.
+    pub got: i64
+    /// Bytes that were sent and aren't confirmed.
+    pub open: i64
+    /// Bytes that were sent.
+    pub sent: i64
+    /// All of the request has been sent.
+    pub whole: bool
+}
+
+@derive(Copy, Eq) pub enum Beat {
+    Fine
+    /// Time for a PING.
+    Ask
+    /// Nobody is there. `taken`: the other side had confirmed all of the request, so somebody may be at work on it.
+    Dead { taken: bool }
+}
+
+const SECOND: u64 = 1_000_000_000
+/// How long after the last sign of life the provider is asked for one, the first time and later on.
+const ASK_FIRST: u64 = 2 * SECOND
+const ASK_LATER: u64 = 15 * SECOND
+/// How long bytes may stay unconfirmed when none of the request has been confirmed yet, and a PING unanswered when
+/// none has been answered. A kept connection that died meanwhile is like that.
+const UNCONFIRMED: u64 = 3 * SECOND
+const UNANSWERED: u64 = 5 * SECOND
+/// The same after that. The request is under way and may cost money, and a network may stumble.
+const PATIENCE: u64 = 10 * SECOND
+
+/// One request's connection, as it was when somebody last looked.
+pub struct Pulse {
+    priv last: Option<Facts> = .None
+    priv still_since: u64 = 0
+    /// Some of the request has been confirmed.
+    priv moving: bool = false
+    /// A PING has been answered, or an answer has begun.
+    priv heard: bool = false
+    priv taken: bool = false
+    /// When it was asked and hasn't answered yet, and how much had been sent before that.
+    priv asked: Option<u64> = .None
+    priv sent_before: i64 = 0
+    priv times: u64 = 0
+    /// No PING leaves: it's HTTP/1.1, or a libcurl before 8.10. The kernel's own probes have to do.
+    priv mute: bool = false
+}
+
+/// For a request that has just gone out, and for an answer that has begun.
+pub fn Pulse.of_request() -> Pulse { Pulse {} }
+pub fn Pulse.of_answer() -> Pulse { Pulse { moving: true, heard: true, taken: true } }
+
+/// Whether the other side has confirmed the whole request, so that somebody may be at work on it.
+pub fn Pulse.had_it(p: Pulse) -> bool { p.taken }
+
+/// What to make of `f`, seen `now` after a wait in which nothing came. The clock has to stand still while the machine sleeps.
+pub fn Pulse.look(mut p: Pulse, f: Facts, now: u64) -> Beat {
+    if f.whole && f.open == 0 { p.taken = true }
+    let .Some(was) = p.last else { p.last = .Some(f); p.still_since = now; return .Fine }
+    p.last = .Some(f)
+    if f.got != was.got { p.moving = true; if p.asked is .Some(_) { p.heard = true }; p.asked = .None }
+    if f.open < was.open { p.moving = true }
+    if f.got != was.got || f.open != was.open { p.still_since = now; return .Fine }
+    let still = now.saturating_sub(p.still_since)
+    if f.open > 0 { return if still >= (if p.moving { PATIENCE } else { UNCONFIRMED }) { .Dead { taken: p.taken } } else { .Fine } }
+    if p.asked is .Some(at) {
+        if now.saturating_sub(at) < (if p.heard { PATIENCE } else { UNANSWERED }) { return .Fine }
+        if f.sent != p.sent_before { return .Dead { taken: p.taken } }
+        p.mute = true
+        p.asked = .None
+    }
+    if p.mute || still < (if p.times == 0 { ASK_FIRST } else { ASK_LATER }) { return .Fine }
+    p.asked = .Some(now)
+    p.sent_before = f.sent
+    p.times += 1
+    .Ask
+}
+
+/// Looks after a request whose last wait brought nothing. `.Dead`: its connection is given up, and so are the kept ones.
+pub fn Upstream.check(u: Upstream, mut p: Pulse) -> Beat needs { Bridge, std.sys.Clock } {
+    let seen: [i64; 4] = [0; 4]
+    if Bridge.pulse(u.h, mut seen) == 0 { return .Fine }
+    let beat = p.look(Facts { got: seen[0], open: seen[1], sent: seen[2], whole: seen[3] != 0 }, std.sys.Clock.now())
+    match beat { .Ask => Bridge.ping(u.h), .Dead { .. } => Bridge.give_up(u.h), .Fine => {} }
+    beat
+}

@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -43,7 +44,7 @@
 // starts as the system's libcurl, which is linked, and `pick_curl` turns all of it to Homebrew's, or none.
 #undef curl_easy_setopt
 #undef curl_easy_getinfo
-#define CURL_CALLS(X) X(easy_cleanup) X(easy_getinfo) X(easy_init) X(easy_pause) X(easy_setopt) X(global_init) \
+#define CURL_CALLS(X) X(easy_cleanup) X(easy_getinfo) X(easy_init) X(easy_pause) X(easy_setopt) X(easy_upkeep) X(global_init) \
     X(multi_add_handle) X(multi_cleanup) X(multi_fdset) X(multi_info_read) X(multi_init) X(multi_perform) \
     X(multi_remove_handle) X(multi_timeout) X(slist_append) X(slist_free_all) X(version) X(version_info)
 #define FIELD(f) __typeof__(&curl_##f) f;
@@ -59,6 +60,7 @@ static curl_calls lib = { CURL_CALLS(LINKED) };
 #define curl_multi_add_handle lib.multi_add_handle
 #define curl_multi_cleanup lib.multi_cleanup
 #define curl_multi_fdset lib.multi_fdset
+#define curl_easy_upkeep lib.easy_upkeep
 #define curl_multi_info_read lib.multi_info_read
 #define curl_multi_init lib.multi_init
 #define curl_multi_perform lib.multi_perform
@@ -116,6 +118,9 @@ typedef struct {
     bool wrote;         // part of the request has left (only known when `key` is set)
     bool chatty;        // the client sent more before its answer, so its socket can't be waited on
     standing from;      // how the machine stood when the request was made
+    int fd;             // the connection's socket, once the request is on it and was waited for; -1 before
+    size_t body_n, out; // how long the body is, and how much of it libcurl has sent
+    bool dead;          // the connection has been given up
 } upstream;
 
 // ---- idle connections, HTTP/2 only (see `may_serve_again`). A multi handle keeps the connection of the request it last ran, and only one
@@ -218,26 +223,27 @@ static void give_back(void) {
 #endif
 }
 
-// Closes connections nobody has used for a while, and gives memory back. Call it now and then, from one thread.
-// This walks the native CURLM pool and frees libcurl-owned connection state.
-void bp_tidy(void) {
-    give_back();
+// Closes the kept connections that are stale, or all of them. They are libcurl's own.
+static void drop_idle(bool all) {
     for (;;) {
         CURLM *m = NULL; char *key = NULL; time_t at = clock_s();
         pthread_mutex_lock(&idle_lock);
         standing now = idle_n ? stand() : (standing){0};
-        for (size_t i = 0; i < idle_n; i++) if (stale(&idles[i], at, now)) { m = idles[i].multi; key = idles[i].key; idles[i] = idles[--idle_n]; break; }
+        for (size_t i = 0; i < idle_n; i++) if (all || stale(&idles[i], at, now)) { m = idles[i].multi; key = idles[i].key; idles[i] = idles[--idle_n]; break; }
         pthread_mutex_unlock(&idle_lock);
         if (!m) return;
         curl_multi_cleanup(m); free(key);
     }
 }
 
+// Closes connections nobody has used for a while, and gives memory back. Call it now and then, from one thread.
+void bp_tidy(void) { give_back(); drop_idle(false); }
+
 // Only the libcurl debug callback sees outgoing header and data notifications.
 static int on_debug(CURL *e, curl_infotype kind, char *p, size_t n, void *arg) {
-    (void)e; (void)p; (void)n;
+    (void)e; (void)p;
     upstream *u = arg;
-    if (u->aimed && (kind == CURLINFO_HEADER_OUT || kind == CURLINFO_DATA_OUT)) u->wrote = true;
+    if (u->aimed && (kind == CURLINFO_HEADER_OUT || kind == CURLINFO_DATA_OUT)) { u->wrote = true; if (kind == CURLINFO_DATA_OUT) u->out += n; }
     return 0;
 }
 
@@ -324,7 +330,7 @@ static size_t on_header(char *p, size_t size, size_t n, void *arg) {
 // The negotiated version comes from variadic curl_easy_getinfo.
 static bool may_serve_again(upstream *u) {
     long version = 0;
-    return u->key && u->done && curl_easy_getinfo(u->easy, CURLINFO_HTTP_VERSION, &version) == CURLE_OK && version == CURL_HTTP_VERSION_2_0;
+    return u->key && u->done && !u->dead && curl_easy_getinfo(u->easy, CURLINFO_HTTP_VERSION, &version) == CURLE_OK && version == CURL_HTTP_VERSION_2_0;
 }
 
 static void turn(upstream *u);
@@ -412,7 +418,7 @@ static uint64_t ask(const uint8_t *line, size_t line_n, const uint8_t *headers, 
     upstream *u = calloc(1, sizeof *u);
     bool ok = u && lines && proxy;
     if (ok) {
-        u->from = stand();
+        u->fd = -1; u->body_n = body_n; u->from = stand();
         u->url = copy((const uint8_t *)url, strlen(url));
         if (!lent) u->body = copy(body, body_n);
         // Scheme and authority: what comes before the path.
@@ -447,8 +453,9 @@ static uint64_t ask(const uint8_t *line, size_t line_n, const uint8_t *headers, 
     SET(CURLOPT_CONNECTTIMEOUT_MS, (long)connect_ms);
     SET(CURLOPT_MAXAGE_CONN, (long)IDLE_SECONDS);
     SET(CURLOPT_TCP_KEEPALIVE, 1L);
-    SET(CURLOPT_TCP_KEEPIDLE, 30L);
-    SET(CURLOPT_TCP_KEEPINTVL, 15L);
+    // Where no PING can be sent, this finds a dead connection within a minute.
+    SET(CURLOPT_TCP_KEEPIDLE, 10L);
+    SET(CURLOPT_TCP_KEEPINTVL, 5L);
     SET(CURLOPT_HTTPHEADER, u->headers);
     SET(CURLOPT_WRITEFUNCTION, on_body);
     SET(CURLOPT_WRITEDATA, u);
@@ -622,7 +629,7 @@ static bool wait_on(upstream *u, int client, uint32_t ms) {
     p[n++] = (struct pollfd){ .fd = client, .events = POLLIN };   // -1 is skipped by poll
     for (int fd = 0; fd <= last && n < 16; fd++) {
         short want = (short)((FD_ISSET(fd, &in) ? POLLIN : 0) | (FD_ISSET(fd, &out) ? POLLOUT : 0));
-        if (want) p[n++] = (struct pollfd){ .fd = fd, .events = want };
+        if (want) { p[n++] = (struct pollfd){ .fd = fd, .events = want }; if (u->aimed) u->fd = fd; }
     }
     // Without a socket it's doing something it can't be waited on for, such as looking up a name.
     if (n == 1 && ms > 20) ms = 20;
@@ -639,6 +646,46 @@ static bool drive(upstream *u, bool head, int client, uint32_t wait_ms) {
     if (wait_on(u, u->chatty ? -1 : client, wait_ms) && hung_up(client, &u->chatty)) return false;
     turn(u);
     return true;
+}
+
+// What the kernel knows of a request's connection: [0] bytes that came, [1] bytes the other side hasn't confirmed, [2]
+// bytes that were sent, [3] whether all of the request has been sent. 0 when there is no telling yet.
+int32_t bp_pulse(uint64_t h, int64_t *out, size_t n) {
+    upstream *u = (upstream *)(uintptr_t)h;
+    int left = 0;
+    if (n < 4 || u->fd < 0 || u->done || !u->wrote) return 0;
+#ifdef __APPLE__
+    struct tcp_connection_info t = {0}; socklen_t size = sizeof t, small = sizeof left;
+    if (getsockopt(u->fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &t, &size) || getsockopt(u->fd, SOL_SOCKET, SO_NWRITE, &left, &small)) return 0;
+    out[0] = (int64_t)t.tcpi_rxbytes; out[2] = (int64_t)t.tcpi_txbytes;
+#else
+    struct tcp_info t = {0}; socklen_t size = sizeof t;
+    if (getsockopt(u->fd, IPPROTO_TCP, TCP_INFO, &t, &size) || ioctl(u->fd, TIOCOUTQ, &left)) return 0;
+    out[0] = (int64_t)t.tcpi_bytes_received; out[2] = (int64_t)t.tcpi_bytes_sent;
+#endif
+    out[1] = left; out[3] = u->out >= u->body_n;
+    return 1;
+}
+
+// Asks the provider for a sign of life: an HTTP/2 PING, which it has to answer whatever it's busy with. libcurl only
+// does this for a handle that has no request. Over HTTP/1.1, and with a libcurl before 8.10, nothing is sent.
+void bp_ping(uint64_t h) {
+    upstream *u = (upstream *)(uintptr_t)h;
+    CURL *e = u->done ? NULL : curl_easy_init();
+    if (!e) return;
+    if (curl_easy_setopt(e, CURLOPT_UPKEEP_INTERVAL_MS, 0L) == CURLE_OK && curl_multi_add_handle(u->multi, e) == CURLM_OK) {
+        curl_easy_upkeep(e);
+        curl_multi_remove_handle(u->multi, e);
+    }
+    curl_easy_cleanup(e);
+}
+
+// Ends a request whose connection has died without a word. The kept ones went the same way, most likely.
+void bp_give_up(uint64_t h) {
+    upstream *u = (upstream *)(uintptr_t)h;
+    if (u->done) return;
+    u->done = u->dead = true; u->result = CURLE_RECV_ERROR;
+    drop_idle(true);
 }
 
 // The status once the head is here; 0 to ask again; -1 the client left; below -1, -1 - CURLcode.

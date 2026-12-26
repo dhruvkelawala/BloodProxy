@@ -155,6 +155,7 @@ A conversation may move to another account at an update, as it may at any restar
 - About 230 requests can be active at once; more wait in a queue.
 - JSON that nests more than 500 levels deep is refused with a 400. Go takes 10,000, but here each level costs stack, and running out of it ends the process.
 - A provider that sends nothing at all for an hour is given up, because it holds one of those places. Go waits for ever.
+- A connection that has died without a word is found out within seconds: the provider is asked for a sign of life while it thinks. That takes libcurl 8.10 or newer, which macOS doesn't come with, so there `brew install curl` helps with this too. Without it, it can take a minute. A request that the provider had taken by then ends with a 504 and isn't sent again, because it may have been served.
 - `requests.payload` rules can't change a request's model. In Go they can, except for Antigravity.
 - Only HTTP/2 connections to providers are kept for the next request, so a provider or proxy that speaks HTTP/1.1 costs a new connection each time.
 - It doesn't disguise clients, as the Go proxy does. Claude and ChatGPT accept that. Google doesn't: a new Antigravity sign-in is refused its personal plan (`UNSUPPORTED_CLIENT`), so use a Gemini API key or keep Gemini on the Go proxy.
@@ -185,7 +186,7 @@ A conversation may move to another account at an update, as it may at any restar
 | `accounts/` | sign-in, token refresh and account files |
 | `settings/` | the config file, client keys and profiles |
 | `dashboard/` | the management API |
-| `pipe/` | HTTP and TLS through libcurl |
+| `pipe/` | HTTP and TLS through libcurl, and telling a dead connection from a provider that thinks |
 | `parity/` | the proof against the Go proxy; `parity/setup.sh` prepares it, `parity/judge.py` judges |
 
 ## Check it
@@ -193,7 +194,7 @@ A conversation may move to another account at an update, as it may at any restar
 ```sh
 scripts/check.sh              # everything CI and the push hook run
 parity/setup.sh               # once: builds the Go proxy to compare with (macOS)
-python3 parity/judge.py       # 118 scenes against the Go proxy
+python3 parity/judge.py       # 119 scenes against the Go proxy
 parity/gateway/run.sh         # the judge, then load, fuzzing and a soak; about half an hour
 parity/bench/bench.py         # speed, processor time and memory of both proxies; about two minutes
 parity/bench/score.py BIN go   # what one request costs a build, in processor cycles, next to Go

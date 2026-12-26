@@ -426,6 +426,7 @@ pub fn wire_words(code: i32, mid: bool, said: str) -> str {
         16 => if mid { "unexpected EOF" } else { "EOF" },
         92 => if mid { "unexpected EOF" } else { "http2: server closed the stream" },
         QUIET => "the provider said nothing for an hour",
+        LOST => if mid { "unexpected EOF" } else { "the connection to the provider died while it had the request" },
         _ => "transport error $code: $said",
     }
 }
@@ -457,8 +458,19 @@ priv fn passed(plan: Plan, headers: Vec<(str, str)>) -> Vec<(str, str)> { if pla
 const LONGEST_SILENCE: u64 = 3_600_000_000_000
 /// The code for that, next to libcurl's own.
 const QUIET: i32 = 1_000
-/// Nobody else is asked after such a silence: the provider may be at work still, and has had its hour.
-fn went_quiet(begun: bool) -> router.failure.Failure { router.failure.Failure { status: 504, text: wire_words(QUIET, true, ""), stop: true, inside: !begun } }
+/// The code for a connection that died without a word, after the provider's side had confirmed the whole request.
+const LOST: i32 = 1_001
+/// Nobody else is asked after either: the provider may be at work still, and what it does is paid for.
+priv fn is_last(code: i32) -> bool { code == QUIET || code == LOST }
+fn went_quiet(begun: bool, code: i32 = QUIET) -> router.failure.Failure {
+    // A connection that died says nothing about the account.
+    router.failure.Failure { status: 504, text: wire_words(code, false, ""), code: if code == LOST { router.fault.CLOSED } else { "" }, stop: true, inside: !begun }
+}
+/// Looks after the connection when a wait brought nothing. A code when it's dead. A request that hadn't arrived whole can't
+/// have been served, so that is an ordinary broken connection.
+priv fn died(up: pipe.Upstream, mut pulse: pipe.Pulse) -> Option<i32> needs { pipe.Bridge, std.sys.Clock } {
+    match up.check(mut pulse) { .Dead { taken } => .Some(if taken { LOST } else { 56 }), .Fine | .Ask => .None }
+}
 
 /// What waiting for a provider needs.
 pub bundle Listening = { ToClient, pipe.Bridge, std.sys.Clock }
@@ -466,6 +478,7 @@ pub bundle Listening = { ToClient, pipe.Bridge, std.sys.Clock }
 pub enum Heard { Status(u32), Left, Broke(i32) }
 fn await_head(up: pipe.Upstream, job: Job, mut out: Out, plan: Plan, mut told: u64) -> Heard needs { Listening } {
     let began = std.sys.Clock.now()
+    let pulse = pipe.Pulse.of_request()
     loop {
         match up.head(out.fd, 250) {
             .Status(s) => return .Status(s),
@@ -473,11 +486,13 @@ fn await_head(up: pipe.Upstream, job: Job, mut out: Out, plan: Plan, mut told: u
                 let now = std.sys.Clock.now()
                 if Front.overtime(now) { return .Left }
                 if now.saturating_sub(began) >= LONGEST_SILENCE { return .Broke(QUIET) }
+                if died(up, mut pulse) is .Some(code) { return .Broke(code) }
                 keep_alive(job, mut out, plan, mut told)
                 if out.gone { return .Left }
             },
             .ClientGone => return .Left,
-            .Failed(code) => return .Broke(code),
+            // The kernel found out by itself that nobody is there any more.
+            .Failed(code) => return .Broke(if pulse.had_it() && up.error().contains("timed out") { LOST } else { code }),
         }
     }
 }
@@ -490,6 +505,7 @@ fn read_all(up: pipe.Upstream, job: Job, mut out: Out, plan: Plan, mut told: u64
     // On the worker's stack, and written to each time: 64 KB here was 64 KB held by every worker that had served.
     let buf: [u8; 16_384] = [0; 16_384]
     let all = std.bytes.Bytes.new()
+    let pulse = pipe.Pulse.of_answer()
     loop {
         match up.pull(out.fd, 250, mut buf) {
             .Bytes(n) => { all.push_bytes(buf[0..n]); heard = std.sys.Clock.now(); if all.len() > LONGEST_WHOLE { return .Cut { code: TOO_LONG, had: [] } } },
@@ -497,6 +513,7 @@ fn read_all(up: pipe.Upstream, job: Job, mut out: Out, plan: Plan, mut told: u64
                 let now = std.sys.Clock.now()
                 if Front.overtime(now) { return .Gone }
                 if now.saturating_sub(heard) >= LONGEST_SILENCE { return .Cut { code: QUIET, had: std.bytes.Bytes.into_vec(move all) } }
+                if died(up, mut pulse) is .Some(code) { return .Cut { code, had: std.bytes.Bytes.into_vec(move all) } }
                 keep_alive(job, mut out, plan, mut told)
                 if out.gone { return .Gone }
             },
@@ -637,6 +654,7 @@ priv fn carry_once(job: Job, send: router.Send, mut run: router.Run, k: accounts
         .Status(s) => status = s,
         .Left => { out.cut(); return left() },
         .Broke(QUIET) => return failed(went_quiet(false)),
+        .Broke(LOST) => return failed(went_quiet(false, LOST)),
         .Broke(code) => return failed(router.failure.Failure { text: "Post \"${made.url.split("?")[0]}\": ${wire_words(code, false, up.error())}" }),
     }
     tr.first_ns = gateway.seam.now_ns()
@@ -660,7 +678,7 @@ priv fn carry_once(job: Job, send: router.Send, mut run: router.Run, k: accounts
             // connection ended. Everything else is only whole when all of it came.
             let ended = made.lane is .Codex | .CodexChat | .CodexMessages && !(job.kind is .Search | .Compact) && code != TOO_LONG
             body = had.clone()
-            if code == QUIET && !ended { return failed(went_quiet(false)) }
+            if is_last(code) && !ended { return failed(went_quiet(false, code)) }
             if !ended { return failed(router.failure.Failure { text: wire_words(code, true, up.error()), headers: gateway.seam.to_router(headers), inside: true }) }
         },
     }
@@ -832,6 +850,7 @@ priv fn one_leg(job: Job, seat: Seat, made: Made, token: str, mut out: Out, plan
             .Status(s) => status = s,
             .Left => return .Left,
             .Broke(QUIET) => return .Failed(went_quiet(false)),
+            .Broke(LOST) => return .Failed(went_quiet(false, LOST)),
             .Broke(code) => return .Failed(router.failure.Failure { text: "Post \"${made.url.split("?")[0]}\": ${wire_words(code, false, up.error())}" }),
         }
         let headers = up.headers()
@@ -840,7 +859,7 @@ priv fn one_leg(job: Job, seat: Seat, made: Made, token: str, mut out: Out, plan
         match read_all(up, job, mut out, plan, mut told) {
             .All(b) => got = b.clone(),
             .Gone => return .Left,
-            .Cut { code, had } => { if code == QUIET { return .Failed(went_quiet(false)) }; if fine { return .Failed(router.failure.Failure { text: wire_words(code, true, up.error()), headers: gateway.seam.to_router(headers), inside: true }) }; got = had.clone() },
+            .Cut { code, had } => { if code == QUIET || (code == LOST && fine) { return .Failed(went_quiet(false, code)) }; if fine { return .Failed(router.failure.Failure { text: wire_words(code, true, up.error()), headers: gateway.seam.to_router(headers), inside: true }) }; got = had.clone() },
         }
         if fine {
             let .Some(e) = google.errors.in_band(google.json.parse(upstream.text_of(got)) catch { google.json.NotJson { .. } => return .Body(got) }) else { return .Body(got) }
@@ -1002,6 +1021,7 @@ fn pump(up: pipe.Upstream, mut flow: Flow, job: Job, headers: Vec<(str, str)>, s
     let buf: [u8; 8_192] = [0; 8_192]
     let text = std.bytes.Bytes.new()
     let un = Unpacker {}
+    let pulse = pipe.Pulse.of_answer()
     loop {
         match up.pull(out.fd, 250, mut buf) {
             .Bytes(n) => {
@@ -1019,6 +1039,7 @@ fn pump(up: pipe.Upstream, mut flow: Flow, job: Job, headers: Vec<(str, str)>, s
             },
             .Waiting => {
                 if std.sys.Clock.now().saturating_sub(heard) >= LONGEST_SILENCE { return .Broke(QUIET) }
+                if died(up, mut pulse) is .Some(code) { return .Broke(code) }
                 keep_alive(job, mut out, plan, mut told)
                 if out.gone { return .Left }
             },
@@ -1102,6 +1123,7 @@ fn stream(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, 
                 .Status(s) => status = s,
                 .Left => { how = .Left; break },
                 .Broke(QUIET) => { how = .Broke(QUIET); break },
+                .Broke(LOST) => { how = .Broke(LOST); break },
                 .Broke(code) => { missing = .Some(router.failure.Failure { text: "Post \"${made.url.split("?")[0]}\": ${wire_words(code, false, more.error())}" }); break },
             }
             if status >= 200 && status <= 299 { how = pump(more, mut flow, job, headers, send.shown, mut out, plan, mut told, mut last); if how is .Over { finish_reading(more) }; break }
@@ -1144,7 +1166,7 @@ fn stream(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, 
         .Some(b) => .Some(broken_google(seat.provider, b, headers, !flow.started(), now)),
         .None => .None,
     } }
-    if how is .Broke(QUIET) && google_failure is .Some(_) { google_failure = .Some(went_quiet(flow.started())) }
+    if how is .Broke(code) && is_last(code) && google_failure is .Some(_) { google_failure = .Some(went_quiet(flow.started(), code)) }
     if google_failure is .Some(f) { if flow.started() { text.push_str(if job.kind is .Chat { "data: ${upstream.openai_error(f.status.to_u16(), f.text)}\n\n" } else { google.api.error_frame(f.status.to_u16(), f.text, job.alt) }) } }
     let begun = flow.started()
     let t = outcome(job, seat, made, headers, flow, how, broke, google_failure, legs, now)
@@ -1167,7 +1189,7 @@ priv fn outcome(job: Job, seat: Seat, made: Made, headers: Vec<(str, str)>, flow
     if flow.continuation() != "" && job.kind is .Gemini { Desk.own_continuation(job.scope, flow.continuation(), seat.id, now) }
     // Go asks for a later part again itself, and never for the ones the client may have seen.
     if google_failure is .Some(f) { let t = failed(f, begun); t.last = legs > 1; return t }
-    if how is .Broke(QUIET) && !begun { return failed(went_quiet(false)) }
+    if how is .Broke(code) && is_last(code) && !begun { return failed(went_quiet(false, code)) }
     if flow.failure() is .Some(f) {
         let r = gateway.seam.from_stream(seat.provider, f, headers, begun, now)
         // A connection that broke says nothing about the account, whatever the client was told.

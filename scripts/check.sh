@@ -32,7 +32,7 @@ step "log privacy" python3 tools/privacy.py
 step "local setup" python3 tools/local_setup.py
 step "the config file, as its owner uses it" python3 tools/owner.py
 step "a rush of requests keeps its connections" python3 tools/many.py
-step "no request goes out on a connection that is likely dead" python3 tools/dead.py
+step "a dead connection is told from a slow provider" python3 tools/dead.py
 step "updates and crashes cut nobody off" python3 tools/keep.py
 step "python" python
 step "the judge's own rules" python3 parity/judge_tests.py

@@ -145,7 +145,7 @@ def which_curl():
     check("a library that isn't libcurl is left alone", named(BLOOD_PROXY_CURL="/usr/lib/libz.1.dylib") == system)
     with tempfile.TemporaryDirectory() as d:
         for what, version, features in (("is newer and can do all of it", "0x7f0000", "~0"), ("is older than the Mac's", "0x070000", "~0"), ("can't do HTTP/2", "0x7f0000", "CURL_VERSION_SSL"), ("can't do TLS", "0x7f0000", "CURL_VERSION_HTTP2")):
-            calls = "easy_cleanup easy_getinfo easy_init easy_pause easy_setopt multi_add_handle multi_cleanup multi_fdset multi_info_read multi_init multi_perform multi_remove_handle multi_timeout slist_append slist_free_all".split()
+            calls = "easy_cleanup easy_getinfo easy_init easy_pause easy_setopt easy_upkeep multi_add_handle multi_cleanup multi_fdset multi_info_read multi_init multi_perform multi_remove_handle multi_timeout slist_append slist_free_all".split()
             c = pathlib.Path(d, "fake.c"); c.write_text("#include <curl/curl.h>\n#include <stdlib.h>\n" + "".join(f"#undef curl_{n}\nvoid fake_{n}(void) __asm__(\"_curl_{n}\"); void fake_{n}(void) {{ abort(); }}\n" for n in calls)
                 + 'CURLcode curl_global_init(long f) { (void)f; return CURLE_OK; }\nchar *curl_version(void) { return "libcurl/127.0.0 Pretend"; }\n'
                 + f"curl_version_info_data *curl_version_info(CURLversion v) {{ static curl_version_info_data d = {{ .version_num = {version}, .features = (int)({features}) }}; (void)v; return &d; }}\n")

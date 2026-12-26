@@ -4,7 +4,7 @@
 Each check has a proxy and a provider of its own, which speaks HTTP/2 as the real ones do and counts its connections
 and what it was asked. They run at the same time, because most of each is waiting. Everything is on 127.0.0.1.
 """
-import concurrent.futures as cf, http.client, json, os, pathlib, socket, ssl, subprocess, sys, tempfile, threading, time
+import concurrent.futures as cf, http.client, json, os, pathlib, re, socket, ssl, subprocess, sys, tempfile, threading, time
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "parity")]
 import owner, world
@@ -12,10 +12,11 @@ import owner, world
 
 class Provider:
     """Answers with what `acts` says next (see `world.Http2`), or as it should."""
-    def __init__(self, dir, acts=()):
+    def __init__(self, dir, acts=(), slow=False):
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); self.tls.load_cert_chain(dir / "c.pem", dir / "k.pem"); self.tls.set_alpn_protocols(["h2"])
         self.door = socket.create_server(("127.0.0.1", 0)); self.port = self.door.getsockname()[1]
-        self.acts, self.connections, self.asked = list(acts), 0, []
+        if slow: self.door.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+        self.acts, self.slow, self.connections, self.asked = list(acts), slow, 0, []
         threading.Thread(target=self.loop, daemon=True).start()
 
     def loop(self):
@@ -26,7 +27,14 @@ class Provider:
     def talk(self, c):
         try: c = self.tls.wrap_socket(c, server_side=True)
         except OSError: return
-        world.Http2(c, lambda _: (world.sse(world.claude_events("m")), self.acts.pop(0) if self.acts else None), self.asked).serve()
+        world.Http2(Slow(c) if self.slow else c, lambda _: (world.sse(world.claude_events("m")), self.acts.pop(0) if self.acts else None), self.asked).serve()
+
+
+class Slow:
+    """A socket whose owner takes its time to read."""
+    def __init__(self, sock): self.sock = sock
+    def recv(self, n): time.sleep(0.2 if n > 1000 else 0); return self.sock.recv(min(n, 4096))
+    def sendall(self, b): self.sock.sendall(b)
 
 
 def ask(p, text="hello"):
@@ -40,8 +48,11 @@ def ask(p, text="hello"):
 
 
 def fine(r): return r[:2] == (200, True)
-def with_proxy(f, *acts, rounds=0, env={}):
-    v = Provider(CERTS, acts)
+def can_ping(p):
+    """libcurl sends a PING for a request that is under way from 8.10 on. Before that only the kernel's probes find out."""
+    major, minor = re.search(r"libcurl/(\d+)\.(\d+)", p.log()).groups(); return (int(major), int(minor)) >= (8, 10)
+def with_proxy(f, *acts, slow=False, rounds=0, env={}):
+    v = Provider(CERTS, acts, slow)
     # Without `rounds` nothing is tried again after a failure, so that only what the connection does by itself is seen.
     more = f"api-keys:\n  claude:\n    - {{base-url: 'https://localhost:{v.port}', models: [{{name: m, alias: m}}], keys: [{{api-key: k}}]}}\nrouting: {{retry: {{request-retry: {rounds}}}}}\n"
     with owner.proxy(more=more, env={"SSL_CERT_FILE": str(CERTS / "c.pem"), **env}) as p: f(p, v)
@@ -53,6 +64,24 @@ def a_healthy_one_is_kept():
         for _ in range(6): got.append(ask(p)); time.sleep(0.1)   # a client has its answer a moment before the connection is free
         owner.check("a healthy connection serves one request after the other", all(map(fine, got)) and v.connections == 1, (got, v.connections))
     with_proxy(f)
+def taken_and_silent():
+    def f(p, v):
+        if not can_ping(p): return print("--    a provider that has the request and is dead: skipped, this libcurl can't ask it")
+        got = [ask(p), ask(p)]; n = len(v.asked); got.append(ask(p))
+        owner.check("a provider that has the request and is dead costs seconds, not minutes", fine(got[0]) and got[1][0] == 504 and got[1][2] < 10, got)
+        owner.check("the request isn't sent again, since it may have been served", n == 2, n)
+        owner.check("and the account doesn't rest for it", fine(got[2]), got)
+    with_proxy(f, None, "mute", rounds=2)
+def long_thought():
+    def f(p, v):
+        got = [ask(p), ask(p)]
+        owner.check("a provider that thinks for long is asked, answers, and is waited for", all(map(fine, got)) and got[1][2] >= 12 and v.connections == 1 and len(v.asked) == 2 and v.asked[1]["pings"]() == can_ping(p), (got, v.connections, v.asked[-1]["pings"]()))
+    with_proxy(f, None, 12)
+def slow_reader():
+    def f(p, v):
+        got = ask(p, "x" * 220_000)
+        owner.check("a long request that is taken slowly gets there", fine(got) and got[2] > 8 and v.connections == 1, (got, v.connections))
+    with_proxy(f, slow=True)
 def moved(what, line):
     def g():
         says = CERTS / f"says-{line.replace(' ', '-')}"; says.write_text("0 1")
@@ -67,7 +96,7 @@ def moved(what, line):
 with tempfile.TemporaryDirectory(prefix="dead-") as d:
     CERTS = pathlib.Path(d)
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", CERTS / "k.pem", "-out", CERTS / "c.pem", "-days", "2", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"], check=True, capture_output=True)
-    checks = [a_healthy_one_is_kept]
+    checks = [a_healthy_one_is_kept, taken_and_silent, long_thought, slow_reader]
     if sys.platform == "linux":   # macOS has no way to do this to a program from outside
         subprocess.run([os.environ.get("BLOOD_CC", "clang"), "-shared", "-fPIC", "-O1", "-Wall", "-Werror", "-o", CERTS / "dead.so", HERE / "dead.c"], check=True)
         checks += [moved("a sleep", "5000 1"), moved("a change of address", "0 2")]
