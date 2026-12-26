@@ -164,88 +164,109 @@ fn OutputSlots.take(mut s: OutputSlots, id: str) -> Option<u64> {
     .Some(at)
 }
 
-/// Works out which call each output without an id belongs to: by id, then by name, then in order.
-/// Answers an id per item, empty where nothing changes.
-priv fn match_outputs(items: Vec<Json>) -> Vec<str> {
-    let ids: Vec<str> = []
-    let found: Vec<str> = []
-    let left: Map<str, u64> = Map.new()
-    let loose = false
-    for it in items {
-        let id = call_id(it)
-        ids.push(id.clone())
-        found.push("")
-        if !is_output(it) { continue }
-        if id == "" { if !is_handover(it) { loose = true }; continue }
-        let n = left.lookup(id) ?? 0
-        left.insert(id, n + 1)
+/// At most the first waiting call for each id can be matched. A later
+/// call with the same id can rename that first call, and an explicit
+/// answer can release a much older one. Index by position, not by the
+/// time it became eligible. Discard stale positions as we meet them.
+priv struct WaitingCalls {
+    first: Map<str, u64> = Map.new()
+    next: Vec<u64>
+    names: Map<str, str> = Map.new()
+    by: Map<str, std.BinaryHeap<u64>> = Map.new()
+}
+
+priv fn WaitingCalls.offer(mut q: WaitingCalls, id: str, end: u64) {
+    let at = q.first.lookup(id) ?? NOWHERE
+    if at >= end { return }
+    let name = q.names.lookup(id) ?? ""
+    // The empty key takes any call. Prefix names so even "" has its own queue.
+    for key in ["", "=$name"] {
+        let heap = q.by.remove(key) ?? std.BinaryHeap.with_capacity<u64>(1)
+        heap.push(std.u64.MAX - at)
+        q.by.insert(key.clone(), move heap)
     }
+}
+
+priv fn WaitingCalls.take(mut q: WaitingCalls, ids: Vec<str>, key: str, end: u64) -> str {
+    let heap = q.by.remove(key) ?? return ""
+    while heap.pop() is .Some(rank) {
+        let at = std.u64.MAX - rank
+        let id = ids[at].clone()
+        if (q.first.lookup(id) ?? NOWHERE) != at { continue }
+        if key != "" && "=${q.names.lookup(id) ?? ""}" != key { continue }
+        q.by.insert(key.clone(), move heap)
+        q.first.insert(id.clone(), q.next[at])
+        q.offer(id, end)
+        return id
+    }
+    ""
+}
+
+/// Explicit outputs always come first, even in later batches. Until
+/// the last of them is matched no anonymous output can take that id.
+priv fn match_outputs(items: Vec<Json>) -> Vec<str> {
+    let found = Vec.filled(items.len(), "")
     let pending: Map<str, u64> = Map.new()
-    let waiting: Vec<str> = []
-    // Two calls with one id share the later one's name.
-    let names: Map<str, str> = Map.new()
+    let loose = false
+    for i in 0..items.len() {
+        let t = items[i].get("type")
+        if t.is("function_call") || t.is("custom_tool_call") {
+            let id = call_id(items[i])
+            if id != "" { pending.insert(id.clone(), (pending.lookup(id) ?? 0) + 1) }
+        } else if is_output(items[i]) {
+            let id = call_id(items[i])
+            if id == "" { if !is_handover(items[i]) { loose = true; break } }
+            else if pending.lookup(id) is .Some(n) && n > 0 {
+                pending.insert(id.clone(), n - 1)
+                if items[i].get("call_id").text() != id { found[i] = id }
+            }
+        }
+    }
+    if !loose { return found }
+
+    let ids = items.map({ it => call_id(it) })
+    let left: Map<str, u64> = Map.new()
+    let q = WaitingCalls { next: Vec.filled(items.len(), NOWHERE) }
+    for k in 0..items.len() {
+        let at = items.len() - 1 - k
+        let id = ids[at].clone()
+        if id == "" { continue }
+        let t = items[at].get("type")
+        if t.is("function_call") || t.is("custom_tool_call") {
+            q.next[at] = q.first.lookup(id) ?? NOWHERE
+            q.first.insert(id, at)
+        } else if is_output(items[at]) { left.insert(id.clone(), (left.lookup(id) ?? 0) + 1) }
+    }
     let i: u64 = 0
     while i < items.len() {
         let t = items[i].get("type")
         let id = ids[i].clone()
         if (t.is("function_call") || t.is("custom_tool_call")) && id != "" {
-            let n = pending.lookup(id) ?? 0
-            pending.insert(id.clone(), n + 1)
-            if loose { waiting.push(id.clone()); names.insert(id, items[i].get("name").text()) }
+            q.names.insert(id.clone(), items[i].get("name").text())
+            if !left.contains(id) { q.offer(id, i + 1) }
         }
         if !is_output(items[i]) { i += 1; continue }
         let start = i
-        let anonymous = false
         while i < items.len() && is_output(items[i]) {
             let own = ids[i].clone()
-            if own == "" { if !is_handover(items[i]) { anonymous = true } }
-            else if pending.lookup(own) is .Some(n) && n > 0 {
-                pending.insert(own.clone(), n - 1)
-                left.insert(own.clone(), (left.lookup(own) ?? 0).saturating_sub(1))
+            if own != "" && q.first.lookup(own) is .Some(at) && at < i {
+                q.first.insert(own.clone(), q.next[at])
+                let n = left.remove(own) ?? 0
+                if n > 1 { left.insert(own.clone(), n - 1) } else { q.offer(own, i) }
                 if items[i].get("call_id").text() != own { found[i] = own }
             }
             i += 1
         }
-        if !anonymous { continue }
-        // Explicit outputs consumed the earliest calls with each id. Keep
-        // only the pending suffix of each, preserving their relative order.
-        let seen: Map<str, u64> = Map.new()
-        let keep = Vec.filled(waiting.len(), false)
-        for k in 0..waiting.len() {
-            let at = waiting.len() - 1 - k
-            let w = waiting[at].clone()
-            let n = seen.lookup(w) ?? 0
-            keep[at] = n < (pending.lookup(w) ?? 0)
-            seen.insert(w, n + 1)
-        }
-        let by_name = OutputSlots {}
-        let free = OutputSlots {}
-        let used = Vec.filled(i - start, false)
-        for k in start..i {
-            let at = i - 1 - (k - start)
-            if ids[at] != "" || is_handover(items[at]) { continue }
-            by_name.add(trim(items[at].get("name").text()), at)
-            free.add("", at)
-        }
+        // Take exact names first. Then an unnamed output can take any
+        // call, and a named one only a call with no name.
         for named in [true, false] {
-            for p in 0..waiting.len() {
-                if !keep[p] { continue }
-                let w = waiting[p].clone()
-                let name = names.lookup(w) ?? ""
-                if (left.lookup(w) ?? 0) > 0 || (named && name == "") { continue }
-                let hit = if named { by_name.take(name) } else if name != "" { by_name.take("") } else { free.take("") }
-                while hit is .Some(k) && used[k - start] { hit = if name != "" { by_name.take("") } else { free.take("") } }
-                if hit is .Some(k) {
-                    used[k - start] = true
-                    keep[p] = false
-                    pending.insert(w.clone(), (pending.lookup(w) ?? 0).saturating_sub(1))
-                    found[k] = w
-                }
+            for k in start..i {
+                if ids[k] != "" || found[k] != "" || is_handover(items[k]) { continue }
+                let name = trim(items[k].get("name").text())
+                if named && name == "" { continue }
+                found[k] = q.take(ids, if named { "=$name" } else if name == "" { "" } else { "=" }, i)
             }
         }
-        let rest: Vec<str> = []
-        for p in 0..waiting.len() { if keep[p] { rest.push(waiting[p].clone()) } }
-        waiting = move rest
     }
     found
 }
