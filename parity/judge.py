@@ -4,6 +4,7 @@ what each client got, what each provider was sent, and what is left in the accou
 
     parity/judge.py [--other CMD] [--only GLOB] [-v]
 
+Compaction scenes use Python cryptography to authenticate and compare the sealed summaries.
 CMD starts the other proxy; {config} stands for the config file. The default is build/blood-cliproxy.
 `--other go` judges Go against itself, which has to come out all the same, or the judge is wrong.
 Exits 0 when every scene matches, apart from the differences `meant` gives a reason for.
@@ -355,6 +356,112 @@ def codex_stream(p): return [p.call("POST", "/v1/responses", response(), codex_c
 def codex_whole(p): return [p.call("POST", "/v1/responses", response(stream=False), codex_cli())]
 @scene()
 def codex_other_doors(p): return [p.call("POST", "/backend-api/codex/responses", response(), codex_cli()), p.call("POST", "/v1/responses/compact", {k: v for k, v in response().items() if k not in ("stream", "store", "include")}, codex_cli())]
+
+
+COMPACT_MODEL = "claude-opus-5-6"
+TRIGGER = {"type": "compaction_trigger"}
+
+
+def compact_on_claude(p, stream=False, endpoint=False, **extra):
+    body = response(model=COMPACT_MODEL, stream=stream, **extra)
+    if not endpoint: body["input"] = [*body["input"], TRIGGER]
+    return p.call("POST", "/v1/responses" + ("/compact" if endpoint else ""), body, codex_cli())
+
+
+@scene()
+def gpt_compaction_trigger(p):
+    return [p.call("POST", "/v1/responses", response(stream=stream, input=[*response()["input"], TRIGGER]), codex_cli()) for stream in (False, True)]
+
+
+@scene()
+def claude_compaction(p):
+    return [compact_on_claude(p), compact_on_claude(p, stream=True), compact_on_claude(p, endpoint=True, input="hello"),
+            compact_on_claude(p, endpoint=True, stream=True)]
+
+
+@scene()
+def claude_compaction_with_tool_history(p):
+    history = response()["input"] + [{"type": "function_call", "name": "mcp__local__shell", "call_id": "call_1", "arguments": "{}"},
+                                    {"type": "function_call_output", "call_id": "call_1", "output": "done"}]
+    return [compact_on_claude(p, input=history, tools=tools, tool_choice="required") for tools in ([dict(response()["tools"][0], name="mcp__local__shell")], [])]
+
+
+@scene()
+def claude_compaction_errors(p):
+    out = []
+    for content in ("cpa-ag-compact-v1:!", "cpa-ag-compact-v1:AA", "cpa-ag-compact-v1:" + "A" * 40, "damaged", "foreign"):
+        item = {"type": "compaction", "encrypted_content": content}
+        if content == "damaged": item["id"] = "cmp_ag_compact_1"
+        out.append(p.call("POST", "/v1/responses", response(model=COMPACT_MODEL, input=[item, *response()["input"]]), codex_cli()))
+    saw(len(p.world.work()) == 1, "only the turn with the foreign item reaching Claude")
+    saw(within(2, lambda: b"dropped 1 non-CPA compaction item" in (p.dir / "log").read_bytes())["status"] == "in time",
+        "a warning for the foreign item")
+    p.world.push(CLAUDE, *[("status", 200, {"content": []})] * 6)
+    return out + [compact_on_claude(p)]
+
+
+@scene(swap=(("oauth:", "observability:\n  usage:\n    usage-statistics-enabled: true\noauth:"),))
+def claude_compaction_at_a_limit(p):
+    p.world.push(CLAUDE, limit(120))
+    replies = [compact_on_claude(p, stream=True), compact_on_claude(p, endpoint=True)]
+    saw(len({w["account"] for w in p.world.work()}) == 2, "a second account after a limit")
+    time.sleep(0.6)
+    rows = json.loads(p.call("GET", "/v8/management/observability/usage/queue?count=10", headers=ADMIN)["body"])
+    fields = ("model", "provider", "failed", "stream", "reasoning_effort", "tokens", "response_model", "endpoint")
+    saw(len(rows) == 3, "a usage record for each attempt")
+    return replies + [{"status": [{k: r.get(k) for k in fields} for r in rows]}]
+
+
+@scene()
+def client_leaves_during_claude_compaction(p):
+    held = p.world.hangs["/v1/messages"] = threading.Event()
+    c = http.client.HTTPConnection("127.0.0.1", p.port, timeout=5)
+    def active():
+        r = p.call("GET", "/v8/management/observability/requests/in-flight", headers=ADMIN)
+        return json.loads(r["body"])["in_flight"]
+    try:
+        body = response(model=COMPACT_MODEL, input=[*response()["input"], TRIGGER])
+        c.request("POST", "/v1/responses", json.dumps(body), codex_cli())
+        saw(within(5, lambda: p.world.work())["status"] == "in time" and active() == 1, "a pending summary")
+        c.close()
+        released = within(5, lambda: active() == 0)
+        saw(released["status"] == "in time", "cancellation before Claude answered")
+        return [released]
+    finally:
+        c.close()
+        held.set()
+
+
+@scene()
+def claude_compaction_across_proxies(p):
+    """Actually exchange items with another Go process in its own sandbox."""
+    import shutil
+    peer = Under([str(GO), "--config", "{config}"], logins=(("claude-a", "claude"),))
+    try:
+        out = []
+        for source, reader in ((peer, p), (p, peer)):
+            msg = claude_events(COMPACT_MODEL)[0][1]["message"]
+            content = [{"type": "text", "text": "one"}, {"type": "thinking", "thinking": "skip"}, {"type": "text", "text": "two"}]
+            msg["usage"].update(cache_read_input_tokens=3, cache_creation_input_tokens=7)
+            source.world.push(CLAUDE, ("status", 200, {**msg, "content": content, "stop_reason": "end_turn"}))
+            r = compact_on_claude(source, endpoint=True)
+            saw(r["status"] == 200, "a compaction response")
+            item, = json.loads(r["body"])["output"]
+            out.append(r)
+            turn = response(model=COMPACT_MODEL, instructions="", input=[item, *response()["input"]])
+            reply = reader.call("POST", "/v1/responses", turn, codex_cli())
+            saw(reply["status"] == 200 and reader.world.work(), "an answer after compaction")
+            sent = json.loads(reader.world.work()[-1]["raw"])
+            words = said(sent.get("system")) + [t for m in sent["messages"] if m["role"] == "system" for t in said(m["content"])]
+            saw("Context summary from previous turns:\none\ntwo" in words, "the other proxy's summary")
+            out.append(reply)
+            out.append(compact_on_claude(reader, instructions="", input=turn["input"]))
+        return out
+    finally:
+        peer.stop(); peer.world.server.shutdown(); peer.world.server.server_close()
+        peer.log.close(); PORTS.pop(peer.port).close(); shutil.rmtree(peer.dir)
+
+
 @scene()
 def codex_models(p): return [p.call("POST", "/v1/responses", response(model=m), codex_cli()) for m in ("gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna", "gpt-5.6-sol")]
 @scene()
@@ -1327,8 +1434,38 @@ def left(p):
     return {"files": files, "refreshes": sorted(p.world.used), "sent twice": sorted({t for t in p.world.used if t and p.world.used.count(t) > 1 and "google" not in t})}
 
 
+def client_body(body):
+    """Compare CPA capsules by their authenticated contents. Each seal has a
+    fresh nonce. Keep the summary out of difference reports, and require the
+    same seal throughout a stream."""
+    if b"cpa-ag-compact-v1:" not in body or b"cmp_ag_compact_" not in body: return shape(body)
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    seen = set()
+
+    def opened(m):
+        encoded = m[1]
+        seen.add(encoded)
+        if len(seen) != 1: raise ValueError("compaction changed during the stream")
+        raw = base64.urlsafe_b64decode(encoded + b"=" * (-len(encoded) % 4))
+        plain = AESGCM(hashlib.sha256(b"CLIProxyAPI").digest()).decrypt(raw[:12], raw[12:], None)
+        data = json.loads(plain)
+        created = data.pop("created_at")
+        if type(created) is not int or abs(time.time() - created) > 300: raise ValueError("invalid compaction time")
+        digest = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).digest()
+        return b'"encrypted_content":"cpa-ag-compact-v1:' + base64.urlsafe_b64encode(digest) + b'"'
+
+    body = re.sub(rb'"encrypted_content"\s*:\s*"cpa-ag-compact-v1:([a-zA-Z0-9_-]+)"', opened, body)
+    # Keep the times numeric so shape() parses the JSON before comparing fields.
+    def timestamp(m):
+        if abs(time.time() - int(m[2])) > 300: raise ValueError("invalid response time")
+        return m[1] + b"0"
+
+    if seen: body = re.sub(rb'("(?:created|completed)_at"\s*:\s*)(1[78]\d{8})(?=[,}])', timestamp, body)
+    return shape(body)
+
+
 def view(p, got, crowd, only=()):
-    client = {f"{i}": {k: (heads(v.items(), SKIP_IN) if k == "headers" else shape(v) if k == "body" else v) for k, v in r.items()} for i, r in enumerate(got)}
+    client = {f"{i}": {k: (heads(v.items(), SKIP_IN) if k == "headers" else client_body(v) if k == "body" else v) for k, v in r.items()} for i, r in enumerate(got)}
     all = {"client": client, "provider": seen(p, crowd), "left": left(p), "usage": p.world.asked_usage()}
     return {k: v for k, v in all.items() if not only or k in only}
 
