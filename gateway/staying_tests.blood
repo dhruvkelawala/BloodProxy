@@ -1,0 +1,63 @@
+/// A worker who stays with the client it has just answered, on a real connection to this machine.
+namespace gateway.staying
+
+const ASKS: str = "POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}"
+
+/// Both ends of a connection. The first is the client's.
+priv fn both() -> (std.os.Fd, i32) needs { std.sys.Net, pipe.Bridge } fails { std.sys.IoError } {
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move door)
+    std.sys.Net.set_nonblocking(door, true)?
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(door)?), .None)?
+    let fd = -1i32
+    while fd < 0 { fd = pipe.Bridge.accept(door.borrow().raw_fd()) }
+    (move client, fd)
+}
+priv fn text(b: Vec<u8>) -> str { std.text.from_utf8_lossy(b) }
+
+test "what a client asks at once is served where it was served before, and anything else is left to the lobby" {
+    let file = std.bytes.of_str("config-version: 8\n")
+    let s = settings.Settings.parse(file)?
+    provide { std.sys.Net.Live, std.sys.Clock.Live, pipe.Bridge, gateway.Front.Live, gateway.Desk.Live(file, s, "") } {
+        let (client, fd) = both()?
+        defer std.sys.Net.close_quiet(move client)
+        defer pipe.Bridge.hang_up(fd)
+        let me = client.borrow().raw_fd()
+        let line = gateway.Line.open(4)
+        defer gateway.Line.release(move line)
+        let rest: Vec<u8> = []
+        // Whoever says nothing isn't waited for.
+        assert gateway.next_at_once(fd, mut rest, 100, line) is .None && rest.len() == 0
+
+        let _a = pipe.Bridge.put(me, "$ASKS${ASKS[0..20]}", 1_000)
+        let .Some(p) = gateway.next_at_once(fd, mut rest, 100, line) else { assert false; return }
+        let v = p.visit()
+        assert v.fd == fd && v.method == "POST" && v.target == "/v1/messages" && text(v.body) == "{}" && v.keep && v.broken == 0
+        // What came along of the next one isn't lost, though it isn't whole.
+        assert text(v.rest) == ASKS[0..20]
+        rest = v.rest.clone()
+        assert gateway.next_at_once(fd, mut rest, 100, line) is .None && text(rest) == ASKS[0..20]
+
+        // One that can't be read is told so by the lobby's way.
+        rest = std.bytes.of_str("NONSENSE\r\n\r\n")
+        assert gateway.next_at_once(fd, mut rest, 100, line) is .None && text(rest) == "NONSENSE\r\n\r\n"
+
+        // While others wait for a worker, nothing is even read: the request is behind them in the lobby.
+        rest = []
+        for n in 0..9i32 { assert line.put(gateway.Parcel { fd: n }) }
+        assert line.far.len() > 0
+        let _b = pipe.Bridge.put(me, ASKS, 1_000)
+        assert pipe.Bridge.wait_readable(fd, 1_000) == 1 && gateway.next_at_once(fd, mut rest, 100, line) is .None && rest.len() == 0
+        while line.far.try_recv() is .Ok(_) {}
+        // After a long request it isn't read here either, nobody waiting or not.
+        assert gateway.next_at_once(fd, mut rest, gateway.AT_ONCE + 1, line) is .None && rest.len() == 0
+        assert gateway.next_at_once(fd, mut rest, 100, line) is .Some(_)
+
+        // Once the end has begun nobody new is served, and what was read goes back with the connection.
+        rest = []
+        let _c = pipe.Bridge.put(me, ASKS, 1_000)
+        assert pipe.Bridge.wait_readable(fd, 1_000) == 1
+        gateway.Front.stop(1)
+        assert gateway.next_at_once(fd, mut rest, 100, line) is .None && text(rest) == ASKS
+    }
+}

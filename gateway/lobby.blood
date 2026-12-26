@@ -296,6 +296,37 @@ fn Line.move_up(l: Line) {
 /// Nothing more will come, and whoever has waited in vain goes home.
 fn Line.close(l: Line) { for i in 0..l.groups.len() { std.sync.Channel.close(l.groups[i].visits) }; std.sync.Channel.close(l.far) }
 
+/// How long a worker stays with a client it has just answered.
+const STAYS_MS: u32 = 2
+/// The longest request, head and all, that is taken that way: the size of the buffer in `next_at_once`.
+const AT_ONCE: u64 = 8_192
+/// What that client asks next, if it does so at once and all of it is here. Then neither the lobby nor another worker
+/// has to be woken for it, and each time a thread is woken is a chance to wait for a processor. `.None` is for the
+/// lobby, with whatever the client has sent by then in `rest`.
+///
+/// Whoever has just `asked` something long will do so again, and that isn't here at once. Meanwhile one more worker would
+/// have to grow to the size of such a request.
+///
+/// Nobody is overtaken: while a request waits for a worker, this one goes back to be behind it.
+fn next_at_once(fd: i32, mut rest: Vec<u8>, asked: u64, line: Line) -> Option<Parcel> needs { Desk, Front, pipe.Bridge, std.sys.Clock } {
+    if asked > AT_ONCE || line.far.len() > 0 { return .None }
+    if rest.len() == 0 {
+        if pipe.Bridge.wait_readable(fd, STAYS_MS) != 1 { return .None }
+        let buf: [u8; 8_192] = [0; 8_192]
+        let n = pipe.Bridge.take(fd, mut buf)
+        // The end of a connection can be read again, and the lobby knows what to do about it.
+        if n <= 0 { return .None }
+        rest = buf[0..n.to_u64()].to_vec()
+    }
+    if line.far.len() > 0 || Front.stopping() { return .None }
+    let g = guest(fd, rest, accounts.steady_ms())
+    if !(g.look(Desk.plan().max_body) is .Ready) { return .None }
+    // The lobby counts who comes, and the time of the last one says when the proxy is quiet.
+    pipe.Bridge.in_line(1)
+    pipe.Bridge.in_line(-1)
+    .Some(g.pack(0, false, gateway.seam.now_ns()))
+}
+
 /// Runs until the proxy stops. `out` takes the requests; it's closed at the end, which sends the workers
 /// home.
 pub fn lobby(listener: i32, out: Line) needs { Desk, Front, pipe.Bridge, std.sys.Clock } {
