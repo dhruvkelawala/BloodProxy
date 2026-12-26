@@ -482,3 +482,33 @@ test "the journal of a folder that was moved, copied or renamed is signed again,
         }
     }
 }
+
+const ONE_CALL: str = r#"[{"type":"function_call","call_id":"c","name":"read","arguments":"{}"}]"#
+/// A peer's records of `n` conversations.
+priv fn peers(name: str, n: u64) needs { gateway.Desk, std.sys.Clock } {
+    let turn = upstream.turn_to_keep(upstream.request_mark("{}"), ONE_CALL)
+    for i in 0..n { gateway.Desk.learn(gateway.Change { kind: "turn", slot: accounts.hash_hex("$name $i"), at: now(), items: turn.clone() }) }
+}
+/// More than the queue holds, so that whatever was in it falls out.
+priv fn crowd() needs { gateway.Desk, std.sys.Clock } { for i in 0..8_200u64 { gateway.Desk.remember("client\0model", "account", [], [("crowd $i", signature())], now()) } }
+
+test "a refusal that fell out of the queue holds for the batch that was on its way, and not for later ones" {
+    let file = std.bytes.of_str("config-version: 8\nserver: {port: 1}\n")
+    let s = settings.Settings.parse(file)?
+    for on_its_way in [true, false] {
+        provide { std.sys.Host, gateway.Desk.Live(file, s, "") } {
+            let (old, fresh) = (turn_of("old"), turn_of("fresh"))
+            if on_its_way { gateway.Desk.keep_turn("mine", old, now()); let _ = gateway.Desk.drain_replay() }
+            gateway.Desk.forget_turns("mine", now())
+            crowd()
+            if on_its_way { let _ = gateway.Desk.replay_written() }
+            assert gateway.Desk.turns("mine", now()).is_empty()
+            gateway.Desk.keep_turn("mine", fresh, now())
+            let _ = gateway.Desk.drain_replay()
+            peers("peer", 4_096)
+            assert gateway.Desk.turns("mine", now()).is_empty()
+            let _ = gateway.Desk.replay_written()
+            assert gateway.Desk.turns("mine", now()) == fresh
+        }
+    }
+}
