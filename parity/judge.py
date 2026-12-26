@@ -542,7 +542,9 @@ def far_off_codex_reset(p):
     page = p.call("GET", "/v8/management/credentials", headers=ADMIN)
     account = json.loads(page["body"])["files"][0]
     dates = [account["next_retry_after"], *(c["retry_at"] for c in account["cooldowns"])]
-    return [{"status": [status, page["status"], [date[:10] for date in dates]]}]
+    # In hours from now: the day depends on the time zone that it's written in, and on when midnight is.
+    hours = lambda date: round((datetime.datetime.fromisoformat(date) - datetime.datetime.now(datetime.timezone.utc)).total_seconds() / 3600)
+    return [{"status": [status, page["status"], [hours(date) for date in dates]]}]
 @scene(logins=(("codex-a", "codex"),))
 def codex_quota_headers_on_the_dashboard(p):
     headers = {"x-codex-primary-used-percent": "100", "x-codex-primary-window-minutes": "300", "x-codex-primary-reset-after-seconds": "3600",
