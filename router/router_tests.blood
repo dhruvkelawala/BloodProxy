@@ -494,3 +494,70 @@ test "a refresh that failed says nothing about another provider's login in the s
     let _ = r.refreshed(mut run, router.Token { failure: .Some(router.failure.Failure {status: 401, code: "unauthorized", text: "token refresh failed with status 401: unauthorized", refreshed: true}) }, NOW)
     assert r.accounts[0].last is .None && !r.accounts[0].sign_in
 }
+
+/// Requests the router learns something from by reading them: a session by its header and by its body, a conversation
+/// known only by its turns, a Claude thread, and Google's marks, pause and warming of a cache.
+priv fn of(format: str, provider: str, body: str) -> router.Ask { router.Ask { request: router.session.Request { headers: [], body: std.bytes.of_str(body), format: format.clone(), caller_scope: "me" }, model: "opus", providers: [provider.clone()] } }
+priv fn readable() -> Vec<router.Ask> {
+    let out: Vec<router.Ask> = []
+    // First, while the accounts that have their state can still serve them.
+    out.push(of("claude", "claude", "{\"thread\":{\"previous_message_id\":\"msg_1\"},\"messages\":[{\"role\":\"user\",\"content\":\"c\"}]}"))
+    out.push(of("gemini", "antigravity", "{\"continuationToken\":\"go-on\",\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"f\"}]}]}"))
+    let named = ask("one")
+    named.providers = ["claude"]
+    out.push(named)
+    out.push(of("claude", "claude", "{\"metadata\":{\"user_id\":\"{\\\"session_id\\\":\\\"s-1\\\"}\"},\"messages\":[{\"role\":\"user\",\"content\":\"a\"}]}"))
+    out.push(of("claude", "claude", "{\"system\":\"be brief\",\"messages\":[{\"role\":\"user\",\"content\":\"b\"}]}"))
+    out.push(of("openai-response", "codex", "{\"instructions\":\"be brief\",\"input\":\"d\"}"))
+    out.push(of("gemini", "antigravity", "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"e\",\"thoughtSignature\":\"c2ln\"}]}]}"))
+    out.push(of("gemini", "antigravity", "{\"labels\":{\"prompt_cache_keep_alive\":\"true\"},\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"g\"}]}]}"))
+    let counts = out.clone()
+    for a in counts { let c = a.clone(); c.count = true; out.push(c) }
+    out
+}
+priv fn full_house(sticky: bool) -> router.Router {
+    let r = router.new(router.Config { rounds: 1, sticky }, .RoundRobin, 3600 * SECOND, "any", [], true)
+    for p in ["claude", "codex", "antigravity"] { for id in ["ana", "bob", "cid"] { r.put(account("$id-$p", p, ["opus"]), NOW) } }
+    r.own_thread("me", "msg_1", "cid-claude", NOW)
+    r.own_continuation("me", "go-on", "cid-antigravity", NOW)
+    r
+}
+
+test "what was read of a request before the router was taken is all that the router needs" {
+    for sticky in [true, false] {
+        let (whole, bare) = (full_house(sticky), full_house(sticky))
+        // Twice, so that what the first round left behind is found again, and with a failure in between.
+        for round in 0..2i64 { for a in readable() {
+            let now = NOW + round * SECOND
+            let (one, first) = whole.begin(a.clone(), now)
+            let two = router.read(a.clone(), sticky)
+            two.ask.request.body = []
+            two.ask.request.headers = []
+            let second = bare.start(mut two, now)
+            assert first == second
+            // Only the account that has their state can go on with these two.
+            if round == 0 && std.text.from_utf8_lossy(a.request.body).contains("msg_1") && !a.count { assert on(first) == "cid-claude" }
+            if round == 0 && std.text.from_utf8_lossy(a.request.body).contains("go-on") && !a.count { assert on(first) == "cid-antigravity" }
+            let body = std.text.from_utf8_lossy(a.request.body)
+            // One that only keeps a cache warm begins no conversation.
+            if sticky && body.contains("keep_alive") && !a.count { assert on(first) == "fail" }
+            let next = whole.report(mut one, failed(router.failure.Failure { status: 529, text: "overloaded" }), now)
+            assert next == bare.report(mut two, failed(router.failure.Failure { status: 529, text: "overloaded" }), now)
+            assert whole.report(mut one, router.Report {}, now) == bare.report(mut two, router.Report {}, now)
+        } }
+        assert whole.accounts == bare.accounts && whole.affinity == bare.affinity
+    }
+}
+
+test "what Google signed stays with Google, and what nobody signed goes on elsewhere" {
+    for (part, then) in [("{\"text\":\"a\",\"thoughtSignature\":\"c2ln\"}", "fail"), ("{\"text\":\"a\"}", "bob")] {
+        let r = router.new(router.Config { rounds: 0 }, .RoundRobin, 3600 * SECOND, "any", [], true)
+        r.put(account("ana", "antigravity", ["opus"]), NOW)
+        r.put(account("bob", "claude", ["opus"]), NOW)
+        let a = of("gemini", "antigravity", "{\"contents\":[{\"role\":\"user\",\"parts\":[$part]}]}")
+        a.providers.push("claude")
+        let run = router.read(move a, true)
+        assert on(r.start(mut run, NOW)) == "ana"
+        assert on(r.report(mut run, failed(router.failure.Failure { status: 529, text: "overloaded" }), NOW)) == then
+    }
+}

@@ -24,6 +24,39 @@ pub fn affinity(ttl: i64, rebind_on: str, fixed: Vec<str>, subagents: bool) -> A
 
 pub fn Affinity.stays(a: Affinity, model: str) -> bool { a.never || (model != "" && a.cache.fixed.contains(router.model.key(model))) }
 
+/// What a request says of its conversation. It takes reading the request's body and nothing of the router's, so it's
+/// read before anybody has to wait for the router.
+@derive(Eq, Hash)
+pub struct Said {
+    /// Whether it names its session.
+    named: bool = false
+    names: router.session.Names = router.session.Names {}
+    /// The parent as the request names it.
+    parent: str = ""
+    /// For a request that names no session, where somebody has looked: its turns, and the name made up from its opening.
+    trail: Option<router.turns.Trail> = .None
+    implied: Option<router.session.Names> = .None
+}
+/// Reads it, with the turns of a request that has nothing else to be known by if `turns` are wanted.
+pub fn listen(q: router.session.Request, turns: bool) -> Said {
+    let .Some(i) = router.session.explicit(q) else {
+        if turns {
+            let trail = router.turns.trail(router.turns.read(q.format, q.body))
+            if tells(trail) { return Said { trail: .Some(trail) } }
+            return Said { trail: .Some(trail), implied: .Some(router.session.implied(q)) }
+        }
+        return Said { implied: .Some(router.session.implied(q)) }
+    }
+    Said { named: true, names: router.session.names_of(i, q), parent: i.parent.clone() }
+}
+priv fn tells(t: router.turns.Trail) -> bool { !t.marks.is_empty() && t.least != 0 && t.least <= t.marks.len() }
+priv fn Said.trail_of(s: Said, q: router.session.Request) -> router.turns.Trail { match s.trail { .Some(t) => t.clone(), .None => router.turns.trail(router.turns.read(q.format, q.body)) } }
+priv fn Said.implied_of(s: Said, q: router.session.Request) -> router.session.Names { match s.implied { .Some(n) => n.clone(), .None => router.session.implied(q) } }
+/// The session a request goes by when its account wasn't picked by its conversation, and its parent if it names one.
+pub fn Said.session(s: Said, q: router.session.Request) -> (str, Option<str>) {
+    if s.named { (router.session.bound(s.names.id), .Some(router.session.bound(s.parent))) } else { (router.session.bound(s.implied_of(q).id), .None) }
+}
+
 /// What one request has learnt about its conversation. It is kept over the request's attempts.
 @derive(Eq, Hash)
 pub struct Thread {
@@ -44,9 +77,8 @@ pub struct Thread {
     google_used: u64 = 0
     mirrored: bool = false
     hold: bool = false
-    /// The names the request gave its session when an account was picked for it. A run's request doesn't change, so
-    /// they are the same when the run is settled, and needn't be read from the body again.
-    said: Option<router.session.Names> = .None
+    /// What the request says of it. A run's request doesn't change, so this is read once.
+    pub said: Option<Said> = .None
 }
 
 /// An account, or why there is none.
@@ -181,10 +213,11 @@ pub fn Affinity.pick(mut a: Affinity, mut t: Thread, q: router.session.Request, 
     a.cache.sweep(now)
     t.model = model.clone()
     t.provider = "mixed"
-    let said = router.session.names(q)
-    t.said = .Some(said.clone())
+    let heard = match t.said { .Some(s) => s.clone(), .None => listen(q, true) }
+    t.said = .Some(heard.clone())
+    let said = heard.names
     if said.fork { t.fork = true }
-    if said.id == "" { if a.by_turns(mut t, q, model, room, now) is .Some(c) { return c } } else {
+    if said.id == "" { if a.by_turns(mut t, heard, q, model, room, now) is .Some(c) { return c } } else {
         t.session = ""
         t.used = 0
         t.google_used = 0
@@ -194,7 +227,7 @@ pub fn Affinity.pick(mut a: Affinity, mut t: Thread, q: router.session.Request, 
         t.compaction = false
         t.parent = if said.fallback == "" { "" } else { router.session.bound(said.fallback) }
     }
-    let named = if said.id == "" { router.session.implied(q) } else { said.clone() }
+    let named = if said.id == "" { heard.implied_of(q) } else { said.clone() }
     let i = Ids { scope: router.text.trim(q.caller_scope), model: router.model.base(model), primary: router.session.bound(named.id), canonical: "", fallback: router.session.bound(named.fallback), aliases: [], child: false, fork: t.fork, loose: false }
     if named.id == "" {
         if t.keepalive { return refused(unbound_keepalive()) }
@@ -345,15 +378,15 @@ priv fn better(base: router.prefix.Match, other: router.prefix.Match) -> bool {
 }
 
 /// `pick` for a request without ids. None when its turns say nothing either.
-priv fn Affinity.by_turns(mut a: Affinity, mut t: Thread, q: router.session.Request, model: str, room: Room, now: i64) -> Option<Choice> {
+priv fn Affinity.by_turns(mut a: Affinity, mut t: Thread, heard: Said, q: router.session.Request, model: str, room: Room, now: i64) -> Option<Choice> {
     let scope = router.text.trim(q.caller_scope)
     let base = router.model.base(model)
     let only_google = !room.ready.is_empty() && !room.ready.any({ s => s.provider != GOOGLE })
     let on = if only_google { GOOGLE } else { "mixed" }
     let space = a.space(on, base, scope)
     if space == "" { return .None }
-    let trail = router.turns.trail(router.turns.read(q.format, q.body))
-    if trail.marks.is_empty() || trail.least == 0 || trail.least > trail.marks.len() { return .None }
+    let trail = heard.trail_of(q)
+    if !tells(trail) { return .None }
     t.provider = on.clone()
     t.began = .Some(a.turns.clock)
     t.used = 0
@@ -484,23 +517,23 @@ priv fn Affinity.match_turns(mut a: Affinity, space: str, mirror: str, trail: ro
 priv fn Affinity.seek(mut a: Affinity, space: str, trail: router.turns.Trail, use: bool, now: i64) -> Option<router.prefix.Match> { if use { a.turns.find(space, trail, now) } else { a.turns.peek(space, trail, now) } }
 
 /// The account a request's conversation is on, without touching it: none when it is on none.
-pub fn Affinity.peek(mut a: Affinity, q: router.session.Request, model: str, providers: Vec<str>, now: i64) -> Option<str> {
+pub fn Affinity.peek(mut a: Affinity, heard: Said, q: router.session.Request, model: str, providers: Vec<str>, now: i64) -> Option<str> {
     let scope = router.text.trim(q.caller_scope)
     let base = router.model.base(model)
     let exact_first = !a.cache.fixed.is_empty()
     let google = providers.contains(GOOGLE)
     let places: Vec<str> = ["mixed"]
     for p in providers { if p != "" && p != "mixed" { places.push(p.clone()) } }
-    let named = router.session.names(q)
+    let named = heard.names.clone()
     if named.id == "" {
-        let trail = router.turns.trail(router.turns.read(q.format, q.body))
-        if !trail.marks.is_empty() && trail.least > 0 && trail.least <= trail.marks.len() {
+        let trail = heard.trail_of(q)
+        if tells(trail) {
             let spaces: Vec<str> = []
             for p in places { spaces.push(a.space(match p { "codex" => "openai", _ => p.clone() }, base, scope)) }
             if exact_first && google { spaces.push(google_space(scope)) }
             for s in spaces { if a.turns.peek(s, trail, now) is .Some(m) { if !m.fork && m.account != "" { return .Some(m.account.clone()) } } }
         }
-        named = router.session.implied(q)
+        named = heard.implied_of(q)
     }
     let primary = router.session.bound(named.id)
     let fallback = router.session.bound(named.fallback)
@@ -526,7 +559,8 @@ pub fn Affinity.settle(mut a: Affinity, mut t: Thread, q: router.session.Request
     if fault is .Some(f) { if f.harmless() || a.stays(t.model) || (a.quota_only && !f.moves()) { return } }
     a.cache.sweep(now)
     let ok = fault is .None
-    let said = match t.said { .Some(s) => s.clone(), .None => router.session.names(q) }
+    let heard = match t.said { .Some(s) => s.clone(), .None => listen(q, false) }
+    let said = heard.names
     if said.fork { t.fork = true }
     let base = router.model.base(t.model)
     let scope = router.text.trim(q.caller_scope)
@@ -553,7 +587,7 @@ pub fn Affinity.settle(mut a: Affinity, mut t: Thread, q: router.session.Request
         }
         if t.session != "" { return }
     }
-    let named = if said.id == "" { router.session.implied(q) } else { said.clone() }
+    let named = if said.id == "" { heard.implied_of(q) } else { said.clone() }
     if named.id == "" && named.fallback == "" { return }
     let primary = router.session.bound(named.id)
     let fallback = router.session.bound(named.fallback)

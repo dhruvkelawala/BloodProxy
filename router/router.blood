@@ -106,6 +106,26 @@ pub enum Step {
     Fail { refusal: router.refusal.Refusal }
 }
 
+/// What only a request's body tells, besides its conversation (`router.affinity.Said`).
+@derive(Eq, Hash)
+struct Reading {
+    /// The message a Claude thread goes on from.
+    previous: str = ""
+    /// For a request that may go to Google: its signatures, the answer it goes on with, and whether it only keeps a
+    /// prompt cache warm.
+    google: Option<ForGoogle> = .None
+}
+@derive(Eq, Hash)
+struct ForGoogle { marks: router.signed.Marks, continuation: str, warm: bool }
+priv fn read_for_google(ask: Ask) -> ForGoogle {
+    let b = ask.request.body.view_of()
+    ForGoogle { marks: router.signed.marks(ask.request.format, b), continuation: if ask.count { "" } else { router.signed.continuation(b) }, warm: router.session.keeps_warm(b) }
+}
+priv fn read_thread(ask: Ask) -> str {
+    let b = ask.request.body.view_of()
+    router.json.text(b, router.json.get(b, router.json.parse(b), "thread.previous_message_id"))
+}
+
 /// A request under way.
 @derive(Eq, Hash)
 pub struct Run {
@@ -143,6 +163,7 @@ pub struct Run {
     google: bool = false
     marks: router.signed.Marks = router.signed.Marks {}
     free: bool = true
+    read: Reading = Reading {}
     holder: str = ""
     held_by: str = ""
     begun: bool = false
@@ -346,18 +367,32 @@ priv fn Router.rules(r: Router, a: router.account.Account) -> Vec<router.rule.Ru
 }
 priv fn Router.limit(r: Router, a: router.account.Account) -> i64 { a.rounds ?? std.num.max(r.config.rounds, 0) }
 
-/// Starts a request.
-pub fn Router.begin(mut r: Router, move ask: Ask, now: i64) -> (Run, Step) {
+/// Reads all that the router will want to know of a request. That is most of the work and needs no router, so whoever
+/// shares one among threads does this before taking it, and then calls `start`. `sticky` is the config's: without
+/// sticky conversations nobody asks for a request's turns. The router still gets them if this guessed wrong.
+pub fn read(move ask: Ask, sticky: bool) -> Run {
     let providers: Vec<str> = []
     for p in ask.providers { router.text.add(mut providers, router.text.key(p)) }
-    let run = Run { ask, providers }
-    let step = r.admit(mut run, now)
+    let reading = Reading {}
+    if !ask.count && ask.request.format == "claude" && providers.contains("claude") { reading.previous = read_thread(ask) }
+    if providers.contains(GOOGLE) { reading.google = .Some(read_for_google(ask)) }
+    let said = router.affinity.listen(ask.request, sticky && !ask.count)
+    Run { ask, providers, thread: router.affinity.Thread { said: .Some(said) }, read: reading }
+}
+/// Starts a request that was read.
+pub fn Router.start(mut r: Router, mut run: Run, now: i64) -> Step { r.admit(mut run, now) }
+
+/// Reads and starts a request.
+pub fn Router.begin(mut r: Router, move ask: Ask, now: i64) -> (Run, Step) {
+    let run = read(move ask, r.config.sticky)
+    let step = r.start(mut run, now)
     (run, step)
 }
 
 priv fn Router.admit(mut r: Router, mut run: Run, now: i64) -> Step {
     if run.providers.is_empty() {
         run.providers = r.providers(run.ask.model)
+        if run.ask.request.format == "claude" && run.providers.contains("claude") { run.read.previous = read_thread(run.ask) }
         if run.providers.is_empty() {
             let text = "{\"error\":{\"message\":${router.json.quoted("unknown provider for model ${run.ask.model}")},\"type\":\"invalid_request_error\",\"code\":\"model_not_found\",\"param\":\"model\"}}"
             return stop(mut run, router.refusal.Refusal { kind: .Provider, failure: router.failure.Failure { status: 400, text, sent: false } })
@@ -386,9 +421,10 @@ priv fn Router.admit(mut r: Router, mut run: Run, now: i64) -> Step {
     } }
     run.google = run.providers.contains(GOOGLE)
     if run.google {
-        run.marks = router.signed.marks(run.ask.request.format, run.ask.request.body)
+        if run.read.google is .None { run.read.google = .Some(read_for_google(run.ask)) }
+        if run.read.google is .Some(g) { run.marks = g.marks }
         run.free = !run.marks.bound
-        let t = if run.ask.count { "" } else { router.signed.continuation(run.ask.request.body) }
+        let t = match run.read.google { .Some(g) => g.continuation.clone(), .None => "" }
         if t != "" {
             let scope = continuation_scope(run.ask.request.caller_scope)
             let .Some(i) = r.continued.find_index({ o => o.scope == scope && o.message == t && now < o.until }) else { return stop(mut run, router.refusal.error("continuation_auth_not_found", "no issuing credential binding was found for this Antigravity continuationToken; start a new request", 404)) }
@@ -416,8 +452,7 @@ priv fn Run.open(run: Run) -> Vec<str> { if run.google && run.marks.signed && ru
 
 priv fn Router.thread_owner(r: Router, run: Run, now: i64) -> Option<str> {
     if run.ask.request.format != "claude" || !run.providers.contains("claude") || r.owners.is_empty() { return .None }
-    let b = run.ask.request.body.view_of()
-    let message = router.json.text(b, router.json.get(b, router.json.parse(b), "thread.previous_message_id"))
+    let message = run.read.previous.clone()
     if message == "" { return .None }
     let scope = router.text.trim(run.ask.request.caller_scope)
     if scope == "" { scope = "cpa-claude-thread-default-caller" }
@@ -500,7 +535,7 @@ priv fn Router.next(mut r: Router, mut run: Run, now: i64) -> Step {
         let e = if run.last is .Some(_) { preferred(run.last, run.upstream, nobody) } else { nobody }
         return r.end_round(mut run, e, now)
     }
-    run.thread = router.affinity.Thread { keepalive: !run.ask.count && run.providers.contains(GOOGLE) && router.session.keeps_warm(run.ask.request.body) }
+    run.thread = router.affinity.Thread { keepalive: !run.ask.count && run.providers.contains(GOOGLE) && run.keeps_warm(), said: run.thread.said.clone() }
     let tied = run.tied()
     let pin = run.pin.clone()
     if tied != "" {
@@ -545,7 +580,9 @@ priv fn Router.send(mut r: Router, mut run: Run, id: str, now: i64) -> Step {
     let session = run.thread.canonical.clone()
     let parent = run.thread.parent.clone()
     if session == "" {
-        if router.session.explicit(run.ask.request) is .Some(x) { session = router.session.bound(x.id); parent = router.session.bound(x.parent) } else { session = router.session.bound(router.session.implied(run.ask.request).id) }
+        let (own, above) = run.said().session(run.ask.request)
+        session = own
+        if above is .Some(p) { parent = p.clone() }
     }
     if parent == session { parent = "" }
     run.send = Send { account: id.clone(), provider: a.runs_on(), model: to.upstream, shown: if to.force { to.shown } else { "" }, session, parent, moved: run.thread.moved, attempt: r.clock }
@@ -706,7 +743,9 @@ priv fn Router.choose(mut r: Router, mut run: Run, now: i64) -> Pick {
 }
 
 /// A request that only keeps a prompt cache warm has no business starting a conversation on Google.
-priv fn idle_google(run: Run, seats: Vec<router.rotation.Seat>) -> bool { seats.any({ s => s.provider == GOOGLE }) && router.session.keeps_warm(run.ask.request.body) }
+priv fn idle_google(run: Run, seats: Vec<router.rotation.Seat>) -> bool { seats.any({ s => s.provider == GOOGLE }) && run.keeps_warm() }
+priv fn Run.keeps_warm(run: Run) -> bool { match run.read.google { .Some(g) => g.warm, .None => router.session.keeps_warm(run.ask.request.body) } }
+priv fn Run.said(run: Run) -> router.affinity.Said { match run.thread.said { .Some(s) => s.clone(), .None => router.affinity.listen(run.ask.request, false) } }
 
 /// Without sticky conversations: providers take turns in proportion to their ready accounts, and each
 /// provider's accounts take turns among themselves.
@@ -1045,7 +1084,7 @@ priv fn Router.wait_for(mut r: Router, run: Run, e: router.refusal.Refusal, now:
     let open = run.open()
     if r.config.sticky && r.affinity.stays(run.ask.model) {
         if e.fault.code == "session_auth_unavailable" { return .None }
-        if r.affinity.peek(run.ask.request, run.ask.model, open, now) is .Some(id) {
+        if r.affinity.peek(run.said(), run.ask.request, run.ask.model, open, now) is .Some(id) {
             if (pin != "" && pin != id) || (e.kind is .Provider && e.kept().moves()) || (!(e.kind is .Provider) && our_moves(e)) { return .None }
             pin = id
         }
@@ -1077,7 +1116,7 @@ priv fn our_moves(e: router.refusal.Refusal) -> bool {
 /// A conversation that may not move is told to come back, not given another account's error.
 priv fn Router.told_to_wait(mut r: Router, run: Run, e: router.refusal.Refusal, now: i64) -> router.refusal.Refusal {
     if !(e.kind is .Provider) || invalid(e) || !r.config.sticky || !r.affinity.stays(run.ask.model) { return e.clone() }
-    if r.affinity.peek(run.ask.request, run.ask.model, run.providers, now) is .None { return e.clone() }
+    if r.affinity.peek(run.said(), run.ask.request, run.ask.model, run.providers, now) is .None { return e.clone() }
     let f = e.kept()
     if f.moves() || (f.harmless() && !f.transport() && !f.closed()) { return e.clone() }
     let out = router.refusal.error("session_auth_retry", "bound session credential is transiently unavailable", 503)
