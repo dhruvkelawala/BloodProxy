@@ -19,6 +19,8 @@ priv fn says(path: str) -> str needs { std.sys.Fs } {
     "off ${accounts.field(doc, "disabled_reason")} ${accounts.field(doc, "tos_appeal_url")} ${accounts.field(doc, "tos_appeal_url_text")}".bare()
 }
 const SUSPENDED: str = "off TOS_VIOLATION https://support.google.com/appeal Submit an appeal"
+/// Whose login an account holds just now.
+priv fn held_by(k: accounts.Keeper, id: str) -> accounts.Holder { (k.get(id) ?? accounts.Account { id: "", provider: .Codex, doc: accounts.empty_doc() }).holder() }
 priv fn is_off(k: accounts.Keeper, id: str) -> bool { match k.get(id) { .Some(a) => a.is_disabled(), .None => false } }
 priv fn change(path: str, key: str, value: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let doc = accounts.parse_doc(std.sys.Fs.read_text(path)?) ?? accounts.empty_doc()
@@ -35,13 +37,13 @@ test "a suspended account says so in its file, once, and stays off until the own
         std.sys.write_text("$DIR/codex.json", accounts.fakes.file(.Codex, "c0", LATER))?
         let k = accounts.Keeper.open(DIR, accounts.Policy {})?
         defer accounts.Keeper.close(move k)
-        k.suspend(ID, APPEAL)
+        k.suspend(ID, held_by(k, ID), APPEAL)
         assert says("$DIR/$ID") == SUSPENDED && std.sys.Fs.read_text("$DIR/$ID")?.contains("\"priority\":7") && k.get(ID) is .Some(a) && a.tos_violation() && a.is_disabled()
         // Nothing is written again for what's there, and only Google's have such a thing.
         let text = "${std.sys.Fs.read_text("$DIR/$ID")?}\n"
         std.sys.write_text("$DIR/$ID", text)?
-        k.suspend(ID, ("", ""))
-        k.suspend("codex.json", ("", ""))
+        k.suspend(ID, held_by(k, ID), ("", ""))
+        k.suspend("codex.json", held_by(k, "codex.json"), ("", ""))
         assert std.sys.Fs.read_text("$DIR/$ID")? == text && says("$DIR/codex.json") == "on"
         // Neither another file's change nor a restart brings it back.
         change("$DIR/codex.json", "note", "changed")?
@@ -52,7 +54,7 @@ test "a suspended account says so in its file, once, and stays off until the own
         assert k.set_disabled(ID, false) && says("$DIR/$ID") == "on"
         k.reload()?
         assert !is_off(k, ID)
-        k.suspend(ID, ("", ""))
+        k.suspend(ID, held_by(k, ID), ("", ""))
         assert says("$DIR/$ID") == "off TOS_VIOLATION"
         std.sys.write_text("$DIR/$ID", login("me@example.com", "r0"))?
         k.reload()?
@@ -70,7 +72,7 @@ test "a suspension that waits for the disk holds meanwhile, and ends up in the f
             defer accounts.Keeper.close(move k)
             provide { accounts.keeper_tests.Stuck(DIR) } {
                 let queued = k.queued()
-                k.suspend(ID, APPEAL)
+                k.suspend(ID, held_by(k, ID), APPEAL)
                 assert k.queued() != queued
                 k.reload()?
                 a_minute(k)
@@ -115,12 +117,12 @@ test "a suspension goes along to another folder, into the file of the same perso
             let k = accounts.Keeper.open(DIR, accounts.Policy {})?
             defer accounts.Keeper.close(move k)
             provide { accounts.keeper_tests.Stuck(DIR) } {
-                k.suspend(ID, APPEAL)
+                k.suspend(ID, held_by(k, ID), APPEAL)
                 assert k.move_to(NEXT)? && is_off(k, id) == mine
                 a_minute(k)
                 assert says("$NEXT/$id") == (if mine { SUSPENDED } else { "on" }) && says("$DIR/$ID") == "on"
                 // What the owner says there isn't undone by the one that still waits for the first folder.
-                if mine { assert k.set_disabled(id, false); k.suspend(id, APPEAL) }
+                if mine { assert k.set_disabled(id, false); k.suspend(id, held_by(k, id), APPEAL) }
             }
             a_minute(k)
             // To turn on an account is to say that Google has let go of it, wherever its files are.
@@ -138,7 +140,7 @@ test "the first folder's file gets a suspension late, and the accounts find it t
         let k = accounts.Keeper.open(DIR, accounts.Policy {})?
         defer accounts.Keeper.close(move k)
         provide { accounts.keeper_tests.Stuck(DIR) } {
-            k.suspend(ID, APPEAL)
+            k.suspend(ID, held_by(k, ID), APPEAL)
             assert k.move_to(NEXT)? && k.all().len() == 0
             a_minute(k)
             assert k.move_to(DIR)? && is_off(k, ID) && k.move_to(NEXT)?
@@ -169,7 +171,7 @@ test "a suspension waits for nobody, and isn't undone by a renewal that ends aft
                 renews("$dir/$ID", k, held)
             } else {
                 while held.load(.SeqCst) == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
-                k.suspend(ID, APPEAL)
+                k.suspend(ID, held_by(k, ID), APPEAL)
                 if held.load(.SeqCst) == 1 && says("$dir/$ID") == "on" && is_off(k, ID) { let _ = good.fetch_add(1, .SeqCst) }
                 held.store(2, .SeqCst)
             }
@@ -186,7 +188,7 @@ test "a reading of the folder from just before the file was written doesn't turn
         std.sys.write_text("$DIR/$ID", login("me@example.com", "r0"))?
         let k = accounts.Keeper.open(DIR, accounts.Policy {})?
         defer accounts.Keeper.close(move k)
-        provide { accounts.keeper_tests.Stuck(DIR) } { k.suspend(ID, APPEAL) }
+        provide { accounts.keeper_tests.Stuck(DIR) } { k.suspend(ID, held_by(k, ID), APPEAL) }
         let (began, found) = (k.turn(), k.folder().gather()?)
         a_minute(k)
         assert says("$DIR/$ID") == SUSPENDED && !k.take(found, began, false) && k.take(found, began, true) && is_off(k, ID)

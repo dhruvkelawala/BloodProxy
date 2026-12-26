@@ -91,11 +91,13 @@ fn google_appeal(provider: str, status: u32, body: [u8]) -> Option<google.errors
     if g.terms { g.appeal } else { .None }
 }
 
-/// Has a login that Google suspended turned off for good, once the router took the refusal for this login's.
+/// Has a login that Google suspended turned off for good, once the router took the refusal for this login's. `who` is as it
+/// was when the request went out. The account may hold another login by now, which only the keeper can rule out.
 fn suspend_if_tos(k: accounts.Keeper, who: Seat, f: router.failure.Failure, appeal: Option<google.errors.Appeal>) needs { Desk, std.sys.Fs, std.sys.Clock } {
-    if who.provider != "antigravity" || who.key != "" || !f.fault().terms() || !Desk.is_off(who.id) || !same_login(k, who) { return }
+    let .Some(holder) = who.holder else { return }
+    if !f.fault().terms() || !Desk.is_off(who.id) { return }
     let got: Option<google.errors.Appeal> = match appeal { .Some(a) => .Some(a.clone()), .None => google_appeal(who.provider, f.status, std.bytes.of_str(f.text)) }
-    k.suspend(who.id, match got { .Some(a) => (a.url, a.text), .None => ("", "") })
+    k.suspend(who.id, holder, match got { .Some(a) => (a.url, a.text), .None => ("", "") })
 }
 
 /// The names of the images only OpenAI's image endpoints take.
@@ -608,11 +610,11 @@ fn read_refusal(provider: str, status: u32, headers: Vec<(str, str)>, body: Vec<
     }
 }
 
-/// Another provider's login is in the account's file by now, and nothing meant for this one may go there.
+/// Another login is in the account's file by now, and nothing meant for this one may go there.
 priv fn other_login() -> Tried { failed(router.failure.Failure { text: "the account was replaced", sent: false }) }
 
 /// Tries one account. `sent` becomes the token the request went out with.
-priv fn attempt(job: Job, send: router.Send, seat: Seat, mut run: router.Run, mut out: Out, plan: Plan, k: accounts.Keeper, mut note: Note, mut sent: str) -> Tried needs { Around } {
+fn attempt(job: Job, send: router.Send, seat: Seat, mut run: router.Run, mut out: Out, plan: Plan, k: accounts.Keeper, mut note: Note, mut sent: str) -> Tried needs { Around } {
     if router.text.key(seat.provider) != send.provider { return other_login() }
     note.account = seat.id.clone()
     note.provider = seat.provider.clone()
@@ -629,6 +631,7 @@ priv fn attempt(job: Job, send: router.Send, seat: Seat, mut run: router.Run, mu
         if k.look(seat.id) is .Some((a, turn)) {
             // The token may be of a login that took this one's place a moment ago.
             if a.provider.label() != seat.provider { return other_login() }
+            if seat.holder is .Some(h) { let now = a.holder(); if now != h && !now.is(h) { return other_login() } }
             // Getting it may have taken a while, in which the owner may have tied this client to another account.
             if job.binding.bound && Desk.stale(job.binding) { return failed(router.failure.Failure { text: "the client's profile has changed", sent: false }) }
             if a.email() != "" { email = a.email() }
