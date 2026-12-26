@@ -33,9 +33,10 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood --version
 ```
 
-Build the proxy binary in the repository root:
+Get the source if you don't have it, and build the proxy in the repository's root:
 
 ```sh
+[ -f local.example.yaml ] || { git clone https://github.com/dhruvkelawala/blood-proxy && cd blood-proxy; }
 blood pkg fetch
 rm -f build/blood-cliproxy
 blood build gateway.main -o build/blood-cliproxy

@@ -32,7 +32,7 @@
   <img alt="blood-proxy vs CLIProxyAPI benchmarks" src="docs/bench/bench-light.svg" width="840">
 </picture>
 
-Raw numbers, machine specs and commands are in [docs/bench/results.json](docs/bench/results.json), and [docs/bench/draw.py](docs/bench/draw.py) draws both SVGs from that file. Linux was measured locally with `parity/bench/bench.py` against a pretend Claude server (middle of 3 runs). macOS numbers will appear in the same chart once measured and added to `results.json`. The real-use numbers are kept separate because each proxy handled different traffic.
+Raw numbers, machine specs and commands are in [docs/bench/results.json](docs/bench/results.json), and [docs/bench/draw.py](docs/bench/draw.py) draws both charts from that file. Each measurement is the middle one of three runs of `parity/bench/bench.py`, with both proxies in front of the same pretend Claude on the same machine. In real use each proxy had traffic of its own, so those numbers stand apart.
 
 ## Get started
 
@@ -51,9 +51,10 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood --version
 ```
 
-Build the proxy, create a loopback-only config with a random client key and dedicated account folder, and check it:
+Get the source, build the proxy, create a loopback-only config with a random client key and an account folder of its own, and check it:
 
 ```sh
+git clone https://github.com/dhruvkelawala/blood-proxy && cd blood-proxy
 umask 077
 export MANAGEMENT_PASSWORD=
 mkdir -p "$HOME/.blood-proxy/accounts"
@@ -88,7 +89,7 @@ In a second terminal, confirm it listens only on `127.0.0.1:18421` (`lsof -nP -i
 Paste this into Claude Code, Codex or another coding agent:
 
 ```text
-Read skills/blood-proxy/SKILL.md in the blood-proxy repository and set up blood-proxy for me.
+Set up blood-proxy from https://github.com/dhruvkelawala/blood-proxy for me. Clone it, then read and follow skills/blood-proxy/SKILL.md.
 ```
 
 See [docs/setup.md](docs/setup.md) for model catalogues, `.env` rules, remote browser login and Homebrew libcurl, and [docs/supervision.md](docs/supervision.md) for `launchd`, `systemd`, `--keep` and zero-downtime updates.
