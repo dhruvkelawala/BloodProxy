@@ -34,3 +34,4 @@ Never touch port 8317 or 8318, `~/.cli-proxy-api`, `~/.local/share/cliproxyapi`,
 - `BLOOD_THREADS` is read only when a process starts, and `for_n_unordered` runs at most 64 at once.
 - A trap (panic) ends the whole process. Indexing, arithmetic and casts on outside data must not be able to trap.
 - `blood test` stops a test after 30 s. The checks use `--release`, except for `core`, whose virtual-time test needs the plain build. Split a proof that comes near the limit; don't raise it.
+- `std.compress.gzip.Decoder` keeps back what it has until much more comes in, flushed or not. For a stream use `gateway/deflate.blood`. A test of a stream has to look at when each event arrives, not only at the first byte and the whole.
