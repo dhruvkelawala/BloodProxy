@@ -8,7 +8,7 @@ CMD starts the other proxy; {config} stands for the config file. The default is 
 `--other go` judges Go against itself, which has to come out all the same, or the judge is wrong.
 Exits 0 when every scene matches, apart from the differences `meant` gives a reason for.
 """
-import argparse, concurrent.futures as cf, fcntl, fnmatch, gzip, hashlib, http.client, json, os, pathlib, random, re, signal, socket, subprocess, sys, tempfile, threading, time
+import argparse, base64, concurrent.futures as cf, fcntl, fnmatch, gzip, hashlib, http.client, json, os, pathlib, random, re, signal, socket, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 from world import *
 
@@ -742,6 +742,22 @@ ALIASES = [{"name": "claude-opus-5-6", "alias": "mine", "fork": True, "display-n
 @scene(logins=(("claude-a", "claude"), ("codex-a", "codex")), docs={"claude-a": {"model_aliases": ALIASES}}, swap=(("oauth:", "oauth:\n  model-alias:\n    claude:\n      - {name: claude-opus-5-6, alias: shared}\n      - {name: claude-opus-5-6, alias: theirs, fork: true}"),))
 def an_accounts_own_aliases(p):
     return [p.call("GET", "/v1/models", headers=h) for h in (KEY, claude_code())] + [claude(p, model=m, stream=False) for m in ("mine", "shared", "forced", "theirs", "claude-opus-5-6", "nothing")]
+@scene(only=("client",), swap=(("routing:", "observability:\n  logs: {logging-to-file: true}\nrouting:"),))
+def far_off_log_cursor(p):
+    logs = p.dir / "auth/logs"
+    logs.mkdir(exist_ok=True)
+    main = logs / "main.log"
+    main.unlink(missing_ok=True)
+    (logs / "main.log.1").write_text("older\n")
+    out = []
+    for value in (0, -1, 2**63 - 1, -2**63, 1e300, "NaN"):
+        main.write_text("")  # The previous poll can itself have written a line.
+        cursor = dict(v=1, file="main.log", offset=0, size=0, modTime=value, fingerprint="unknown")
+        raw = base64.urlsafe_b64encode(json.dumps(cursor).encode()).decode().rstrip("=")
+        page = p.call("GET", "/v8/management/observability/logs?cursor=" + raw, headers=ADMIN)
+        out.append({"status": [page["status"], json.loads(page["body"])["line-count"]]})
+    return out
+
 # The log of a failed request, by the id its client was given.
 @scene(logins=(("claude-a", "claude"),), only=("client",), swap=(("routing:", "observability:\n  logs:\n    logging-to-file: true\n    error-logs-max-files: 10\nrouting:"),))
 def a_failed_requests_log(p):
