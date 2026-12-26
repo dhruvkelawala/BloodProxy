@@ -173,8 +173,11 @@ pub shareable service Desk {
     fn providers(model: str) -> Vec<str>
     /// The provider's own name for a model that this account offers under its prefix or an alias.
     fn real_name(id: str, model: str) -> str
-    fn begin(move ask: router.Ask, now: i64) -> (router.Run, router.Step)
-    fn report(mut run: router.Run, r: router.Report, now: i64) -> router.Step
+    /// Starts a request. When it can be sent at once, the seat of the account it goes to comes along.
+    fn begin(move ask: router.Ask, now: i64) -> (router.Run, router.Step, Option<Seat>)
+    /// How a try went on the account that was `who` when it began. It's counted there, but not for a login that has
+    /// taken that one's place since. `asked` says that the provider answered, and not this proxy by itself.
+    fn report(mut run: router.Run, r: router.Report, who: Option<Seat>, asked: bool, now: i64) -> router.Step
     fn refreshed(mut run: router.Run, id: str, marks: Marks, t: router.account.Renewal, now: i64) -> router.Step
     fn not_refreshed(mut run: router.Run, t: router.Token, now: i64) -> router.Step
     fn checked(mut run: router.Run, answers: Vec<router.Checked>, now: i64) -> router.Step
@@ -183,9 +186,6 @@ pub shareable service Desk {
     fn checked_one(c: router.Checked, now: i64)
     fn own_thread(scope: str, message: str, id: str, now: i64)
     fn own_continuation(scope: str, token: str, id: str, now: i64)
-    /// Not for a login that has taken this one's place since. `asked` says that the provider answered, and not this
-    /// proxy by itself.
-    fn count(who: Seat, ok: bool, asked: bool, now: i64)
     /// The number of a test request, and how it ended: whether the account passed, or `.None` if its file has
     /// somebody else's login by now, of whom it says nothing.
     fn begin_test() -> u64
@@ -333,6 +333,15 @@ priv fn live_of(b: Book, id: str) -> dashboard.Live {
 }
 priv fn count_in(mut b: Book, id: str, ok: bool, asked: bool, now: i64) { let t = b.tallies.lookup(id) ?? Tally {}; let was = t.verified_at; t.count(ok, now / 1_000_000); if !asked { t.verified_at = was }; b.tallies.insert(id.clone(), t) }
 
+priv fn start_in(mut b: Book, mut run: router.Run, mut who: Option<Seat>, now: i64) -> router.Step {
+    let step = b.router.start(mut run, now)
+    if step is .Send { send } { if b.at(send.account) is .Some(i) { who = .Some(b.seats[i].clone()) } }
+    step
+}
+priv fn report_in(mut b: Book, mut run: router.Run, r: router.Report, who: Option<Seat>, asked: bool, now: i64) -> router.Step {
+    if who is .Some(w) { if b.at(w.id) is .Some(i) { if b.seats[i].is_of(w) { count_in(mut b, w.id, r.failure is .None, asked, now) } } }
+    b.router.report(mut run, r, now)
+}
 priv fn tested_in(mut b: Book, who: Seat, model: str, seq: u64, failure: Option<router.failure.Failure>, now: i64) -> Option<bool> {
     let i = b.at(who.id)?
     if !b.seats[i].is_of(who) { return .None }
@@ -465,13 +474,14 @@ pub layer Desk.Live(file: Vec<u8>, first: settings.Settings, ca: str): Desk {
 
     fn providers(model: str) -> Vec<str> { book.with_mutex({ mut b => b.router.providers(model) }) }
     fn real_name(id: str, model: str) -> str { book.with_mutex({ mut b => match b.router.accounts.find_index({ a => a.id == id }) { .Some(i) => router.upstream(b.router.accounts[i], model).upstream, .None => model.clone() } }) }
-    fn begin(move ask: router.Ask, now: i64) -> (router.Run, router.Step) {
+    fn begin(move ask: router.Ask, now: i64) -> (router.Run, router.Step, Option<Seat>) {
         // The request is read while others are served, and only then does it take the book.
         let run = router.read(move ask, site.with_mutex({ mut s => s.settings.routing.session_affinity }))
-        let step = book.with_mutex({ mut b => b.router.start(mut run, now) })
-        (run, step)
+        let who: Option<Seat> = .None
+        let step = book.with_mutex({ mut b => start_in(mut b, mut run, mut who, now) })
+        (run, step, who)
     }
-    fn report(mut run: router.Run, r: router.Report, now: i64) -> router.Step { book.with_mutex({ mut b => b.router.report(mut run, r, now) }) }
+    fn report(mut run: router.Run, r: router.Report, who: Option<Seat>, asked: bool, now: i64) -> router.Step { book.with_mutex({ mut b => report_in(mut b, mut run, r, who, asked, now) }) }
     fn refreshed(mut run: router.Run, id: str, marks: Marks, t: router.account.Renewal, now: i64) -> router.Step { book.with_mutex({ mut b => step_refreshed(mut b, mut run, id, marks, t, now) }) }
     fn not_refreshed(mut run: router.Run, t: router.Token, now: i64) -> router.Step { book.with_mutex({ mut b => b.router.refreshed(mut run, t, now) }) }
     fn checked(mut run: router.Run, answers: Vec<router.Checked>, now: i64) -> router.Step { book.with_mutex({ mut b => b.router.checked(mut run, answers, now) }) }
@@ -480,7 +490,6 @@ pub layer Desk.Live(file: Vec<u8>, first: settings.Settings, ca: str): Desk {
     fn checked_one(c: router.Checked, now: i64) { book.with_mutex({ mut b => let _ = b.router.checked_one(c, now) }) }
     fn own_thread(scope: str, message: str, id: str, now: i64) { book.with_mutex({ mut b => b.router.own_thread(scope, message, id, now) }); rest.with_mutex({ mut r => r.thread_turn += 1 }) }
     fn own_continuation(scope: str, token: str, id: str, now: i64) { book.with_mutex({ mut b => b.router.own_continuation(scope, token, id, now) }) }
-    fn count(who: Seat, ok: bool, asked: bool, now: i64) { book.with_mutex({ mut b => if b.at(who.id) is .Some(i) { if b.seats[i].is_of(who) { count_in(mut b, who.id, ok, asked, now) } } }) }
     fn begin_test() -> u64 { book.with_mutex({ mut b => b.router.begin_test() }) }
     fn tested(who: Seat, model: str, seq: u64, failure: Option<router.failure.Failure>, now: i64) -> Option<bool> { book.with_mutex({ mut b => tested_in(mut b, who, model, seq, failure, now) }) }
     fn live(id: str) -> dashboard.Live { book.with_mutex({ mut b => live_of(b, id) }) }

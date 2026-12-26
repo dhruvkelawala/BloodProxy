@@ -108,15 +108,14 @@ priv fn for_router(job: Job, providers: Vec<str>) -> router.session.Request {
     q
 }
 
-/// Serves a request for a model to its end.
-pub fn serve_turn(job: Job, mut out: Out, k: accounts.Keeper, mut note: Note) needs { Around } {
+/// Serves a request for a model to its end. `offered` are the providers that have the model.
+pub fn serve_turn(job: Job, offered: Vec<str>, mut out: Out, k: accounts.Keeper, mut note: Note) needs { Around } {
     let plan = Desk.plan()
     note.model = job.model.clone()
     if is_image_model(job.model) {
         let why = "model ${router.model.base(job.model)} is only supported on /v1/images/generations and /v1/images/edits"
         return write_refusal(job, mut out, plan, router.refusal.Refusal { kind: .Provider, failure: router.failure.Failure { status: 503, text: why, sent: false } }, mut note)
     }
-    let offered = Desk.providers(job.model)
     let can = job.kind.served_by()
     let providers: Vec<str> = []
     for p in offered { if can.contains(p) { providers.push(p.clone()) } }
@@ -128,19 +127,18 @@ pub fn serve_turn(job: Job, mut out: Out, k: accounts.Keeper, mut note: Note) ne
         request: for_router(job, providers),
         model: job.model.clone(), providers, count: job.kind is .Count | .GeminiCount, stream: job.stream, compact: job.kind is .Compact, by_main: job.by_main(), profile: gateway.seam.profile(job.binding, Desk.stale(job.binding)),
     }
-    let (run, step) = Desk.begin(move ask, gateway.seam.now_ns())
+    let (run, step, first) = Desk.begin(move ask, gateway.seam.now_ns())
     let sent: str = ""
     loop {
         match step {
             .Send { send } => {
                 // Its file may have somebody else's login by the time the answer is here.
-                let who = Desk.seat(send.account) ?? Seat { id: send.account.clone(), provider: "", index: "" }
-                let t = attempt(job, send, mut run, mut out, plan, k, mut note, mut sent)
+                let who = if first is .Some(_) { std.mem.take(mut first) } else { Desk.seat(send.account) }
+                let t = match who { .Some(s) => attempt(job, send, s, mut run, mut out, plan, k, mut note, mut sent), .None => failed(router.failure.Failure { text: "the account was removed", sent: false }) }
                 if t.left { note.why = who_left(); return }
                 let now = gateway.seam.now_ns()
                 mind_profile(job, mut run)
-                Desk.count(who, t.report.failure is .None, !(job.kind is .Count && send.provider == "codex"), now)
-                step = Desk.report(mut run, t.report, now)
+                step = Desk.report(mut run, t.report, who, !(job.kind is .Count && send.provider == "codex"), now)
                 settle_file(k, send.account)
                 if t.report.failure is .Some(f) {
                     Log.say("debug", job.id, "try on ${send.account} failed: status ${f.status}")
@@ -490,8 +488,7 @@ fn read_refusal(provider: str, status: u32, headers: Vec<(str, str)>, body: Vec<
 priv fn other_login() -> Tried { failed(router.failure.Failure { text: "the account was replaced", sent: false }) }
 
 /// Tries one account. `sent` becomes the token the request went out with.
-priv fn attempt(job: Job, send: router.Send, mut run: router.Run, mut out: Out, plan: Plan, k: accounts.Keeper, mut note: Note, mut sent: str) -> Tried needs { Around } {
-    let .Some(seat) = Desk.seat(send.account) else { return failed(router.failure.Failure { text: "the account was removed", sent: false }) }
+priv fn attempt(job: Job, send: router.Send, seat: Seat, mut run: router.Run, mut out: Out, plan: Plan, k: accounts.Keeper, mut note: Note, mut sent: str) -> Tried needs { Around } {
     if router.text.key(seat.provider) != send.provider { return other_login() }
     note.account = seat.id.clone()
     note.provider = seat.provider.clone()
