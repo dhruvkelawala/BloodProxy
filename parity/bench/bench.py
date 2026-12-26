@@ -65,14 +65,15 @@ def main():
                     def ask_net(): return int(urllib.request.urlopen(f"{world.url}/set?events={events}&gap={gap}").read())
                     ask_net()
                     way = ["-url", f"http://127.0.0.1:{under.port}/v1/messages?beta=true"] if under else ["-url", "https://api.anthropic.com/v1/messages?beta=true", "-via", world.url, "-ca", world.dir / "ca.pem"]
-                    before, peak, over = usage(under.proc.pid)[0] if under else 0, [0], threading.Event()
+                    (before, rss), over = usage(under.proc.pid) if under else (0, 0), threading.Event()
+                    peak = [rss]
 
                     def watch():
                         while not over.wait(0.1): peak[0] = max(peak[0], usage(under.proc.pid)[1])
                     if under: t = threading.Thread(target=watch); t.start()
                     r = json.loads(subprocess.run([load, "ask", *way, "-body", dir / body, "-headers", dir / "headers", "-session", judge.SESSION, "-clients", str(clients), "-n", str(n), "-secs", str(secs)], check=True, capture_output=True, text=True).stdout)
                     over.set(); r["conns"] = ask_net()
-                    if under: t.join(); r |= {"cpu_ms": (usage(under.proc.pid)[0] - before) * 1000 / max(1, r["done"]), "peak": peak[0]}
+                    if under: t.join(); secs_after, rss = usage(under.proc.pid); r |= {"cpu_ms": (secs_after - before) * 1000 / max(1, r["done"]), "peak": max(peak[0], rss)}
                     got.setdefault(run, {}).setdefault(name, []).append(r)
                     if r["failed"]: print(f"  {name}, {run}: {r['failed']} failed: {r['why']}", flush=True)
         mid = {run: {name: {k: statistics.median(r[k] for r in rs) for k in rs[0] if k != "why"} for name, rs in by.items()} for run, by in got.items()}
