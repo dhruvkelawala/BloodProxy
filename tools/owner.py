@@ -461,6 +461,9 @@ def raw(p, head, body=b"", wait=5):
         return s.recv(65536)
 
 
+def peak(p):
+    """The most memory it ever had, which only Linux tells."""
+    return int(re.search(r"VmHWM:\s+(\d+)", pathlib.Path(f"/proc/{p.proc.pid}/status").read_text())[1]) // 1024
 def memory(p): return int(subprocess.run(["ps", "-o", "rss=", "-p", str(p.proc.pid)], capture_output=True, text=True).stdout) // 1024
 
 
@@ -498,8 +501,8 @@ def quiet_after_a_rush():
                 at_once.wait(); c.sendall(body[-1:])
                 return c.recv(12)
         with concurrent.futures.ThreadPoolExecutor(60) as pool: said = set(pool.map(ask, range(180)))
-        most = memory(p)
-        check("the rush was one, and each of it was answered", most > 400 and all(a.startswith(b"HTTP/1.1 ") for a in said), (most, said))
+        most, top = memory(p), peak(p)   # it gives the long bodies back at once
+        check("the rush was one, and each of it was answered", top > 400 and all(a.startswith(b"HTTP/1.1 ") for a in said), (top, said))
         # With `malloc_trim` 35 to 60% of it stays, a few MB for each thread that was at work. Without it all of it does.
         check("memory goes back once it's quiet after a rush", until(lambda: memory(p) < most * 3 / 4, 10), (most, memory(p)))
 
