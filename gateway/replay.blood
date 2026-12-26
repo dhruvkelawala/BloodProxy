@@ -36,7 +36,7 @@ struct Replay {
     pending: std.OrderedMap<u64, Change>
     /// On their way into the file. Until they're there, a peer's change counts as older than these too.
     leaving: std.OrderedMap<u64, Change>
-    /// The conversations whose reasoning was refused here and that have had no turn since.
+    /// The conversations whose refusal had no more room in the queue.
     refused: Set<str>
     next: u64 = 0
     bytes: u64 = 0
@@ -61,6 +61,7 @@ fn Replay.queue(mut r: Replay, move c: Change) {
         let first = r.pending.key_at(0) catch { NotFound => break }
         let .Some(gone) = r.pending.remove(first) else { break }
         r.bytes -= gone.size()
+        if gone.kind == "forget" { if r.refused.len() >= 8192 { r.refused = Set.new() }; r.refused.insert(gone.slot.clone()) }
     }
 }
 
@@ -73,6 +74,12 @@ fn Replay.drain(mut r: Replay) -> std.OrderedMap<u64, Change> {
     }
     r.leaving.clone()
 }
+/// Whether a refusal of this conversation still waits to be written.
+priv fn Replay.refuses_yet(r: Replay, slot: str) -> bool {
+    for i in 0..r.pending.len() { if r.pending.value_view_at(i) is .Some(c) { if c.kind == "forget" && c.slot == slot { return true } } }
+    false
+}
+
 /// It's in the file now. A peer's records that were read before it may have pushed these out here, though they're newer:
 /// then they come back. A conversation that's still there needs no second look, since `learn` has minded the order, and
 /// one that was refused here stays away. Whether that was all there is to write.
@@ -83,7 +90,8 @@ fn Replay.written(mut r: Replay) -> bool {
         let .Some(c) = mine.value_view_at(i) else { break }
         if c.kind == "use" { continue }
         if c.kind == "turn" || c.kind == "forget" {
-            if r.refused.contains(c.slot) || (r.memory.holds(c.slot) && !gone.contains(c.slot)) { continue }
+            // One that was refused after this went on its way stays away. A later turn comes back with its own batch.
+            if r.refused.contains(c.slot) || r.refuses_yet(c.slot) || (r.memory.holds(c.slot) && !gone.contains(c.slot)) { continue }
             gone.insert(c.slot.clone())
         }
         r.apply(c)
@@ -136,8 +144,6 @@ fn Replay.learn(mut r: Replay, c: Change) {
 }
 
 fn Replay.record(mut r: Replay, move c: Change) {
-    if c.kind == "forget" { if r.refused.len() >= 8192 { r.refused = Set.new() }; r.refused.insert(c.slot.clone()) }
-    else if c.kind == "turn" { let _ = r.refused.remove(c.slot) }
     r.apply(c)
     r.queue(move c)
 }
