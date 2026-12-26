@@ -26,12 +26,23 @@ pub struct Binding {
 @derive(Eq, Hash)
 pub struct Group { pub account: str, pub expires: i64, pub keys: Vec<str>, pub binding: Binding, pub moved: bool }
 
-/// Groups are kept oldest first, which is the order they are dropped in when there are too many.
+/// Every request looks for its conversation here several times, and there may be thousands. So groups lie in no order
+/// and stay where they are when they're used, and a search opens only those that `bits` don't rule out.
+///
+/// No key is ever in two groups: whoever binds one takes every group that has it out first.
 @derive(Eq, Hash)
 pub struct Cache {
     pub ttl: i64
     most: u64 = MOST_KEYS
+    /// Only `add` and `take_out` change which groups there are, and with them the next three, which go by place too.
     pub groups: Vec<Group> = []
+    /// The `bits` of everything a group can be found by.
+    bits: Vec<u64> = []
+    /// When it was last used, by `turn`. Whoever has waited longest is dropped first when there are too many.
+    turns: Vec<u64> = []
+    turn: u64 = 0
+    /// How many keys all groups have together.
+    held: u64 = 0
     order: u64 = 0
     past: router.prefix.Past = router.prefix.Past {}
     /// Models whose conversations never change account.
@@ -59,10 +70,62 @@ pub fn Cache.sweep(mut c: Cache, now: i64) {
     let tick = now - now % half
     if c.swept == tick { return }
     c.swept = tick
-    c.groups.retain({ g => tick < g.expires })
+    let i = c.groups.len()
+    while i > 0 { i -= 1; if tick >= c.groups[i].expires { let _gone = c.take_out(i) } }
 }
 
-priv fn at(c: Cache, key: str) -> Option<u64> { c.groups.find_index({ g => g.keys.contains(key) }) }
+/// Three bits of 64 for a key or a name.
+priv fn bits(name: str) -> u64 {
+    let h = std.hash.wyhash(name, 0)
+    (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63)) | (1u64 << ((h >> 12) & 63))
+}
+/// Those of all keys and names of a group. What isn't in them isn't in the group; what is may not be either.
+fn bits_of(g: Group) -> u64 {
+    let all = bits(g.binding.session)
+    for k in g.keys { all = all | bits(k) }
+    for a in g.binding.aliases { all = all | bits(a) }
+    all
+}
+/// Whether the group at `i` may have what `b` are the bits of.
+priv fn Cache.may_have(c: Cache, i: u64, b: u64) -> bool { c.bits[i] & b == b }
+
+priv fn Cache.add(mut c: Cache, move g: Group) {
+    c.turn += 1
+    c.turns.push(c.turn)
+    c.bits.push(bits_of(g))
+    c.held += g.keys.len()
+    c.groups.push(move g)
+}
+/// Takes a group out. The last one gets its place, so places found before are good only up to `i`.
+priv fn Cache.take_out(mut c: Cache, i: u64) -> Group {
+    let g = c.groups.swap_remove(i) catch { NotFound {} => return Group { account: "", expires: 0, keys: [], binding: Binding {}, moved: false } }
+    let _t = try c.turns.swap_remove(i)
+    let _b = try c.bits.swap_remove(i)
+    c.held -= g.keys.len()
+    g
+}
+/// The same for several.
+priv fn Cache.take_all(mut c: Cache, places: Vec<u64>) {
+    let last_first = places.clone()
+    last_first.sort_u64()
+    last_first.reverse()
+    for i in last_first { let _g = c.take_out(i) }
+}
+/// Every group's place, the one used longest ago first.
+fn Cache.by_use(c: Cache) -> Vec<u64> {
+    let all: Vec<(u64, u64)> = []
+    for i in 0..c.turns.len() { all.push((c.turns[i], i)) }
+    all.sort_by({ (x: (u64, u64), y: (u64, u64)) -> Ordering => x.0.cmp(y.0) })
+    let out: Vec<u64> = []
+    for x in all { out.push(x.1) }
+    out
+}
+
+fn at(c: Cache, key: str) -> Option<u64> {
+    let b = bits(key)
+    for i in 0..c.groups.len() { if c.may_have(i, b) && c.groups[i].keys.contains(key) { return .Some(i) } }
+    .None
+}
 priv fn live(c: Cache, key: str, now: i64) -> Option<u64> {
     let i = at(c, key)?
     if now < c.groups[i].expires { .Some(i) } else { .None }
@@ -96,7 +159,7 @@ pub fn Cache.exact(c: Cache, key: str, now: i64) -> Option<Hit> {
 /// `exact`, which also renews the binding.
 pub fn Cache.use(mut c: Cache, key: str, now: i64) -> Option<Hit> {
     let i = at(c, key)?
-    if now >= c.groups[i].expires { c.drop(i); return .None }
+    if now >= c.groups[i].expires { let _gone = c.take_out(i); return .None }
     let h = hit(c.groups[i], c.groups[i].moved)
     renew(mut c, i, key, now)
     .Some(h)
@@ -106,18 +169,21 @@ pub fn Cache.use(mut c: Cache, key: str, now: i64) -> Option<Hit> {
 pub fn Cache.borrowed(c: Cache, key: str, session: str, now: i64) -> Option<Hit> {
     let h = c.exact(key, now)?
     let i = at(c, key)?
-    let b = c.groups[i].binding.clone()
+    let b = c.groups[i].binding
     h.loose = session != "" && b.session != "" && b.session != session && !alike(b.session, session) && b.loose.contains(session)
     .Some(h)
 }
 
-priv fn Cache.drop(mut c: Cache, i: u64) { let _gone = c.groups.remove(i) catch { NotFound {} => return } }
-
+/// A use of the group at `i` under one of its keys, which goes first from now on. What it's known by stays the same.
 priv fn renew(mut c: Cache, i: u64, key: str, now: i64) {
-    let g = c.groups.remove(i) catch { NotFound {} => return }
-    let keys: Vec<str> = [key.clone()]
-    for k in g.keys { router.text.add(mut keys, k) }
-    store(mut c, g.account, now.saturating_add(c.ttl), trimmed(keys), g.binding, g.moved)
+    if c.groups[i].keys[0] != key {
+        let keys: Vec<str> = [key.clone()]
+        for k in c.groups[i].keys { router.text.add(mut keys, k) }
+        c.groups[i].keys = keys
+    }
+    c.groups[i].expires = now.saturating_add(c.ttl)
+    c.turn += 1
+    c.turns[i] = c.turn
 }
 
 /// The session's newest binding whatever its model, over everything its other names lead to. Only
@@ -133,8 +199,10 @@ pub fn Cache.latest(c: Cache, session: str, providers: [str], scope: str, now: i
     while head < queue.len() {
         let sid = queue[head].clone()
         head += 1
+        let like = bits(sid)
         for i in 0..c.groups.len() {
-            let b = c.groups[i].binding.clone()
+            if !c.may_have(i, like) { continue }
+            let b = c.groups[i].binding
             if b.order == 0 || b.scope != scope || !owns(b, sid) || now >= c.groups[i].expires || seen.contains(i) || !providers.any({ p => p == b.provider }) { continue }
             seen.push(i)
             moved = moved || c.groups[i].moved
@@ -153,8 +221,10 @@ pub fn Cache.latest(c: Cache, session: str, providers: [str], scope: str, now: i
 /// The account of the newest binding that merely mentions this session, for a subagent of it.
 pub fn Cache.mentioned(c: Cache, session: str, providers: [str], scope: str, now: i64) -> str {
     let best: Option<u64> = .None
+    let like = bits(session)
     for i in 0..c.groups.len() {
-        let g = c.groups[i].clone()
+        if !c.may_have(i, like) { continue }
+        let g = c.groups[i]
         if g.binding.order == 0 || g.binding.scope != scope || !g.binding.loose.contains(session) || now >= g.expires || !providers.any({ p => p == g.binding.provider }) { continue }
         let newer = match best { .Some(k) => g.binding.order > c.groups[k].binding.order, .None => true }
         if newer { best = .Some(i) }
@@ -163,7 +233,7 @@ pub fn Cache.mentioned(c: Cache, session: str, providers: [str], scope: str, now
 }
 
 /// At most one prompt-cache name and 64 others.
-priv fn trimmed(keys: Vec<str>) -> Vec<str> {
+fn trimmed(keys: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     let cached = false
     let others: u64 = 0
@@ -189,7 +259,7 @@ pub fn other_names(session: str, aliases: Vec<str>) -> Vec<str> {
 }
 
 /// Leaves out of a binding every name no key of `keys` stands for any more.
-priv fn pruned(keys: Vec<str>, b: Binding) -> Binding {
+fn pruned(keys: Vec<str>, b: Binding) -> Binding {
     let p = b.clone()
     p.main_keys.retain({ n => n.session != "" && keys.contains(n.key) })
     let kept: Vec<str> = []
@@ -212,13 +282,12 @@ priv fn settle(mut b: Binding, keys: Vec<str>) {
 
 priv fn store(mut c: Cache, account: str, expires: i64, keys: Vec<str>, binding: Binding, moved: bool) {
     if keys.is_empty() { return }
-    c.groups.retain({ g => g.keys[0] != keys[0] })
-    c.groups.push(Group { account: account.clone(), expires, keys: keys.clone(), binding: pruned(keys, binding), moved })
-    let n: u64 = 0
-    for g in c.groups { n += g.keys.len() }
-    let drop: u64 = 0
-    while n > c.most { n -= c.groups[drop].keys.len(); drop += 1 }
-    if drop > 0 { c.groups.drop_front(drop) }
+    c.add(Group { account: account.clone(), expires, keys: keys.clone(), binding: pruned(keys, binding), moved })
+    while c.held > c.most {
+        let first: u64 = 0
+        for i in 1..c.turns.len() { if c.turns[i] < c.turns[first] { first = i } }
+        let _gone = c.take_out(first)
+    }
 }
 
 pub struct Alias { pub session: str, pub key: str, pub verified: bool }
@@ -240,12 +309,15 @@ priv fn add_name(mut list: Vec<Name>, n: Name) { if list.find_index({ x => x.key
 priv fn taken(mut c: Cache, claim: Claim, a: Alias, now: i64) -> bool {
     let same = a.session != "" && (a.verified || alike(claim.session, a.session))
     if at(c, a.key) is .Some(i) {
-        if now >= c.groups[i].expires { c.drop(i) } else {
+        if now >= c.groups[i].expires { let _gone = c.take_out(i) } else {
             let o = c.groups[i].binding.session.clone()
             if o != "" && o != claim.session && !(same && o == a.session) { return true }
         }
     }
-    for g in c.groups {
+    let like = bits(a.session)
+    for i in 0..c.groups.len() {
+        if !c.may_have(i, like) { continue }
+        let g = c.groups[i]
         if g.binding.order == 0 || g.binding.scope != claim.scope || now >= g.expires || !owns(g.binding, a.session) { continue }
         if claim.provider != "" && g.binding.provider != "" && g.binding.provider != claim.provider { continue }
         let o = g.binding.session.clone()
@@ -257,10 +329,10 @@ priv fn taken(mut c: Cache, claim: Claim, a: Alias, now: i64) -> bool {
 /// Takes a conversation's own key back from a binding that only borrowed it.
 priv fn detach(mut c: Cache, key: str, session: str, now: i64) {
     let .Some(i) = at(c, key) else { return }
-    if now >= c.groups[i].expires { c.drop(i); return }
-    let b = c.groups[i].binding.clone()
-    if b.session == "" || owns(b, session) || router.session.is_number_of(session, b.session) { return }
-    let g = c.groups.remove(i) catch { NotFound {} => return }
+    if now >= c.groups[i].expires { let _gone = c.take_out(i); return }
+    if c.groups[i].binding.session == "" || owns(c.groups[i].binding, session) || router.session.is_number_of(session, c.groups[i].binding.session) { return }
+    let g = c.take_out(i)
+    let b = g.binding.clone()
     let keys = g.keys.clone()
     keys.retain({ k => k != key })
     b.aliases.retain({ a => a != session && a != key })
@@ -296,14 +368,16 @@ priv fn write(mut c: Cache, account: str, given: Binding, chosen: bool, crossed:
     let keys: Vec<str> = []
     for k in asked { router.text.add(mut keys, k) }
     let moved = crossed
-    let before: Vec<Group> = []
+    for k in asked { if at(c, k) is .Some(i) { if now >= c.groups[i].expires { let _gone = c.take_out(i) } } }
+    // Places, which stay good because nothing is taken out before the end.
+    let before: Vec<u64> = []
     for k in asked {
         let .Some(i) = at(c, k) else { continue }
-        if now >= c.groups[i].expires { c.drop(i); continue }
-        let g = c.groups[i].clone()
+        if before.contains(i) { continue }
+        let g = c.groups[i]
         if g.moved || (g.account != "" && g.account != account) { moved = true }
         for x in g.keys { router.text.add(mut keys, x) }
-        before.push(g)
+        before.push(i)
     }
     let kept = trimmed(keys)
     if kept.is_empty() { return }
@@ -314,10 +388,11 @@ priv fn write(mut c: Cache, account: str, given: Binding, chosen: bool, crossed:
         b.order = c.order
         let sure: Vec<str> = []
         for a in given.aliases { if a != given.session && !given.loose.contains(a) { sure.push(a.clone()) } }
-        for g in before { if g.binding.session == b.session { absorb(mut b, g.binding, sure) } }
+        for i in before { if c.groups[i].binding.session == b.session { absorb(mut b, c.groups[i].binding, sure) } }
     } else {
         let from = ""
-        for g in before {
+        for i in before {
+            let g = c.groups[i]
             if g.binding.order > b.order || (b.order == 0 && b.session == "" && g.binding.session != "") { b = g.binding.clone(); from = g.account.clone() }
         }
         if from != "" && from != account { b.provider = given.provider.clone() }
@@ -339,30 +414,31 @@ priv fn write(mut c: Cache, account: str, given: Binding, chosen: bool, crossed:
     let own = model_of(kept[0])
     let own_fixed = own != "" && c.fixed.contains(router.model.key(own))
     let queue = identities(b)
-    let stale: Vec<Group> = []
+    let stale: Vec<u64> = []
     let head: u64 = 0
     while b.provider != "" && head < queue.len() {
         let sid = queue[head].clone()
         head += 1
-        for g in c.groups {
+        let like = bits(sid)
+        for i in 0..c.groups.len() {
+            if !c.may_have(i, like) { continue }
+            let g = c.groups[i]
             if g.binding.order == 0 || g.binding.provider != b.provider || g.binding.scope != b.scope || now >= g.expires || !owns(g.binding, sid) { continue }
             let theirs = model_of(g.keys[0])
             if theirs == own || !(own_fixed || c.fixes(g)) {
                 if g.moved || (g.account != "" && g.account != account) { moved = true }
-                if chosen && b.provider == "antigravity" && g.account != account { stale.push(g.clone()) }
+                if chosen && b.provider == "antigravity" && g.account != account { stale.push(i) }
             }
             for x in identities(g.binding) { router.text.add(mut queue, x) }
         }
     }
-    c.groups.retain({ g => before.find_index({ x => x.keys[0] == g.keys[0] }) is .None })
+    // A Google conversation is on one account for all its models, so its other bindings follow.
+    for i in stale { c.groups[i].account = account.clone(); c.groups[i].moved = true }
+    c.take_all(before)
     store(mut c, account, now.saturating_add(c.ttl), kept, b, moved)
     if chosen {
         for s in identities(b) { c.past.forget(past_key(b.provider, s, b.scope)) }
         for n in b.main_keys { c.past.forget(past_key(b.provider, n.session, b.scope)) }
-    }
-    // A Google conversation is on one account for all its models, so its other bindings follow.
-    for old in stale {
-        for g in mut c.groups { if g.keys[0] == old.keys[0] && g.binding.order == old.binding.order && g.account != account { g.account = account.clone(); g.moved = true } }
     }
     if moved { c.mark(identities(b), b.provider, b.scope, account, now) }
 }
@@ -384,7 +460,9 @@ pub fn Cache.mark(mut c: Cache, sessions: Vec<str>, provider: str, scope: str, a
     while head < queue.len() {
         let sid = queue[head].clone()
         head += 1
+        let like = bits(sid)
         for i in 0..c.groups.len() {
+            if !c.may_have(i, like) { continue }
             let g = c.groups[i].clone()
             if g.binding.order == 0 || g.binding.scope != scope || now >= g.expires || !owns(g.binding, sid) { continue }
             if provider != "" && g.binding.provider != "" && g.binding.provider != provider { continue }
@@ -420,7 +498,7 @@ pub fn Cache.forget(mut c: Cache, key: str, account: str) -> bool {
     if key == "" || account == "" { return false }
     let .Some(i) = at(c, key) else { return false }
     if c.groups[i].account != account { return false }
-    let g = c.groups.remove(i) catch { NotFound {} => return false }
+    let g = c.take_out(i)
     let keys = g.keys.clone()
     keys.retain({ k => k != key })
     store(mut c, g.account, g.expires, keys, without(g.binding, key, keys), g.moved)
@@ -465,13 +543,14 @@ pub fn Cache.before(c: Cache, providers: Vec<str>, sessions: Vec<str>, scope: st
 
 /// Lets go of an account's bindings, except those of `spared` models.
 pub fn Cache.release_account(mut c: Cache, account: str, spared: Vec<str>) -> u64 {
-    let gone: Vec<Group> = []
-    for g in c.groups {
+    let gone: Vec<u64> = []
+    for i in c.by_use() {
+        let g = c.groups[i]
         if account == "" || g.account != account || g.keys.find_index({ k => spared.contains(router.model.key(model_of(k))) }) is .Some(_) { continue }
-        gone.push(g.clone())
+        gone.push(i)
     }
-    for g in gone { remember(mut c, g) }
-    c.groups.retain({ g => gone.find_index({ x => x.keys[0] == g.keys[0] }) is .None })
+    for i in gone { let g = c.groups[i].clone(); remember(mut c, g) }
+    c.take_all(gone)
     gone.len()
 }
 
@@ -495,7 +574,9 @@ pub fn Cache.release_sessions(mut c: Cache, sessions: Vec<str>) -> u64 {
         }
     }
     let removed: u64 = 0
-    for g in c.groups.clone() {
+    let all: Vec<Group> = []
+    for i in c.by_use() { all.push(c.groups[i].clone()) }
+    for g in all {
         let b = g.binding.clone()
         let whole = false
         let loose: Vec<str> = []
@@ -506,7 +587,7 @@ pub fn Cache.release_sessions(mut c: Cache, sessions: Vec<str>) -> u64 {
         } else { whole = g.keys.find_index({ k => sessions.contains(k) || sessions.contains(session_of(k)) }) is .Some(_) }
         if !whole && loose.is_empty() { continue }
         removed += 1
-        c.groups.retain({ x => x.keys[0] != g.keys[0] })
+        if at(c, g.keys[0]) is .Some(i) { let _gone = c.take_out(i) }
         if whole { remember(mut c, g); continue }
         let left = g.keys.clone()
         left.retain({ k => !loose.contains(k) })

@@ -1,0 +1,88 @@
+/// The cache of conversations under random use. What it does shows in how requests are routed; this is about what it
+/// takes for granted to be quick.
+namespace router.tests.sticky
+
+const ACCOUNTS: [str; 3] = ["ana", "bob", "cid"]
+/// Two pairs of names of which one is the number of the other, as Antigravity makes them, and three plain ones.
+priv fn names() -> Vec<str> { ["claude:s1", "claude:s2", "claude:s1:agent:x", "pck:p", "conv:c", "session:cascade-7", "session:${router.session.cascade_number("cascade-7")}"] }
+priv fn roll(mut s: u64) -> u64 { s = s ^ (s << 13); s = s ^ (s >> 7); s = s ^ (s << 17); s }
+priv fn one_of(mut s: u64, list: [str]) -> str { list[roll(mut s) % list.len()].clone() }
+priv fn key_of(mut s: u64) -> str { router.sticky.key(one_of(mut s, ["mixed", "antigravity"]), one_of(mut s, names()), one_of(mut s, ["opus", "sol"]), one_of(mut s, ["me", ""])) }
+priv fn told(h: Option<router.sticky.Hit>) -> str { match h { .Some(h) => "${h.session} ${std.text.join(h.aliases, ",")} ${h.account} ${h.provider} ${h.moved} ${h.loose}", .None => "none" } }
+
+priv fn claim(mut s: u64) -> router.sticky.Claim {
+    let (on, model, scope) = (one_of(mut s, ["mixed", "antigravity"]), one_of(mut s, ["opus", "sol"]), one_of(mut s, ["me", ""]))
+    let session = one_of(mut s, names())
+    let main: Vec<router.sticky.Name> = [router.sticky.Name { key: router.sticky.key(on, session, model, scope), session: session.clone() }]
+    if roll(mut s) % 4 == 0 { let other = one_of(mut s, names()); main.push(router.sticky.Name { key: router.sticky.key(on, other, model, scope), session: other }) }
+    let aliases: Vec<router.sticky.Alias> = []
+    for _i in 0..roll(mut s) % 3 { let a = one_of(mut s, names()); aliases.push(router.sticky.Alias { session: a.clone(), key: router.sticky.key(on, a, model, scope), verified: roll(mut s) % 2 == 0 }) }
+    router.sticky.Claim { account: one_of(mut s, ACCOUNTS), provider: on, session, main, aliases, scope, moved: roll(mut s) % 5 == 0 }
+}
+
+/// Does something to the cache and says what came of it.
+fn act(mut c: router.sticky.Cache, mut s: u64, mut now: i64) -> str {
+    now += (roll(mut s) % 12).to_i64()
+    match roll(mut s) % 16 {
+        0 | 1 | 2 | 3 | 4 | 5 => { c.bind(claim(mut s), roll(mut s) % 5 != 0, now); "bind" },
+        6 | 7 => told(c.use(key_of(mut s), now)),
+        8 => told(c.touch(key_of(mut s), one_of(mut s, ACCOUNTS), now)),
+        9 => "${c.forget(key_of(mut s), one_of(mut s, ACCOUNTS))}",
+        10 => told(c.latest(one_of(mut s, names()), ["antigravity", "mixed"], one_of(mut s, ["me", ""]), now)),
+        11 => "${c.mentioned(one_of(mut s, names()), ["antigravity", "mixed"], one_of(mut s, ["me", ""]), now)} ${told(c.borrowed(key_of(mut s), one_of(mut s, names()), now))}",
+        12 => { c.mark_keys([key_of(mut s)], now); "marked" },
+        13 => { c.sweep(now); "swept" },
+        14 => if roll(mut s) % 4 == 0 { "${c.release_account(one_of(mut s, ACCOUNTS), if roll(mut s) % 2 == 0 { ["opus"] } else { [] })}" } else { "" },
+        _ => if roll(mut s) % 4 == 0 { "${c.release_sessions([one_of(mut s, names())])}" } else { match c.before(["antigravity", "mixed"], [one_of(mut s, names())], "me") { .Some((who, moved)) => "$who $moved", .None => "nobody" } },
+    }
+}
+
+test "what lets the cache leave groups where they are always holds" {
+    for seed in 1..=60u64 {
+        let c = router.sticky.cache(100, if seed % 3 == 0 { ["sol"] } else { [] })
+        c.most = if seed % 2 == 0 { 9 } else { 1_000 }
+        let (s, now): (u64, i64) = (seed.wrapping_mul(0x9E3779B97F4A7C15) | 1, 1_000)
+        let full = false
+        for _n in 0..400u64 {
+            let _told = act(mut c, mut s, mut now)
+            let n = c.groups.len()
+            assert c.bits.len() == n && c.turns.len() == n
+            let (seen, turns): (std.Set<str>, std.Set<u64>) = (std.Set.new(), std.Set.new())
+            for i in 0..n {
+                let g = c.groups[i]
+                // A search leaves out a group whose bits don't fit, so they have to be those of what is in it now.
+                assert c.bits[i] == router.sticky.bits_of(g)
+                // Taking a group out by one of its keys takes out the only one.
+                for k in g.keys { assert seen.insert(k.clone()) }
+                // Being used changes neither its keys nor its names, so using it needn't look at them.
+                assert g.keys.len() > 0 && router.sticky.trimmed(g.keys) == g.keys && router.sticky.pruned(g.keys, g.binding) == g.binding
+                assert turns.insert(c.turns[i]) && c.turns[i] <= c.turn
+            }
+            assert c.held == seen.len() && c.held <= c.most
+            if c.held == c.most { full = true }
+        }
+        assert full || c.most > 9
+    }
+}
+
+test "the conversation that was quiet longest is dropped when there are too many" {
+    let c = router.sticky.cache(1_000, [])
+    c.most = 3
+    for (n, id) in [(1i64, "a"), (2, "b"), (3, "c")] { bind(mut c, id, n) }
+    assert c.use("a", 4) is .Some(_)
+    bind(mut c, "d", 5)
+    assert c.exact("b", 6) is .None && c.exact("a", 6) is .Some(_) && c.exact("c", 6) is .Some(_) && c.exact("d", 6) is .Some(_)
+}
+priv fn bind(mut c: router.sticky.Cache, id: str, now: i64) {
+    c.bind(router.sticky.Claim { account: "ana", provider: "mixed", session: id.clone(), main: [router.sticky.Name { key: id.clone(), session: id.clone() }], aliases: [], scope: "", moved: false }, true, now)
+}
+
+test "a conversation is found by each of its names and by none it doesn't have" {
+    let c = router.sticky.cache(1_000, [])
+    for n in 0..200i64 { bind(mut c, "other$n", 1) }
+    let other: Vec<router.sticky.Alias> = [router.sticky.Alias { session: "claude:old", key: "key of old", verified: true }, router.sticky.Alias { session: "claude:loose", key: "key of loose", verified: false }]
+    c.bind(router.sticky.Claim { account: "bob", provider: "mixed", session: "claude:new", main: [router.sticky.Name { key: "key of new", session: "claude:new" }], aliases: other, scope: "", moved: false }, true, 2)
+    for id in ["claude:new", "claude:old"] { let .Some(h) = c.latest(id, ["mixed"], "", 3) else { assert false; return }; assert h.account == "bob" }
+    for key in ["key of new", "key of old", "key of loose"] { let .Some(h) = c.exact(key, 3) else { assert false; return }; assert h.account == "bob" }
+    assert c.mentioned("claude:loose", ["mixed"], "", 3) == "bob" && c.latest("claude:loose", ["mixed"], "", 3) is .None && c.latest("claude:none", ["mixed"], "", 3) is .None
+}
