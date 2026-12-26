@@ -571,3 +571,39 @@ test "turns that were refused before their batch went out push nobody out when i
         assert gateway.Desk.turns("went on", now()) == turn_of("b")
     }
 }
+
+/// A disk that lets no open file grow beyond this. It takes what fits.
+layer Tight(most: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if at >= most { fail std.sys.io_of(std.os.ENOSPC, "") }
+        std.sys.Fs.write_at(fd, at, bytes[0..std.num.min(bytes.len, most - at)])?
+    }
+    ..
+}
+test "a write that the disk refused leaves the file as it was, and isn't tried again because a file changed" {
+    let file = std.bytes.of_str("config-version: 8\nserver: {port: 1}\n")
+    let s = settings.Settings.parse(file)?
+    // A full disk takes nothing, or the first part.
+    for room in [0u64, 100] {
+        provide { std.sys.Host, gateway.config_tests.Notebook.New } { provide { gateway.config_tests.Heard, gateway.Desk.Live(file, s, "") } {
+            let d = std.r#test.TempDir.with_prefix("replay")?
+            defer std.r#test.TempDir.close(move d)?
+            let path = "${d.path()}/state"
+            let j = gateway.Journal { path: path.clone() }
+            remember("before")
+            assert j.follow() && known("before")
+            let good = std.sys.Fs.read(path)?
+            assert good.len() > 0
+            remember("mine")
+            provide { Tight(good.len() + room) } { assert !j.follow() && j.failed }
+            assert std.sys.Fs.read(path)? == good
+            // Nothing is written for now, but what a peer writes is read at once.
+            assert !j.follow(false) && std.sys.Fs.read(path)? == good
+            provide { gateway.Desk.Live(file, s, "") } { let peer = gateway.Journal { path: path.clone() }; remember("theirs"); assert peer.follow() }
+            assert !known("theirs") && !j.follow(false) && known("theirs") && j.failed
+            assert j.follow() && !j.failed
+            provide { gateway.Desk.Live(file, s, "") } { let again = gateway.Journal { path: path.clone() }; assert again.follow() && known("before") && known("mine") && known("theirs") }
+            assert gateway.config_tests.Notebook.all().is_empty()
+        } }
+    }
+}

@@ -17,6 +17,8 @@ pub struct Journal {
     waiting: Vec<(u64, Change)> = []
     /// How many of those are written. A move to another folder can leave more than one go should take.
     written: u64 = 0
+    /// The disk didn't take the last go.
+    failed: bool = false
 }
 /// About what one go writes, so that the watcher hears its signals in between.
 const ONE_GO: u64 = 16 * 1024 * 1024
@@ -130,7 +132,7 @@ priv fn compact(fd: std.os.Fd, target: str, end: u64, keep: u64, more: [u8]) -> 
 }
 
 @derive(Copy)
-priv struct Position { inode: u64, end: u64, repaired: bool }
+priv struct Position { inode: u64, end: u64, repaired: bool, wrote: bool = true }
 
 priv fn exchange(j: Journal, more: [u8], now: i64) -> Option<Position> needs { std.sys.Fs, Desk } fails { std.sys.IoError } {
     if more.len() == 0 && !(std.sys.Fs.lstat(j.path)?.kind is .File) { return .None }
@@ -148,30 +150,38 @@ priv fn exchange(j: Journal, more: [u8], now: i64) -> Option<Position> needs { s
         std.sys.Fs.truncate(fd, end)?
     }
     if more.len() == 0 { return .Some(Position { repaired, inode: s.inode, end }) }
+    // What was read counts, whether or not the disk takes the rest.
+    let refused = Position { repaired, inode: s.inode, end, wrote: false }
     if end + more.len() > j.limit {
         let keep = std.num.min(j.limit - more.len(), j.limit / 3 * 2)
-        let .Some(size) = compact(fd, j.path, end, keep, more)? else { return .None }
+        let .Some(size) = compact(fd, j.path, end, keep, more) catch { std.sys.IoError { .. } => return .Some(refused) } else { return .None }
         return .Some(Position { repaired, inode: std.sys.Fs.lstat(j.path)?.inode, end: size })
     }
-    if !append_records(fd, end, more)? { return .None }
-    .Some(Position { repaired, inode: s.inode, end: end + more.len() })
+    if append_records(fd, end, more) ?? false { return .Some(Position { repaired, inode: s.inode, end: end + more.len() }) }
+    // A full disk may have taken a part.
+    std.sys.Fs.truncate(fd, end)?
+    .Some(refused)
 }
 
 /// Reads what others wrote and adds what was learned here. Whoever calls it hears the signals too, so it never waits for
 /// the lock: another proxy may be reading or copying the whole file. False when there's more to do.
-pub fn Journal.follow(mut j: Journal) -> bool needs { Desk, Log, std.sys.Fs, std.sys.Clock } {
+///
+/// Without `again` it only reads, once the disk has refused a write. Whoever calls this because a file changed says so: the
+/// write that failed changed one.
+pub fn Journal.follow(mut j: Journal, again: bool = true) -> bool needs { Desk, Log, std.sys.Fs, std.sys.Clock } {
     let stamp = stamp_of(j.path)
     if j.refused && j.stamp == stamp { return true }
     if j.waiting.is_empty() { j.waiting = std.OrderedMap.into_entries(Desk.drain_replay()) }
-    if j.waiting.is_empty() && (stamp == "gone" || stamp == j.stamp) { return true }
-    let (more, upto) = frames(j.path, j.waiting, j.written)
+    let writes = !j.waiting.is_empty() && (again || !j.failed)
+    if !writes && (stamp == "gone" || stamp == j.stamp) { return j.waiting.is_empty() }
+    let (more, upto) = if writes { frames(j.path, j.waiting, j.written) } else { (std.bytes.Bytes.new(), j.written) }
     let path = j.path.clone()
     let held = accounts.try_file_lock(path, { =>
         let pos = try exchange(j, more, gateway.seam.seconds(gateway.seam.now_ns()))
         (pos, stamp_of(path))
-    }) catch { std.sys.IoError { .. } => return false }
+    }) catch { std.sys.IoError { .. } => { j.failed = writes || j.failed; return false } }
     let .Some(wrote) = held else { return false }
-    let .Ok(position) = wrote.0 else { return false }
+    let .Ok(position) = wrote.0 else { j.failed = writes || j.failed; return false }
     j.stamp = wrote.1.clone()
     j.refused = position.is_none()
     let .Some(pos) = position else {
@@ -181,6 +191,8 @@ pub fn Journal.follow(mut j: Journal) -> bool needs { Desk, Log, std.sys.Fs, std
     if pos.repaired { Log.say("warn", "", "discarded a damaged tail of the replay file; earlier answers were kept") }
     j.inode = pos.inode
     j.end = pos.end
+    if writes { j.failed = !pos.wrote }
+    if !pos.wrote { return false }
     j.written = upto
     if j.written < j.waiting.len() { return false }
     j.waiting = []

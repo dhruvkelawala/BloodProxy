@@ -545,9 +545,10 @@ priv fn stamp_of(path: str) -> str needs { std.sys.Fs } { let s = std.sys.Fs.sta
 
 /// What the router has learned of limits, in a file, for the next start.
 pub struct Cooldowns { path: str, kept: str = "", failed: bool = false }
-/// Writes it down if it has changed. What couldn't be written is tried again the next time.
-pub fn Cooldowns.save(mut c: Cooldowns) needs { Desk, Log, std.sys.Fs, std.sys.Clock } {
-    if !Desk.settings().routing.save_cooldown_status { return }
+/// Writes it down if it has changed. What couldn't be written is tried again the next time, but not without `again`: whoever
+/// calls this because a file changed says so, and the write that failed changed one.
+pub fn Cooldowns.save(mut c: Cooldowns, again: bool = true) needs { Desk, Log, std.sys.Fs, std.sys.Clock } {
+    if !Desk.settings().routing.save_cooldown_status || (c.failed && !again) { return }
     let text = Desk.saved(gateway.seam.now_ns())
     if text == c.kept { return }
     if (try accounts.write_private(c.path, text)) is .Ok(_) { c.kept = text; c.failed = false; return }
@@ -575,9 +576,10 @@ priv fn save_threads(path: str, known: str) -> Option<str> needs { Desk, std.sys
     .Some(stamp_of(path))
 }
 
-pub fn ThreadFile.save(mut f: ThreadFile) needs { Desk, Log, std.sys.Fs, std.sys.Clock } {
+/// `again` as for `Cooldowns.save`.
+pub fn ThreadFile.save(mut f: ThreadFile, again: bool = true) needs { Desk, Log, std.sys.Fs, std.sys.Clock } {
     let turn = Desk.thread_turn()
-    if turn == f.turn { return }
+    if turn == f.turn || (f.failed && !again) { return }
     // Only what was understood is in here already.
     let (path, known): (str, str) = (f.path.clone(), if f.taken { f.stamp.clone() } else { "" })
     let wrote = accounts.with_file_lock(path, { => save_threads(path, known) }) ?? .None
@@ -691,11 +693,13 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, first_limits
                 bell.ring()
             }
         } else if Front.stopping() && end == 0 { end = now }
+        // A write that fails can make a file event of its own. So whatever the disk refused is tried again by the clock.
+        let due = now - looked >= 500
         // Until the last answer here is over, whoever serves now has to know at once what it teaches.
-        let caught_up = journal.follow()
+        let caught_up = journal.follow(due)
         if !Front.stopping() && !Front.leaving() { journal.prune(mut sweep, gateway.seam.seconds(gateway.seam.now_ns())) }
         notes.follow()
-        if Front.leaving() || life >= 0 { notes.save() }
+        if Front.leaving() || life >= 0 { notes.save(due) }
         if Front.stopping() {
             b.stop.ring()
             if now >= end { Front.end_all() }
@@ -713,14 +717,14 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, first_limits
             for _n in 0..15u64 { if ends.others.load(.SeqCst) == OTHERS && how is .Leave && ends.crews.load(.SeqCst) == crews && ends.keepers.load(.SeqCst) == KEEPERS { return }; std.sys.Clock.sleep(std.time.millis(20)) }
             pipe.sockets.quit(0)
         }
-        if changed || now - looked >= 500 {
-            if now - looked >= 500 { looked = now }
+        if changed || due {
+            if due { looked = now }
             if config.look(r.path) is .Some(file) { if follow_config(file) { config.refused = []; b.clerk.ring() } }
             // One that finishes its last answers leaves the new folder to whoever serves now.
             if !Front.leaving() {
                 // What was learned until now belongs to the folder it was learned in.
                 let (wanted, old) = (folder_of(Desk.settings(), r.home), k.folder())
-                if wanted is .Ok(dir) { if dir != old.dir { limits.save(); notes.save(); if !journal.follow() { caught_up = false } } }
+                if wanted is .Ok(dir) { if dir != old.dir { let last = due || dir != refused; limits.save(last); notes.save(last); if !journal.follow(last) { caught_up = false } } }
                 // As it looks before anybody reads it, so that whatever happens to it from then on is seen as a change.
                 let fresh = if wanted is .Ok(dir) && dir != old.dir { look_at(dir) } else { folder }
                 if follow_folder(k, wanted, mut refused, mut next) {
@@ -757,13 +761,13 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, first_limits
             tell_held_up(k, mut held)
             tell_renewals(k)
             // By now the newer proxy knows better.
-            if !Front.leaving() { limits.save() }
-            notes.save()
+            if !Front.leaving() { limits.save(due) }
+            notes.save(due)
         }
         // The outgoing process still writes within 50 ms. Two 200 ms
         // passes also cover a missed event in either serving process.
         let leaving = Front.leaving()
-        let most = if !caught_up || leaving { 50i64 } else if life >= 0 { 200 } else { 500 }
+        let most = if (!caught_up && !journal.failed) || leaving { 50i64 } else if life >= 0 { 200 } else { 500 }
         let ms = std.num.clamp(looked + 500 - accounts.steady_ms(), 0, most)
         changed = files.wait(b.watch, if leaving { -1 } else { life }, ms.to_i32())
         if changed { files.follow(r.path, k.folder()) }
