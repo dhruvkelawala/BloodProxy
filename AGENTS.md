@@ -35,3 +35,4 @@ Never touch port 8317 or 8318, `~/.cli-proxy-api`, `~/.local/share/cliproxyapi`,
 - A trap (panic) ends the whole process. Indexing, arithmetic and casts on outside data must not be able to trap.
 - `blood test` stops a test after 30 s. The checks use `--release`, except for `core`, whose virtual-time test needs the plain build. Split a proof that comes near the limit; don't raise it.
 - `std.compress.gzip.Decoder` keeps back what it has until much more comes in, flushed or not. For a stream use `gateway/deflate.blood`. A test of a stream has to look at when each event arrives, not only at the first byte and the whole.
+- Blood tidies `~/.cache/blood` by itself and may throw out packages that are still needed. Then every build says "cannot read safe package tree", and `blood pkg fetch` brings them back.
