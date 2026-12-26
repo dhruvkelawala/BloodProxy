@@ -110,10 +110,11 @@ def edited_while_saving():
             want = 1 + saved % 9
             if p.put("routing/retry/request-retry", want) == 200: saved += 1; untrue += f"request-retry: {want}" not in p.file.read_text()
         t.join()
-        text = p.file.read_text(); lost = [n for n in notes if n not in text]
+        # Two edits around the very moment of a swap can't be put together: then one is in a file beside it.
+        kept = sorted(p.dir.glob("*.edited-*")); text = "".join(f.read_text() for f in (p.file, *kept)); lost = [n for n in notes if n not in text]
         check("an edit by hand while the dashboard saves is never lost", len(notes) > 20 and not lost, f"{len(lost)} of {len(notes)}")
         check("and what the dashboard was told is saved is there", saved > 0 and not untrue, f"{untrue} of {saved}")
-        check("with nothing left beside the file", not [f.name for f in p.dir.iterdir() if ".swap" in f.name or ".edited" in f.name])
+        check("with nothing else left beside the file", not list(p.dir.glob("*.swap")) and len(kept) < 3)
 
 
 def read_only():

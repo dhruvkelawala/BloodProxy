@@ -3,13 +3,13 @@
 /// Two edits come through this proxy, which lets in one at a time, and one through another process. Each
 /// reads the file, makes its change with `settings.edit`, takes the lock and swaps the file. A write can
 /// fail, or land and be reported as failed, and the other process can die at any step. The owner edits the file too,
-/// once, by hand, at any moment and without a look at the lock.
+/// twice, by hand, at any moment and without a look at the lock.
 namespace dashboard.model
 
 @derive(Copy, Eq, Hash, Show)
 pub enum Law {
-    /// An edit answered with 200 is in the file from then on, and so is the owner's own. When a swap broke off
-    /// halfway, the owner's may be in the file beside it instead, which stays.
+    /// An edit answered with 200 is in the file from then on, and so are the owner's own. When a swap broke off
+    /// halfway, or the owner made one before it and one after, theirs may be in a file beside it instead, which stays.
     NoneLost,
     /// The file is always a whole config.
     FileWhole,
@@ -19,7 +19,7 @@ pub enum Law {
 pub enum Fate { Fine, Fails, Half }
 
 @derive(Copy, Eq, Hash, Show)
-pub enum Act { Read(u64), Open(u64), Lock(u64), Go(u64, Fate), Die(u64), Hand }
+pub enum Act { Read(u64), Open(u64), Lock(u64), Go(u64, Fate), Die(u64), Hand(u64) }
 
 @derive(Eq, Hash)
 pub enum Editor {
@@ -45,7 +45,7 @@ pub struct World {
     pub editors: Vec<Editor> = [.Idle, .Idle, .Idle]
     pub tries: Vec<u8> = [0, 0, 0]
     /// The edits that were answered with 200.
-    pub said: Vec<bool> = [false, false, false, false]
+    pub said: Vec<bool> = [false, false, false, false, false]
     pub faults: u8 = 0
     pub deaths: u8 = 0
 }
@@ -67,12 +67,12 @@ pub struct Machine {
 const BASE: str = "config-version: 8\nserver:\n  port: 8080\n  server-id: 6f1c1a52-3f7e-4a57-9d0e-0a3b8f1f2c11\n# kept\nobservability:\n  logs:\n    logging-to-file: true\n"
 
 priv fn edited(file: Vec<u8>, i: u64) -> Option<Vec<u8>> {
-    let (path, json) = match i { 0 => ("observability.logs.debug", "true"), 1 => ("routing.retry.request-retry", "5"), 2 => ("access.api-keys", "[\"k\"]"), _ => ("server.port", "8081") }
+    let (path, json) = match i { 0 => ("observability.logs.debug", "true"), 1 => ("routing.retry.request-retry", "5"), 2 => ("access.api-keys", "[\"k\"]"), 3 => ("server.port", "8081"), _ => ("server.host", "\"127.0.0.1\"") }
     let done = settings.edit(file, path.split("."), .Replace { json: json.clone() }, "unused") catch { _ => return .None }
     .Some(done.text.clone())
 }
 
-priv fn holds(s: settings.Settings, i: u64) -> bool { match i { 0 => s.observability.debug, 1 => s.routing.request_retry == 5, 2 => s.api_keys.len() == 1, _ => s.server.port == 8081 } }
+priv fn holds(s: settings.Settings, i: u64) -> bool { match i { 0 => s.observability.debug, 1 => s.routing.request_retry == 5, 2 => s.api_keys.len() == 1, 3 => s.server.port == 8081, _ => s.server.host == "127.0.0.1" } }
 
 /// BASE and whatever any run of the edits makes of it.
 priv fn every_file() -> Vec<Known> {
@@ -82,8 +82,8 @@ priv fn every_file() -> Vec<Known> {
         let file = todo.swap_remove(0) ?? []
         if out.any({ k => k.file == file }) { continue }
         let k = Known { file: file.clone(), holds: .None, after: [] }
-        if (try settings.Settings.parse(file)) is .Ok(s) { k.holds = .Some([holds(s, 0), holds(s, 1), holds(s, 2), holds(s, 3)]) }
-        for i in 0..4u64 {
+        if (try settings.Settings.parse(file)) is .Ok(s) { k.holds = .Some([holds(s, 0), holds(s, 1), holds(s, 2), holds(s, 3), holds(s, 4)]) }
+        for i in 0..5u64 {
             let next = edited(file, i)
             // An edit that was refused would quietly leave its editor out of the proof.
             assert next is .Some(_)
@@ -95,7 +95,7 @@ priv fn every_file() -> Vec<Known> {
 }
 priv fn Machine.known(m: Machine, file: Vec<u8>) -> Option<u64> { m.files.find_index({ k => k.file == file }) }
 
-priv fn Machine.has_the_owners(m: Machine, file: Vec<u8>) -> bool { let at = m.known(file) ?? return false; match m.files[at].holds { .Some(h) => h[3], .None => false } }
+priv fn Machine.has(m: Machine, file: Vec<u8>, i: u64) -> bool { let at = m.known(file) ?? return false; match m.files[at].holds { .Some(h) => h[i], .None => false } }
 
 priv fn World.leave(mut w: World, i: u64) {
     if w.editors[i] is .Working { lock, .. } { w.held.retain({ l => l != lock }) }
@@ -137,7 +137,7 @@ pub fn step(m: Machine, s: World, a: Act) -> Option<World> {
                     if fate is .Fine { swap.step = .Check }
                 },
                 .Check => if now is .Fine { swap.came_out(w.beside); if swap.step is .Done(_) { w.beside = [] } },
-                .Back => if now is .Fine { w.file = std.mem.replace(mut w.beside, []); w.inode += 1; swap.step = .Done(false) },
+                .Back => if now is .Fine { let new = std.mem.replace(mut w.file, std.mem.replace(mut w.beside, [])); w.inode += 1; swap.went_back(new); if swap.torn { w.spare.push(new) } },
                 .Done(_) => {},
             }
             let over = !(now is .Fine)
@@ -146,7 +146,7 @@ pub fn step(m: Machine, s: World, a: Act) -> Option<World> {
             if over { w.leave(i) }
         },
         .Die(i) => { w.deaths += 1; w.leave(i); w.tries[i] = m.tries },
-        .Hand => { let at = m.known(w.file) ?? return .None; w.file = m.files[at].after[3].clone(); w.said[3] = true },
+        .Hand(i) => { let at = m.known(w.file) ?? return .None; w.file = m.files[at].after[i].clone(); w.said[i] = true },
     }
     .Some(w)
 }
@@ -154,7 +154,7 @@ pub fn step(m: Machine, s: World, a: Act) -> Option<World> {
 impl verify.Model<World, Act> for Machine {
     fn init(_m: Self, mut out: Vec<World>) { out.push(World { file: std.bytes.of_str(BASE) }) }
     fn actions(m: Self, s: World, mut out: Vec<Act>) {
-        if !s.said[3] { out.push(.Hand) }
+        if !s.said[3] { out.push(.Hand(3)) } else if !s.said[4] { out.push(.Hand(4)) }
         for i in 0..3u64 {
             match s.editors[i] {
                 .Idle => if !s.said[i] && s.tries[i] < m.tries && (i == 2 || !m.one_at_a_time || s.inside is .None) { out.push(.Read(i)) },
@@ -174,17 +174,17 @@ impl verify.Model<World, Act> for Machine {
         let .Some(now) = m.files[at].holds else { broken.push(broke(.FileWhole)); return }
         // Between the exchange and the look at what came out it's there as well, and that look is still to come.
         let halfway = s.editors.any({ e => match e { .Working { swap, .. } => swap.step is .Check | .Back, _ => false } })
-        let kept = halfway || s.deaths + s.faults > 0
-        for i in 0..4u64 {
+        let kept = halfway || s.deaths + s.faults > 0 || (s.said[3] && s.said[4])
+        for i in 0..5u64 {
             if !s.said[i] || now[i] { continue }
-            if i == 3 && kept && (m.has_the_owners(s.beside) || s.spare.any({ f => m.has_the_owners(f) })) { continue }
+            if i >= 3 && kept && (m.has(s.beside, i) || s.spare.any({ f => m.has(f, i) })) { continue }
             broken.push(broke(.NoneLost))
             return
         }
     }
 }
 impl verify.Named<Act> for Machine {
-    fn action_name(_m: Self, a: Act) -> str { match a { .Read(_) => "read", .Open(_) => "open", .Lock(_) => "lock", .Go(_, _) => "go", .Die(_) => "die", .Hand => "hand" } }
+    fn action_name(_m: Self, a: Act) -> str { match a { .Read(_) => "read", .Open(_) => "open", .Lock(_) => "lock", .Go(_, _) => "go", .Die(_) => "die", .Hand(_) => "hand" } }
 }
 
 priv fn broke(law: Law) -> verify.FailureId { verify.FailureId.invariant("edit", .Custom("$law")) }
@@ -208,6 +208,7 @@ test "every way of losing an edit is caught" {
         caught("swaps without looking", Machine { files: files.clone(), slip: .LooksAway }),
         caught("says saved when it wasn't", Machine { files: files.clone(), slip: .SaysSaved }),
         caught("never looks at what came out", Machine { files: files.clone(), slip: .NeverChecks }),
+        caught("throws away an edit of what it takes back", Machine { files: files.clone(), slip: .DropsLater }),
         caught("locks the file it replaces", Machine { files: files.clone(), locks_itself: true }),
     ])
 }
@@ -218,10 +219,10 @@ test "each edit of the model takes, whatever was edited before it" {
     assert files.len() > 1
     for k in files {
         let .Some(now) = k.holds else { assert false; return }
-        for i in 0..4u64 {
+        for i in 0..5u64 {
             let .Some(at) = files.find_index({ x => x.file == k.after[i] }) else { assert false; return }
             let .Some(then) = files[at].holds else { assert false; return }
-            for j in 0..4u64 { assert then[j] == (now[j] || i == j) }
+            for j in 0..5u64 { assert then[j] == (now[j] || i == j) }
         }
     }
 }

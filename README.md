@@ -153,6 +153,7 @@ A conversation may move to another account at an update, as it may at any restar
 - It uses a Codex account's second sign-in (`use_siwc`) and renews it, but can't add one. CLIProxyAPI's dashboard can.
 - A crash can't be kept to one request. It ends the process and cuts every open stream, so run it with `--keep`, which starts it again at once.
 - About 230 requests can be active at once; more wait in a queue.
+- If you edit the config by hand twice within the instant in which the dashboard saves, only one of the two edits can stay in the file. The other is kept beside it as `config.yaml.edited-1`.
 - JSON that nests more than 500 levels deep is refused with a 400. Go takes 10,000, but here each level costs stack, and running out of it ends the process.
 - A provider that sends nothing at all for an hour is given up, because it holds one of those places. Go waits for ever.
 - A connection that has died without a word is found out within seconds: the provider is asked for a sign of life while it thinks. That takes libcurl 8.10 or newer, which macOS doesn't come with, so there `brew install curl` helps with this too. Without it, it can take a minute. A request that the provider had taken by then ends with a 504 and isn't sent again, because it may have been served.

@@ -50,10 +50,15 @@ priv fn swap_locked(path: str, before: Vec<u8>, after: Vec<u8>) -> bool needs { 
                 s.step = .Done(true)
             },
             .Check => s.came_out(std.sys.Fs.read(beside)?),
-            .Back => { std.sys.Fs.exchange(beside, path)?; s.step = .Done(false) },
+            .Back => {
+                std.sys.Fs.exchange(beside, path)?
+                // Whoever has the new text open may write to it for a moment still.
+                std.sys.Clock.sleep(std.time.millis(10))
+                s.went_back(std.sys.Fs.read(beside)?)
+            },
             .Done(b) => {
                 let kept = b && !wrote_late(path, beside, s)?
-                let _ = try std.sys.Fs.remove(beside)
+                if s.torn { std.sys.Fs.rename(beside, spare_name(path)?)? } else { let _ = try std.sys.Fs.remove(beside) }
                 if kept { let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "")) }
                 return kept
             },
@@ -95,11 +100,11 @@ pub enum SwapStep { Look, Write, Check, Back, Done(bool) }
 
 /// Mistakes the model plants, to see them caught.
 @derive(Copy, Eq, Hash, Show)
-pub enum SwapSlip { None, LooksAway, SaysSaved, NeverChecks }
+pub enum SwapSlip { None, LooksAway, SaysSaved, NeverChecks, DropsLater }
 
 /// What to do while holding the lock, one step at a time, so every order of steps can be checked.
 @derive(Eq, Hash)
-pub struct Swap { pub before: Vec<u8>, pub after: Vec<u8>, pub step: SwapStep = .Look, pub slip: SwapSlip = .None }
+pub struct Swap { pub before: Vec<u8>, pub after: Vec<u8>, pub step: SwapStep = .Look, pub slip: SwapSlip = .None, pub torn: bool = false }
 
 pub fn Swap.begin(before: Vec<u8>, after: Vec<u8>, slip: SwapSlip = .None) -> Swap { Swap { before: before.clone(), after: after.clone(), slip } }
 /// What the file holds now decides whether it's replaced.
@@ -109,6 +114,12 @@ pub fn Swap.saw(mut s: Swap, now: Vec<u8>) {
 /// What was in the file when it was replaced. If somebody had changed it since the look, theirs goes back.
 pub fn Swap.came_out(mut s: Swap, old: Vec<u8>) {
     s.step = if old == s.before || s.slip is .NeverChecks || s.slip is .LooksAway { .Done(true) } else { .Back }
+}
+/// What the file held when the old one went back. The owner may have edited that one too, and then two versions are
+/// there that only the owner can put together: this one stays beside the file.
+pub fn Swap.went_back(mut s: Swap, new: Vec<u8>) {
+    s.torn = new != s.after && !(s.slip is .DropsLater)
+    s.step = .Done(false)
 }
 
 /// An error from a provider, as the router remembers it. `message` may be the provider's own words; it is
