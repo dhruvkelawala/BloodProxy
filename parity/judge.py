@@ -879,6 +879,17 @@ def usage_queue_survives_disabling(p):
         if text == disabled: claude(p); time.sleep(0.5)
         out.append(take())
     return [{"status": out}]
+@scene(logins=(("claude-a", "claude"), ("codex-a", "codex")), only=("client",), swap=(("oauth:", "oauth:\n  model-alias:\n    claude:\n      - {name: claude-opus-5-6, alias: shared-model, fork: true}\n    codex:\n      - {name: gpt-6.1-sol, alias: shared-model, fork: true}"),))
+def in_flight_follows_fallback_provider(p):
+    p.world.push(CLAUDE, limit(120))
+    p.world.push(CODEX, ("slow", 1.5))
+    with cf.ThreadPoolExecutor(1) as pool:
+        ans = pool.submit(p.call, "POST", "/v1/chat/completions", {**CHAT, "model": "shared-model"})
+        saw(within(5, lambda: len(p.world.work()) >= 2)["status"] == "in time", "fallback to codex")
+        time.sleep(0.1)
+        stats = json.loads(p.call("GET", "/v8/management/observability/requests/in-flight", headers=ADMIN)["body"])
+        r = ans.result()
+    return [{"status": [r["status"], stats["in_flight"], stats["by_provider"]]}]
 ADMIN = {"authorization": "Bearer admin-key", "content-type": "application/json"}
 # The page a provider sends the browser back to has no key to show.
 @scene(only=("client",))
