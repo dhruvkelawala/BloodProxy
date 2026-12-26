@@ -634,6 +634,21 @@ def refuse_refreshes(w):
 # Refused from the start: both proxies renew an expired token as soon as they run.
 @scene(lasts=-600, logins=(("codex-a", "codex"),), before=refuse_refreshes)
 def refresh_refused(p): out = [codex(p), codex(p)]; saw(p.world.denied, "a refused refresh"); return out
+# The refusal comes while the access token still works. Once that has run out, a client has to hear that somebody must sign in.
+@scene(lasts=5, logins=(("codex-a", "codex"),), before=refuse_refreshes, only=("client",))
+def refresh_refused_before_the_token_runs_out(p):
+    out = [codex(p)]; saw(within(5, lambda: p.world.denied)["status"] == "in time", "a refused refresh")
+    time.sleep(6); return out + [codex(p), codex(p)]
+def copied_and_slow(w):
+    """A copy of the account's file, and a login server that takes half a second."""
+    d = w.dir / "auth"; (d / "codex-b.json").write_text((d / "codex-a.json").read_text()); w.main_lasts = 10 * 86_400
+    old = w.login_server; w.login_server = lambda *a: (time.sleep(0.5), old(*a))[1]
+@scene(lasts=3600, logins=(("codex-a", "codex"),), before=copied_and_slow, only=("client",))
+def one_codex_login_in_two_files(p):
+    has = lambda: [json.loads((p.dir / "auth" / f).read_text())["access_token"] for f in ("codex-a.json", "codex-b.json")]
+    out = [within(5, lambda: has() == ["access-codex-a-2"] * 2), codex(p), codex(p)]
+    files = json.loads(p.call("GET", "/v8/management/credentials", headers=ADMIN)["body"])["files"]
+    return out + [{"status": [p.world.used, sorted([f["name"], f["status"], f["status_message"]] for f in files)]}]
 def without_ids(w):
     """An account file from before its owner's ids were written there. Its first renewal adds them."""
     f = w.dir / "auth/claude-a.json"; f.write_text(json.dumps({k: v for k, v in json.loads(f.read_text()).items() if k not in ("account_uuid", "organization_uuid")}))

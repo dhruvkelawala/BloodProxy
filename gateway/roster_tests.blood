@@ -30,3 +30,26 @@ test "an old file that learns whose it is when its token is renewed still has th
         }
     }
 }
+
+test "a client is told to sign in once a refused login's last token has run out, and not that the server failed" {
+    let cfg = "server:\n  port: 8317\naccess:\n  api-keys: [k]\noauth:\n  auth-dir: /auth\n"
+    let s = settings.Settings.parse(cfg)?
+    provide { std.sys.MemFs, std.sys.Random.Live, std.tasks.PoolTasks, accounts.fakes.Control.Fake(accounts.fakes.Provider {}), accounts.fakes.Wired, accounts.keeper_tests.Dial.At(1_798_113_600_000), accounts.keeper_tests.Dialled, accounts.Power.Always, Desk.Live(std.bytes.of_str(cfg), s, "") } {
+        std.sys.Fs.make_dir_all("/auth")?
+        std.sys.write_text("/auth/c.json", accounts.fakes.file(.Codex, "r0", "2026-12-24T13:00:00Z"))?
+        let k = accounts.Keeper.open("/auth", accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        seat_everyone(k)
+        let request = router.session.Request { body: std.bytes.of_str("{\"input\":\"hi\"}"), format: "codex" }
+        let id = Desk.offered().filter({ m => m.by.contains("codex") })
+        let model = upstream.json(id[0].entry).get("id").text()
+        for minutes in [0i64, 70] {
+            accounts.keeper_tests.Dial.turn(minutes * accounts.MINUTE)
+            for _i in 0..2 { let _ = k.tend(.Some(.Codex)); tell_tokens(k) }
+            let now = gateway.seam.now_ns()
+            let (_, step, _) = Desk.begin(router.Ask { request: request.clone(), model: model.clone(), providers: ["codex"] }, false, now)
+            if minutes == 0 { assert step is .Send { .. }; continue }
+            assert step is .Fail { refusal } && refusal.reply("codex", 0, now).body.contains("upstream_authentication_required")
+        }
+    }
+}
