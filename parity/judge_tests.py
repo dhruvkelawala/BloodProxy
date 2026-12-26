@@ -62,3 +62,13 @@ full = ({"x-app": "cli", "x-client-request-id": "<uuid>"}, {"metadata": {"user_i
 assert not list(lost_marks(sent("claude-cli/2", *full), sent("claude-cli/2", *full))) and not list(lost_marks(sent("claude-cli/2", *full), sent("blood-proxy/0", {}, {})))
 assert len(list(lost_marks(sent("claude-cli/2", *full), sent("claude-cli/2", {"x-app": "cli"}, {})))) == 2
 print("the judge tells waits apart, and a disguise from a loss")
+
+# Only omissions that follow from the client protocol, including Codex's consecutive extra priorities.
+menus = "client.2.body.models"
+g, c = {"slug": "gemini-4-neon", "priority": 300}, {"slug": "claude-new", "priority": 400}
+assert meant(menus, [g, c], [{**c, "priority": 300}])
+assert not meant(menus, [g, c], [c])
+assert not meant(menus, [g, c], [g])
+assert not meant(menus, [g, c], [{**c, "priority": 300, "visibility": "hide"}])
+assert not meant(menus, [g, c], [])
+assert not meant("provider.0.body.models", [g, c], [{**c, "priority": 300}])

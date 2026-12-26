@@ -119,6 +119,29 @@ def torn(go, other):
     return go[:-2] + go[-1:] == other or (len(go) == 2 and other == shape(as_stream(claude_events("claude-opus-5-6"))))
 
 
+def reachable_menu(at, go, other):
+    """Only the unsupported providers may disappear. Preserve every remaining entry and its order."""
+    if not re.fullmatch(r"client\.\d+\.body\.(data|models|last_id)", at): return False
+    if at.endswith(".last_id"):
+        # Last two display names in the judge's fixed menus, with and without Claude's menu spelling.
+        cloak = lambda name: "claude-fable-5-dd-" + name[::-1]
+        return any((go, other) == (spell("gemini-helium-high"), spell("gpt-6-chat-thinking")) for spell in (str, cloak))
+    if not isinstance(go, list) or not isinstance(other, list) or not other or len(go) <= len(other): return False
+    if not all(isinstance(m, dict) for m in go + other): return False
+    if at.endswith(".data"):
+        if not all("max_input_tokens" in m and "id" in m for m in go): return False
+        kept = [m for m in go if m.get("owned_by") != "antigravity"]
+    elif all(str(m.get("name")).startswith("models/") for m in go):
+        kept = [m for m in go if not m["name"].startswith(("models/claude-", "models/gpt-", "models/codex-"))]
+    elif all(isinstance(m.get("slug"), str) and type(m.get("priority")) is int for m in go):
+        kept, gap = [], 0
+        for m in go:
+            if m["slug"].startswith("gemini-"): gap += 100
+            else: kept.append({**m, "priority": m["priority"] - gap})
+    else: return False
+    return not list(differences(kept, other))
+
+
 def meant(at, go, other):
     """Why a difference is meant to be there, or "" when it isn't. It looks at the values, not only the field."""
     if at.startswith("provider.") and at.rpartition(".headers.")[2] in CLAUDE_HEADERS: return OWN_CLAUDE
@@ -137,6 +160,7 @@ def meant(at, go, other):
     # Dhruv, 2026-12-25: a half event isn't passed on, and the dashboard doesn't offer what this proxy can't do.
     if at.startswith("client.") and at.endswith(".body") and torn(go, other): return "Go passes on half an event when Claude's connection breaks, and a client that reads JSON trips over it"
     if at.startswith("client.") and at.endswith(".siwc_bind_supported") and go is True and other is False: return "a second Codex sign-in can't be added here, so the dashboard doesn't offer it"
+    if reachable_menu(at, go, other): return "#11, Dhruv: leave models out of a list whose clients can't use them"
     return DISGUISE if disguised(at, go, other) else ""
 
 
@@ -404,6 +428,18 @@ def a_conversation_stays(p): return [claude(p, s, text=f"turn {i}") for i in ran
 def signed_out_token(p):
     for t in list(p.world.tokens): p.world.tokens.pop(t) if "claude-a" in t else None
     return [claude(p), claude(p, "22222222-2222-4333-8444-555555555555"), claude(p)]
+@scene(logins=(("claude-a", "claude"), ("codex-a", "codex")), only=("client",))
+def refused_model_list(p):
+    denial = ("status", 401, {"type": "error", "error": {"type": "authentication_error", "message": "x"}})
+    p.world.push(CLAUDE, denial, denial)
+    claude(p); claude(p)
+    return [p.call("GET", "/v1/models", headers=KEY)]
+@scene(logins=(("claude-a", "claude"), ("codex-a", "codex")), only=("client",))
+def signed_out_model_list(p):
+    p.world.tokens.clear(); p.world.refresh.clear()
+    claude(p); claude(p)
+    saw(p.world.denied, "a refused refresh")
+    return [p.call("GET", "/v1/models", headers=KEY)]
 @scene(lasts=-600)
 def expired_tokens(p): return [claude(p), codex(p), p.call("POST", GEN + "generateContent", GEMINI)]
 @scene(lasts=-600, crowd=True)
