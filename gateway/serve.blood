@@ -379,23 +379,129 @@ priv fn write_down(v: Visit, a: Address, id: str, who: str, out: Out, note: Note
     let _ = plan
 }
 
-/// A record for the dashboard's usage queue for one metered upstream attempt.
-pub fn attempt_usage_record(job: Job, send: router.Send, seat: Seat, tr: TryNote, started: i64, now: i64) -> str {
+priv fn executor_type_of(provider: str) -> str {
+    match provider {
+        "claude" => "ClaudeExecutor",
+        "codex" => "CodexExecutor",
+        "antigravity" => "AntigravityExecutor",
+        "gemini" => "GeminiExecutor",
+        _ => "",
+    }
+}
+
+priv fn effort_of_budget(budget: i64) -> str {
+    if budget < 0 { "auto" } else if budget == 0 { "none" } else if budget <= 512 { "minimal" } else if budget <= 1024 { "low" }
+    else if budget <= 8192 { "medium" } else if budget <= 24576 { "high" } else if budget <= 32768 { "xhigh" } else { "max" }
+}
+
+/// Reasoning effort for a usage record, read zero-copy from the outgoing request body or the client's request.
+priv fn reasoning_effort_of(job: Job, seat: Seat, made_body: [u8]) -> str {
+    if job.kind is .Compact | .Search { return "" }
+    let out = upstream.json(made_body)
+    if seat.provider == "codex" {
+        let e = out.get("reasoning.effort").text().trim()
+        if e != "" { return std.text.lower(e) }
+    } else if seat.provider == "claude" {
+        let e = out.get("output_config.effort").text().trim()
+        if e != "" { return std.text.lower(e) }
+        if out.get("thinking.type").text().trim() == "disabled" { return "low" }
+        let budget = out.get("thinking.budget_tokens")
+        if budget.is_number() { return effort_of_budget(budget.int()) }
+    } else if seat.provider == "antigravity" || seat.provider == "gemini" {
+        for p in ["request.generationConfig.thinkingConfig.thinkingLevel", "generationConfig.thinkingConfig.thinkingLevel"] {
+            let e = out.get(p).text().trim()
+            if e != "" { return std.text.lower(e) }
+        }
+        return ""
+    }
+    let req = job.index.view(job.body)
+    for p in ["output_config.effort", "reasoning.effort", "reasoning_effort"] {
+        let e = req.get(p).text().trim()
+        if e != "" { return std.text.lower(e) }
+    }
+    if router.model.split(job.model).1 is .Some(s) {
+        let low = std.text.lower(s.trim())
+        if low == "none" || low == "auto" || low == "minimal" || low == "low" || low == "medium" || low == "high" || low == "xhigh" || low == "max" { return low }
+    }
+    ""
+}
+
+const SESSION_PREFIXES: [str; 16] = ["codex:", "claude:", "header:", "session:", "affinity:", "slot:", "task:", "conv:", "thread:", "clientreq:", "geminicache:", "pck:", "user:", "execution:", "agy:", "derived:"]
+
+/// Formats a router session id for usage records as Go does: strips internal namespace prefixes, and
+/// formats synthetic `lcp:` conversation hashes as a deterministic UUID.
+pub fn display_session_id(raw: str) -> str {
+    let s = raw.trim()
+    if s == "" { return "" }
+    if s.starts_with("lcp:v1:") || s.starts_with("lcp:") {
+        let sum = std.crypto.sha256(std.bytes.of_str(s))
+        sum[6] = (sum[6] & 0x0f) | 0x80
+        sum[8] = (sum[8] & 0x3f) | 0x80
+        let h = std.enc.hex_str(sum[0..16])
+        return "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+    }
+    for p in SESSION_PREFIXES {
+        if s.starts_with(p) { return s[p.len()..s.len()].clone() }
+    }
+    s.clone()
+}
+
+priv fn cap_fail_body(s: str) -> str {
+    if s.len() <= 4096 { return s.clone() }
+    s[0..s.floor_char_boundary(4096)].clone()
+}
+
+/// A record for the dashboard's usage queue for one metered upstream attempt, matching Go's v2 schema.
+/// `api_key` is intentionally omitted because Go writes the full plaintext client key, and `source` is left
+/// empty for upstream API keys so raw credentials never enter the queue.
+pub fn attempt_usage_record(job: Job, send: router.Send, seat: Seat, made_body: [u8], source: str, token_sha: str, execution_id: str, tr: TryNote, started: i64, now: i64) -> str {
     let u = tr.used
     let took = if now > started { (now - started) / 1_000_000 } else { 0 }
-    let ttft = if tr.first_ns > started { (tr.first_ns - started) / 1_000_000 } else { 0 }
+    let ttft = if tr.first_ns > started { (tr.first_ns - started) / 1_000_000 } else { took }
+    let uncached = if u.input_includes_cache { std.num.max(u.input.saturating_sub(u.cache_read).saturating_sub(u.cache_write), 0) } else { u.input }
+    let input_total = if u.input_includes_cache { u.input } else { u.input.saturating_add(u.cache_read).saturating_add(u.cache_write) }
+    let non_reasoning = if u.output_includes_reasoning { std.num.max(u.output.saturating_sub(u.reasoning), 0) } else { u.output }
+    let output_total = if u.output_includes_reasoning { u.output } else { u.output.saturating_add(u.reasoning) }
+    let total = input_total.saturating_add(output_total)
+
+    let model = if tr.ran_as != "" { tr.ran_as.clone() } else if send.model != "" { send.model.clone() } else { job.model.clone() }
+    let req = job.index.view(job.body)
+    let raw_tier = req.get("service_tier").text().trim()
+    let service_tier: str = if raw_tier == "" { "auto" } else { raw_tier.clone() }
+    let effective_tier = upstream.json(made_body).get("service_tier").text().trim().clone()
+    let auth_type: str = if seat.key != "" { "apikey" } else { "oauth" }
+
     let d = upstream.doc("{}")
+    let _ = d.put_int("accounting_version", 2)
     let _ = d.put("timestamp", accounts.stamp(started / 1_000_000))
     let _ = d.put_int("latency_ms", took)
     let _ = d.put_int("ttft_ms", ttft)
     for (name, value) in [
-        ("auth_index", seat.index.clone()), ("auth_id", seat.id.clone()), ("provider", seat.provider.clone()),
-        ("model", if send.model == "" { job.model.clone() } else { send.model.clone() }), ("alias", job.model.clone()),
+        ("access_provider", job.access_provider.clone()),
+        ("auth_index", seat.index.clone()), ("auth_id", seat.id.clone()), ("auth_type", auth_type),
+        ("provider", seat.provider.clone()), ("executor_type", executor_type_of(seat.provider)),
+        ("model", model), ("alias", job.model.clone()), ("source", source.clone()),
         ("endpoint", job.endpoint.clone()), ("client_ip", job.client_ip.clone()), ("resolved_client_ip", job.resolved_ip.clone()),
-        ("user_agent", value_of(job.headers, "User-Agent")), ("request_id", job.id.clone()),
+        ("x_forwarded_for", value_of(job.headers, "X-Forwarded-For")), ("user_agent", value_of(job.headers, "User-Agent")),
+        ("request_id", job.id.clone()), ("trace_id", job.id.clone()), ("execution_id", execution_id.clone()),
+        ("session_id", display_session_id(send.session)), ("reasoning_effort", reasoning_effort_of(job, seat, made_body)),
+        ("service_tier", service_tier),
     ] { let _ = d.put(name, value) }
-    let _ = d.put_raw("tokens", "{\"input_tokens\":${u.input},\"output_tokens\":${u.output},\"reasoning_tokens\":${u.reasoning},\"cached_tokens\":${u.cached},\"total_tokens\":${u.input.saturating_add(u.output)}}")
+    if token_sha != "" { let _ = d.put("access_token_sha256", token_sha) }
+    if seat.base_url != "" { let _ = d.put("base_url", seat.base_url) }
+    if tr.response_model != "" { let _ = d.put("response_model", tr.response_model) }
+    if effective_tier != "" { let _ = d.put("effective_service_tier", effective_tier) }
+    if tr.upstream_service_tier != "" { let _ = d.put("upstream_service_tier", tr.upstream_service_tier) }
+    let _ = d.put_bool("generate", true)
+    let _ = d.put_bool("is_native_key", job.access_provider != "")
     let _ = d.put_bool("stream", job.stream)
     let _ = d.put_bool("failed", tr.failed)
+    let fail = upstream.doc("{}")
+    let _ = fail.put_int("status_code", tr.status.to_i64())
+    let _ = fail.put("body", cap_fail_body(tr.fail_body))
+    if tr.fail_code != "" { let _ = fail.put("code", tr.fail_code) }
+    let _ = d.put_raw("fail", fail.str())
+    let _ = d.put_raw("tokens", "{\"input_tokens\":${u.input},\"output_tokens\":${u.output},\"reasoning_tokens\":${u.reasoning},\"cached_tokens\":${u.cached},\"cache_read_tokens\":${u.cache_read},\"cache_creation_tokens\":${u.cache_write},\"cache_read_tokens_present\":true,\"total_tokens\":$total}")
+    let _ = d.put_raw("token_breakdown", "{\"schema_version\":2,\"quality\":\"complete\",\"total_tokens\":$total,\"unclassified_tokens\":0,\"input\":{\"uncached_tokens\":$uncached,\"cache_read_tokens\":${u.cache_read},\"cache_write_tokens\":${u.cache_write},\"total_tokens\":$input_total},\"output\":{\"non_reasoning_tokens\":$non_reasoning,\"reasoning_tokens\":${u.reasoning},\"total_tokens\":$output_total}}")
     d.str()
 }

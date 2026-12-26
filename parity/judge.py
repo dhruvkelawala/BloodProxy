@@ -919,6 +919,41 @@ def usage_records_delivery_mode(p):
         rows = json.loads(p.call("GET", "/v8/management/observability/usage/queue?count=5", headers=ADMIN)["body"])
         out.append([len(rows), rows[0].get("stream") if rows else None])
     return [{"status": out}]
+@scene(logins=(("claude-a", "claude"), ("codex-a", "codex"), ("google-a", "antigravity")), only=("client",), swap=(("oauth:", "observability:\n  usage:\n    usage-statistics-enabled: true\noauth:"),))
+def usage_records_match_go_fields(p):
+    # Exclude volatile timings, upstream transport headers, optional tool counts, and raw client api_key.
+    skip = {"latency_ms", "ttft_ms", "generation_ms", "response_headers", "tool_usage_details", "api_key"}
+    clean = lambda rows: [{k: v for k, v in r.items() if k not in skip} for r in rows]
+    drain = lambda: clean(json.loads(p.call("GET", "/v8/management/observability/usage/queue?count=50", headers=ADMIN)["body"]))
+    cached_claude = [
+        ("message_start", {"message": {"id": "m1", "type": "message", "role": "assistant", "model": "claude-opus-5-6", "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 9, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 2000, "output_tokens": 1, "service_tier": "standard"}}}),
+        ("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}}),
+        ("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": "hello"}}),
+        ("content_block_stop", {"index": 0}),
+        ("message_delta", {"delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"input_tokens": 9, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 2000, "output_tokens": 77}}),
+        ("message_stop", {}),
+    ]
+    whole_claude = {"id": "m2", "type": "message", "role": "assistant", "model": "claude-opus-5-6", "content": [{"type": "text", "text": "x"}], "stop_reason": "end_turn", "stop_sequence": None, "usage": {"input_tokens": 9, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 2000, "output_tokens": 77}}
+    cx_usage = {"input_tokens": 900, "input_tokens_details": {"cached_tokens": 700}, "output_tokens": 50, "output_tokens_details": {"reasoning_tokens": 20}, "total_tokens": 950}
+    cx_ev = codex_events("gpt-6.1-sol")
+    cx_ev[-1][1]["response"]["usage"] = cx_usage
+    g_resp = {"response": {"candidates": [{"content": {"role": "model", "parts": [{"text": "hi"}]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 500, "cachedContentTokenCount": 300, "candidatesTokenCount": 40, "thoughtsTokenCount": 60, "totalTokenCount": 600}, "modelVersion": "gemini-4-neon", "responseId": "g1"}}
+    # 1-2: Claude stream & whole with cache
+    p.world.push(CLAUDE, ("events", cached_claude)); claude(p, output_config={"effort": "high"})
+    p.world.push(CLAUDE, ("status", 200, whole_claude)); claude(p, stream=False, output_config={"effort": "high"})
+    # 3-4: Codex stream & whole with reasoning + cache
+    p.world.push(CODEX, ("events", cx_ev)); codex(p, service_tier="priority")
+    p.world.push(CODEX, ("events", cx_ev)); codex(p, stream=False, service_tier="priority")
+    # 5: Gemini with cached + thoughts
+    p.world.push_google(("status", 200, g_resp)); p.call("POST", GEN + "generateContent", GEMINI, KEY)
+    # 6: Failed try (400)
+    p.world.push(CLAUDE, ("status", 400, {"type": "error", "error": {"type": "invalid_request_error", "message": "no"}})); claude(p, output_config={"effort": "high"})
+    # 7: Cut mid-stream
+    p.world.push(CLAUDE, ("cut", cached_claude[:3])); claude(p, output_config={"effort": "high"})
+    # 8: Client leaves mid-stream
+    p.world.gap = 0.3; p.call("POST", "/v1/messages", message(output_config={"effort": "high"}), claude_code(), leave_after=20); p.world.gap = 0
+    time.sleep(1.5)
+    return [{"status": 200, "body": json.dumps(drain()).encode()}]
 ADMIN = {"authorization": "Bearer admin-key", "content-type": "application/json"}
 # The page a provider sends the browser back to has no key to show.
 @scene(only=("client",))

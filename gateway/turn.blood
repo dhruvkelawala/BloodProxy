@@ -38,6 +38,9 @@ pub struct TryNote {
     pub failed: bool = false
     pub fail_code: str = ""
     pub fail_body: str = ""
+    pub ran_as: str = ""
+    pub response_model: str = ""
+    pub upstream_service_tier: str = ""
     pub used: Usage = Usage {}
 }
 
@@ -540,6 +543,7 @@ priv fn attempt(job: Job, send: router.Send, seat: Seat, mut run: router.Run, mu
     note.provider = seat.provider.clone()
     note.ran = send.model.clone()
     sent = ""
+    let email = seat.email.clone()
     let token = seat.key.clone()
     if token == "" {
         match try k.token(seat.id, !job.by_second(seat)) {
@@ -552,6 +556,7 @@ priv fn attempt(job: Job, send: router.Send, seat: Seat, mut run: router.Run, mu
             if a.provider.label() != seat.provider { return other_login() }
             // Getting it may have taken a while, in which the owner may have tied this client to another account.
             if job.binding.bound && Desk.stale(job.binding) { return failed(router.failure.Failure { text: "the client's profile has changed", sent: false }) }
+            if a.email() != "" { email = a.email() }
             let marks = marks_of(a, turn)
             if !marks.same(seat.marks) { Desk.token(seat.id, marks, renewal_of(a), gateway.seam.now_ns()) }
             if token == a.access_token(!job.by_second(seat)) { Desk.sends(mut run, seat.id, marks) }
@@ -559,12 +564,12 @@ priv fn attempt(job: Job, send: router.Send, seat: Seat, mut run: router.Run, mu
     }
     out.trace = "${local_stamp(gateway.seam.now_ns(), true)}-${seat.index}-${job.id}"
     if job.kind is .Count && seat.provider == "codex" { return count_here(job, send, mut out) }
-    if job.kind is .Search { return carry(job, send, mut run, k, seat, search_made(job, send, seat, token), mut out, plan, mut note) }
+    if job.kind is .Search { return carry(job, send, mut run, k, seat, search_made(job, send, seat, token), email, token, mut out, plan, mut note) }
     let mine = make(job, send, seat, token, if plan.has_payload { .Some(Desk.settings().requests.payload) } else { .None }) catch { e => return failed(e) }
     let t: u64 = 0
     loop {
         t += 1
-        let r = carry(job, send, mut run, k, seat, mine, mut out, plan, mut note)
+        let r = carry(job, send, mut run, k, seat, mine, email, token, mut out, plan, mut note)
         if r.left || r.last || r.report.begun || seat.provider != "antigravity" || t >= google.errors.MOST_TRIES { return r }
         // Google often fails for a moment. The same account may ask again.
         let again = match r.report.failure { .Some(f) => hiccup(f), .None => Option<i64>.None }
@@ -588,10 +593,10 @@ priv fn count_here(job: Job, send: router.Send, mut out: Out) -> Tried needs { A
 }
 
 /// Sends a request that is made and brings its answer to the client.
-priv fn carry(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, seat: Seat, made: Made, mut out: Out, plan: Plan, mut note: Note) -> Tried needs { Around } {
+priv fn carry(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, seat: Seat, made: Made, email: str, token: str, mut out: Out, plan: Plan, mut note: Note) -> Tried needs { Around } {
     let started = gateway.seam.now_ns()
-    note.used = Usage {}
-    let tr = TryNote {}
+    note.used = Usage { input_includes_cache: seat.provider != "claude", output_includes_reasoning: seat.provider != "antigravity" && seat.provider != "gemini" }
+    let tr = TryNote { ran_as: made.ran_as.clone() }
     let r = carry_once(job, send, mut run, k, seat, made, mut out, plan, mut note, mut tr)
     if tr.asked && job.kind.metered() && plan.usage_statistics {
         tr.used = note.used
@@ -611,7 +616,9 @@ priv fn carry(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keep
             tr.status = 200
             tr.fail_body = ""
         }
-        Desk.put_usage(attempt_usage_record(job, send, seat, tr, started, gateway.seam.now_ns()), accounts.steady_ms() / 1000)
+        let source = if seat.key != "" { "" } else { email.clone() }
+        let token_sha = if seat.key == "" && token != "" { accounts.hash_hex(token) } else { "" }
+        Desk.put_usage(attempt_usage_record(job, send, seat, made.body, source, token_sha, new_id(), tr, started, gateway.seam.now_ns()), accounts.steady_ms() / 1000)
     }
     r
 }
@@ -641,7 +648,7 @@ priv fn carry_once(job: Job, send: router.Send, mut run: router.Run, k: accounts
         return failed(read_refusal(seat.provider, status, headers, body, gateway.seam.now_ns()))
     }
     note.first_ns = tr.first_ns
-    if job.stream { return stream(job, send, mut run, k, seat, made, up, headers, mut out, plan, mut note, mut told) }
+    if job.stream { return stream(job, send, mut run, k, seat, made, up, headers, mut out, plan, mut note, mut tr, mut told) }
     let body: Vec<u8> = []
     match read_all(up, job, mut out, plan, mut told) {
         .All(b) => body = b.clone(),
@@ -655,11 +662,11 @@ priv fn carry_once(job: Job, send: router.Send, mut run: router.Run, k: accounts
             if !ended { return failed(router.failure.Failure { text: wire_words(code, true, up.error()), headers: gateway.seam.to_router(headers), inside: true }) }
         },
     }
-    whole(job, send, mut run, k, seat, made, headers, body, mut out, plan, mut note, mut told)
+    whole(job, send, mut run, k, seat, made, headers, body, mut out, plan, mut note, mut tr, mut told)
 }
 
 /// Turns a whole answer into the client's.
-priv fn whole(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, seat: Seat, made: Made, headers: Vec<(str, str)>, given: Vec<u8>, mut out: Out, plan: Plan, mut note: Note, mut told: u64) -> Tried needs { Around } {
+priv fn whole(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, seat: Seat, made: Made, headers: Vec<(str, str)>, given: Vec<u8>, mut out: Out, plan: Plan, mut note: Note, mut tr: TryNote, mut told: u64) -> Tried needs { Around } {
     let now = gateway.seam.now_ns()
     let s = gateway.seam.seconds(now)
     let body = given.clone()
@@ -671,16 +678,22 @@ priv fn whole(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keep
     let why: Option<upstream.Failure> = .None
     let output: Option<std.bytes.Bytes> = .None
     match made.lane {
-        .Claude => { note.used = use_of(upstream.claude_message_usage(body)); done = upstream.whole_as_is(body).view_of().to_vec() },
-        .ClaudeChat => { let w = upstream.claude_chat_whole(body, job.body, job.model, s) catch { f => return failed(gateway.seam.from_stream(seat.provider, f, headers, false, now)) }; note.used = use_of(w.usage); done = w.body.view_of().to_vec() },
-        .ClaudeResponses => { let w = upstream.claude_responses_whole(body, job.body, job.model, s) catch { f => return failed(gateway.seam.from_stream(seat.provider, f, headers, false, now)) }; note.used = use_of(w.usage); done = w.body.view_of().to_vec() },
+        .Claude => {
+            note.used = use_of(upstream.claude_message_usage(body), false)
+            let b = upstream.json(body)
+            tr.response_model = b.get("model").text().trim().clone()
+            tr.upstream_service_tier = b.get("usage.service_tier").text().trim().clone()
+            done = upstream.whole_as_is(body).view_of().to_vec()
+        },
+        .ClaudeChat => { let w = upstream.claude_chat_whole(body, job.body, job.model, s) catch { f => return failed(gateway.seam.from_stream(seat.provider, f, headers, false, now)) }; note.used = use_of(w.usage, false); tr.response_model = w.model.clone(); tr.upstream_service_tier = w.service_tier.clone(); done = w.body.view_of().to_vec() },
+        .ClaudeResponses => { let w = upstream.claude_responses_whole(body, job.body, job.model, s) catch { f => return failed(gateway.seam.from_stream(seat.provider, f, headers, false, now)) }; note.used = use_of(w.usage, false); tr.response_model = w.model.clone(); tr.upstream_service_tier = w.service_tier.clone(); done = w.body.view_of().to_vec() },
         .Codex => {
             if job.kind is .Search { done = upstream.whole_as_is(body).view_of().to_vec() }
-            else if job.kind is .Compact { let w = upstream.codex_compact(body); note.used = use_of(w.usage); done = w.body.view_of().to_vec() }
-            else { let w = upstream.codex_whole(body, s) catch { f => return failed(gateway.seam.from_stream(seat.provider, f, headers, false, now)) }; note.used = use_of(w.usage); done = w.body.view_of().to_vec() }
+            else if job.kind is .Compact { let w = upstream.codex_compact(body); note.used = use_of(w.usage, true); done = w.body.view_of().to_vec() }
+            else { let w = upstream.codex_whole(body, s) catch { f => return failed(gateway.seam.from_stream(seat.provider, f, headers, false, now)) }; note.used = use_of(w.usage, true); tr.response_model = w.model.clone(); done = w.body.view_of().to_vec() }
         },
-        .CodexChat => { let w = upstream.codex_chat_whole(body, job.body, s) catch { f => return failed(gateway.seam.from_stream(seat.provider, f, headers, false, now)) }; note.used = use_of(w.usage); done = w.body.view_of().to_vec() },
-        .CodexMessages => { let w = upstream.codex_messages_whole(body, job.body, s) catch { f => { made.recalled.refused(f.status.to_u32(), f.text); return failed(gateway.seam.from_stream(seat.provider, f, headers, false, now)) } }; note.used = use_of(w.usage); output = w.output.clone(); done = w.body.view_of().to_vec() },
+        .CodexChat => { let w = upstream.codex_chat_whole(body, job.body, s) catch { f => return failed(gateway.seam.from_stream(seat.provider, f, headers, false, now)) }; note.used = use_of(w.usage, true); tr.response_model = w.model.clone(); done = w.body.view_of().to_vec() },
+        .CodexMessages => { let w = upstream.codex_messages_whole(body, job.body, s) catch { f => { made.recalled.refused(f.status.to_u32(), f.text); return failed(gateway.seam.from_stream(seat.provider, f, headers, false, now)) } }; note.used = use_of(w.usage, true); tr.response_model = w.model.clone(); output = w.output.clone(); done = w.body.view_of().to_vec() },
         .Google => {
             if job.kind is .GeminiCount {
                 let .Some(n) = google.response.token_count(body) else { return failed(router.failure.Failure { status: 502, text: "Google's count couldn't be read", headers: gateway.seam.to_router(headers) }) }
@@ -698,7 +711,16 @@ priv fn whole(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keep
                 let joined = legs != body
                 let r = if seat.provider == "gemini" { try google.response.answer_with_key(body) } else { try google.response.answer(legs, dialect, made.names, job.id, made.gather || joined) }
                 match r {
-                    .Ok(w) => { note.used = use_of_google(w.spent); Desk.remember(seat.id, w.signatures, pairs_of(w.kept)); done = std.bytes.of_str(w.body); own_pause(job, seat, body, now) },
+                    .Ok(w) => {
+                        note.used = use_of_google(w.spent)
+                        let g = upstream.json(body)
+                        let mv = g.get("response.modelVersion").text().trim().clone()
+                        if mv == "" { mv = g.get("modelVersion").text().trim().clone() }
+                        tr.response_model = if mv != "" { mv } else if ran != "" { ran.clone() } else { send.model.clone() }
+                        Desk.remember(seat.id, w.signatures, pairs_of(w.kept))
+                        done = std.bytes.of_str(w.body)
+                        own_pause(job, seat, body, now)
+                    },
                     .Err(b) => { let whole = b.clone(); whole.message = as_sent(body, b.message); return failed(broken_google(seat.provider, whole, headers, true, now)) },
                 }
             }
@@ -1043,7 +1065,7 @@ priv fn feed_end(mut flow: Flow, job: Job, headers: Vec<(str, str)>, shown: str,
 }
 
 /// Streams an answer to the client.
-fn stream(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, seat: Seat, made: Made, up: pipe.Upstream, headers: Vec<(str, str)>, mut out: Out, plan: Plan, mut note: Note, mut told: u64) -> Tried needs { Around } {
+fn stream(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, seat: Seat, made: Made, up: pipe.Upstream, headers: Vec<(str, str)>, mut out: Out, plan: Plan, mut note: Note, mut tr: TryNote, mut told: u64) -> Tried needs { Around } {
     let flow = if made.lane is .Google {
         Flow.of_google(if seat.provider == "gemini" { google.response.Relay.with_key(job.alt) } else { google.response.Relay.new(if job.kind is .Chat { .OpenAi } else { .Gemini }, made.names, job.alt, job.id) }, job.kind is .Chat)
     } else if made.lane is .Claude { Flow.of_claude(job.thread.is_some()) }
@@ -1098,13 +1120,22 @@ fn stream(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, 
         }
         if missing is .Some(_) { break }
     }
-    if how is .Left { note.used = flow.used(); out.cut(); return left() }
+    if how is .Left {
+        note.used = flow.used()
+        tr.response_model = flow.response_model()
+        tr.upstream_service_tier = flow.upstream_service_tier()
+        out.cut()
+        return left()
+    }
     let broke: Option<str> = match how { .Broke(code) => .Some(wire_words(code, true, up.error())), _ => .None }
     let text = std.bytes.Bytes.new()
     let now = gateway.seam.now_ns()
     if missing is .None { flow.finish(broke, gateway.seam.seconds(now), mut text) }
     flow.settle()
     note.used = flow.used()
+    tr.response_model = flow.response_model()
+    tr.upstream_service_tier = flow.upstream_service_tier()
+    if tr.response_model == "" && made.lane is .Google && flow.started() { tr.response_model = if made.ran_as != "" { made.ran_as.clone() } else { send.model.clone() } }
     let google_failure: Option<router.failure.Failure> = if missing is .Some(_) { missing.clone() } else { match flow.broken { .Some(b) => .Some(broken_google(seat.provider, b, headers, !flow.started(), now)), .None => .None } }
     if how is .Broke(QUIET) && google_failure is .Some(_) { google_failure = .Some(went_quiet(flow.started())) }
     if google_failure is .Some(f) { if flow.started() { text.push_str(if job.kind is .Chat { "data: ${upstream.openai_error(f.status.to_u16(), f.text)}\n\n" } else { google.api.error_frame(f.status.to_u16(), f.text, job.alt) }) } }

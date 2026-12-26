@@ -344,10 +344,12 @@ priv fn claude_usage(u: Json, before: Usage) -> Usage {
     let write = u.get("cache_creation_input_tokens").int()
     let thought: i64 = 0
     for p in ["output_tokens_details.thinking_tokens", "output_tokens_details.reasoning_tokens", "thinking_tokens"] { if u.get(p).exists() { thought = u.get(p).int(); break } }
+    let cache_read = newer(read, before.cache_read)
+    let cache_write = newer(write, before.cache_write)
     Usage {
         input: newer(u.get("input_tokens").int(), before.input), output: newer(u.get("output_tokens").int(), before.output),
-        reasoning: newer(if thought < 0 { 0 } else { thought }, before.reasoning), cached: newer(if read == 0 { write } else { read }, before.cached),
-        cache_read: newer(read, before.cache_read), cache_write: newer(write, before.cache_write),
+        reasoning: newer(if thought < 0 { 0 } else { thought }, before.reasoning), cached: if cache_read > 0 { cache_read } else { cache_write },
+        cache_read, cache_write,
     }
 }
 
@@ -410,6 +412,8 @@ pub struct ClaudeStream {
     pub message_id: str = ""
     /// The model that answered, by its own account.
     pub model: str = ""
+    /// The service tier reported by Claude in `usage.service_tier`, if any.
+    pub service_tier: str = ""
     /// Something has gone to the client, so a failure can no longer be an HTTP error.
     pub started: bool = false
     /// `message_stop` came.
@@ -577,7 +581,11 @@ priv fn take_event(mut s: ClaudeStream, event: [u8], data: [u8], whole: bool, mu
             s.whole = true
         }
         let u = if b.get("usage").exists() { b.get("usage") } else { b.get("message.usage") }
-        if u.exists() { s.usage = claude_usage(u, s.usage) }
+        if u.exists() {
+            s.usage = claude_usage(u, s.usage)
+            let tier = trim(u.get("service_tier").text())
+            if tier != "" { s.service_tier = tier }
+        }
         if clean_whole { return }
         if kind == "error" { s.error_sent = true }
         if s.failure.is_some() { return }
@@ -602,10 +610,18 @@ priv fn take_event(mut s: ClaudeStream, event: [u8], data: [u8], whole: bool, mu
         s.complete = true
         s.whole = true
     }
-    if usage_raw.len() > 0 { s.usage = claude_usage(raw_json(usage_raw), s.usage) }
-    else if msg_raw.len() > 0 {
+    if usage_raw.len() > 0 {
+        let uv = raw_json(usage_raw)
+        s.usage = claude_usage(uv, s.usage)
+        let tier = trim(uv.get("service_tier").text())
+        if tier != "" { s.service_tier = tier }
+    } else if msg_raw.len() > 0 {
         let mu = if messages > 1 { json(raw).get("message.usage") } else { raw_json(msg_raw).get("usage") }
-        if mu.exists() { s.usage = claude_usage(mu, s.usage) }
+        if mu.exists() {
+            s.usage = claude_usage(mu, s.usage)
+            let tier = trim(mu.get("service_tier").text())
+            if tier != "" { s.service_tier = tier }
+        }
     }
     if whole || s.failure.is_some() { return }
     if delta_raw.len() > 0 {
