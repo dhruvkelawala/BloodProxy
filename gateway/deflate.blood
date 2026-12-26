@@ -1,5 +1,4 @@
-/// HTTP deflate is still offered alongside gzip. Unlike whole answers,
-/// a stream can't wait for the last event to decode the first one.
+/// gzip and deflate as they come in. Unlike whole answers, a stream can't wait for its last event to decode the first.
 namespace gateway
 
 pub shareable extern service Zlib {
@@ -8,13 +7,16 @@ pub shareable extern service Zlib {
     fn close(handle: u64) = "bp_inflate_end"
 }
 
-struct Deflate { handle: u64 = 0, ended: bool = false, first: Vec<u8> = [] }
+/// `gzip` may hold several members, one after the other.
+struct Deflate { gzip: bool = false, handle: u64 = 0, ended: bool = false, first: Vec<u8> = [] }
 
 fn Deflate.close(d: Deflate) needs { Zlib } {
     if d.handle != 0 { Zlib.close(d.handle) }
 }
 
+/// What these bytes come to. Whatever the provider has flushed comes out at once.
 fn Deflate.take(mut d: Deflate, chunk: [u8]) -> Vec<u8> needs { Zlib } fails { Garbled } {
+    if d.gzip { return d.members(chunk)? }
     if d.ended { fail Garbled {} }
     if d.handle == 0 {
         d.first.append_cloned(chunk.to_vec())
@@ -22,14 +24,38 @@ fn Deflate.take(mut d: Deflate, chunk: [u8]) -> Vec<u8> needs { Zlib } fails { G
         // RFC 1950 starts with the method, window and a check modulo 31.
         let h = d.first[0].to_u32() * 256 + d.first[1].to_u32()
         let wrapped = d.first[0] & 15 == 8 && d.first[0] <= 0x78 && h % 31 == 0
-        d.handle = Zlib.open(if wrapped { 1 } else { 0 })
-        if d.handle == 0 { fail Garbled {} }
+        d.start(if wrapped { 1 } else { 0 })?
         let all = std.mem.take(mut d.first)
-        return d.take(all)?
+        let out: Vec<u8> = []
+        let _ = d.run(all, mut out)?
+        return out
     }
+    let out: Vec<u8> = []
+    let _ = d.run(chunk, mut out)?
+    out
+}
+
+priv fn Deflate.start(mut d: Deflate, wrapped: i32) needs { Zlib } fails { Garbled } {
+    if d.handle != 0 { Zlib.close(d.handle) }
+    d.ended = false
+    d.handle = Zlib.open(wrapped)
+    if d.handle == 0 { fail Garbled {} }
+}
+
+priv fn Deflate.members(mut d: Deflate, chunk: [u8]) -> Vec<u8> needs { Zlib } fails { Garbled } {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < chunk.len() {
+        if d.handle == 0 || d.ended { d.start(2)? }
+        at += d.run(chunk[at..chunk.len()], mut out)?
+    }
+    out
+}
+
+/// Takes in as much of `chunk` as there is, or as belongs to it, and tells how much that was.
+priv fn Deflate.run(mut d: Deflate, chunk: [u8], mut out: Vec<u8>) -> u64 needs { Zlib } fails { Garbled } {
     let buf: [u8; 16_384] = [0; 16_384]
     let counts: [u64; 2] = [0; 2]
-    let out: Vec<u8> = []
     let at: u64 = 0
     loop {
         let rc = Zlib.step(d.handle, chunk[at..chunk.len()], mut buf, mut counts)
@@ -40,5 +66,5 @@ fn Deflate.take(mut d: Deflate, chunk: [u8]) -> Vec<u8> needs { Zlib } fails { G
         if at == chunk.len() && counts[1] < buf.len() { break }
         if counts[0] == 0 && counts[1] == 0 { fail Garbled {} }
     }
-    out
+    at
 }

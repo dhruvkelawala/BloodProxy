@@ -524,7 +524,7 @@ fn await_head(up: pipe.Upstream, job: Job, mut out: Out, plan: Plan, mut told: u
 const LONGEST_WHOLE: u64 = 268_435_456
 pub enum Read { All(Vec<u8>), Gone, Cut { code: i32, had: Vec<u8> } }
 /// The whole body of an answer, or as much of it as came before its connection broke.
-fn read_all(up: pipe.Upstream, job: Job, mut out: Out, plan: Plan, mut told: u64, encoding: str = "") -> Read needs { Listening } {
+fn read_all(up: pipe.Upstream, job: Job, mut out: Out, plan: Plan, mut told: u64, encoding: str = "") -> Read needs { Listening, Zlib } {
     let heard = std.sys.Clock.now()
     // On the worker's stack, and written to each time: 64 KB here was 64 KB held by every worker that had served.
     let buf: [u8; 16_384] = [0; 16_384]
@@ -536,14 +536,14 @@ fn read_all(up: pipe.Upstream, job: Job, mut out: Out, plan: Plan, mut told: u64
             .Waiting => {
                 let now = std.sys.Clock.now()
                 if Front.overtime(now) { return .Gone }
-                if now.saturating_sub(heard) >= LONGEST_SILENCE { return .Cut { code: QUIET, had: std.bytes.Bytes.into_vec(move all) } }
-                if died(up, mut pulse) is .Some(code) { return .Cut { code, had: std.bytes.Bytes.into_vec(move all) } }
+                if now.saturating_sub(heard) >= LONGEST_SILENCE { return .Cut { code: QUIET, had: unpack_part(move all, encoding) } }
+                if died(up, mut pulse) is .Some(code) { return .Cut { code, had: unpack_part(move all, encoding) } }
                 keep_alive(job, mut out, plan, mut told)
                 if out.gone { return .Gone }
             },
             .End => return .All(unpack_answer(move all, encoding) catch { Garbled {} => return .Cut { code: BAD_ENCODING, had: [] } }),
             .ClientGone => return .Gone,
-            .Failed(code) => return .Cut { code, had: std.bytes.Bytes.into_vec(move all) },
+            .Failed(code) => return .Cut { code, had: unpack_part(move all, encoding) },
         }
     }
 }
@@ -1063,21 +1063,49 @@ priv fn unpack_answer(move all: std.bytes.Bytes, encoding: str) -> Vec<u8> fails
     std.bytes.Bytes.into_vec(move all)
 }
 
+/// As much of an answer that broke off as can be read. All of what counts may have come already.
+fn unpack_part(move all: std.bytes.Bytes, encoding: str) -> Vec<u8> needs { Zlib } {
+    let raw = all.view_of()
+    let said: str = if gzip_magic(raw) { "gzip" } else if zstd_magic(raw) { "zstd" } else { encoding.clone() }
+    let .Some(un) = Unpacker.told(said) else { return [] }
+    defer un.close()
+    if !un.knows() { return std.bytes.Bytes.into_vec(move all) }
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < raw.len() && out.len() <= LONGEST_WHOLE {
+        let end = std.num.min(at + 16_384, raw.len())
+        out.append_cloned(un.take(raw[at..end]) catch { Garbled {} => break })
+        at = end
+    }
+    if out.len() > LONGEST_WHOLE { [] } else { out }
+}
+
 /// Providers sometimes omit Content-Encoding. Wait only for as much of the
 /// signature as could still be gzip or zstd. Plain streams need no decoder.
 pub struct Unpacker {
     pub plain: bool = false
     priv first: Vec<u8> = []
-    priv gzip: Vec<std.compress.gzip.Decoder> = []
+    /// For gzip and deflate.
+    priv zlib: Vec<Deflate> = []
     priv zstd: Vec<std.compress.zstd.Decoder> = []
 }
-pub fn Unpacker.take(mut u: Unpacker, chunk: [u8]) -> Vec<u8> fails { Garbled } {
-    if u.plain { return chunk.to_vec() }
-    let out: Vec<u8> = []
-    if u.gzip.len() != 0 {
-        let _ = u.gzip[0].push_bounded(chunk, 0, mut out) catch { _ => fail Garbled {} }
-        return out
+/// For an answer that says how it's packed. `.None` for a way this proxy never offered.
+fn Unpacker.told(encoding: str) -> Option<Unpacker> {
+    match std.text.ascii_lower_str(encoding) {
+        "" | "identity" => .Some(Unpacker {}),
+        "gzip" | "x-gzip" => .Some(Unpacker { zlib: [Deflate { gzip: true }] }),
+        "deflate" => .Some(Unpacker { zlib: [Deflate {}] }),
+        "zstd" => .Some(Unpacker { zstd: [std.compress.zstd.Decoder.new()] }),
+        _ => .None,
     }
+}
+pub fn Unpacker.close(u: Unpacker) needs { Zlib } { for z in u.zlib { z.close() } }
+/// Whether it's known by now how the answer is packed.
+priv fn Unpacker.knows(u: Unpacker) -> bool { u.plain || u.zlib.len() > 0 || u.zstd.len() > 0 }
+pub fn Unpacker.take(mut u: Unpacker, chunk: [u8]) -> Vec<u8> needs { Zlib } fails { Garbled } {
+    if u.plain { return chunk.to_vec() }
+    if u.zlib.len() != 0 { return u.zlib[0].take(chunk)? }
+    let out: Vec<u8> = []
     if u.zstd.len() != 0 {
         u.zstd[0].push(chunk, mut out) catch { _ => fail Garbled {} }
         return out
@@ -1087,14 +1115,14 @@ pub fn Unpacker.take(mut u: Unpacker, chunk: [u8]) -> Vec<u8> fails { Garbled } 
     if u.first[0] == 0x1f && u.first.len() < 2 { return [] }
     if u.first.len() < 4 && u.first[0] == 0x28 && (u.first.len() < 2 || u.first[1] == 0xb5) && (u.first.len() < 3 || u.first[2] == 0x2f) { return [] }
     let all = std.mem.take(mut u.first)
-    if gzip_magic(all) { u.gzip.push(std.compress.gzip.Decoder.new()) }
+    if gzip_magic(all) { u.zlib.push(Deflate { gzip: true }) }
     else if zstd_magic(all) { u.zstd.push(std.compress.zstd.Decoder.new()) }
     else { u.plain = true; return all }
     u.take(all)?
 }
 pub fn Unpacker.finish(mut u: Unpacker) -> Vec<u8> fails { Garbled } {
     let out: Vec<u8> = []
-    if u.gzip.len() > 0 { let _ = u.gzip[0].finish(mut out) catch { _ => fail Garbled {} } }
+    if u.zlib.len() > 0 { if !u.zlib[0].ended { fail Garbled {} } }
     else if u.zstd.len() > 0 { let _ = u.zstd[0].finish_reuse(mut out) catch { _ => fail Garbled {} } }
     else { return std.mem.take(mut u.first) }
     out
@@ -1102,21 +1130,13 @@ pub fn Unpacker.finish(mut u: Unpacker) -> Vec<u8> fails { Garbled } {
 
 /// Passes on what comes until the answer or the connection is over. What is left in `last` is for the client too: the
 /// end of its answer, which the caller sends along with it.
-fn pump(up: pipe.Upstream, mut flow: Flow, job: Job, headers: Vec<(str, str)>, shown: str, mut out: Out, plan: Plan, mut told: u64, mut last: std.bytes.Bytes) -> Ending needs { Listening, Desk, Zlib } {
+fn pump(up: pipe.Upstream, mut flow: Flow, job: Job, headers: Vec<(str, str)>, shown: str, mut out: Out, plan: Plan, mut told: u64, mut last: std.bytes.Bytes, packed: str = "") -> Ending needs { Listening, Desk, Zlib } {
     let heard = std.sys.Clock.now()
     let buf: [u8; 8_192] = [0; 8_192]
     let text = std.bytes.Bytes.new()
-    let un = Unpacker {}
-    let encoding = std.text.ascii_lower_str(value_of(headers, "Content-Encoding"))
-    let deflate = encoding == "deflate"
-    let sniff = encoding == "" || encoding == "identity"
-    if !sniff && !deflate {
-        if encoding == "gzip" || encoding == "x-gzip" { un.gzip.push(std.compress.gzip.Decoder.new()) }
-        else if encoding == "zstd" { un.zstd.push(std.compress.zstd.Decoder.new()) }
-        else { return .Broke(BAD_ENCODING) }
-    }
-    let z = Deflate {}
-    defer z.close()
+    let .Some(un) = Unpacker.told(packed) else { return .Broke(BAD_ENCODING) }
+    defer un.close()
+    let sniff = !un.knows()
     let pulse = pipe.Pulse.of_answer()
     loop {
         match up.pull(out.fd, 250, mut buf) {
@@ -1127,8 +1147,7 @@ fn pump(up: pipe.Upstream, mut flow: Flow, job: Job, headers: Vec<(str, str)>, s
                 // Feed it straight from the read buffer, just like every later chunk.
                 if sniff { sniff = false; un.plain = buf[0] != 0x1f && buf[0] != 0x28 }
                 let more = if un.plain { flow.feed(buf[0..n], gateway.seam.seconds(gateway.seam.now_ns()), mut text) } else {
-                    let got = if deflate { z.take(buf[0..n]) catch { Garbled {} => return .Broke(18) } }
-                        else { un.take(buf[0..n]) catch { Garbled {} => return .Broke(18) } }
+                    let got = un.take(buf[0..n]) catch { Garbled {} => return .Broke(18) }
                     got.len() == 0 || flow.feed(got, gateway.seam.seconds(gateway.seam.now_ns()), mut text)
                 }
                 flow.settle()
@@ -1144,7 +1163,6 @@ fn pump(up: pipe.Upstream, mut flow: Flow, job: Job, headers: Vec<(str, str)>, s
                 if out.gone { return .Left }
             },
             .End => {
-                if deflate && !z.ended { return .Broke(18) }
                 let got = un.finish() catch { Garbled {} => return .Broke(18) }
                 if got.len() > 0 {
                     text.clear()
@@ -1196,7 +1214,7 @@ fn stream(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, 
     else { Flow.new(made.lane, job.headers, job.body, job.model) }
     flow.recalled = made.recalled.clone()
     let last = std.bytes.Bytes.new()
-    let how = pump(up, mut flow, job, headers, send.shown, mut out, plan, mut told, mut last)
+    let how = pump(up, mut flow, job, headers, send.shown, mut out, plan, mut told, mut last, value_of(headers, "Content-Encoding"))
     // The client has what there is of this part, or gets it now; then its connection is made ready for the next request.
     let over = how is .Over
     if over && flow.lane is .Google { finish_reading(up) }
@@ -1227,7 +1245,7 @@ fn stream(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, 
                 .Broke(LOST) => { how = .Broke(LOST); break },
                 .Broke(code) => { missing = .Some(router.failure.Failure { text: "Post \"${made.url.split("?")[0]}\": ${wire_words(code, false, more.error())}" }); break },
             }
-            if status >= 200 && status <= 299 { how = pump(more, mut flow, job, headers, send.shown, mut out, plan, mut told, mut last); if how is .Over { finish_reading(more) }; break }
+            if status >= 200 && status <= 299 { how = pump(more, mut flow, job, headers, send.shown, mut out, plan, mut told, mut last, value_of(more.headers(), "Content-Encoding")); if how is .Over { finish_reading(more) }; break }
             let refusal = more.headers()
             let body: Vec<u8> = []
             match read_all(more, job, mut out, plan, mut told, value_of(refusal, "Content-Encoding")) {

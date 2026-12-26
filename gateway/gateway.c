@@ -4,11 +4,12 @@
 #include <limits.h>
 #include <zlib.h>
 
-// Blood 0.0.21 has no incremental DEFLATE decoder. Keep zlib's window between
-// events, whether the provider sent an RFC 1950 wrapper or bare DEFLATE.
+// Blood 0.0.21 has no DEFLATE decoder that gives out what has come so far: its gzip.Decoder keeps
+// everything back until there's much more, so that a stream's events would come out in one lump at its end. Keep zlib's
+// window between events. `wrapped`: 0 for bare DEFLATE, 1 for an RFC 1950 wrapper, 2 for gzip.
 uint64_t bp_inflater(int32_t wrapped) {
     z_stream *z = calloc(1, sizeof *z);
-    if (!z || inflateInit2(z, wrapped ? MAX_WBITS : -MAX_WBITS) != Z_OK) {
+    if (!z || inflateInit2(z, wrapped == 2 ? MAX_WBITS + 16 : wrapped ? MAX_WBITS : -MAX_WBITS) != Z_OK) {
         free(z);
         return 0;
     }

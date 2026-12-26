@@ -1046,17 +1046,18 @@ def far_off_log_cursor(p):
     logs = p.dir / "auth/logs"
     logs.mkdir(exist_ok=True)
     main = logs / "main.log"
-    # Both still write of their start: what came of the model lists, for one. On a busy machine that takes a while.
-    seen, since = None, time.time()
-    while time.time() - since < 1.5:
-        now = main.stat().st_size if main.exists() else 0
-        if now != seen: seen, since = now, time.time()
-        time.sleep(0.05)
+    def quiet(secs):
+        seen, since = None, time.time()
+        while time.time() - since < secs:
+            now = main.stat().st_size if main.exists() else 0
+            if now != seen: seen, since = now, time.time()
+            time.sleep(0.02)
+    quiet(1.5)   # both still write of their start: what came of the model lists, for one
     main.unlink(missing_ok=True)
     (logs / "main.log.1").write_text("older\n")
     out = []
     for value in (0, -1, 2**63 - 1, -2**63, 1e300, "NaN"):
-        main.write_text("")  # The previous poll can itself have written a line.
+        quiet(0.4); main.write_text("")  # The previous poll can itself have written a line, a moment after its answer.
         cursor = dict(v=1, file="main.log", offset=0, size=0, modTime=value, fingerprint="unknown")
         raw = base64.urlsafe_b64encode(json.dumps(cursor).encode()).decode().rstrip("=")
         page = p.call("GET", "/v8/management/observability/logs?cursor=" + raw, headers=ADMIN)
@@ -1138,6 +1139,15 @@ def claude_torn(p):
 @scene(logins=(("claude-a", "claude"),), only=("client",))
 def claude_packed_without_a_word(p):
     p.world.push(CLAUDE, ("raw", gzip.compress(as_stream(claude_events("claude-opus-5-6"))), "text/event-stream")); return [claude(p)]
+# Each part of an answer says for itself how it's packed, and one that breaks off after its end still counts.
+@scene(logins=(("google-a", "antigravity"),))
+def google_parts_packed_each_in_its_way(p):
+    raw = lambda t, sig, pack: ("raw", (gzip.compress if pack else bytes)(events_of(google_part(t, "CONTINUATION", sig))[1]), "text/event-stream", {"Content-Encoding": "gzip"} if pack else {})
+    p.world.push_google(raw("part one, ", "more", True), raw("part two, ", "yet more", False)); first = gemini_chat(p, True)
+    p.world.push_google(raw("part one, ", "more", False), raw("part two, ", "yet more", True)); return [first, gemini_chat(p, True)]
+@scene(logins=(("codex-a", "codex"),))
+def codex_packed_and_cut_after_its_end(p):
+    p.world.push(CODEX, ("torn", gzip.compress(as_stream(codex_events("gpt-6.1-sol"))))); return [codex_whole_answer(p), codex_whole_answer(p)]
 @scene(logins=(("claude-a", "claude"),), only=("client",))
 def packed_streams(p):
     from compression import zstd
