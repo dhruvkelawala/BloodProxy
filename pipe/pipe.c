@@ -682,9 +682,13 @@ int32_t bp_pulse(uint64_t h, int64_t *out, size_t n) {
     if (getsockopt(u->fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &t, &size) || getsockopt(u->fd, SOL_SOCKET, SO_NWRITE, &left, &small)) return 0;
     out[0] = (int64_t)t.tcpi_rxbytes; out[2] = (int64_t)t.tcpi_txbytes;
 #else
-    struct tcp_info t = {0}; socklen_t size = sizeof t;
-    if (getsockopt(u->fd, IPPROTO_TCP, TCP_INFO, &t, &size) || ioctl(u->fd, TIOCOUTQ, &left)) return 0;
-    out[0] = (int64_t)t.tcpi_bytes_received; out[2] = (int64_t)t.tcpi_bytes_sent;
+    // Older system headers end their `struct tcp_info` before these two. The kernel only ever adds to its end, so they are
+    // where linux/tcp.h has them, and an older kernel that doesn't know the second (before 4.19) says so by a shorter answer.
+    enum { BYTES_RECEIVED = 128, BYTES_SENT = 200 };
+    uint8_t t[BYTES_SENT + 8] = {0}; socklen_t size = sizeof t; uint64_t came, went;
+    if (getsockopt(u->fd, IPPROTO_TCP, TCP_INFO, t, &size) || size < sizeof t || ioctl(u->fd, TIOCOUTQ, &left)) return 0;
+    memcpy(&came, t + BYTES_RECEIVED, 8); memcpy(&went, t + BYTES_SENT, 8);
+    out[0] = (int64_t)came; out[2] = (int64_t)went;
 #endif
     out[1] = left; out[3] = u->out >= u->body_n;
     return 1;
