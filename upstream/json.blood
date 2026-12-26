@@ -771,6 +771,46 @@ pub fn Doc.delete(mut d: Doc, path: str) -> bool {
     false
 }
 
+/// Makes edits that nothing is asked in between, and finds the values again once, after the last of them.
+fn Doc.batch(mut d: Doc, edits: |mut Doc| -> ()) {
+    let had = d.index.valid
+    d.index = empty_index()
+    edits(mut d)
+    index_again(mut d, had)
+}
+
+/// `Doc.put_raw` for each path and its JSON text, in order. A long conversation can need one for every message, and
+/// where all of them are in place of something, the text is written anew once and not once for each.
+fn Doc.put_raw_each(mut d: Doc, edits: Vec<(str, std.bytes.Bytes)>) {
+    if edits.len() == 0 { return }
+    let spots: Vec<(u64, u64, u64)> = []
+    if d.index.valid { for i in 0..edits.len() { if d.index.place(d.text.view_of(), parts(edits[i].0)) is .Some((from, to)) { spots.push((from, to, i)) } } }
+    spots.sort_by({ a, b => a.0.cmp(b.0) })
+    // One inside another, or the same one twice, depends on which comes first.
+    let apart = spots.len() == edits.len()
+    for i in 1..std.num.max(spots.len(), 1) { if spots[i].0 < spots[i - 1].1 { apart = false } }
+    if !apart { Doc.batch(mut d) { mut d => for e in edits { let _ = Doc.put_raw(mut d, e.0, e.1) } }; return }
+    let out = std.bytes.Bytes.with_capacity(d.text.len() + 64)
+    let at: u64 = 0
+    for s in spots { out.push_bytes(d.text.view_range(at, s.0)); out.push_bytes(edits[s.2].1); at = s.1 }
+    out.push_bytes(d.text.view_range(at, d.text.len()))
+    d.text = move out
+    index_again(mut d, true)
+}
+
+/// `Doc.put` for each path and its text, in order.
+fn Doc.put_each(mut d: Doc, edits: Vec<(str, str)>) {
+    let raw: Vec<(str, std.bytes.Bytes)> = []
+    for e in edits { let b = std.bytes.Bytes.with_capacity(e.1.len() + 2); push_set_string(mut b, e.1); raw.push((e.0.clone(), b)) }
+    Doc.put_raw_each(mut d, raw)
+}
+
+/// `Doc.delete` for each path, in order.
+fn Doc.delete_each(mut d: Doc, paths: Vec<str>) {
+    if paths.len() == 0 { return }
+    Doc.batch(mut d) { mut d => for p in paths { let _ = Doc.delete(mut d, p) } }
+}
+
 /// `[a,b,c]` from the text of each element.
 pub fn array_of(items: Vec<Json>) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()

@@ -161,13 +161,13 @@ priv fn limit_marks(mut d: Doc, most: u64) {
     for p in lists[2] { doomed.push(p.clone()) }
     for part in [SYSTEM, TOOLS] { let l = lists[part.to_u64()].len(); if l > 0 { doomed.push(lists[part.to_u64()][l - 1].clone()) } }
     for p in lists[3] { doomed.push(p.clone()) }
-    for i in 0..excess { let _ = Doc.delete(mut d, doomed[i]) }
+    Doc.batch(mut d) { mut d => for i in 0..excess { let _ = Doc.delete(mut d, doomed[i]) } }
 }
 
 priv fn drop_ttls(mut d: Doc) {
     let gone: Vec<str> = []
     for m in marks(d.view()) { if m.value.is_object() && m.value.get("ttl").exists() { gone.push("${mark_path(m.part, m.i, m.j)}.ttl") } }
-    for p in gone { let _ = Doc.delete(mut d, p) }
+    Doc.delete_each(mut d, gone)
 }
 
 /// Which lifetimes the marks name out loud: five minutes, one hour.
@@ -210,7 +210,7 @@ priv fn hour_ttls(mut d: Doc, all: bool) {
         made.push("}")
         edits.push((mark_path(m.part, m.i, m.j), made))
     }
-    for e in edits { let _ = Doc.put_raw(mut d, e.0, e.1) }
+    if edits.len() > 0 { Doc.batch(mut d) { mut d => for e in edits { let _ = Doc.put_raw(mut d, e.0, e.1) } } }
 }
 
 /// After a five-minute mark Claude refuses a one-hour one, so later ones fall back to the default.
@@ -223,7 +223,7 @@ priv fn order_ttls(mut d: Doc) {
         if !(t.is_text() && t.is("1h")) { five = true; continue }
         if five { gone.push("${mark_path(m.part, m.i, m.j)}.ttl") }
     }
-    for p in gone { let _ = Doc.delete(mut d, p) }
+    Doc.delete_each(mut d, gone)
 }
 
 /// A `global` scope is only valid when every earlier mark is global too.
@@ -235,7 +235,7 @@ priv fn order_scopes(mut d: Doc) {
         if !m.value.get("scope").is("global") { narrower = true; continue }
         if narrower { gone.push("${mark_path(m.part, m.i, m.j)}.scope") }
     }
-    for p in gone { let _ = Doc.delete(mut d, p) }
+    Doc.delete_each(mut d, gone)
 }
 
 priv fn blank(v: Json) -> bool { trim(v.text()) == "" }
@@ -370,7 +370,7 @@ priv fn add_marks(mut d: Doc) {
             if free && markable_block(turns[i]) is .Some(j) { edits.push(("messages.$i.content.$j.cache_control", EPHEMERAL)) }
         }
     }
-    for e in edits { let _ = Doc.put_raw(mut d, e.0, e.1) }
+    if edits.len() > 0 { Doc.batch(mut d) { mut d => for e in edits { let _ = Doc.put_raw(mut d, e.0, e.1) } } }
 }
 
 const SERVER_TOOLS: [str; 10] = ["advisor_", "agent_toolset_", "bash_", "code_execution_", "computer_", "memory_", "text_editor_", "tool_search_tool_", "web_fetch_", "web_search_"]
@@ -464,8 +464,11 @@ priv fn other_like(n: str) -> bool {
 }
 
 priv fn drop_blocks(mut d: Doc, gone: Vec<(u64, u64)>, whole: Vec<u64>) {
-    for k in 0..gone.len() { let g = gone[gone.len() - 1 - k]; let _ = Doc.delete(mut d, "messages.${g.0}.content.${g.1}") }
-    for k in 0..whole.len() { let _ = Doc.delete(mut d, "messages.${whole[whole.len() - 1 - k]}") }
+    if gone.len() + whole.len() == 0 { return }
+    Doc.batch(mut d) { mut d =>
+        for k in 0..gone.len() { let g = gone[gone.len() - 1 - k]; let _ = Doc.delete(mut d, "messages.${g.0}.content.${g.1}") }
+        for k in 0..whole.len() { let _ = Doc.delete(mut d, "messages.${whole[whole.len() - 1 - k]}") }
+    }
 }
 
 /// Turns commentary that a Codex model's answer was relayed as back into plain text. The marker is the
@@ -488,12 +491,12 @@ priv fn restore_commentary(mut d: Doc) {
         }
         if lost.len() > 0 && lost.len() == blocks.len() { whole.push(i) } else { for l in lost { gone.push(l) } }
     }
-    for p in text_paths {
+    if text_paths.len() > 0 { Doc.batch(mut d) { mut d => for p in text_paths {
         let _ = Doc.put(mut d, "${p.0}.type", "text")
         let _ = Doc.delete(mut d, "${p.0}.thinking")
         let _ = Doc.delete(mut d, "${p.0}.signature")
         let _ = Doc.put(mut d, "${p.0}.text", p.1)
-    }
+    } } }
     drop_blocks(mut d, gone, whole)
 }
 
@@ -523,12 +526,12 @@ priv fn drop_foreign_thinking(mut d: Doc) {
         }
         if lost.len() > 0 && lost.len() == blocks.len() { whole.push(i) } else { for l in lost { gone.push(l) } }
     }
-    for p in notes {
+    if notes.len() > 0 { Doc.batch(mut d) { mut d => for p in notes {
         for f in ["signature", "thoughtSignature", "thought_signature", "extra_content.google.thought_signature", "model"] { let _ = Doc.delete(mut d, "$p.$f") }
         drop_empty(mut d, "$p.extra_content.google")
         drop_empty(mut d, "$p.extra_content")
-    }
-    for r in resign { let _ = Doc.put(mut d, r.0, r.1) }
+    } } }
+    Doc.put_each(mut d, resign)
     drop_blocks(mut d, gone, whole)
 }
 
@@ -549,8 +552,8 @@ priv fn fix_tools(mut d: Doc) {
             if suffix is .Some(_) && trim(name) != "" { renamed.push(("tools.$i.model", trim(name))) }
         }
     }
-    for p in gone { let _ = Doc.delete(mut d, p) }
-    for r in renamed { let _ = Doc.put(mut d, r.0, r.1) }
+    Doc.delete_each(mut d, gone)
+    Doc.put_each(mut d, renamed)
 }
 
 priv fn portable_id(id: str) -> bool {
