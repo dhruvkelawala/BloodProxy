@@ -43,8 +43,11 @@ priv struct Note { raw: std.bytes.Bytes, part: Option<i64> }
 @derive(Copy)
 priv struct Start { part: i64, at: i64, held: bool }
 
-@derive(Copy)
-priv struct Call { index: i64, sent: bool = false, patch: bool, begun: bool = false, closed: bool = false, done: bool = false }
+/// Keep the provider's bytes before escaping a patch or adding its JSON wrapper.
+priv struct Call {
+    index: i64, arguments: str = "", id: str = "", name: str = "",
+    announced: bool = false, patch: bool = false, begun: bool = false, closed: bool = false, done: bool = false,
+}
 
 /// Turns Codex's events into chat chunks.
 priv struct ChatFromCodex {
@@ -55,6 +58,7 @@ priv struct ChatFromCodex {
     created: i64 = 0,
     model: str,
     calls: Vec<Call>,
+    broken: bool = false,
     call_keys: Map<str, u64>,
     said: Vec<Said>,
     open: Vec<u64>,
@@ -428,24 +432,65 @@ priv fn finish_message(mut s: ChatFromCodex, e: Json, item: Json, mut out: Vec<s
     show_queued(mut s, e, mut out)
 }
 
-priv fn find_call(s: ChatFromCodex, e: Json, item: Json) -> Option<u64> {
-    for id in [e.get("item_id").text(), item.get("id").text()] { if id != "" && s.call_keys.lookup("item:$id") is .Some(x) { return .Some(x) } }
-    if e.get("output_index").exists() && s.call_keys.lookup("output:${text_of(e.get("output_index").raw)}") is .Some(x) { return .Some(x) }
-    if s.calls.len() == 0 { .None } else { .Some(s.calls.len() - 1) }
-}
-
-priv fn add_call(mut s: ChatFromCodex, e: Json, item: Json) -> u64 {
+/// Only an event with no keys can belong to the latest call by default. Remember
+/// all aliases as they arrive, including the call id when there is no item id.
+priv fn chat_call(mut s: ChatFromCodex, e: Json, item: Json, place: Option<u64>) -> u64 {
+    let keys = waited_keys(e, item)
+    if place is .Some(i) { keys.push("output:$i") }
     let at = s.calls.len()
-    s.calls.push(Call { index: at.to_i64(), patch: is_patch_call(s.tools, item) })
-    for id in [e.get("item_id").text(), item.get("id").text()] { if id != "" { s.call_keys.insert("item:$id", at) } }
-    if e.get("output_index").exists() { s.call_keys.insert("output:${text_of(e.get("output_index").raw)}", at) }
+    for k in keys {
+        if s.call_keys.lookup(k) is .Some(x) {
+            if at != s.calls.len() && at != x { s.broken = true }
+            at = x
+        }
+    }
+    if keys.len() == 0 && at > 0 && !e.get("type").is("response.output_item.added") && !s.calls[at - 1].done { at -= 1 }
+    if at == s.calls.len() { s.calls.push(Call { index: at.to_i64() }) }
+    for k in keys { s.call_keys.insert(k.clone(), at) }
     at
 }
 
-priv fn close_patch(mut c: Call, input: str) -> str {
-    if c.closed { return "" }
-    c.closed = true
-    if c.begun { "\"}" } else { wrap_patch(input) }
+/// A final value can only add to the prefix already sent. starts_with also
+/// proves that the byte offset is a character boundary in the final value.
+priv fn missing(prefix: str, full: str) -> Option<str> {
+    if full.starts_with(prefix) { .Some(full[prefix.len()..].clone()) } else { .None }
+}
+
+priv fn finish_call(mut s: ChatFromCodex, e: Json, item: Json, place: Option<u64>, mut out: Vec<str>) -> u64 {
+    let at = chat_call(mut s, e, item, place)
+    let first = !s.calls[at].announced
+    if item.exists() {
+        let id = item.get("call_id").text()
+        let name = item.get("name").text()
+        if first {
+            s.calls[at].id = id
+            s.calls[at].name = name
+            s.calls[at].patch = is_patch_call(s.tools, item)
+            s.calls[at].announced = true
+        } else if (id != "" && id != s.calls[at].id) || (name != "" && name != s.calls[at].name) { s.broken = true; return at }
+        s.calls[at].done = !e.get("type").is("response.output_item.added")
+    }
+    let source = if item.exists() { item } else { e }
+    let field = if source.get("type").is("custom_tool_call") || source.get("type").is("response.custom_tool_call_input.done") { "input" } else { "arguments" }
+    let text: str = ""
+    if source.get(field).is_text() && !e.get("type").is("response.output_item.added") {
+        let .Some(tail) = missing(s.calls[at].arguments, source.get(field).text()) else { s.broken = true; return at }
+        s.calls[at].arguments.push(tail)
+        text = tail
+    }
+    if !s.calls[at].announced { return at }
+    if first { text = s.calls[at].arguments.clone() }
+    if s.calls[at].patch && !e.get("type").is("response.output_item.added") {
+        if s.calls[at].closed {
+            if text != "" { s.broken = true }
+            return at
+        }
+        s.calls[at].closed = true
+        text = if s.calls[at].begun { "${patch_piece(text)}\"}" } else { wrap_patch(text) }
+    }
+    if first { out.push(call_chunk(s, e, at, item, text)) }
+    else if text != "" { out.push(arguments_chunk(s, e, at, text)) }
+    at
 }
 
 priv fn call_input(item: Json) -> str { item.get(if item.get("type").is("custom_tool_call") { "input" } else { "arguments" }).text() }
@@ -601,6 +646,15 @@ priv fn chat_event(mut s: ChatFromCodex, event: [u8], mut out: Vec<str>) {
         "response.image_generation_call.partial_image" => show_image(mut s, e, e.get("item_id").text(), e.get("output_format").text(), e.get("partial_image_b64").text(), mut out),
         "response.completed" | "response.incomplete" => {
             show_rest(mut s, e, mut out)
+            let items = e.get("response.output").items()
+            let next: u64 = 0
+            for i in 0..items.len() {
+                if !is_call(items[i]) { continue }
+                let at = finish_call(mut s, e, items[i], .Some(i), mut out)
+                if at < next { s.broken = true }
+                next = at + 1
+            }
+            if s.calls.any({ c => !c.announced }) { s.broken = true }
             let native: str = if kind == "response.incomplete" { e.get("response.incomplete_details.reason").text() } else if s.calls.len() > 0 { "tool_calls" } else { "stop" }
             let d = chunk_with_usage(s, e)
             let _ = d.put("choices.0.finish_reason", if kind == "response.incomplete" { why_incomplete(native) } else { native.clone() })
@@ -610,45 +664,26 @@ priv fn chat_event(mut s: ChatFromCodex, event: [u8], mut out: Vec<str>) {
         "response.output_item.added" => {
             if item.get("type").is("message") { start_message(mut s, e, item, mut out); return }
             if !is_call(item) { return }
-            let at = add_call(mut s, e, item)
-            out.push(call_chunk(s, e, at, item, ""))
+            let _ = finish_call(mut s, e, item, .None, mut out)
         }
         "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
             let text = e.get("delta").text()
-            let .Some(at) = find_call(s, e, json("")) else { return }
-            if s.calls[at].done || text == "" { return }
-            s.calls[at].sent = true
+            if text == "" { return }
+            let at = chat_call(mut s, e, json(""), .None)
+            if s.calls[at].done || s.calls[at].closed { s.broken = true; return }
+            s.calls[at].arguments.push(text)
+            if !s.calls[at].announced { return }
             if s.calls[at].patch { text = patch_piece(text); if !s.calls[at].begun { text = "{\"input\":\"$text"; s.calls[at].begun = true } }
             out.push(arguments_chunk(s, e, at, text))
         }
         "response.function_call_arguments.done" | "response.custom_tool_call_input.done" => {
-            let .Some(at) = find_call(s, e, json("")) else { return }
-            if s.calls[at].done || s.calls[at].closed || (s.calls[at].sent && !s.calls[at].patch) { return }
-            s.calls[at].sent = true
-            let text = e.get(if kind == "response.custom_tool_call_input.done" { "input" } else { "arguments" }).text()
-            if s.calls[at].patch { text = close_patch(mut s.calls[at], text) }
-            if text != "" { out.push(arguments_chunk(s, e, at, text)) }
+            let _ = finish_call(mut s, e, json(""), .None, mut out)
         }
         "response.output_item.done" => {
             if !item.exists() { return }
             if item.get("type").is("message") { finish_message(mut s, e, item, mut out); return }
             if item.get("type").is("image_generation_call") { show_image(mut s, e, item.get("id").text(), item.get("output_format").text(), item.get("result").text(), mut out); return }
-            if !is_call(item) { return }
-            let text = call_input(item)
-            let .Some(at) = find_call(s, e, item) else {
-                let at = add_call(mut s, e, item)
-                s.calls[at].sent = true
-                s.calls[at].done = true
-                if s.calls[at].patch { text = close_patch(mut s.calls[at], text) }
-                out.push(call_chunk(s, e, at, item, text))
-                return
-            }
-            if s.calls[at].done { return }
-            s.calls[at].done = true
-            if s.calls[at].sent && (!s.calls[at].patch || s.calls[at].closed) { return }
-            s.calls[at].sent = true
-            if s.calls[at].patch { text = close_patch(mut s.calls[at], text) }
-            if text != "" { out.push(arguments_chunk(s, e, at, text)) }
+            if is_call(item) { let _ = finish_call(mut s, e, item, .None, mut out) }
         }
         _ => {}
     }
@@ -683,6 +718,7 @@ priv fn chat_line(mut s: CodexChatStream, line: [u8], now: i64, mut out: std.byt
         .Event(e) => chat_event(mut s.chat, e, mut chunks),
         .Last(e) => { last = true; let r = json(e).get("response"); s.usage = responses_usage(r.get("usage")); let m = trim(r.get("model").text()); if m != "" { s.model = m }; chat_event(mut s.chat, e, mut chunks) }
     }
+    if s.chat.broken { s.closed = true; s.failure = end_chat(s.sent, .Some(Failure { status: 502, text: MALFORMED }), mut out); return }
     for c in chunks { if !put_chunk(mut s.sent, c, mut out) { s.closed = true } }
     s.started = s.sent.started
     if last { s.closed = true; s.failure = end_chat(s.sent, .None, mut out) }

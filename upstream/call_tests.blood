@@ -1,0 +1,83 @@
+/// Compare the calls as the client reassembles them, including their order.
+namespace upstream
+
+priv fn call_events(events: Vec<str>, items: Vec<str>) -> str {
+    let s: str = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\n"
+    for e in events { s.push("data: $e\n\n") }
+    s.push("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":${joined(items)}}}\n\n")
+    s
+}
+
+priv fn calls_seen(which: u64, data: str) -> Vec<(str, str)> {
+    let seen = run_through(which, data, [])
+    let calls: Vec<(str, str)> = []
+    if seen.failure != "" || ended_as(which, seen.text) != "finished" { return [] }
+    for line in read_as_client(seen.text) {
+        let e = json(line)
+        if which == 4 {
+            for c in e.get("choices.0.delta.tool_calls").items() {
+                if c.get("id").exists() { calls.push((c.get("id").text(), "")) }
+                let i = c.get("index").int()
+                if i < 0 || i.to_u64() >= calls.len() { return [] }
+                calls[i.to_u64()].1.push(c.get("function.arguments").text())
+            }
+        } else {
+            if e.get("content_block.type").is("tool_use") { calls.push((e.get("content_block.id").text(), "")) }
+            if e.get("delta.type").is("input_json_delta") && calls.len() > 0 { calls[calls.len() - 1].1.push(e.get("delta.partial_json").text()) }
+        }
+    }
+    calls
+}
+
+priv fn final_call(i: u64, args: str) -> str {
+    "{\"type\":\"function_call\",\"id\":\"fc_$i\",\"call_id\":\"call_$i\",\"name\":\"shell\",\"arguments\":${quoted(args, true)}}"
+}
+
+test "a second finished Codex call has its own index even without an added event" {
+    let a = final_call(0, "{}")
+    let b = final_call(1, "{\"b\":1}")
+    let data = call_events([
+        "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":$a}",
+        "{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":$b}",
+    ], [a, b])
+    for which in [5u64, 4u64] { assert calls_seen(which, data) == [("call_0", "{}"), ("call_1", "{\"b\":1}")] }
+}
+
+priv fn partial_call(full: str, until: u64) -> str {
+    let item = final_call(0, full)
+    let events: Vec<str> = [
+        "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":${final_call(0, "")}}",
+        "{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_0\",\"delta\":\"{\"}",
+    ]
+    if until == 0 { events.push("{\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_0\",\"arguments\":${quoted(full, true)}}") }
+    if until <= 1 { events.push("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":$item}") }
+    call_events(events, [item])
+}
+
+test "Codex completes arguments once from arguments done, item done or response" {
+    let full = "{\"v\":\"漢\"}"
+    for which in [5u64, 4u64] { for until in 0..3u64 {
+        assert calls_seen(which, partial_call(full, until)) == [("call_0", full.clone())]
+    } }
+}
+
+test "contradictory Codex arguments cannot end a stream successfully" {
+    for which in [5u64, 4u64] { for until in 0..3u64 {
+        let seen = run_through(which, partial_call("[]", until), [])
+        assert seen.failure != "" && ended_as(which, seen.text) == "failed"
+    } }
+}
+
+test "interleaved Codex calls finish by call id and output position" {
+    let a = final_call(0, "{\"a\":1}")
+    let b = final_call(1, "{\"b\":2}")
+    let data = call_events([
+        "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":${final_call(0, "")}}",
+        "{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":${final_call(1, "")}}",
+        "{\"type\":\"response.function_call_arguments.delta\",\"call_id\":\"call_0\",\"delta\":\"{\\\"a\\\"\"}",
+        "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"delta\":\"{\\\"b\\\"\"}",
+        "{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":$b}",
+        "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":$a}",
+    ], [a, b])
+    for which in [4u64, 5u64] { assert calls_seen(which, data) == [("call_0", "{\"a\":1}"), ("call_1", "{\"b\":2}")] }
+}

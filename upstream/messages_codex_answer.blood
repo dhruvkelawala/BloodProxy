@@ -2,7 +2,7 @@
 namespace upstream
 
 /// A tool call as its events come in. Claude's events need one block at a time, so calls wait.
-priv struct Waited { id: str = "", name: str = "", block: i64 = -1, text: str = "", sent: u64 = 0, pieces: bool = false, announced: bool = false, started: bool = false, done: bool = false, closed: bool = false }
+priv struct Waited { id: str = "", name: str = "", block: i64 = -1, text: str = "", sent: u64 = 0, announced: bool = false, started: bool = false, done: bool = false, closed: bool = false }
 
 /// Turns Codex's events into Claude's.
 priv struct ClaudeFromCodex {
@@ -11,6 +11,7 @@ priv struct ClaudeFromCodex {
     guess: i64,
     block: i64 = 0,
     called: bool = false,
+    broken: bool = false,
     spoke: bool = false,
     /// The messages of this answer that have been passed on, by their ids and their places in it. `unnamed` is for
     /// words that came without either.
@@ -118,8 +119,13 @@ priv fn name_call(mut s: ClaudeFromCodex, at: u64, item: Json) {
     if item.get("name").text() != "" { s.calls[at].name = item.get("name").text() }
 }
 
-/// The whole arguments, which win only over pieces they continue.
-priv fn settle_arguments(mut c: Waited, text: str) { if text != "" && (!c.pieces || text.starts_with(c.text)) { c.text = text.clone() } }
+/// Once the block has closed, even a verified suffix can no longer be sent.
+priv fn settle_arguments(mut s: ClaudeFromCodex, at: u64, arguments: Json) {
+    if !arguments.is_text() { return }
+    let .Some(tail) = missing(s.calls[at].text, arguments.text()) else { s.broken = true; return }
+    if s.calls[at].closed && tail != "" { s.broken = true; return }
+    s.calls[at].text.push(tail)
+}
 
 priv fn send_arguments(mut s: ClaudeFromCodex, at: u64, mut out: std.bytes.Bytes) {
     let active = if s.active is .Some(a) { a == at } else { false }
@@ -192,7 +198,7 @@ priv fn last_calls(mut s: ClaudeFromCodex, r: Json, mut out: std.bytes.Bytes) {
         if r.get("output").is_array() { keys.push("output:$i") }
         let at = note_call(mut s, keys)
         name_call(mut s, at, it)
-        settle_arguments(mut s.calls[at], it.get("arguments").text())
+        settle_arguments(mut s, at, it.get("arguments"))
         s.calls[at].done = true
     }
     for q in s.queue { if s.calls[q].name == "" { s.calls[q].closed = true }; s.calls[q].done = true }
@@ -369,6 +375,7 @@ priv fn claude_event(mut s: ClaudeFromCodex, event: [u8], mut out: std.bytes.Byt
             last_calls(mut s, r, mut out)
             replay_later(mut s, mut out)
             close_blocks(mut s, mut out)
+            if s.broken { return }
             let d = doc("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}")
             let _ = d.put("delta.stop_reason", claude_stop(r, s.called))
             if r.get("stop_sequence").text() != "" { let _ = d.put_raw("delta.stop_sequence", r.get("stop_sequence").raw) }
@@ -422,7 +429,7 @@ priv fn claude_event(mut s: ClaudeFromCodex, event: [u8], mut out: std.bytes.Byt
                 let at = call_of(mut s, e, item)
                 name_call(mut s, at, item)
                 alias(mut s, at, waited_keys(e, item))
-                settle_arguments(mut s.calls[at], item.get("arguments").text())
+                settle_arguments(mut s, at, item.get("arguments"))
                 s.calls[at].done = true
                 send_calls(mut s, mut out)
             } else if kind == "reasoning" {
@@ -441,12 +448,13 @@ priv fn claude_event(mut s: ClaudeFromCodex, event: [u8], mut out: std.bytes.Byt
         "response.function_call_arguments.delta" => {
             let at = call_of(mut s, e, json(""))
             let text = e.get("delta").text()
-            if text != "" { s.calls[at].text.push(text); s.calls[at].pieces = true }
+            if s.calls[at].done && text != "" { s.broken = true; return }
+            s.calls[at].text.push(text)
             send_arguments(mut s, at, mut out)
         }
         "response.function_call_arguments.done" => {
             let at = call_of(mut s, e, json(""))
-            settle_arguments(mut s.calls[at], e.get("arguments").text())
+            settle_arguments(mut s, at, e.get("arguments"))
             send_arguments(mut s, at, mut out)
         }
         _ => {}
@@ -481,6 +489,7 @@ priv fn messages_line(mut s: CodexMessagesStream, line: [u8], now: i64, mut out:
         .Last(e) => { s.output = finished_output(e); let r = json(e).get("response"); s.usage = responses_usage(r.get("usage")); let m = trim(r.get("model").text()); if m != "" { s.model = m }; claude_event(mut s.made, e, mut out); s.closed = true }
     }
     if out.len() > before { s.started = true }
+    if s.made.broken { s.output = .None; end_messages(mut s, .Some(Failure { status: 502, text: MALFORMED }), mut out) }
 }
 
 /// Ends the stream, with an error event when it failed after it had started.
