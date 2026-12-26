@@ -17,6 +17,8 @@ all_scripts() { git ls-files '*.sh' | while read -r f; do head -1 "$f" | grep -q
 python() { git ls-files -z '*.py' | xargs -0 python3 -c 'import sys; [compile(open(f).read(), f, "exec") for f in sys.argv[1:]]'; }
 
 mkdir -p build
+# Blood 0.0.21 throws packages out of its own cache once that is over 10 GB, needed or not.
+step "packages" blood pkg fetch
 step "types and ownership" blood check
 # Optimised, as the proxy ships: unoptimised, the router's proofs come too close to Blood's 30 s a test.
 # One of core's tests runs only without it.
