@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""The keeper: updates, crashes and bad versions, with answers under way. Nobody may be cut off or refused."""
+import contextlib, http.client, json, os, re, shutil, signal, socket, subprocess, sys, threading, time
+
+import owner, pretend
+
+failed = []
+
+
+def check(what, ok, more=""):
+    print(("ok    " if ok else "WRONG ") + what + ("" if ok else f"  ({str(more)[:400]})"), flush=True)
+    if not ok: failed.append(what)
+
+
+class Slow(pretend.Claude):
+    """Takes `gap` seconds before each event."""
+    gap = 0.0
+
+    def stream(self, h, events, cut=False):
+        def spread():
+            for e in events:
+                time.sleep(self.gap)
+                yield e
+        super().stream(h, spread(), cut)
+
+
+class Kept:
+    def __init__(self, p, net, headers):
+        self.p, self.net, self.headers, self.bin = p, net, headers, p.dir / "proxy"
+        self.put(owner.BIN)
+        self.start()
+
+    def put(self, version):
+        """As an update does it: beside the old one first, and then in its place."""
+        shutil.copy2(version, self.p.dir / "next")
+        os.replace(self.p.dir / "next", self.bin)
+
+    def start(self):
+        with open(self.p.dir / "said", "ab") as out:
+            self.proc = subprocess.Popen([self.bin, "--keep", "--config", self.p.config], stdout=out, stderr=out, cwd=self.p.dir,
+                                         env={"HOME": str(self.p.dir), "TMPDIR": str(self.p.dir), "PATH": os.defpath})
+
+    def said(self): return (self.p.dir / "said").read_text(errors="replace")
+
+    def workers(self):
+        """The proxies on this config, but for the keeper."""
+        rows = [l.split(None, 1) for l in subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout.splitlines()]
+        return [int(pid) for pid, c in rows if c.startswith(f"{self.bin} --config")]
+
+    def update(self, says):
+        n = self.said().count(says)
+        self.proc.send_signal(signal.SIGHUP)
+        return owner.until(lambda: self.said().count(says) > n, 20)
+
+    def answer(self, port=None, timeout=30):
+        """One streamed answer on a connection of its own: whole, or what went wrong."""
+        try:
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port or self.p.port, timeout=timeout)) as c:
+                c.request("POST", "/v1/messages", json.dumps(pretend.message("x", True)), self.headers)
+                r = c.getresponse()
+                body = r.read()
+                return "whole" if r.status == 200 and b"message_stop" in body else f"{r.status} {body[-120:]}"
+        except (OSError, http.client.HTTPException) as e: return repr(e)
+
+    def later(self, *a):
+        """Begins an answer, and comes back once it's under way."""
+        got, n = [], len(self.net.work())
+        t = threading.Thread(target=lambda: got.append(self.answer(*a)))
+        t.start()
+        assert owner.until(lambda: len(self.net.work()) > n, 10)
+        return lambda: (t.join(40), got[0] if got else "nothing")[1]
+
+
+NEW, STAYS = "the new version serves now", "so the old one stays"
+
+
+def updates(k):
+    """Three updates with new and old connections busy all the while."""
+    k.net.gap = 0.15
+    end, tally, lock = time.monotonic() + 7, [], threading.Lock()
+
+    def note(x):
+        with lock: tally.append(x)
+
+    def ones():
+        while time.monotonic() < end: note(k.answer())
+
+    def same():
+        # A client keeps its connection as long as it's let, and asks on it again and again.
+        c = http.client.HTTPConnection("127.0.0.1", k.p.port, timeout=30)
+        while time.monotonic() < end:
+            try:
+                c.request("GET", "/v1/models", headers=k.headers)
+                r = c.getresponse()
+                r.read()
+                note("whole" if r.status == 200 else r.status)
+                time.sleep(0.003)
+            except (OSError, http.client.HTTPException) as e:
+                note("on a kept connection: " + repr(e))
+                c.close()
+        c.close()
+    before = len(k.net.work())
+    ts = [threading.Thread(target=f) for f in [ones] * 6 + [same] * 6]
+    for t in ts: t.start()
+    done = []
+    for _ in range(3):
+        time.sleep(0.8)
+        k.put(owner.BIN)
+        done.append(k.update(NEW))
+    for t in ts: t.join()
+    bad = [x for x in tally if x != "whole"]
+    check("three updates cut nobody off and refuse nobody", all(done) and not bad and len(tally) > 100, (done, len(tally), bad[:3]))
+    asked = len(k.net.work()) - before
+    streamed = asked and sum(1 for w in k.net.work()[before:] if b'"x"' in w["raw"])
+    check("and no request is sent twice", asked == streamed and asked < len(tally), (asked, streamed))
+    check("the keeper is the same process", k.proc.poll() is None)
+    check("the old versions leave once they're done", owner.until(lambda: len(k.workers()) == 1, 10), k.workers())
+
+
+def long_answer(k):
+    k.net.gap = 1.0
+    end = k.later()
+    k.update(NEW)
+    k.net.gap = 0
+    check("a new answer is there while the old version still gives one", k.answer() == "whole" and len(k.workers()) == 2, k.workers())
+    got = end()
+    check("and that one is whole too", got == "whole", got)
+    check("then the old version is gone", owner.until(lambda: len(k.workers()) == 1, 10), k.workers())
+
+
+def unfit(k):
+    mine = k.workers()
+    bad = k.p.dir / "bad"
+    bad.write_text("#!/bin/sh\necho 'unknown option --keep' >&2\nexit 1\n")
+    bad.chmod(0o755)
+    k.put(bad)
+    check("a version that can't keep isn't taken", k.update(STAYS) and k.workers() == mine and k.answer() == "whole", k.said()[-300:])
+    k.put(owner.BIN)
+    good = k.p.config.read_text()
+    k.p.config.write_text(good.replace("port:", "prt:"))
+    check("nor is any with a config that can't be used", k.update(STAYS) and k.workers() == mine and k.answer() == "whole", k.said()[-300:])
+    k.p.config.write_text(good)
+    # Nothing is wrong with these but that a file is where the accounts should be, which shows only when the new one starts.
+    auth, away = k.p.dir / "auth", k.p.dir / "away"
+    auth.rename(away)
+    auth.write_text("")
+    stays = k.update(STAYS)
+    auth.unlink()
+    away.rename(auth)
+    check("nor one that turns out not to start", stays and k.workers() == mine and k.answer() == "whole", k.said()[-300:])
+    check("and once both are good again, it is", k.update(NEW) and k.answer() == "whole")
+
+
+def crash(k):
+    k.net.gap = 0
+    owner.until(lambda: len(k.workers()) == 1, 10)
+    [w] = k.workers()
+    refused, stop = [], threading.Event()
+
+    def ask():
+        while not stop.is_set():
+            got = k.answer()
+            if "Refused" in got: refused.append(got)
+    time.sleep(0.2)
+    t = threading.Thread(target=ask)
+    t.start()
+    began = time.monotonic()
+    os.kill(w, signal.SIGKILL)
+    back = owner.until(lambda: k.workers() and k.workers() != [w] and k.answer() == "whole", 10)
+    took = time.monotonic() - began
+    stop.set()
+    t.join()
+    check(f"after a crash it's back ({took:.2f} s), and nobody was refused meanwhile", back and not refused, (back, refused[:2], k.said()[-300:]))
+
+
+def port(k):
+    k.net.gap = 0.6
+    end, old = k.later(), k.p.port
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        new = s.getsockname()[1]
+    k.p.config.write_text(k.p.config.read_text().replace(f"port: {old}", f"port: {new}"))
+    k.update(NEW)
+    k.net.gap = 0
+    check("an update takes up a new port", k.answer(new) == "whole", k.said()[-300:])
+    got = end()
+    check("and an answer from the old one is whole", got == "whole", got)
+    k.p.port = new
+
+
+def orphan(k):
+    k.net.gap = 0.6
+    end = k.later()
+    k.proc.kill()
+    k.proc.wait()
+    k.start()
+    k.net.gap = 0
+    back = owner.until(lambda: k.answer() == "whole", 10)
+    check("when the keeper itself is killed, another takes its place", back, k.said()[-300:])
+    got = end()
+    check("and the answer under way is whole all the same", got == "whole", got)
+    check("the orphan leaves", owner.until(lambda: len(k.workers()) == 1, 10), k.workers())
+
+
+def stop(k):
+    k.proc.send_signal(signal.SIGTERM)
+    check("told to stop, it ends with everything it started", k.proc.wait(20) == 0 and not k.workers(), (k.proc.returncode, k.workers()))
+
+
+def main():
+    with pretend.gateway(provider=Slow) as (p, net, headers, _):
+        k = Kept(p, net, headers)
+        try:
+            check("the keeper starts the proxy", owner.until(lambda: p.call("GET", "/healthz")[0] == 200, 20), k.said())
+            for part in (updates, long_answer, unfit, crash, port, orphan, stop): part(k)
+            check("no secret is in what they said", not re.search(re.escape(headers["authorization"][7:]), k.said()))
+        finally:
+            for pid in k.workers():
+                with contextlib.suppress(ProcessLookupError): os.kill(pid, signal.SIGKILL)
+            if k.proc.poll() is None: k.proc.kill()
+    if failed: sys.exit(f"{len(failed)} WRONG")
+
+
+if __name__ == "__main__": main()

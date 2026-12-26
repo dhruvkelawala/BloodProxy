@@ -38,9 +38,13 @@ pub shareable service Front {
     fn stopping() -> bool
     /// Whether an answer on its way has to be cut now.
     fn overtime(now: u64) -> bool
+    /// A newer proxy has the port now. Everybody who is connected here is still served, and when the last one has gone
+    /// the end begins by itself.
+    fn leave()
+    fn leaving() -> bool
 }
 /// What `Front.Live` guards. `gateway.stopping` checks these two against every order of events.
-pub struct Hall { back: Vec<Back> = [], deadline: Option<u64> = .None }
+pub struct Hall { back: Vec<Back> = [], deadline: Option<u64> = .None, leaving: bool = false }
 fn Hall.take_in(mut h: Hall, b: Back) -> bool { if h.deadline is .Some(_) { return false }; h.back.push(b.clone()); true }
 fn Hall.let_out(mut h: Hall) -> Vec<Back> { std.mem.replace(mut h.back, []) }
 priv fn shared_hall() -> std.sync.Shared<std.sync.Mutex<Hall>> { std.sync.Shared.new_mutex<Hall>(Hall {}) }
@@ -50,6 +54,8 @@ pub layer Front.Live: Front {
     fn returned() -> Vec<Back> { hall.with_mutex({ mut h => h.let_out() }) }
     fn stop(deadline: u64) { hall.with_mutex({ mut h => h.deadline = .Some(deadline) }) }
     fn stopping() -> bool { hall.with_mutex({ mut h => h.deadline is .Some(_) }) }
+    fn leave() { hall.with_mutex({ mut h => h.leaving = true }) }
+    fn leaving() -> bool { hall.with_mutex({ mut h => h.leaving }) }
     fn overtime(now: u64) -> bool { hall.with_mutex({ mut h => match h.deadline { .Some(d) => now >= d, .None => false } }) }
 }
 
@@ -58,6 +64,8 @@ const LIMITS: http.ConnLimits = http.ConnLimits { max_head: 262_144, max_headers
 /// No body is longer, whatever the config says: it's held in memory.
 const LONGEST: u64 = 1_073_741_824
 const HEAD_MS: i64 = 10_000
+/// How long a proxy that leaves waits for the next request on a connection that is open and quiet.
+const LAST_WORD_MS: i64 = 300_000
 const BODY_MS: i64 = 300_000
 /// How long a client that was turned away may take to read why.
 const PARTING_MS: i64 = 2_000
@@ -245,6 +253,8 @@ priv fn turned_away(g: Guest) -> bool needs { Desk } {
 pub struct Line {
     groups: Vec<Group>
     far: std.sync.Channel<Parcel>
+    /// Connections that are with a worker, or on their way to one or back.
+    out: std.sync.Atomic<u64>
 }
 /// Nothing ever waits in a group: `taken` counts what was put in until it's served, and is never more than `size`.
 struct Group { visits: std.sync.Channel<Parcel>, size: u64, taken: std.sync.Atomic<u64> }
@@ -261,10 +271,10 @@ pub fn Line.open(workers: u64) -> Line {
         groups.push_linear(Group { visits: std.sync.Channel.unbounded<Parcel>(), size, taken: std.sync.Atomic.new<u64>(0) })
         used += size
     }
-    Line { groups, far: std.sync.Channel.unbounded<Parcel>() }
+    Line { groups, far: std.sync.Channel.unbounded<Parcel>(), out: std.sync.Atomic.new<u64>(0) }
 }
 pub fn Line.release(move l: Line) {
-    let Line { groups, far } = move l
+    let Line { groups, far, .. } = move l
     Vec.drain_with(move groups, { move g: Group => let Group { visits, .. } = move g; std.sync.Channel.release(move visits) })
     std.sync.Channel.release(move far)
 }
@@ -318,7 +328,7 @@ fn next_at_once(fd: i32, mut rest: Vec<u8>, asked: u64, line: Line) -> Option<Pa
         if n <= 0 { return .None }
         rest = buf[0..n.to_u64()].to_vec()
     }
-    if line.far.len() > 0 || Front.stopping() { return .None }
+    if line.far.len() > 0 || Front.stopping() || Front.leaving() { return .None }
     let g = guest(fd, rest, accounts.steady_ms())
     if !(g.look(Desk.plan().max_body) is .Ready) { return .None }
     // The lobby counts who comes, and the time of the last one says when the proxy is quiet.
@@ -335,14 +345,19 @@ pub fn lobby(listener: i32, out: Line) needs { Desk, Front, pipe.Bridge, std.sys
     let buf: [u8; 65_536] = [0; 65_536]
     let plan = Desk.plan()
     let planned = 0i64
+    // -1 once a newer proxy has it.
+    let door = listener
     while !Front.stopping() {
         out.move_up()
+        if door >= 0 && Front.leaving() { pipe.Bridge.shut_door(listener); door = -1 }
         for b in Front.returned() {
+            let _ = out.out.fetch_sub(1, .SeqCst)
             let now = accounts.steady_ms()
             if b.keep { let g = guest(b.fd, b.rest, now); g.cleared = b.cleared; guests.push(g) }
             else { pipe.Bridge.say_done(b.fd); let g = guest(b.fd, [], now); g.phase = .Parting; guests.push(g) }
         }
-        let fds: Vec<i32> = [listener]
+        if door < 0 && guests.len() == 0 && out.out.load(.SeqCst) == 0 { Front.stop(std.sys.Clock.now()); break }
+        let fds: Vec<i32> = [door]
         for g in guests { fds.push(g.fd) }
         ready.clear()
         for _f in fds { ready.push(0) }
@@ -356,11 +371,13 @@ pub fn lobby(listener: i32, out: Line) needs { Desk, Front, pipe.Bridge, std.sys
         for g in move all {
             i += 1
             let one = move g
+            // Nobody is hung up on who may be about to ask. An answer from here is the last on its connection.
+            if door < 0 && one.phase is .Idle && one.rx.len() == 0 && ready[i] == 0 && now - one.since > LAST_WORD_MS { pipe.Bridge.hang_up(one.fd); continue }
             if attend(mut one, ready[i] == 1, mut buf, plan.max_body, now, out) { guests.push(move one) }
         }
         if ready[0] == 1 {
             for _n in 0..256u64 {
-                let fd = pipe.Bridge.accept(listener)
+                let fd = pipe.Bridge.accept(door)
                 if fd < 0 { break }
                 guests.push(guest(fd, [], now))
             }
@@ -420,4 +437,4 @@ priv fn attend(mut g: Guest, readable: bool, mut buf: [u8; 65_536], max_body: u6
     }
 }
 
-priv fn hand_over(move v: Parcel, out: Line) needs { pipe.Bridge } { let fd = v.fd; pipe.Bridge.in_line(1); if !out.put(move v) { pipe.Bridge.in_line(-1); pipe.Bridge.hang_up(fd) } }
+priv fn hand_over(move v: Parcel, out: Line) needs { pipe.Bridge } { let fd = v.fd; pipe.Bridge.in_line(1); let _ = out.out.fetch_add(1, .SeqCst); if !out.put(move v) { let _ = out.out.fetch_sub(1, .SeqCst); pipe.Bridge.in_line(-1); pipe.Bridge.hang_up(fd) } }

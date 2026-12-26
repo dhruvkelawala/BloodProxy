@@ -1,0 +1,40 @@
+/// The keeper, a process in front of the proxy that holds its port, and what the proxy hears from it. See `keep.c`.
+namespace gateway
+
+pub shareable extern service Keeping {
+    /// The socket that the keeper this process was before an update has open, or -1.
+    fn kept_door() -> i32 = "bp_kept_door"
+    fn port_of(fd: i32) -> i32 = "bp_port_of"
+    fn own_path(mut out: [u8]) -> u32 = "bp_own_path"
+    fn keep(door: i32, exe: [u8], config: [u8]) -> i32 = "bp_keep"
+    /// The socket that this process's keeper has given it, or -1.
+    fn given_door() -> i32 = "bp_given_door"
+    fn say_ready() = "bp_say_ready"
+    /// 1 when a newer proxy has taken over, 2 when the keeper is gone, and 0 otherwise.
+    fn told_to_leave() -> i32 = "bp_told_to_leave"
+}
+
+/// How long a new keeper waits for its port. Whoever holds it may be an older proxy that is just leaving.
+const PORT_WAIT_MS: i64 = 20_000
+
+/// Keeps the proxy running with this config until it's told to stop.
+fn keep(r: Ready) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, Keeping } {
+    let v: [u8; 4_096] = [0; 4_096]
+    let exe = std.text.from_utf8_lossy(v[0..Keeping.own_path(mut v).to_u64()])
+    if exe == "" { return complain("the system won't say where this program is") }
+    let kept = Keeping.kept_door()
+    if kept >= 0 && Keeping.port_of(kept).to_i64() == r.settings.server.port { return kept_going(kept, exe, r.path) }
+    let end = accounts.steady_ms() + PORT_WAIT_MS
+    loop {
+        match move listen(r.settings) {
+            .Ok(fd) => { defer std.sys.Net.close_quiet(move fd); return kept_going(fd.borrow().raw_fd(), exe, r.path) },
+            .Err(why) => {
+                // Better the old port than none.
+                if kept >= 0 { let _ = complain("$why. The old port stays"); return kept_going(kept, exe, r.path) }
+                if accounts.steady_ms() >= end || !why.contains("is taken") { return complain(why) }
+            },
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+priv fn kept_going(door: i32, exe: str, config: str) -> u8 needs { Keeping } { std.num.clamp(Keeping.keep(door, exe, config), 0, 255).to_u8() }

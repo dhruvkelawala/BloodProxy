@@ -3,6 +3,8 @@ namespace gateway
 
 const USAGE: str = """
 blood-cliproxy --config FILE                run the proxy
+blood-cliproxy --keep --config FILE         run it, start it again after a crash, and on SIGHUP put the version
+                                            that is on the disk by then in its place without cutting anybody off
 blood-cliproxy --config FILE --check        read the config, say what's wrong with it, and stop
 blood-cliproxy login claude|codex|antigravity --config FILE [--no-browser]
                                             sign in and save the account
@@ -18,7 +20,7 @@ const CREW: u64 = 60
 priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
 priv fn complain(line: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("blood-cliproxy: $line"); 1 }
 
-priv struct Asked { words: Vec<str> = [], config: str = "", check: bool = false, browser: bool = true, version: bool = false, help: bool = false, wrong: str = "" }
+priv struct Asked { words: Vec<str> = [], config: str = "", check: bool = false, keep: bool = false, browser: bool = true, version: bool = false, help: bool = false, wrong: str = "" }
 
 /// Go takes its flags with one dash or two, and a value after a space or an `=`.
 priv fn read_args(args: Vec<str>) -> Asked {
@@ -35,6 +37,7 @@ priv fn read_args(args: Vec<str>) -> Asked {
         match name {
             "config" => { if a.contains("=") { out.config = value } else if i < args.len() { out.config = args[i].clone(); i += 1 } else { out.wrong = "--config needs a file" } },
             "check" => out.check = true,
+            "keep" => out.keep = true,
             "no-browser" => out.browser = false,
             "version" | "v" => out.version = true,
             "help" | "h" => out.help = true,
@@ -65,7 +68,7 @@ fn load(path: str, serves: bool = true) -> Result<Ready, str> needs { std.sys.Fs
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, pipe.Bridge } {
+    provide { std.sys.Host, pipe.Bridge, Keeping } {
         let asked = read_args(std.os.args())
         if asked.help { say(USAGE); return 0 }
         if asked.version { say("blood-cliproxy $VERSION"); return 0 }
@@ -73,9 +76,9 @@ pub fn main() -> u8 {
         if asked.words.len() > 0 {
             let most = match asked.words[0].clone() { "status" => 1u64, "login" => 2, _ => return complain("unknown command ${asked.words[0]}\n$USAGE") }
             if asked.words.len() > most { return complain("unknown word ${asked.words[most]}\n$USAGE") }
-            if asked.check { return complain("--check goes with no command\n$USAGE") }
+            if asked.check || asked.keep { return complain("${if asked.check { "--check" } else { "--keep" }} goes with no command\n$USAGE") }
         }
-        let serves = asked.words.len() == 0 && !asked.check
+        let serves = asked.words.len() == 0 && !asked.check && !asked.keep
         // A worker may block in libcurl and keeps its thread meanwhile, and only a fresh start can ask for
         // more threads. So this comes before anything else.
         if serves { pipe.Bridge.threads((WORKERS + 48).to_u32()) }
@@ -88,6 +91,7 @@ pub fn main() -> u8 {
             say("$path is fine: port ${ready.settings.server.port}, accounts in ${ready.auth_dir}")
             return 0
         }
+        if asked.keep { return keep(ready) }
         if asked.words.len() == 0 { return provide { std.tasks.PoolTasks } { run(ready) } }
         if asked.words[0] == "status" { return status(ready) }
         if asked.words.len() == 2 { sign_in(ready, asked.words[1], asked.browser) } else { complain("sign in to what?\n$USAGE") }
@@ -259,13 +263,14 @@ priv fn listen(s: settings.Settings) -> Result<std.os.Fd, str> needs { std.sys.N
 }
 priv fn kind_name(k: std.sys.IoKind) -> str { match k { .Denied => "not allowed", .Invalid => "no such address", _ => "the system refused" } }
 
-priv fn run(first: Ready) -> u8 needs { std.sys.Host, std.tasks.Tasks, pipe.Bridge } {
+priv fn run(first: Ready) -> u8 needs { std.sys.Host, std.tasks.Tasks, pipe.Bridge, Keeping } {
     let r = match settle_config(first) { .Ok(x) => x, .Err(why) => return complain(why) }
     let s = r.settings.clone()
     accounts.make_private_dir(r.auth_dir) catch { std.sys.IoError { .. } => return complain("can't make ${r.auth_dir}") }
     let k = accounts.Keeper.open(r.auth_dir, gateway.seam.refresh_policy(s)) catch { std.sys.IoError { .. } => return complain("can't read ${r.auth_dir}") }
     defer accounts.Keeper.close(move k)
-    let listener = match move listen(s) { .Ok(fd) => move fd, .Err(why) => return complain(why) }
+    let given = Keeping.given_door()
+    let listener = match move (if given >= 0 { Result<std.os.Fd, str>.Ok(std.os.from_raw(given)) } else { listen(s) }) { .Ok(fd) => move fd, .Err(why) => return complain(why) }
     defer std.sys.Net.close_quiet(move listener)
     if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(_) { return complain("the system refused the socket") }
     let logs = log_folder(r.auth_dir)
@@ -287,7 +292,7 @@ priv fn crew(n: u64, from: u64, line: Line, d: dashboard.Dashboard, k: accounts.
     std.tasks.for_n_unordered(n, n) { i => worker(line, from + i, d, k) }
 }
 
-priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener: std.os.Fd) -> u8 needs { Around, dashboard.Needs } {
+priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener: std.os.Fd) -> u8 needs { Around, Keeping, dashboard.Needs } {
     for a in k.all() { if a.provider is .Antigravity { if saved_catalog(a) is .Some(c) { Desk.set_catalog(a.id, .Some(c), 0) } } }
     seat_everyone(k)
     let s = r.settings
@@ -307,6 +312,7 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
     for w in warnings(s) { Log.say("warn", "", w) }
     for b in k.bad_files() { Log.say("warn", "", "${b.id} isn't a usable account") }
     pipe.Bridge.listen_for_stop()
+    Keeping.say_ready()
     let crews = (workers + CREW - 1) / CREW
     let ends = Ends { crews: std.sync.Atomic.new<u64>(0), keepers: std.sync.Atomic.new<u64>(0), signers: std.sync.Atomic.new<u64>(0), others: std.sync.Atomic.new<u64>(0) }
     // Whatever may wait for somebody else has a place of its own, so that it keeps nothing but itself waiting.
@@ -443,14 +449,25 @@ pub fn Cooldowns.save(mut c: Cooldowns) needs { Desk, Log, std.sys.Fs, std.sys.C
 
 /// What the proxy knows of Claude's threads, in a file, so that they go on after a restart. Go keeps the same in
 /// its `kv.db`.
-pub struct ThreadFile { path: str, turn: u64 = 0, failed: bool = false }
+pub struct ThreadFile { path: str, turn: u64 = 0, failed: bool = false, stamp: str = "" }
 /// Writes it down if there's more of it.
 pub fn ThreadFile.save(mut f: ThreadFile) needs { Desk, Log, std.sys.Fs, std.sys.Clock } {
     let turn = Desk.thread_turn()
     if turn == f.turn { return }
-    if (try accounts.write_private(f.path, Desk.saved_threads())) is .Ok(_) { f.turn = turn; f.failed = false; return }
+    if (try accounts.write_private(f.path, Desk.saved_threads())) is .Ok(_) { f.turn = turn; f.failed = false; f.stamp = stamp_of(f.path); return }
     if !f.failed { Log.say("warn", "", "what's known of threads couldn't be saved") }
     f.failed = true
+}
+
+/// Takes up what another proxy has written there since: the older one that finishes its answers while this one serves.
+/// Then it's all written again, because each writes only what it knows.
+pub fn ThreadFile.follow(mut f: ThreadFile) needs { Desk, std.sys.Fs, std.sys.Clock } {
+    let stamp = stamp_of(f.path)
+    if stamp == f.stamp { return }
+    f.stamp = stamp
+    let text = std.sys.Fs.read_text(f.path) catch { _ => return }
+    let before = Desk.saved_threads()
+    if Desk.restore_threads(text, gateway.seam.now_ns()) && Desk.saved_threads() != before { f.turn = Desk.thread_turn().wrapping_sub(1) }
 }
 
 @derive(Copy, Eq, Show)
@@ -466,7 +483,7 @@ pub fn parting(past: i64, done: bool, at_stake: bool) -> Parting {
 }
 
 /// Follows the config and the account folder, and hears the signals until the very end.
-priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, threads: str, crews: u64, ends: Ends) needs { Around } {
+priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, threads: str, crews: u64, ends: Ends) needs { Around, Keeping } {
     let told: u32 = 0
     let config = Follower {}
     let folder = look_at(r.auth_dir)
@@ -488,12 +505,23 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, 
             pipe.Bridge.ring()
         }
         let now = accounts.steady_ms()
+        if !Front.leaving() {
+            let why = Keeping.told_to_leave()
+            if why != 0 {
+                Log.say("info", "", if why == 1 { "a newer proxy has taken over; open answers finish here" } else { "the keeper is gone; open answers finish here" })
+                Front.leave()
+                pipe.Bridge.ring()
+            }
+        } else if Front.stopping() && end == 0 { end = now }
+        // Until the last answer here is over, whoever serves now has to know at once what it teaches.
+        notes.follow()
+        if Front.leaving() { notes.save() }
         if Front.stopping() {
             if now >= end { pipe.Bridge.end_all() }
             let how = parting(now - end, ends.crews.load(.SeqCst) == crews && ends.keepers.load(.SeqCst) == KEEPERS, k.at_stake() || d.at_stake() || (ends.keepers.load(.SeqCst) < KEEPERS && k.only_here().len() > 0))
             if how is .Stay { std.sys.Clock.sleep(std.time.millis(20)); continue }
             // Every answer is over, and what the last ones taught counts too.
-            limits.save()
+            if !Front.leaving() { limits.save() }
             notes.save()
             if how is .GiveUp { Log.say("warn", "", "a sign-in's token never came; leaving without it") }
             Log.say("info", "", "stopped")
@@ -509,7 +537,8 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, 
                 folder = there
                 match try k.reload() { .Ok(_) => { seat_everyone(k); Log.say("info", "", "accounts read again: ${k.all().len()}") }, .Err(_) => Log.say("warn", "", "the account folder can't be read; the accounts stay as they were") }
             }
-            limits.save()
+            // By now the newer proxy knows better.
+            if !Front.leaving() { limits.save() }
             notes.save()
         }
         std.sys.Clock.sleep(std.time.millis(50))

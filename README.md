@@ -65,7 +65,8 @@ On macOS save this as `~/Library/LaunchAgents/local.blood-proxy.plist`.
 <plist version="1.0"><dict>
   <key>Label</key><string>local.blood-proxy</string>
   <key>ProgramArguments</key><array>
-    <string>/absolute/proxy</string><string>--config</string><string>/absolute/config.yaml</string>
+    <string>/absolute/proxy</string><string>--keep</string>
+    <string>--config</string><string>/absolute/config.yaml</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -83,7 +84,7 @@ launchctl bootout "gui/$(id -u)" "$job"      # stop until next login
 rm "$job"                                    # remove after stopping
 ```
 
-A proxy that has run for a while is back in about a tenth of a second. launchd leaves ten seconds between two starts, so one that crashes right after starting takes that long. It keeps trying indefinitely, so unload the job while fixing a bad config. Without the two log paths launchd drops what the proxy says, crashes included.
+With `--keep` a small process, the keeper, holds the port and starts the proxy. After a crash the proxy is back in about a tenth of a second, and whoever connects meanwhile waits instead of being refused. launchd only has to look after the keeper. It leaves ten seconds between two starts and keeps trying indefinitely, so unload the job while fixing a bad config. Without the two log paths launchd drops what the proxy says, crashes included.
 
 On Linux save this as `~/.config/systemd/user/blood-proxy.service`.
 
@@ -92,7 +93,9 @@ On Linux save this as `~/.config/systemd/user/blood-proxy.service`.
 StartLimitIntervalSec=60
 StartLimitBurst=3
 [Service]
-ExecStart=/absolute/proxy --config /absolute/config.yaml
+ExecStart=/absolute/proxy --keep --config /absolute/config.yaml
+ExecReload=/bin/kill -HUP $MAINPID
+KillMode=mixed
 UMask=0077
 Restart=on-failure
 RestartSec=2
@@ -116,12 +119,26 @@ Run `python3 tools/recovery.py` after building. It uses a temporary job, account
 
 A client can see HTTP 200 and part of an answer, then a broken connection with no final event. The gateway never replays that request. Check what the provider already did before retrying.
 
+## Update it without cutting anybody off
+
+Put the new version in the old one's place and tell the keeper:
+
+```sh
+cp build/blood-cliproxy /absolute/proxy.new && mv /absolute/proxy.new /absolute/proxy
+launchctl kill HUP "gui/$(id -u)/local.blood-proxy"   # macOS
+systemctl --user reload blood-proxy                   # Linux
+```
+
+The new version starts beside the old one and takes over once it's ready. The old one finishes every answer it has begun, however long that takes, and leaves. If the new version or the config is no good, the old one stays, and the log says so. The same signal takes up settings that need a restart, such as the port.
+
+A conversation may move to another account at an update, as it may at any restart. A sign-in that was begun from the dashboard has to be begun again.
+
 ## What's missing
 
 - Plugins, images, audio, video, live sessions, Responses over WebSocket, and providers other than Claude, Codex, Antigravity and Gemini API keys.
 - Models that come from a Gemini API key work only at `/v1beta`. Go also serves them to chat clients at `/v1/chat/completions`. Here `/v1/models` leaves them out.
 - It uses a Codex account's second sign-in (`use_siwc`) and renews it, but can't add one. CLIProxyAPI's dashboard can.
-- A crash can't be kept to one request. It ends the process and cuts every open stream, so run it under something that restarts it.
+- A crash can't be kept to one request. It ends the process and cuts every open stream, so run it with `--keep`, which starts it again at once.
 - About 230 requests can be active at once; more wait in a queue.
 - JSON that nests more than 500 levels deep is refused with a 400. Go takes 10,000, but here each level costs stack, and running out of it ends the process.
 - A provider that sends nothing at all for an hour is given up, because it holds one of those places. Go waits for ever.

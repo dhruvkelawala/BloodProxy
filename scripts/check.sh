@@ -32,6 +32,7 @@ step "log privacy" python3 tools/privacy.py
 step "local setup" python3 tools/local_setup.py
 step "the config file, as its owner uses it" python3 tools/owner.py
 step "a rush of requests keeps its connections" python3 tools/many.py
+step "updates and crashes cut nobody off" python3 tools/keep.py
 step "python" python
 step "the judge's own rules" python3 parity/judge_tests.py
 step "the runners' own rules" python3 parity/runner_tests.py
