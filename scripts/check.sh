@@ -31,6 +31,7 @@ step "the config file, as its owner uses it" python3 tools/owner.py
 step "python" python
 step "the judge's own rules" python3 parity/judge_tests.py
 step "the runners' own rules" python3 parity/runner_tests.py
+step "the push hook" tools/hook.sh
 step "shell scripts" all_scripts
 step "workflows" actionlint
 step "secrets" gitleaks git --no-banner --redact --log-opts HEAD
