@@ -26,7 +26,8 @@ def require(ok, reason):
 
 
 def run(*args):
-    return subprocess.run(args, capture_output=True, text=True, timeout=20)
+    # In a session of its own, so that a Ctrl-C meant for this script doesn't end the command that cleans up.
+    return subprocess.run(args, capture_output=True, text=True, timeout=20, start_new_session=True)
 
 
 def available():
