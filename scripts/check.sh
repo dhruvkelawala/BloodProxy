@@ -29,6 +29,7 @@ step "build the quota demo" build proxy.main blood-proxy
 step "the connection under sign-in and refresh" python3 tools/wire.py
 [[ $(uname) != Darwin ]] || step "the same on the Mac's own libcurl" env BLOOD_PROXY_CURL= python3 tools/wire.py
 step "log privacy" python3 tools/privacy.py
+step "local setup" python3 tools/local_setup.py
 step "the config file, as its owner uses it" python3 tools/owner.py
 step "a rush of requests keeps its connections" python3 tools/many.py
 step "python" python

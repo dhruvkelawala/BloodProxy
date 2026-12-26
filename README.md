@@ -6,13 +6,21 @@ A local AI proxy in [Blood](https://github.com/anomalyco/blood) 0.0.21, built to
 
 ## Run it
 
+For one machine, copy [local.example.yaml](local.example.yaml) to a new file. Pick a free port and put your own random client key inside the empty brackets under `access.api-keys`. Give that key to your clients. Leave `MANAGEMENT_PASSWORD` unset in the shell and the supervisor. Setting it also allows remote management, even with `management.allow-remote: false`.
+
 ```sh
+umask 077
+unset MANAGEMENT_PASSWORD
+cp -n local.example.yaml config.yaml
+# Edit config.yaml before continuing.
 blood build gateway.main -o build/blood-cliproxy
-build/blood-cliproxy --config FILE --check                # read the config and say what's wrong with it
-build/blood-cliproxy login claude --config FILE           # or codex, or antigravity
-build/blood-cliproxy status --config FILE                 # the accounts, without secrets
-build/blood-cliproxy --config FILE                        # run it
+build/blood-cliproxy --config config.yaml --check
+build/blood-cliproxy login claude --config config.yaml   # or codex, or antigravity
+build/blood-cliproxy status --config config.yaml
+build/blood-cliproxy --config config.yaml
 ```
+
+In another terminal use `lsof -nP -iTCP:18421 -sTCP:LISTEN` on macOS or `ss -ltn 'sport = :18421'` on Linux. Substitute your port. Expect only `127.0.0.1:18421`. Stop if you see a wildcard or another address. Restart after changing the host, port or account folder.
 
 If the browser is on another machine, sign in there, copy the address of the page that doesn't load at the end, and paste it where `login` waits.
 
