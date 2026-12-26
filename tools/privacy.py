@@ -36,7 +36,10 @@ def check_forms(markers):
 def main():
     with pretend.gateway(LOGS) as (p, net, headers, credential):
         text = secrets.token_urlsafe(24) + '/+"\\ ' + secrets.token_urlsafe(24)
-        markers = {"client key": headers["authorization"].removeprefix("Bearer "),
+        marker = secrets.token_urlsafe(24)
+        value = marker + "\xe9"
+        headers["x-client-app"] = value
+        markers = {"header": marker,"client key": headers["authorization"].removeprefix("Bearer "),
                    "provider credential": credential, "request body": text}
         check_forms(markers)
         try:
@@ -44,12 +47,15 @@ def main():
             for status in (200, 400):
                 if status == 400:
                     net.push(pretend.world.CLAUDE, ("status", 400, {"error": {"message": "refused"}}))
-                got, _ = p.call("POST", "/v1/messages", pretend.message(text), headers)
+                data = b"\xef\xbb\xbf" + json.dumps(pretend.message(text)).encode()
+                got, answer = p.call("POST", "/v1/messages", data, headers)
+                require(marker not in str(answer), "header in answer")
                 require(got == status, f"expected HTTP {status}")
         finally:
             p.stop()
         work = net.work()
         require(len(work) == 2 and all(r["account"] == "claude-test" and
+                ("x-client-app", value) in [(k.lower(), v) for k, v in r["headers"]] and
                 json.dumps(text)[1:-1].encode() in r["raw"] for r in work), "provider missed a marker")
         folder = p.dir / "auth/logs"
         main_log = folder / "main.log"

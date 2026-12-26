@@ -301,6 +301,27 @@ def small_pages(p): return [p.call(m, path, headers=h) for m, path, h in [("GET"
 @scene()
 def who_may_call(p): return [p.call("POST", path, message(stream=False), {**claude_code(), "authorization": "", **h}) for path, h in [("/v1/messages", {}), ("/v1/messages", {"authorization": "Bearer nope"}), ("/v1/messages", {"x-api-key": "client-key"}),
                              ("/v1/messages", {"x-goog-api-key": "client-key"}), ("/v1/messages?key=client-key", {}), ("/v1/messages?auth_token=client-key", {}), ("/v1/messages", {"authorization": "client-key"}), ("/v1/messages", {"authorization": "Bearer nope", "x-api-key": "client-key"})]]
+@scene(only=("client",))
+def header_bytes_and_json_signature(p):
+    out = []
+    value = "caf\xe9\xff\x85"
+    for path, body, headers, passed in [
+            ("/v1/messages", message(stream=False), claude_code(), "x-client-app"),
+            ("/v1/responses", response(), codex_cli(), "x-codex-window-id")]:
+        raw = json.dumps(body).encode()
+        for data, extra in [(raw, {passed: value, "x-project": value}), (b"\xef\xbb\xbf" + raw, {})]:
+            if path == "/v1/messages":
+                p.world.push(CLAUDE, ("status", 200, claude_events(body["model"])[0][1]["message"]))
+            before = len(p.world.work())
+            r = p.call("POST", path, data, {**headers, **extra})
+            saw(r["status"] == 200 and len(p.world.work()) > before, "an accepted request")
+            if extra:
+                sent = [(k.lower(), v) for k, v in p.world.work()[-1]["headers"]]
+                saw((passed, value) in sent, "the original header bytes at the provider")
+            out.append(r)
+    return out
+
+
 @scene()
 def claude_code_stream(p): return [p.call("POST", "/v1/messages?beta=true", message(), claude_code())]
 @scene()
