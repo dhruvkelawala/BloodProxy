@@ -382,16 +382,21 @@ def wrapped_bodies():
         head = b"GET /healthz HTTP/1.1\nHost: x\n"
         check("a page without a body still answers a client that sends one", all(raw(p, head + more, body).startswith(b"HTTP/1.1 200") for more, body in ((b"Content-Length: 5\n\n", b"hello"), (b"Transfer-Encoding: chunked\n\n", b"5\r\nhello\r\n0\r\n\r\n"))))
     # What the lobby holds has a test of its own. This looks at the whole process, where the numbers are steady
-    # enough for it: on macOS they differ by tens of MB from run to run. Growing the room for a body leaves about
-    # 30 MB behind however long the body is, so what counts is how much more a longer one takes.
+    # enough for it: on macOS they differ by tens of MB from run to run. Growing the room for a body leaves up to
+    # 64 MB behind however long the body is, and 20 MB more or less from run to run, because glibc keeps the free end
+    # of a thread's heap. So what counts is how much more a much longer one takes: 114 MB, or 228 if it were kept twice.
     if sys.platform != "linux": return
     took = []
-    for size in (60_000, 120_000):
+    for size in (60_000, 180_000):
         with proxy() as p, socket.create_connection(("127.0.0.1", p.port), timeout=5) as s:
             before = memory(p)
-            s.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer client-key\r\nTransfer-Encoding: chunked\r\n\r\n" + b"3e8\r\n%s\r\n" % (b"x" * 1000) * size); time.sleep(0.5)
-            took.append(memory(p) - before)
-    check("a chunked body is kept once, not as it came and as it is", 40 < took[1] - took[0] < 85, took)
+            s.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer client-key\r\nTransfer-Encoding: chunked\r\n\r\n" + b"3e8\r\n%s\r\n" % (b"x" * 1000) * size)
+            now, since = memory(p), time.time()
+            while time.time() - since < 1:   # until all of it has been read
+                time.sleep(0.1)
+                if abs(memory(p) - now) > 1: now, since = memory(p), time.time()
+            took.append(now - before)
+    check("a chunked body is kept once, not as it came and as it is", 85 < took[1] - took[0] < 160, took)
 
 
 def redirects():
