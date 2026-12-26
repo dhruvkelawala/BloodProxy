@@ -39,9 +39,10 @@ int32_t bp_block(int32_t block) {
     return pthread_sigmask(block ? SIG_BLOCK : SIG_UNBLOCK, &s, NULL);
 }
 
+extern void bp_wake_watch(void);
 static volatile sig_atomic_t leaving;
 // Linux Signals blocks only the calling thread. Blood's pool is already alive here.
-static void on_leave(int sig) { (void)sig; leaving = 1; }
+static void on_leave(int sig) { (void)sig; leaving = 1; bp_wake_watch(); }
 // A process-wide handler must cover all existing worker threads.
 int32_t bp_hear_leave(void) {
     struct sigaction a = { .sa_handler = on_leave };

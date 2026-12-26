@@ -29,6 +29,8 @@ pub struct Back { pub fd: i32, pub rest: Vec<u8> = [], pub keep: bool = false, p
 
 /// What workers, the lobby and the main thread tell each other.
 pub shareable service Front {
+    fn install(b: Bells)
+    fn bells() -> Bells
     fn in_line(more: i32)
     fn crowded() -> bool
     fn end_all()
@@ -48,7 +50,7 @@ pub shareable service Front {
     fn leaving() -> bool
 }
 /// What `Front.Live` guards. `gateway.stopping` checks these two against every order of events.
-pub struct Hall { back: Vec<Back> = [], deadline: Option<u64> = .None, leaving: bool = false }
+pub struct Hall { bells: Bells = Bells {}, back: Vec<Back> = [], deadline: Option<u64> = .None, leaving: bool = false }
 fn Hall.take_in(mut h: Hall, b: Back) -> bool { if h.deadline is .Some(_) { return false }; h.back.push(b.clone()); true }
 fn Hall.let_out(mut h: Hall) -> Vec<Back> { std.mem.replace(mut h.back, []) }
 priv fn shared_hall() -> std.sync.Shared<std.sync.Mutex<Hall>> { std.sync.Shared.new_mutex<Hall>(Hall {}) }
@@ -60,6 +62,8 @@ pub layer Front.Live: Front {
     fn end_all() { ended.store(1, .SeqCst) }
     fn over() -> bool { ended.load(.SeqCst) != 0 }
     let hall: std.sync.Shared<std.sync.Mutex<Hall>> = shared_hall()
+    fn install(b: Bells) { hall.with_mutex({ mut h => h.bells = b }) }
+    fn bells() -> Bells { hall.with_mutex({ mut h => h.bells }) }
     fn give_back(b: Back) -> bool { let mine = b.clone(); hall.with_mutex({ mut h => h.take_in(mine) }) }
     fn returned() -> Vec<Back> { hall.with_mutex({ mut h => h.let_out() }) }
     fn stop(deadline: u64) { hall.with_mutex({ mut h => h.deadline = .Some(deadline) }) }
@@ -369,14 +373,17 @@ pub fn lobby(listener: i32, out: Line) needs { Desk, Front, pipe.Bridge, std.os.
             if b.keep { let g = guest(b.fd, b.rest, now); g.cleared = b.cleared; guests.push(g) }
             else { pipe.sockets.say_done(b.fd); let g = guest(b.fd, [], now); g.phase = .Parting; guests.push(g) }
         }
-        if door < 0 && guests.len() == 0 && out.out.load(.SeqCst) == 0 { Front.stop(std.sys.Clock.now()); break }
+        if door < 0 && guests.len() == 0 && out.out.load(.SeqCst) == 0 { Front.stop(std.sys.Clock.now()); Front.bells().watch.ring(); break }
         fds.clear()
         fds.push(pipe.sockets.watch(door))
         for g in guests { fds.push(pipe.sockets.watch(g.fd)) }
         fds.push(pipe.sockets.watch(out.bell.reader))
         // Requests that came along with the last one are waiting already.
         let waiting = guests.any({ g => g.rx.len() > 0 && g.phase is .Idle })
-        pipe.sockets.wait(mut fds.items.slice_mut(0, fds.len()), if waiting { 0 } else { 250 })
+        // Only partial requests, parting guests and a retiring proxy
+        // have deadlines. Workers and the watcher ring the last fd.
+        let timed = door < 0 || guests.any({ g => !(g.phase is .Idle) })
+        pipe.sockets.wait(mut fds.items.slice_mut(0, fds.len()), if waiting { 0 } else if timed { 250 } else { -1 })
         let now = accounts.steady_ms()
         if now - planned > 500 { plan = Desk.plan(); planned = now }
         let all = std.mem.replace(mut guests, [])

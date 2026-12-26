@@ -1,0 +1,80 @@
+/// A private nonblocking pipe per sleeper. A notification between looking
+/// and waiting stays in the pipe. The stop pipe is shared and never drained.
+namespace gateway
+
+@derive(Copy)
+struct Bells {
+    watch: pipe.sockets.Bell = pipe.sockets.Bell {}
+    stop: pipe.sockets.Bell = pipe.sockets.Bell {}
+    clerk: pipe.sockets.Bell = pipe.sockets.Bell {}
+    finish: [pipe.sockets.Bell; 3] = [pipe.sockets.Bell {}; 3]
+    nurses: [pipe.sockets.Bell; 3] = [pipe.sockets.Bell {}; 3]
+    page: pipe.sockets.Bell = pipe.sockets.Bell {}
+    news: pipe.sockets.Bell = pipe.sockets.Bell {}
+    google: pipe.sockets.Bell = pipe.sockets.Bell {}
+    sources: [pipe.sockets.Bell; 2] = [pipe.sockets.Bell {}; 2]
+}
+
+fn Bells.close(b: Bells) needs { std.os.Libc } {
+    for x in [b.watch, b.stop, b.clerk, b.google, b.page, b.news] { if x.reader >= 0 { x.close() } }
+    for x in b.finish { if x.reader >= 0 { x.close() } }
+    for x in b.nurses { if x.reader >= 0 { x.close() } }
+    for x in b.sources { if x.reader >= 0 { x.close() } }
+}
+
+fn Bells.open() -> Bells needs { std.sys.ProcSys, std.os.Libc } fails { std.os.Errno } {
+    let b = Bells {}
+    errdefer b.close()
+    b.watch = pipe.sockets.Bell.open()?
+    b.stop = pipe.sockets.Bell.open()?
+    b.clerk = pipe.sockets.Bell.open()?
+    b.page = pipe.sockets.Bell.open()?
+    b.news = pipe.sockets.Bell.open()?
+    b.google = pipe.sockets.Bell.open()?
+    for i in 0..3u64 { b.finish[i] = pipe.sockets.Bell.open()?; b.nurses[i] = pipe.sockets.Bell.open()? }
+    for i in 0..2u64 { b.sources[i] = pipe.sockets.Bell.open()? }
+    b
+}
+
+fn drain_bell(fd: i32) needs { std.os.Libc } {
+    let junk: [u8; 256] = [0; 256]
+    while (std.os.Libc.read(fd, mut junk) ?? 0) > 0 {}
+}
+
+fn Bells.wait(b: Bells, ms: i64, wake: pipe.sockets.Bell = pipe.sockets.Bell {}) needs { std.os.Libc } {
+    let fds = std.os.poll_batch(b.stop.reader, std.os.POLLIN)
+    fds.items[1] = pipe.sockets.watch(wake.reader)
+    let _ = try std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), std.num.clamp(ms, -1, 2_147_483_647).to_i32())
+    if fds.items[1].revents != 0 { drain_bell(wake.reader) }
+}
+
+/// The clocks used for deadlines can part company with a poll timeout
+/// across suspend. One short wait covers all sleepers, also checking for
+/// wall clock corrections and changes made through the account keeper.
+/// Keep this independent of disk, downloads and provider calls.
+fn maintenance(k: accounts.Keeper, b: Bells) needs { Around } {
+    let reads = std.u64.MAX
+    let config = std.u64.MAX
+    let slept = pipe.Bridge.slept()
+    let offset = accounts.now_ms() - accounts.steady_ms()
+    while !Front.stopping() {
+        let now = accounts.now_ms() - accounts.steady_ms()
+        let rest = pipe.Bridge.slept()
+        let jump = now - offset > 10 || offset - now > 10 || rest - slept > 10 || slept - rest > 10
+        if jump { offset = now; slept = rest; b.page.ring(); b.news.ring(); b.watch.ring() }
+        let turn = Desk.config_turn()
+        let current = k.reads()
+        if jump || config != turn {
+            for x in b.sources { x.ring() }
+            b.clerk.ring()
+        }
+        if jump || reads != current || config != turn {
+            for x in b.nurses { x.ring() }
+            b.google.ring()
+        }
+        reads = current
+        config = turn
+        pipe.Bridge.tidy()
+        b.wait(200)
+    }
+}

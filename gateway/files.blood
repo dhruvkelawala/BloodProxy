@@ -1,0 +1,56 @@
+/// Wake the watcher for writes and replacements. A notification is a hint
+/// to read the stamps again. A missing file, a nested folder, a symlink
+/// retargeted elsewhere or a mount without events still gets the timed scan.
+namespace gateway
+
+struct FileEvents {
+    fd: i32 = -1
+    ep: i32 = -1
+    held: Vec<i32> = []
+}
+
+fn FileEvents.close(e: FileEvents) needs { std.sys.Fs, std.os.Libc } {
+    if e.fd < 0 { return }
+    if std.os.linux() { std.sys.pal_watch_linux_close(e.fd, e.ep); return }
+    std.sys.close_raw(e.fd)
+    for fd in e.held { std.sys.close_raw(fd) }
+}
+
+fn FileEvents.open(config: str, dir: str, replay: str, threads: str) -> FileEvents needs { std.sys.Fs, std.os.Libc } {
+    let e = FileEvents {}
+    if std.os.linux() {
+        let h = std.sys.pal_watch_linux_open() catch { std.sys.IoError { .. } => return e }
+        e.fd = h.ifd
+        e.ep = h.ep
+        // MODIFY, ATTRIB, MOVED_FROM/TO, CREATE, DELETE, DELETE_SELF, MOVE_SELF.
+        for path in [config.clone(), dir.clone()] { let _ = std.sys.pal_watch_linux_add_watch(e.fd, path, 0xfc6) }
+    } else if std.os.target() is .MacOs {
+        provide { std.os.KqueueSys } {
+            e.fd = std.os.KqueueSys.kqueue() ?? return e
+            std.sys.close_on_exec(e.fd) catch { std.os.Errno { .. } => { e.close(); return FileEvents {} } }
+            for path in [config.clone(), dir.clone(), replay.clone(), threads.clone()] {
+                // O_EVTONLY | O_CLOEXEC. A directory reports name changes,
+                // but writes to existing files need their own EVFILT_VNODE.
+                let fd = std.os.Libc.open(path, 0x01008000, 0) ?? continue
+                let ev = std.os.Kevent64.change(fd.to_u64(), -4, std.os.EV_ADD | std.os.EV_CLEAR, 0)
+                ev.fflags = 0x6f // DELETE, WRITE, EXTEND, ATTRIB, RENAME, REVOKE
+                let receipt = std.os.Kevent64.zero()
+                if (try std.os.KqueueSys.kevent64_one(e.fd, ev, 1, mut receipt, 0, 0, .None)) is .Err(_) {
+                    std.sys.close_raw(fd)
+                } else { e.held.push(fd) }
+            }
+        }
+    }
+    e
+}
+
+/// Replace the watch set after a file event, before examining the files.
+/// That covers atomic saves, including a second edit during the scan.
+fn FileEvents.wait(e: FileEvents, bell: pipe.sockets.Bell, life: i32, ms: i32) -> bool needs { std.os.Libc } {
+    let p = std.os.poll_batch(bell.reader, std.os.POLLIN)
+    p.items[1] = pipe.sockets.watch(life)
+    p.items[2] = pipe.sockets.watch(e.fd)
+    let _ = try std.os.Libc.poll(mut p, std.ffi.CNfds.from_u64(3), ms)
+    if p.items[0].revents != 0 { drain_bell(bell.reader) }
+    p.items[2].revents != 0
+}

@@ -797,11 +797,24 @@ void bp_arrived(void) { atomic_store(&last_in, clock_s()); }
 // Expose the libcurl loop’s non-consuming peek. Net.readable cannot distinguish idle from EOF.
 int32_t bp_gone(int32_t fd) { bool bytes = false; return hung_up(fd, &bytes); }
 
-static volatile sig_atomic_t told;
+static atomic_uint told;
+static atomic_int watch_fd = -1;
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal notifications must be lock-free");
+
+// Blood has no async-signal-safe way to interrupt a poll on another thread.
+void bp_wake_watch(void) {
+    int saved = errno, fd = atomic_load(&watch_fd);
+    if (fd >= 0) while (write(fd, "!", 1) < 0 && errno == EINTR) {}
+    errno = saved;
+}
+
+// The signal handlers cannot borrow a Blood pipe. Keep just its write fd.
+void bp_watch_fd(int32_t fd) { atomic_store(&watch_fd, fd); }
+
 // The third time it's over at once, even if whoever acts on the first two is stuck, on a terminal that takes no
 // more output, say.
 // Signals has no async handler for _exit while all Blood threads are blocked.
-static void on_told(int s) { (void)s; if (++told > 2) _exit(130); }
+static void on_told(int s) { (void)s; if (++told > 2) _exit(130); bp_wake_watch(); }
 // Counts SIGINT and SIGTERM from now on instead of dying of them.
 // Unlike a thread-local signal mask, sigaction covers existing pool threads.
 void bp_listen_for_stop(void) { struct sigaction a = { .sa_handler = on_told }; sigemptyset(&a.sa_mask); sigaction(SIGINT, &a, NULL); sigaction(SIGTERM, &a, NULL); }
