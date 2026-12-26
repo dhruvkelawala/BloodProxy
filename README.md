@@ -11,15 +11,19 @@ For one machine, copy [local.example.yaml](local.example.yaml) to a new file. Pi
 ```sh
 umask 077
 unset MANAGEMENT_PASSWORD
-cp -n local.example.yaml config.yaml
-# Edit config.yaml before continuing.
+mkdir -p "$HOME/.blood-proxy"
+config="$HOME/.blood-proxy/config.yaml"
+cp -n local.example.yaml "$config"   # leaves an existing config alone
+# Edit the copy before continuing.
 blood build gateway.main -o build/blood-cliproxy
-build/blood-cliproxy --config config.yaml --check
+build/blood-cliproxy --config "$config" --check
 ```
 
 ### Keep the accounts separate
 
-Before the first login, check `oauth.auth-dir` in both configs. The example sets Blood's to `~/.blood-proxy/accounts`. Substitute the actual paths below. For a new Blood folder only, create it first with `mkdir -p "$HOME/.blood-proxy/accounts"`. Refresh tokens work once, so sharing a folder or copying a login can sign the other proxy out.
+The example sets `oauth.auth-dir` to `~/.blood-proxy/accounts`. Create a new folder with `mkdir -p "$HOME/.blood-proxy/accounts"`.
+
+If you also use CLIProxyAPI, compare both configs' account paths before the first login. Substitute the actual paths below. Refresh tokens work once, so sharing a folder or copying a login can sign the other proxy out.
 
 ```sh
 previous="$HOME/.go-proxy/accounts"
@@ -36,9 +40,9 @@ fi
 `-ef` compares the directories themselves through symlinks without opening account files. Continue only after “Separate folders”. Sign in to each proxy separately.
 
 ```sh
-build/blood-cliproxy login claude --config config.yaml   # or codex, or antigravity
-build/blood-cliproxy status --config config.yaml
-build/blood-cliproxy --config config.yaml
+build/blood-cliproxy login claude --config "$config"   # or codex, or antigravity
+build/blood-cliproxy status --config "$config"
+build/blood-cliproxy --config "$config"
 ```
 
 In another terminal use `lsof -nP -iTCP:18421 -sTCP:LISTEN` on macOS or `ss -ltn 'sport = :18421'` on Linux. Substitute your port. Expect only `127.0.0.1:18421`. Stop if you see a wildcard or another address. Restart after changing the host, port or account folder.
@@ -53,7 +57,7 @@ To switch, point clients at the new address and use its key. To roll back, start
 
 ## Start again after a crash
 
-Use one supervisor. Replace `/absolute/proxy` and `/absolute/config.yaml` with full paths. After a reboot, sign in and check the listener again. Both user services start at login. For Linux before login, enable lingering with `loginctl enable-linger "$USER"`.
+Stop the foreground copy first. Create the supervisor’s folder if needed. Replace `/absolute/proxy` and `/absolute/config.yaml` with full paths. Both user services start at login. After a reboot, sign in and check the listener again. For Linux before login, enable lingering with `loginctl enable-linger "$USER"`.
 
 On macOS save this as `~/Library/LaunchAgents/local.blood-proxy.plist`.
 
