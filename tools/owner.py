@@ -96,6 +96,26 @@ def edited_while_starting():
         check(f"{n} edits made while it starts are all kept", n > 0 and all(f"# note {i}\n" in text for i in range(1, n + 1)) and "server-id" in text and p.proc.poll() is None, text[-300:])
 
 
+def edited_while_saving():
+    """The owner writes to the file at any moment, also in the one in which the dashboard's change takes its place."""
+    with proxy(more="routing: {retry: {request-retry: 3}}\n" + "# a long config takes longer to write\n" * 8000) as p:
+        end, notes, saved, untrue = time.time() + 8, [], 0, 0
+        def by_hand():
+            while time.time() < end:
+                notes.append(f"# note {len(notes)}\n")
+                with p.file.open("a") as f: f.write(notes[-1])
+                time.sleep(0.02 + 0.013 * (len(notes) % 8))
+        t = threading.Thread(target=by_hand); t.start()
+        while time.time() < end:
+            want = 1 + saved % 9
+            if p.put("routing/retry/request-retry", want) == 200: saved += 1; untrue += f"request-retry: {want}" not in p.file.read_text()
+        t.join()
+        text = p.file.read_text(); lost = [n for n in notes if n not in text]
+        check("an edit by hand while the dashboard saves is never lost", len(notes) > 20 and not lost, f"{len(lost)} of {len(notes)}")
+        check("and what the dashboard was told is saved is there", saved > 0 and not untrue, f"{untrue} of {saved}")
+        check("with nothing left beside the file", not [f.name for f in p.dir.iterdir() if ".swap" in f.name or ".edited" in f.name])
+
+
 def read_only():
     with proxy(mode=0o444) as p:
         ids = {json.loads(p.call("GET", "/v8/management/server/server-id")[1])["server-id"] for _ in range(2)}
@@ -495,7 +515,7 @@ def signing_in_here():
             check("a pasted address is taken, and a wrong one asked for again", "That isn't the address" in out and "can't be reached" in err and "the-code" not in out + err, (out, err))
 
 
-SCENES = [command_line, which_curl, signing_in_here, example_keys, callers_behind_a_proxy, google_lists, long_bodies, quiet_after_a_rush, wrapped_bodies, redirects, encodings, edited_while_starting, many_at_once, read_only, links, saved_and_put_back, unusable, broken_and_edited, put_back_at_once, config_in_chunks, odd_account_files, nobody_reads_the_log, no_keys, saved_with_a_warning, told_twice]
+SCENES = [command_line, which_curl, signing_in_here, example_keys, callers_behind_a_proxy, google_lists, long_bodies, quiet_after_a_rush, wrapped_bodies, redirects, encodings, edited_while_starting, edited_while_saving, many_at_once, read_only, links, saved_and_put_back, unusable, broken_and_edited, put_back_at_once, config_in_chunks, odd_account_files, nobody_reads_the_log, no_keys, saved_with_a_warning, told_twice]
 
 if __name__ == "__main__":
     wanted = [f for f in SCENES if len(sys.argv) < 2 or f.__name__ in sys.argv[1:]]
