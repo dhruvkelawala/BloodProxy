@@ -149,7 +149,7 @@ static int64_t clock_ms(clockid_t which) { struct timespec t = {0}; clock_gettim
 static time_t clock_s(void) { return (time_t)(clock_ms(ALWAYS) / 1000); }
 
 // All the machine's addresses in one number, whatever their order. Those that never lead to a provider don't count:
-// containers come and go with a link-local one each.
+// containers come and go with a link-local one each. Blood has no getifaddrs.
 static void read_home(_Atomic uint64_t *home) {
     struct ifaddrs *all = NULL; uint64_t sum = 0;
     if (getifaddrs(&all)) return;
@@ -168,6 +168,7 @@ static void read_home(_Atomic uint64_t *home) {
 }
 
 // How the machine stands now. Its addresses are read at most once a second, by one of those who ask.
+// Blood's clock doesn't tell how long the machine has slept.
 static standing stand(void) {
     static _Atomic int64_t read_at = -1;
     static _Atomic uint64_t home;
@@ -671,6 +672,7 @@ static bool drive(upstream *u, bool head, int client, uint32_t wait_ms) {
 
 // What the kernel knows of a request's connection: [0] bytes that came, [1] bytes the other side hasn't confirmed, [2]
 // bytes that were sent, [3] whether all of the request has been sent. 0 when there is no telling yet.
+// Blood's getsockopt gives 128 bytes, and on Linux the counts of bytes that came and went lie behind those.
 int32_t bp_pulse(uint64_t h, int64_t *out, size_t n) {
     upstream *u = (upstream *)(uintptr_t)h;
     int left = 0;
@@ -690,6 +692,7 @@ int32_t bp_pulse(uint64_t h, int64_t *out, size_t n) {
 
 // Asks the provider for a sign of life: an HTTP/2 PING, which it has to answer whatever it's busy with. libcurl only
 // does this for a handle that has no request. Over HTTP/1.1, and with a libcurl before 8.10, nothing is sent.
+// Blood has no loader for the variadic libcurl calls.
 void bp_ping(uint64_t h) {
     upstream *u = (upstream *)(uintptr_t)h;
     CURL *e = u->done ? NULL : curl_easy_init();
@@ -702,6 +705,7 @@ void bp_ping(uint64_t h) {
 }
 
 // Ends a request whose connection has died without a word. The kept ones went the same way, most likely.
+// They and the request's state are this file's, next to libcurl's handles.
 void bp_give_up(uint64_t h) {
     upstream *u = (upstream *)(uintptr_t)h;
     if (u->done) return;
