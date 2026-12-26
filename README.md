@@ -70,6 +70,12 @@ Setting `observability.logs.error-logs-max-files: 0` keeps every failed request'
 
 To switch, point clients at the new address and use its key. To roll back, start the previous proxy with its own config and restore its address and key in the clients. Leave both account folders untouched.
 
+### Bringing a config or `.env` from CLIProxyAPI
+
+A config in CLIProxyAPI's older flat layout (before `config-version: 8`) works as-is, and so does a mix of flat and v8 settings (where v8 wins). At startup the proxy keeps a flat file in place, adding `server.server-id` and hashing a plain management secret if the file is writable, while leaving comments and unknown settings alone. A read-only file is left untouched and the proxy still starts. Saving a change from the dashboard rewrites the file in the v8 layout, keeping comments and commenting out unknown settings, with no backup copy. Settings this proxy doesn't use are named in the startup warnings and in `--check`, and an empty or missing `api-keys` list is still refused.
+
+If a `.env` file sits in the working directory where the proxy starts, it is read once at startup (without ever being written) for `MANAGEMENT_PASSWORD`, `MANAGEMENT_STATIC_PATH`, `WRITABLE_PATH`, `writable_path`, `SSL_CERT_FILE` and `HOME`, using the same syntax as Go's `godotenv`. Process environment variables always win over `.env`, even when set to an empty string. Setting `MANAGEMENT_PASSWORD` in either the environment or `.env` also allows remote management, even with `allow-remote: false`. Values from `.env` never appear in logs, errors or the dashboard; a missing `.env` is quiet and an unreadable or malformed one logs a warning without its contents and does not stop startup.
+
 ## Start again after a crash
 
 Stop the foreground copy first. Create the supervisor’s folder if needed. Replace the paths that begin with `/absolute` with your own. Both user services start at login. After a reboot, sign in and check the listener again. For Linux before login, enable lingering with `loginctl enable-linger "$USER"`.
@@ -167,7 +173,7 @@ A conversation may move to another account at an update, as it may at any restar
 
 - **Model menus.** Claude Code and Codex can use Claude and GPT models here, so their menus leave out Google's models. The Gemini API lists only Google's. OpenAI chat clients can also use Antigravity's Gemini models and still see them in the plain list. Go translates more combinations.
 - **A 5xx to a Claude token refresh.** Go sends the token again at once. The token may be used up by then, and sending it twice can end the sign-in, so this proxy waits unless the answer proves the token unused. Only when the access token has run out too, and nothing is left to lose, does it send the token one last time. It asks the owner to sign in if that fails as well.
-- **No client keys.** With `access.api-keys` empty, missing or blank, Go lets everyone in. This proxy won't start like that, won't save such a config from the dashboard, and keeps the old one if the file is edited that way.
+- **No client keys.** With `access.api-keys` (or flat `api-keys`) empty, missing or blank, Go lets everyone in. This proxy won't start like that, won't save such a config from the dashboard, and keeps the old one if the file is edited that way.
 - **The dashboard's lockout.** Go counts requests without a key as wrong ones, so a page opened without a key can lock its owner out for half an hour. Here only wrong keys count, and the right key ends a lockout, which another program with an old key may have caused. Only one new key in two seconds is looked at meanwhile.
 - **What browsers may keep.** Answers of the management API that hold tokens, keys or config say `Cache-Control: no-store`, which most of Go's don't.
 - **The dashboard page.** Go falls back on a page from its project's website, and replaces a page the owner put there. This proxy takes only a page that matches the digest its GitHub release publishes, and never replaces the owner's own.

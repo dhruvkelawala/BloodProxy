@@ -252,8 +252,9 @@ routing:
             text = self.config.read_text(); assert old in text; self.config.write_text(text.replace(old, new))
         self.start()
 
-    def start(self):
+    def start(self, env_extra=None):
         env = {"PATH": os.environ["PATH"], "HOME": str(self.dir), "TMPDIR": str(self.dir), "SSL_CERT_FILE": str(self.dir / "ca.pem"), "GODEBUG": "x509sslcertoverrideplatform=1"}
+        if env_extra: env.update(env_extra)
         self.log = open(self.dir / "log", "ab")
         self.proc = subprocess.Popen(["sandbox-exec", "-f", str(SANDBOX), *[a.replace("{config}", str(self.config)) for a in self.cmd]], env=env, stdout=self.log, stderr=self.log, cwd=self.dir)
         for _ in range(400):
@@ -1436,6 +1437,53 @@ def stops_cleanly(p):
     with cf.ThreadPoolExecutor(1) as pool:
         r = pool.submit(claude, p); time.sleep(0.8); said = p.stop()
         return [r.result(), {"status": said}]
+@scene()
+def flat_config(p):
+    p.stop()
+    p.config.write_text(f"# flat header\nhost: 127.0.0.1\nport: {p.port}\nauth-dir: {p.dir}/auth\napi-keys:\n  - client-key\nproxy-url: \"{p.world.url}\"\nrequest-retry: 1\nremote-management:\n  secret-key: flat-admin\n  disable-control-panel: true\n  disable-auto-update-panel: true\nmystery-setting: 42\ndebug: false\n")
+    p.start()
+    after = p.config.read_text()
+    start_files = sorted(f.name for f in p.dir.iterdir() if "config" in f.name and not f.name.endswith(".lock"))
+    stayed_flat = ("config-version:" not in after and "# flat header" in after and "mystery-setting: 42" in after
+                   and "server-id:" in after and "flat-admin" not in after and "$2a$10$" in after)
+    req = claude(p)
+    hdr = {"authorization": "Bearer flat-admin", "content-type": "application/json"}
+    raw = p.call("GET", "/v8/management/config.yaml?raw=true", headers=hdr)
+    v8 = p.call("GET", "/v8/management/config.yaml", headers=hdr)
+    put = p.call("PUT", "/v8/management/config/routing/retry/request-retry", 4, hdr)
+    migrated = p.config.read_text()
+    edit_files = sorted(f.name for f in p.dir.iterdir() if "config" in f.name and not f.name.endswith(".lock"))
+    now_v8 = ("config-version: 8" in migrated and "# flat header" in migrated and "# mystery-setting: 42" in migrated
+              and "request-retry: 4" in migrated)
+    p.config.write_text(f"host: 127.0.0.1\nport: {p.port}\nauth-dir: {p.dir}/auth\napi-keys:\n  - other-key\nproxy-url: \"{p.world.url}\"\n")
+    reloaded = within(6, lambda: p.call("GET", "/v1/models", headers={"authorization": "Bearer other-key"})["status"] == 200)
+    old_key = p.call("GET", "/v1/models", headers={"authorization": "Bearer client-key"})["status"]
+    return [req, {"status": [start_files, stayed_flat, raw["status"], b"config-version:" not in raw["body"], v8["status"], b"config-version: 8" in v8["body"], put["status"], edit_files, now_v8, reloaded, old_key]}]
+@scene(only=("client",))
+def dot_env(p):
+    p.stop()
+    static_dir = p.dir / "static_from_env"; static_dir.mkdir()
+    (static_dir / "management.html").write_text("<html>env-panel</html>")
+    wp_dir = p.dir / "wp_from_env"; wp_dir.mkdir()
+    p.config.write_text(f"config-version: 8\nserver:\n  host: 127.0.0.1\n  port: {p.port}\n  trusted-proxies: [127.0.0.1]\naccess:\n  api-keys: [client-key]\nobservability:\n  logs:\n    logging-to-file: true\nmanagement:\n  allow-remote: false\n  disable-control-panel: false\n  disable-auto-update-panel: true\noauth:\n  auth-dir: {p.dir}/auth\n")
+    dotenv_text = f"# .env comment\nBASE=from-env\nexport MANAGEMENT_PASSWORD=\"${{BASE}}-file\" # inline\nMANAGEMENT_STATIC_PATH={static_dir}\nWRITABLE_PATH={wp_dir}\n"
+    (p.dir / ".env").write_text(dotenv_text)
+    p.start()
+    cfg_r = p.call("GET", "/v8/management/config", headers={"authorization": "Bearer from-env-file"})
+    rem_r = p.call("GET", "/v8/management/config", headers={"authorization": "Bearer from-env-file", "x-forwarded-for": "203.0.113.5"})
+    bad_r = p.call("GET", "/v8/management/config", headers={"authorization": "Bearer wrong"})
+    yml_r = p.call("GET", "/v8/management/config.yaml", headers={"authorization": "Bearer from-env-file"})
+    old_r = p.call("GET", "/v0/management/config", headers={"authorization": "Bearer from-env-file"})
+    panel_r = p.call("GET", "/management.html", headers={})
+    wp_log = (wp_dir / "logs/main.log").exists()
+    leaked = (b"from-env-file" in cfg_r["body"] or b"from-env-file" in yml_r["body"] or b"from-env-file" in old_r["body"]
+              or "from-env-file" in p.config.read_text() or "from-env-file" in (p.dir / "log").read_text(errors="replace"))
+    dotenv_unchanged = (p.dir / ".env").read_text() == dotenv_text
+    p.stop(); p.start(env_extra={"MANAGEMENT_PASSWORD": "from-real-env"})
+    env_wins = [p.call("GET", "/v8/management/config", headers={"authorization": f"Bearer {pw}"})["status"] for pw in ("from-real-env", "from-env-file")]
+    p.stop(); p.start(env_extra={"MANAGEMENT_PASSWORD": ""})
+    empty_env_wins = p.call("GET", "/v8/management/config", headers={"authorization": "Bearer from-env-file"})["status"]
+    return [{"status": [cfg_r["status"], rem_r["status"], bad_r["status"], panel_r["status"], panel_r["body"].decode(), wp_log, leaked, dotenv_unchanged, env_wins, empty_env_wins]}]
 
 
 # ---- comparing

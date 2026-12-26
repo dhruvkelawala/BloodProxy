@@ -701,7 +701,72 @@ def signing_in_here():
                     if q.poll() is None: q.kill(); q.wait()
 
 
-SCENES = [command_line, which_curl, signing_in_here, example_keys, callers_behind_a_proxy, google_lists, long_bodies, quiet_after_a_rush, wrapped_bodies, redirects, encodings, edited_while_starting, edited_while_saving, many_at_once, read_only, links, saved_and_put_back, unusable, broken_and_edited, put_back_at_once, config_in_chunks, odd_account_files, another_account_folder, the_account_folder_goes_away, nobody_reads_the_log, no_keys, saved_with_a_warning, told_twice]
+def flat_config_and_dotenv():
+    """Pre-v8 flat configs and .env files work as in Go, while keeping this proxy's key and safety rules."""
+    # 1. Flat config with empty/missing/blank api-keys is still refused.
+    for keys_line in ("", "api-keys: []\n", "api-keys: ['  ']\n"):
+        with proxy(start=False) as p:
+            p.file.write_text(f"host: 127.0.0.1\nport: {p.port}\nauth-dir: '{p.dir}/auth'\n{keys_line}")
+            r = p.run("--check")
+            check(f"flat config without real api-keys is refused ({keys_line.strip() or 'missing'})", r.returncode == 1 and "api-keys" in r.stderr, r)
+
+    # 2. Read-only flat config starts and stays untouched; writable flat config settles in place without losing edits.
+    with proxy(start=False) as p:
+        flat = f"# flat comment\nhost: 127.0.0.1\nport: {p.port}\nauth-dir: '{p.dir}/auth'\napi-keys: [client-key]\nremote-management: {{secret-key: admin-key, disable-control-panel: true}}\nmystery: 1\ncodex-video: true\n"
+        p.file.write_text(flat); p.file.chmod(0o444)
+        p.start()
+        check("read-only flat config starts and stays untouched", p.proc.poll() is None and p.file.read_text() == flat and p.call("GET", "/v8/management/config")[0] == 200)
+        p.file.chmod(0o644)
+
+    with proxy(start=False) as p:
+        flat = f"# flat comment\nhost: 127.0.0.1\nport: {p.port}\nauth-dir: '{p.dir}/auth'\napi-keys: [client-key]\nremote-management: {{secret-key: admin-key, disable-control-panel: true}}\nmystery: 1\ncodex-video: true\n"
+        p.file.write_text(flat)
+        r = p.run("--check")
+        check("flat config --check names unused and unknown settings", r.returncode == 0 and "multimedia.codex-video" in r.stdout and "mystery" in r.stdout, r)
+        p.start(wait=False)
+        n, end = 0, time.time() + 0.5
+        while time.time() < end:
+            n += 1
+            with p.file.open("a") as f: f.write(f"# edit {n}\n")
+            time.sleep(0.02)
+        until(lambda: p.call("GET", "/healthz")[0] == 200 and "server-id" in p.file.read_text())
+        text = p.file.read_text()
+        check("flat config settles in place without losing concurrent edits", "config-version:" not in text and "admin-key" not in text and "$2a$10$" in text and "mystery: 1" in text and all(f"# edit {i}\n" in text for i in range(1, n + 1)), text[-300:])
+        check("dashboard edit migrates flat config to v8 and archives unknown section", p.put("routing/retry/request-retry", 3) == 200 and "config-version: 8" in p.file.read_text() and "# mystery: 1" in p.file.read_text() and not [f for f in p.dir.glob("config.yaml.*") if not f.name.endswith(".lock")])
+
+    # 3. .env in working directory works, real env (even empty) wins, malformed .env warns without leaking secrets, and .env is never written.
+    with proxy(start=False, secret="management: {allow-remote: false, disable-control-panel: false, disable-auto-update-panel: true}\n", more="server: {trusted-proxies: [127.0.0.1]}\nobservability: {logs: {logging-to-file: true}}\n") as p:
+        # Remove duplicate server key from proxy() template by writing a clean v8 config.
+        p.file.write_text(f"config-version: 8\nserver: {{host: 127.0.0.1, port: {p.port}, trusted-proxies: [127.0.0.1]}}\naccess: {{api-keys: [client-key]}}\nobservability: {{logs: {{logging-to-file: true}}}}\nmanagement: {{allow-remote: false, disable-control-panel: false, disable-auto-update-panel: true}}\noauth: {{auth-dir: '{p.dir}/auth'}}\n")
+        static_dir = p.dir / "panel"; static_dir.mkdir(); (static_dir / "management.html").write_text("<html>from-dotenv</html>")
+        wp_dir = p.dir / "wp"; wp_dir.mkdir()
+        secret = "dotenv-secret-sentinel"
+        env_text = f"MANAGEMENT_PASSWORD={secret}\nMANAGEMENT_STATIC_PATH={static_dir}\nWRITABLE_PATH={wp_dir}\n"
+        (p.dir / ".env").write_text(env_text)
+        p.start()
+        ok_local = p.call("GET", "/v8/management/config", headers={"authorization": f"Bearer {secret}"})
+        ok_remote = p.call("GET", "/v8/management/config", headers={"authorization": f"Bearer {secret}", "x-forwarded-for": "203.0.113.5"})
+        panel = p.call("GET", "/management.html", headers={})
+        check(".env sets management password (incl. remote), static path and writable path without leaking",
+              ok_local[0] == 200 and ok_remote[0] == 200 and panel[0] == 200 and b"from-dotenv" in panel[1]
+              and (wp_dir / "logs/main.log").exists() and secret.encode() not in ok_local[1]
+              and secret not in p.log() and secret not in (wp_dir / "logs/main.log").read_text(errors="replace")
+              and (p.dir / ".env").read_text() == env_text)
+        p.stop()
+        # Real env (even empty) beats .env.
+        p.more_env = {"MANAGEMENT_PASSWORD": ""}
+        p.start()
+        check("empty real env var overrides .env", p.call("GET", "/v8/management/config", headers={"authorization": f"Bearer {secret}"})[0] == 404)
+        p.stop()
+        # Malformed .env does not block startup and never leaks secrets into logs.
+        p.more_env = {}
+        (p.dir / ".env").write_text(f"BADLINE\nMANAGEMENT_PASSWORD={secret}\n")
+        p.start()
+        all_logs = lambda: p.log() + "\n" + ((p.dir / "auth/logs/main.log").read_text(errors="replace") if (p.dir / "auth/logs/main.log").exists() else "")
+        check("malformed .env warns without blocking startup or leaking secrets", p.proc.poll() is None and p.call("GET", "/healthz")[0] == 200 and until(lambda: "could not load .env" in all_logs(), 3) and secret not in all_logs(), all_logs())
+
+
+SCENES = [command_line, which_curl, signing_in_here, example_keys, callers_behind_a_proxy, google_lists, long_bodies, quiet_after_a_rush, wrapped_bodies, redirects, encodings, edited_while_starting, edited_while_saving, many_at_once, read_only, links, saved_and_put_back, unusable, broken_and_edited, put_back_at_once, config_in_chunks, odd_account_files, another_account_folder, the_account_folder_goes_away, nobody_reads_the_log, no_keys, saved_with_a_warning, told_twice, flat_config_and_dotenv]
 
 if __name__ == "__main__":
     wanted = [f for f in SCENES if len(sys.argv) < 2 or f.__name__ in sys.argv[1:]]
