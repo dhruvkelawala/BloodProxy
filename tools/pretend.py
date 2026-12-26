@@ -28,11 +28,11 @@ def gateway(more="", provider=Claude):
         net = provider(folder)
         try:
             doc = net.login(auth, "claude-test", "claude")
-            credential = secrets.token_hex(16) + '/+"' + secrets.token_hex(16)
+            credential = secrets.token_urlsafe(24) + '/+"' + secrets.token_urlsafe(24)
             net.tokens[credential] = net.tokens.pop(doc["access_token"])
             doc.update(access_token=credential, base_url=net.url, proxy_url="direct")
             (auth / "claude-test.json").write_text(json.dumps(doc))
-            key = secrets.token_hex(16) + '/+"' + secrets.token_hex(16)
+            key = secrets.token_urlsafe(24) + '/+"' + secrets.token_urlsafe(24)
             proxy = owner.Proxy(folder, secret="management: {disable-control-panel: true}\n",
                                 keys=json.dumps([key]), more=f"requests: {{proxy-url: '{net.url}'}}\n{more}")
             headers = {"authorization": "Bearer " + key, "content-type": "application/json"}

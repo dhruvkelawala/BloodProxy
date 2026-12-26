@@ -10,7 +10,7 @@ import argparse, concurrent.futures as cf, gzip, http.client, json, multiprocess
 from compression import zstd
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
-import judge, world as w
+import judge, log_privacy, world as w
 from internet import spoil, spoil_json, ODD, VALUES
 
 ROOT = HERE.parent.parent
@@ -466,8 +466,11 @@ def logs(a):
         for i in range(6): rig.ask("claude", "!status:400! my secret words"); time.sleep(0.1)
         failed = list(where.glob("error-*"))
         check(len(failed) == 3, "failed requests are written down, the newest three", failed[0].name if failed else "")
-        text = "".join(f.read_text() for f in [where / "main.log", *failed])
-        check(not re.search("my secret words|client-key|access-", text), "without bodies or keys")
+        files = [where / "main.log", *failed]
+        leak = log_privacy.leak(files, {"request body": "my secret words", "client key": "client-key", "provider credential": "access-"})
+        check(not leak, "without bodies or keys", leak or "")
+        if leak: return
+        text = "".join(f.read_text() for f in files)
         line = [l for l in text.splitlines() if "model=claude" in l][0]
         check(all(x in line for x in ("400", "127.0.0.1", "POST", "/v1/messages", "model=claude-opus-5-6", "account=claude-")), "a line has time, status, duration, client, method, path, model and account", line)
     finally: rig.close()
