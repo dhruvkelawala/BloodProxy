@@ -434,10 +434,13 @@ priv fn finish_message(mut s: ChatFromCodex, e: Json, item: Json, mut out: Vec<s
 
 /// Only an event with no keys can belong to the latest call by default. Remember
 /// all aliases as they arrive, including the call id when there is no item id.
-priv fn chat_call(mut s: ChatFromCodex, e: Json, item: Json, place: Option<u64>) -> u64 {
+priv fn chat_call(mut s: ChatFromCodex, e: Json, item: Json, place: Option<(u64, u64)>) -> u64 {
     let keys = waited_keys(e, item)
-    if place is .Some(i) { keys.push("output:$i") }
     let at = s.calls.len()
+    if place is .Some(p) {
+        if keys.len() == 0 && p.1 < at { at = p.1 }
+        keys.push("output:${p.0}")
+    }
     for k in keys {
         if s.call_keys.lookup(k) is .Some(x) {
             if at != s.calls.len() && at != x { s.broken = true }
@@ -456,8 +459,9 @@ priv fn missing(prefix: str, full: str) -> Option<str> {
     if full.starts_with(prefix) { .Some(full[prefix.len()..].clone()) } else { .None }
 }
 
-priv fn finish_call(mut s: ChatFromCodex, e: Json, item: Json, place: Option<u64>, mut out: Vec<str>) -> u64 {
+priv fn finish_call(mut s: ChatFromCodex, e: Json, item: Json, place: Option<(u64, u64)>, mut out: Vec<str>) -> u64 {
     let at = chat_call(mut s, e, item, place)
+    let added = e.get("type").is("response.output_item.added")
     let first = !s.calls[at].announced
     if item.exists() {
         let id = item.get("call_id").text()
@@ -468,19 +472,23 @@ priv fn finish_call(mut s: ChatFromCodex, e: Json, item: Json, place: Option<u64
             s.calls[at].patch = is_patch_call(s.tools, item)
             s.calls[at].announced = true
         } else if (id != "" && id != s.calls[at].id) || (name != "" && name != s.calls[at].name) { s.broken = true; return at }
-        s.calls[at].done = !e.get("type").is("response.output_item.added")
+        s.calls[at].done = !added
     }
     let source = if item.exists() { item } else { e }
     let field = if source.get("type").is("custom_tool_call") || source.get("type").is("response.custom_tool_call_input.done") { "input" } else { "arguments" }
     let text: str = ""
-    if source.get(field).is_text() && !e.get("type").is("response.output_item.added") {
+    if source.get(field).is_text() && !added {
         let .Some(tail) = missing(s.calls[at].arguments, source.get(field).text()) else { s.broken = true; return at }
         s.calls[at].arguments.push(tail)
         text = tail
     }
     if !s.calls[at].announced { return at }
     if first { text = s.calls[at].arguments.clone() }
-    if s.calls[at].patch && !e.get("type").is("response.output_item.added") {
+    if s.calls[at].patch && added && text != "" {
+        text = "{\"input\":\"${patch_piece(text)}"
+        s.calls[at].begun = true
+    }
+    if s.calls[at].patch && !added {
         if s.calls[at].closed {
             if text != "" { s.broken = true }
             return at
@@ -650,7 +658,7 @@ priv fn chat_event(mut s: ChatFromCodex, event: [u8], mut out: Vec<str>) {
             let next: u64 = 0
             for i in 0..items.len() {
                 if !is_call(items[i]) { continue }
-                let at = finish_call(mut s, e, items[i], .Some(i), mut out)
+                let at = finish_call(mut s, e, items[i], .Some((i, next)), mut out)
                 if at < next { s.broken = true }
                 next = at + 1
             }

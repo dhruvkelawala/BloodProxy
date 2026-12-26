@@ -95,7 +95,12 @@ priv fn waited_keys(e: Json, item: Json) -> Vec<str> {
 
 priv fn waited_by(s: ClaudeFromCodex, keys: Vec<str>) -> Option<u64> { for k in keys { if s.keys.lookup(k) is .Some(x) { return .Some(x) } }; .None }
 
-priv fn alias(mut s: ClaudeFromCodex, at: u64, keys: Vec<str>) { for k in keys { s.keys.insert(k.clone(), at) } }
+priv fn alias(mut s: ClaudeFromCodex, at: u64, keys: Vec<str>) {
+    for k in keys {
+        if s.keys.lookup(k) is .Some(x) && x != at { s.broken = true; return }
+        s.keys.insert(k.clone(), at)
+    }
+}
 
 priv fn note_call(mut s: ClaudeFromCodex, keys: Vec<str>) -> u64 {
     let at = waited_by(s, keys) ?? NOWHERE
@@ -107,16 +112,19 @@ priv fn note_call(mut s: ClaudeFromCodex, keys: Vec<str>) -> u64 {
 /// The call an event is about: by its ids, or the latest when it names none.
 priv fn call_of(mut s: ClaudeFromCodex, e: Json, item: Json) -> u64 {
     let keys = waited_keys(e, item)
-    if keys.len() == 0 && s.latest is .Some(x) { return x }
-    if waited_by(s, keys) is .Some(x) { return x }
+    if keys.len() == 0 && s.latest is .Some(x) && !s.calls[x].done { return x }
+    if waited_by(s, keys) is .Some(x) { alias(mut s, x, keys); return x }
     let at = note_call(mut s, keys)
     s.latest = .Some(at)
     at
 }
 
 priv fn name_call(mut s: ClaudeFromCodex, at: u64, item: Json) {
-    if item.get("call_id").text() != "" { s.calls[at].id = item.get("call_id").text() }
-    if item.get("name").text() != "" { s.calls[at].name = item.get("name").text() }
+    let id = item.get("call_id").text()
+    let name = item.get("name").text()
+    if s.calls[at].started && ((id != "" && s.calls[at].id != id) || (name != "" && s.calls[at].name != name)) { s.broken = true; return }
+    if id != "" { s.calls[at].id = id }
+    if name != "" { s.calls[at].name = name }
 }
 
 /// Once the block has closed, even a verified suffix can no longer be sent.
@@ -189,14 +197,18 @@ priv fn last_words(mut s: ClaudeFromCodex, r: Json, mut out: std.bytes.Bytes) {
 }
 
 priv fn last_calls(mut s: ClaudeFromCodex, r: Json, mut out: std.bytes.Bytes) {
+    let calls: u64 = 0
     let items = r.get("output").items()
     for i in 0..items.len() {
         let it = items[i]
         if !it.get("type").is("function_call") { continue }
         let keys = waited_keys(json(""), it)
+        if keys.len() == 0 && calls < s.calls.len() && !it.get("output_index").exists() && !s.keys.contains("output:$i") { s.keys.insert("output:$i", calls) }
         if it.get("output_index").exists() { keys.push("output:${text_of(it.get("output_index").raw)}") }
         if r.get("output").is_array() { keys.push("output:$i") }
         let at = note_call(mut s, keys)
+        if at < calls { s.broken = true; return }
+        calls = at + 1
         name_call(mut s, at, it)
         settle_arguments(mut s, at, it.get("arguments"))
         s.calls[at].done = true
@@ -428,9 +440,10 @@ priv fn claude_event(mut s: ClaudeFromCodex, event: [u8], mut out: std.bytes.Byt
                 close_blocks(mut s, mut out)
                 let at = call_of(mut s, e, item)
                 name_call(mut s, at, item)
-                alias(mut s, at, waited_keys(e, item))
                 settle_arguments(mut s, at, item.get("arguments"))
-                s.calls[at].done = true
+                // A closed block can no longer receive its suffix. When the
+                // item omits the arguments, allow the ending to supply them.
+                s.calls[at].done = item.get("arguments").is_text() || is_json(s.calls[at].text)
                 send_calls(mut s, mut out)
             } else if kind == "reasoning" {
                 end_text(mut s, mut out)

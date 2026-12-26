@@ -1,7 +1,7 @@
 /// Compare the calls as the client reassembles them, including their order.
 namespace upstream
 
-priv fn call_events(events: Vec<str>, items: Vec<str>) -> str {
+priv fn codex_events(events: Vec<str>, items: Vec<str>) -> str {
     let s: str = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\n"
     for e in events { s.push("data: $e\n\n") }
     s.push("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":${joined(items)}}}\n\n")
@@ -36,7 +36,7 @@ priv fn final_call(i: u64, args: str) -> str {
 test "a second finished Codex call has its own index even without an added event" {
     let a = final_call(0, "{}")
     let b = final_call(1, "{\"b\":1}")
-    let data = call_events([
+    let data = codex_events([
         "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":$a}",
         "{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":$b}",
     ], [a, b])
@@ -51,7 +51,7 @@ priv fn partial_call(full: str, until: u64) -> str {
     ]
     if until == 0 { events.push("{\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_0\",\"arguments\":${quoted(full, true)}}") }
     if until <= 1 { events.push("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":$item}") }
-    call_events(events, [item])
+    codex_events(events, [item])
 }
 
 test "Codex completes arguments once from arguments done, item done or response" {
@@ -71,7 +71,7 @@ test "contradictory Codex arguments cannot end a stream successfully" {
 test "interleaved Codex calls finish by call id and output position" {
     let a = final_call(0, "{\"a\":1}")
     let b = final_call(1, "{\"b\":2}")
-    let data = call_events([
+    let data = codex_events([
         "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":${final_call(0, "")}}",
         "{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":${final_call(1, "")}}",
         "{\"type\":\"response.function_call_arguments.delta\",\"call_id\":\"call_0\",\"delta\":\"{\\\"a\\\"\"}",
@@ -80,4 +80,32 @@ test "interleaved Codex calls finish by call id and output position" {
         "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":$a}",
     ], [a, b])
     for which in [4u64, 5u64] { assert calls_seen(which, data) == [("call_0", "{\"a\":1}"), ("call_1", "{\"b\":2}")] }
+}
+
+test "a final call with no identifiers repeats by position only" {
+    let item = "{\"type\":\"function_call\",\"name\":\"shell\",\"arguments\":\"{}\"}"
+    let data = codex_events(["{\"type\":\"response.output_item.done\",\"item\":$item}"], [item])
+    for which in [4u64, 5u64] {
+        let calls = calls_seen(which, data)
+        assert calls.len() == 1 && calls[0].1 == "{}"
+    }
+}
+
+test "a call whose item omits arguments may still finish in the completed response" {
+    let data = codex_events([
+        "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":${final_call(0, "")}}",
+        "{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_0\",\"delta\":\"{\"}",
+        "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"call_0\",\"name\":\"shell\"}}",
+    ], [final_call(0, "{}")])
+    for which in [4u64, 5u64] { assert calls_seen(which, data) == [("call_0", "{}")] }
+}
+
+test "a final call cannot rename one that already went out" {
+    let data = codex_events([
+        "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":${final_call(0, "")}}",
+    ], [final_call(0, "{}").replace("call_0", "call_1")])
+    for which in [4u64, 5u64] {
+        let seen = run_through(which, data, [])
+        assert seen.failure != "" && ended_as(which, seen.text) == "failed"
+    }
 }
