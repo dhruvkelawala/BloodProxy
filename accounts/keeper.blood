@@ -43,6 +43,8 @@ const CAPABILITIES: str = "Current System Capabilities are:"
 priv struct Unsaved { id: str, path: str, place: u64, r: Rotation, failure: Failure, tries: u32 = 0, next: i64, handed: bool = false }
 /// A receipt that the journal wouldn't take, of a token that's in its account file.
 priv struct Owed { place: u64, grant: Grant, key: str, receipt: str }
+/// A note in a folder's journal about a token that's on its way from another one. `there` once it's written.
+priv struct Noted { f: Folder, grant: Grant, key: str, there: bool = false }
 /// A finished sign-in that the disk wouldn't take, or that waits for somebody who has the account (`busy`), with what
 /// the folder held when it began to wait and what this process has got for that since. `targeted` as for `save_login`.
 priv struct Homeless { login: Account, before: Before, busy: bool = false, targeted: bool = false }
@@ -72,6 +74,7 @@ struct Book {
     lost: Vec<(str, i64)> = []
     senders: Senders = Senders {}
     owed: Vec<Owed> = []
+    noted: Vec<Noted> = []
     rotations: u64 = 0
     /// Goes up whenever an account changes here, and the number it had then for each. Clocks can be set
     /// back; this can't.
@@ -146,19 +149,21 @@ pub fn Keeper.folder(k: Keeper) -> Folder { k.book.with_mutex({ mut b => b.folde
 ///
 /// A refresh under way ends in the folder it began in, and what the disk wouldn't take for that folder is still saved
 /// there. A finished sign-in that waits goes to the new one: it's the owner's newest wish, and no folder has it yet.
-pub fn Keeper.move_to(k: Keeper, dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+///
+/// The next process may know of the new one only. So before anybody uses that, it has on disk what the others know of its
+/// tokens, and if it can't have that, everything stays as it is, too.
+pub fn Keeper.move_to(k: Keeper, dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     make_private_dir(dir)?
     let real = std.sys.Fs.resolve(dir)?
     let places = k.book.with_mutex({ mut b => b.places.clone() })
     let known = places.find_index({ p => (std.sys.Fs.resolve(p.dir) catch { std.sys.IoError { .. } => "" }) == real })
     let next = Folder { dir: dir.clone(), place: match known { .Some(i) => i, .None => places.len() } }
     let moved = k.filing.with_mutex({ mut turn => turn += 1; k.settle_in(next) })
-    let new = match moved { .Ok(yes) => yes, .Err(e) => fail e }
-    // What the other journals know of these tokens, while those are still there.
-    if new { for a in k.all() { for g in a.grants() { let _ = k.recall(next, g, claim_key(g.client(a.doc), g.token(a.doc))) } } }
-    new
+    // A refresh may have ended before its note was written.
+    k.settle_notes(0)
+    match moved { .Ok(yes) => yes, .Err(e) => fail e }
 }
-priv fn Keeper.settle_in(k: Keeper, next: Folder) -> Result<bool, std.sys.IoError> needs { std.sys.Fs } {
+priv fn Keeper.settle_in(k: Keeper, next: Folder) -> Result<bool, std.sys.IoError> needs { std.sys.Fs, std.sys.Clock } {
     let same = k.book.with_mutex({ mut b =>
         let same = b.folder.place == next.place
         // Another name for the same folder changes nothing else.
@@ -167,8 +172,17 @@ priv fn Keeper.settle_in(k: Keeper, next: Folder) -> Result<bool, std.sys.IoErro
     })
     if same { return .Ok(false) }
     let found = match try next.gather() { .Ok(f) => f, .Err(e) => return .Err(e) }
-    k.book.with_mutex({ mut b => b.settle_in(next, found) })
-    .Ok(true)
+    loop {
+        let out = k.book.with_mutex({ mut b => b.senders.out(next.place) })
+        for a in found.accounts { for g in a.grants() { if !k.tell(next, g, claim_key(g.client(a.doc), g.token(a.doc)), true) { return .Err(std.sys.io_of(std.os.EIO, next.dir)) } } }
+        // From then on no refresh begins in another folder. One that has begun since may have one of these tokens.
+        let done = k.book.with_mutex({ mut b =>
+            let same = !b.senders.out(next.place).any({ x => !out.contains(x) })
+            if same { b.settle_in(next, found) }
+            same
+        })
+        if done { return .Ok(true) }
+    }
 }
 priv fn Book.settle_in(mut b: Book, next: Folder, found: Scan) {
     if next.place < b.places.len() { b.places[next.place] = next.clone() } else { b.places.push(next.clone()) }
@@ -340,8 +354,9 @@ pub fn Keeper.refresh(k: Keeper, id: str, refused: str = "", forced: bool = fals
     // If both get as far as the file's lock, the second finds the new token in the file.
     // Nor does who needs one of an account's sign-ins join who needs the other: one may fail and the other not.
     // Another folder may have an account by the same name.
-    let flight = "${k.folder().place}\0$id${if early { "\0early" } else if other { "\0main" } else { "" }}"
     loop {
+        let place = k.folder().place
+        let flight = "$place\0$id${if early { "\0early" } else if other { "\0main" } else { "" }}"
         let r = k.flights.run_cloned(flight.clone()) { k.refresh_alone(id, before, refused, forced, early, other) } catch { std.tasks.Cancelled { .. } => fail Failure.deferred("cancelled").fault(before.provider) }
         match r {
             .Ok(a) => {
@@ -350,8 +365,9 @@ pub fn Keeper.refresh(k: Keeper, id: str, refused: str = "", forced: bool = fals
                 return a
             },
             // A forced caller may have joined one that put itself off. It starts over, and whoever else
-            // was forced joins it or finds the new token in the book.
-            .Err(f) => if forced && f.kind is .Deferred && tries < 3 { tries += 1 } else { fail f.fault(before.provider) },
+            // was forced joins it or finds the new token in the book. So does whoever began in a folder that the
+            // accounts have left since.
+            .Err(f) => if (forced || k.folder().place != place) && f.kind is .Deferred && tries < 3 { tries += 1 } else { fail f.fault(before.provider) },
         }
     }
 }
@@ -519,6 +535,8 @@ priv fn Keeper.refresh_locked(k: Keeper, f: Folder, mut a: Account, path: str, s
             .Some(.Unsaved { failure, .. }) => { k.keep_unsaved(id, path, f.place, r, failure); failures.push(failure.clone()) },
             .None => {},
         }
+        // The accounts may have moved meanwhile.
+        k.settle_notes(me)
         // Only now, so that there's no moment in which nobody seems to have a result that wasn't saved.
         k.sent(me)
     }
@@ -551,11 +569,12 @@ priv fn Keeper.carry_out(k: Keeper, f: Folder, path: str, id: str, me: u64, mut 
         let key: str = match r.step { .Claim { key } | .Mark { key } | .Last { key } => key.clone(), _ => "" }
         let free = match r.step {
             .Claim { .. } => { k.wait_for_twin(me, key, f.place); k.may_claim(f, r.grant, me, key) },
-            .Mark { .. } => k.book.with_mutex({ mut b => b.senders.marks(me, key, f.place) }),
+            .Mark { .. } => k.book.with_mutex({ mut b => b.folder.place == f.place && b.senders.marks(me, key, f.place) }),
             .Last { .. } => k.may_send(f, id, r.grant, me, key),
             _ => true,
         }
-        if !free { k.stops(me); r.hear(.Overtaken, now_ms()); continue }
+        // Who mustn't send has a claim to take back, and until then its token is still in use.
+        if !free { if !(r.step is .Mark { .. }) { k.stops(me) }; r.hear(.Overtaken, now_ms()); continue }
         let (step, (heard, at)) = (r.step.clone(), f.take_step(path, r))
         if step.leaves_unsent(heard) is .Some(good) { k.book.with_mutex({ mut b => b.senders.unsent(good, f.place) }) }
         if key != "" && !(heard is .Done) { k.stops(me) }
@@ -572,36 +591,79 @@ priv fn Keeper.wait_for_twin(k: Keeper, me: u64, key: str, place: u64) needs { s
 priv fn Keeper.stops(k: Keeper, me: u64) { k.book.with_mutex({ mut b => b.senders.end(me) }) }
 /// It's over.
 priv fn Keeper.sent(k: Keeper, me: u64) { k.book.with_mutex({ mut b => b.senders.end(me); b.visits.retain({ v => v.0 != me }) }) }
-/// Makes `me` the one with this claim, unless somebody has its token in another folder. What that led to before is in
-/// this folder's journal afterwards, where the claim is then found taken.
-priv fn Keeper.may_claim(k: Keeper, f: Folder, g: Grant, me: u64, key: str) -> bool needs { std.sys.Fs } {
-    k.book.with_mutex({ mut b => b.senders.claims(me, key, f.place) }) && k.recall(f, g, key)
+/// Makes `me` the one with this claim, unless somebody has its token in another folder, or the accounts have moved to one.
+/// What the token led to before is in this folder's journal afterwards, where the claim is then found taken.
+priv fn Keeper.may_claim(k: Keeper, f: Folder, g: Grant, me: u64, key: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    k.book.with_mutex({ mut b => b.folder.place == f.place && b.senders.claims(me, key, f.place) }) && k.tell(f, g, key)
 }
-/// Brings into a folder's journal what became of a token in the others that this process has had. False if the disk
-/// wouldn't have it.
-priv fn Keeper.recall(k: Keeper, f: Folder, g: Grant, key: str) -> bool needs { std.sys.Fs } {
-    let (others, words, out) = k.book.with_mutex({ mut b =>
+/// Brings into a folder's journal what became of a token, and of those that came after it, in the others that this process
+/// has had. False if the disk wouldn't have it.
+///
+/// Of one that's on its way nobody can say anything yet: it may turn out to be unused. With `note` that's what the journal
+/// gets. `me` is a refresh that's over.
+priv fn Keeper.tell(k: Keeper, f: Folder, g: Grant, key: str, note: bool = false, me: u64 = 0) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !k.book.with_mutex({ mut b => b.places.any({ p => p.place != f.place }) }) { return true }
+    let at = key.clone()
+    for _link in 0..1024u64 {
+        let out = k.book.with_mutex({ mut b => b.senders.out(f.place) })
+        if out.find_index({ x => x.0 == at }) is .Some(i) { if !(me != 0 && k.is_over(me, at, f.place)) { return !note || k.leave_note(f, g, at, out[i].1, out[i].2) } }
+        let .Some(word) = word_from(k.words(f, g, at)) else { return true }
+        if !f.plant(g, at, word) { return false }
+        if has_word(word) { k.book.with_mutex({ mut b => for u in mut b.unsaved { if u.place != f.place && u.r.key == at { u.handed = true } } }) }
+        at = g.next_claim(word)
+        if at == "" { return true }
+    }
+    true
+}
+/// Whether `me` is the only one in another folder with this token, and done with it.
+priv fn Keeper.is_over(k: Keeper, me: u64, key: str, place: u64) -> bool { k.book.with_mutex({ mut b => !b.senders.is_out(me, key, place) }) }
+/// Whoever has the token may be done with it before this is written, so it's looked at once more after that.
+priv fn Keeper.leave_note(k: Keeper, f: Folder, g: Grant, key: str, from: u64, last: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let dir = k.book.with_mutex({ mut b => b.noted.retain({ n => n.f.place != f.place || n.key != key }); b.noted.push(Noted { f: f.clone(), grant: g, key: key.clone() }); b.places[from].dir.clone() })
+    let done = f.plant(g, key, note_of(std.sys.Fs.resolve(dir) catch { std.sys.IoError { .. } => dir }, last, now_ms()))
+    k.book.with_mutex({ mut b => for n in mut b.noted { if n.f.place == f.place && n.key == key { n.there = true } } })
+    done
+}
+/// Puts what became of a token in the place of each note about it, unless it's still on its way. `me` is done with its own. What
+/// the disk won't take is tried again later, and meanwhile the note says where to look.
+priv fn Keeper.settle_notes(k: Keeper, me: u64) needs { std.sys.Fs, std.sys.Clock } {
+    for n in k.book.with_mutex({ mut b => let over: Vec<Noted> = [n.clone() for n in b.noted if n.there && !b.senders.is_used(me, n.key)]; over }) {
+        if k.settle_note(n, me) { k.book.with_mutex({ mut b => b.noted.retain({ x => x.f.place != n.f.place || x.key != n.key }) }) }
+    }
+}
+priv fn Keeper.settle_note(k: Keeper, n: Noted, me: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let dir = n.f.claims(n.grant)
+    let .Text(there) = look(dir, n.key) else { return false }
+    let here = there ?? return true
+    // The journal had something better to say from the start. Or somebody there has used the token for its last try since.
+    if noted_in(here) == "" || n.f.had_last(n.grant, n.key) { return true }
+    match after_note(here, word_from(k.words(n.f, n.grant, n.key)), now_ms()) {
+        .None => forget(dir, n.key) is .Done,
+        .Some(text) => if has_word(text) { k.tell(n.f, n.grant, n.key, false, me) } else { text == here || write_or_fail(std.path.join(std.path.join(dir, n.key), "receipt"), text) is .Done },
+    }
+}
+/// What this process and the other folders say of a token.
+priv fn Keeper.words(k: Keeper, f: Folder, g: Grant, key: str) -> Vec<str> needs { std.sys.Fs } {
+    let (others, words) = k.book.with_mutex({ mut b =>
         let others: Vec<Folder> = [p.clone() for p in b.places if p.place != f.place]
         let words: Vec<str> = [receipt_of(u.r.record()) for u in b.unsaved if u.place != f.place && u.r.key == key && is_only_here(u)]
         for o in b.owed { if o.place != f.place && o.key == key { words.push(o.receipt.clone()) } }
         if b.senders.sent_elsewhere(key, f.place) is .Some(w) { words.push(w) }
-        (others, words, b.senders.is_out(0, key, f.place))
+        (others, words)
     })
-    // Of a token that's on its way nobody can say anything yet. It may turn out to be unused.
-    if others.len() == 0 || out { return true }
-    for p in others { if p.word(g, key) is .Some(text) { words.push(text) } }
-    let .Some(word) = word_from(words) else { return true }
-    if !f.plant(g, key, word) { return false }
-    if has_word(word) { k.book.with_mutex({ mut b => for u in mut b.unsaved { if u.place != f.place && u.r.key == key { u.handed = true } } }) }
-    true
+    // One folder's note about another says no more than that one does, which is here too.
+    let real: Vec<str> = [std.sys.Fs.resolve(p.dir) catch { std.sys.IoError { .. } => p.dir.clone() } for p in others]
+    real.push(std.sys.Fs.resolve(f.dir) catch { std.sys.IoError { .. } => f.dir.clone() })
+    for p in others { if p.last_word(g, key) is .Some(text) { if noted_in(text) == "" || !real.contains(noted_in(text)) { words.push(text) } } }
+    words
 }
 /// Makes `me` the sender of a claim's token, unless somebody here may be sending it or has an answer that the
-/// disk hasn't. If another folder has that answer, this one's claim isn't open any more.
-priv fn Keeper.may_send(k: Keeper, f: Folder, id: str, g: Grant, me: u64, key: str) -> bool needs { std.sys.Fs } {
-    k.recall(f, g, key) && k.book.with_mutex({ mut b =>
+/// disk hasn't, or the accounts have moved. If another folder has that answer, this one's claim isn't open any more.
+priv fn Keeper.may_send(k: Keeper, f: Folder, id: str, g: Grant, me: u64, key: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    k.tell(f, g, key) && k.book.with_mutex({ mut b =>
         let kept: Vec<str> = [u.r.key.clone() for u in b.unsaved if u.id != id || u.r.grant != g || u.place != f.place]
         for o in b.owed { kept.push(o.key.clone()) }
-        b.senders.take(me, key, kept, f.place)
+        b.folder.place == f.place && b.senders.take(me, key, kept, f.place)
     })
 }
 
@@ -622,6 +684,7 @@ priv fn Keeper.finish_elsewhere(k: Keeper, only: Option<Provider>, hurry: bool) 
         }
         let gone = is_gone(u.path)
         if (done is .Some(_) && !(r.end is .Some(.Unsaved { .. }))) || (gone && u.handed) { k.forget_unsaved(u.id, u.place, g) } else { k.put_back(u.id, u.place, u.failure) }
+        k.settle_notes(me)
         k.sent(me)
     }
     // Other proxies on a folder that nothing here has to do with any more needn't wait for this one.
@@ -854,6 +917,7 @@ pub fn Keeper.tend(k: Keeper, only: Option<Provider> = .None) -> i64 needs { std
     k.mind_the_clock(before, now_ms())
     k.watch(passed_ms(), now_ms())
     k.pay_receipts()
+    k.settle_notes(0)
     let ids = k.due(now_ms(), only)
     for id in k.book.with_mutex({ mut b => let out: Vec<str> = [u.id.clone() for u in b.unsaved if u.next <= before && u.place == b.folder.place && is_of(u.r.grant.provider(), only)]; out }) { if !ids.contains(id) { ids.push(id.clone()) } }
     std.tasks.par_for(ids) { id => let _ = k.refresh(id, "", false, true) catch { Fault { .. } => return } }
@@ -879,6 +943,7 @@ pub fn Keeper.tend_disk(k: Keeper, only: Option<Provider> = .None) -> i64 needs 
     let now = steady_ms()
     k.book.with_mutex({ mut b => { for i in 0..b.unsaved.len() { b.unsaved[i].next = now }; b.homeless.hurry(now) } })
     k.pay_receipts()
+    k.settle_notes(0)
     k.finish_elsewhere(only, true)
     for id in k.only_here(only) { let _ = try k.refresh(id, "", false, true) }
     k.house_logins(only)

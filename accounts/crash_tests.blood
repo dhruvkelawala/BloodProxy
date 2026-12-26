@@ -213,15 +213,16 @@ pub layer Gate.Shut: Gate {
     fn asked() -> bool { at.with_mutex({ mut g => g.1 }) }
     fn ask() { at.with_mutex({ mut g => g.1 = true }) }
 }
-pub layer Hanging: accounts.Wire needs { Gate, accounts.fakes.Control, std.sys.Clock } {
+/// The login server at this address doesn't answer until somebody lets it.
+pub layer Hanging(url: str): accounts.Wire needs { Gate, accounts.fakes.Control, std.sys.Clock } {
     fn send(req: accounts.Request) -> accounts.Response fails { accounts.WireError } {
-        if req.url == accounts.claude.TOKEN { Gate.ask(); while !Gate.open() { std.sys.Clock.sleep(std.time.millis(2)) } }
+        if req.url == url { Gate.ask(); while !Gate.open() { std.sys.Clock.sleep(std.time.millis(2)) } }
         accounts.fakes.Control.answer(req)?
     }
 }
 
 test "a login server that hangs holds up its own accounts and nobody else's" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Gate.Shut, accounts.fakes.Control.Fake(accounts.fakes.Provider { live: ["c0", "x0"] }), Hanging, accounts.Power.Always } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Gate.Shut, accounts.fakes.Control.Fake(accounts.fakes.Provider { live: ["c0", "x0"] }), Hanging(accounts.claude.TOKEN), accounts.Power.Always } {
         let t = std.r#test.TempDir.with_prefix("accounts")?
         defer std.r#test.TempDir.close(move t)?
         let dir = t.path().clone()
@@ -248,7 +249,7 @@ test "a login server that hangs holds up its own accounts and nobody else's" {
 }
 
 test "a refresh under way when the accounts move ends in its own folder, and a copy of it waits for the answer" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Gate.Shut, accounts.fakes.Control.Fake(accounts.fakes.Provider { live: ["c0"] }), Hanging, accounts.Power.Always } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Gate.Shut, accounts.fakes.Control.Fake(accounts.fakes.Provider { live: ["c0"] }), Hanging(accounts.claude.TOKEN), accounts.Power.Always } {
         let t = std.r#test.TempDir.with_prefix("accounts")?
         defer std.r#test.TempDir.close(move t)?
         let (old, new, id) = ("${t.path()}/old", "${t.path()}/new", "claude-me.json")
@@ -278,4 +279,42 @@ priv fn is_free(path: str) -> bool needs { std.sys.Fs } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, accounts.PRIVATE_FILE) catch { std.sys.IoError { .. } => return false }
     defer std.sys.Fs.close_quiet(move fd)
     (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Ok(_)
+}
+
+/// What the next process makes of an account when it knows only this folder.
+priv fn next_one(dir: str, id: str) -> Result<str, str> needs { std.sys.Fs, accounts.Wire, std.sys.Clock, accounts.Power } fails { std.sys.IoError } {
+    let k = accounts.Keeper.open(dir, accounts.Policy {})?
+    defer accounts.Keeper.close(move k)
+    match try k.force(id) { .Ok(a) => .Ok(a.refresh_token()), .Err(f) => .Err(f.message.clone()) }
+}
+test "a copy of the account folder has it on disk what its tokens are used for elsewhere, from the move on" {
+    for (p, url, client) in [(accounts.Provider.Claude, accounts.claude.TOKEN.clone(), accounts.claude.CLIENT.clone()), (.Codex, accounts.codex.TOKEN.clone(), accounts.codex.CLIENT.clone())] {
+        for unused in [false, true] {
+            provide { std.sys.Host, std.tasks.PoolTasks, Gate.Shut, accounts.fakes.Control.Fake(accounts.fakes.Provider { live: ["r0"], lasts: 864_000, mishaps: if unused { [.Status(429)] } else { [] } }), Hanging(url), accounts.Power.Always } {
+                let t = std.r#test.TempDir.with_prefix("accounts")?
+                defer std.r#test.TempDir.close(move t)?
+                let (old, new, id) = ("${t.path()}/old", "${t.path()}/new", name(p))
+                for dir in [old.clone(), new.clone()] { std.sys.Fs.make_dir_all(dir)?; std.sys.write_text("$dir/$id", accounts.fakes.file(p, "r0", "2020-01-01T00:00:00Z"))? }
+                let good = std.sync.Atomic.new(0u64)
+                {
+                    let k = accounts.Keeper.open(old, accounts.Policy {})?
+                    defer accounts.Keeper.close(move k)
+                    std.tasks.for_n_unordered(2, 2) { i =>
+                        if i == 0 { let _ = k.tend(.Some(p)); return }
+                        for _n in 0..5_000u64 { if Gate.asked() { break }; std.sys.Clock.sleep(std.time.millis(2)) }
+                        if (try k.move_to(new)) is .Ok(true) { let _ = good.fetch_add(1, .SeqCst) }
+                        // Had this process been killed just now, nobody would send the token from the copy.
+                        if (try next_one(new, id)) is .Ok(.Err(why)) { if why.contains(accounts.OUTCOME_UNKNOWN) { let _ = good.fetch_add(1, .SeqCst) } }
+                        if k.at_stake() && accounts.fakes.Control.look().sent.len() == 0 { let _ = good.fetch_add(1, .SeqCst) }
+                        Gate.let_go()
+                    }
+                }
+                assert good.load(.SeqCst) == 3 && accounts.fakes.Control.look().sent == ["r0"]
+                // The owner has no more use for the first folder, and the copy knows how it ended.
+                std.sys.Fs.remove_tree(old)?
+                assert next_one(new, id)? is .Ok(token) && token == "r0+"
+                assert accounts.fakes.Control.look().sent == (if unused { ["r0", "r0"] } else { ["r0"] })
+            }
+        }
+    }
 }

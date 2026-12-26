@@ -237,11 +237,48 @@ pub fn claim(dir: str, auth_dir: str, key: str) -> Heard needs { std.sys.Fs } {
     try { std.sys.Fs.remove_tree(path)?; sync_dir(dir)?; Heard.Failed } catch { std.sys.IoError { .. } => .Unsure }
 }
 
+/// Whether a claim has the mark of a last try. If that can't be told it may have.
+fn Folder.had_last(f: Folder, g: Grant, key: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(std.path.join(std.path.join(f.claims(g), key), LAST_TRY)) catch { std.sys.IoError { .. } => true } }
+
 /// What this journal says of a token to another one, which has no marks of its own to go by.
 pub fn Folder.word(f: Folder, g: Grant, key: str) -> Option<str> needs { std.sys.Fs } {
     let dir = f.claims(g)
     let .Text(.Some(text)) = look(dir, key) else { return .None }
-    if says_more(HAD_LAST, text) && (std.sys.Fs.exists(std.path.join(std.path.join(dir, key), LAST_TRY)) catch { std.sys.IoError { .. } => false }) { .Some(HAD_LAST.clone()) } else { .Some(text) }
+    if says_more(HAD_LAST, text) && f.had_last(g, key) { .Some(HAD_LAST.clone()) } else { .Some(text) }
+}
+
+/// The same once an account file has been asked for what the journal is still owed. For a folder that isn't this one's.
+fn Folder.last_word(f: Folder, g: Grant, key: str) -> Option<str> needs { std.sys.Fs } {
+    let text = f.word(g, key) ?? return .None
+    if has_word(text) || text == UNSENT || !f.has_successor(g, key) { .Some(text) } else { f.word(g, key) }
+}
+
+/// Looks up a claim, and where its note leads, in the folder that the accounts moved here from. Nobody gets here while that
+/// token is still on its way in this process.
+priv fn Folder.look_up(f: Folder, g: Grant, key: str) -> Heard needs { std.sys.Fs } {
+    let heard = look(f.claims(g), key)
+    let .Text(.Some(text)) = heard else { return heard }
+    let there = noted_in(text)
+    if there == "" { return heard }
+    let from = Folder.at(there)
+    let word = from.last_word(g, key) ?? return heard
+    if !says_more(word, text) { return heard }
+    let at = key.clone()
+    // All that came of it, however many refreshes that was.
+    for _link in 0..1024u64 {
+        let .Some(w) = from.last_word(g, at) else { break }
+        if !f.plant(g, at, w) { return .Failed }
+        at = g.next_claim(w)
+        if at == "" { break }
+    }
+    look(f.claims(g), key)
+}
+/// Whether there's a proxy in the folder that a claim's note names, which may know more of its token. The owner may have
+/// removed that folder by now.
+priv fn Folder.is_known_elsewhere(f: Folder, g: Grant, key: str) -> bool needs { std.sys.Fs } {
+    let .Text(.Some(text)) = f.look_up(g, key) else { return true }
+    let there = noted_in(text)
+    has_word(text) || (there != "" && !is_gone(there) && Folder.at(there).is_watched(""))
 }
 
 /// Puts into a claim what another journal knows of its token, making the claim if there is none. What this one knows
@@ -261,6 +298,7 @@ pub fn Folder.plant(f: Folder, g: Grant, key: str, text: str) -> bool needs { st
         write_private(std.path.join(new, "receipt"), text)?
         std.sys.Fs.rename(new, std.path.join(dir, key))?
         sync_dir(dir)?
+        sync_dir(f.dir)?
         true
     } catch { std.sys.IoError { .. } => false }
 }
@@ -345,11 +383,14 @@ pub fn Presence.show(mut p: Presence, f: Folder) -> bool needs { std.sys.Fs } {
 }
 /// Whether another proxy on this folder is alive, or may be.
 priv fn Folder.has_company(f: Folder) -> bool needs { std.sys.Fs } {
-    if f.own == "" { return true }
+    f.own == "" || f.is_watched(f.own)
+}
+/// The same but for the one that goes by the name `own`.
+priv fn Folder.is_watched(f: Folder, own: str) -> bool needs { std.sys.Fs } {
     let dir = f.claims(.Claude)
-    let all = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return true }
+    let all = std.sys.Fs.list(dir) catch { std.sys.IoError { kind, .. } => return !(kind is .NotFound && own == "") }
     for e in all {
-        if !e.name.starts_with(ALIVE) || e.name == f.own { continue }
+        if !e.name.starts_with(ALIVE) || e.name == own { continue }
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(dir, e.name)), .ReadWriteCreateNoFollow, PRIVATE_FILE) catch { std.sys.IoError { .. } => return true }
         let free = (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Ok(_)
         std.sys.Fs.close_quiet(move fd)
@@ -400,6 +441,9 @@ fn Folder.pay(f: Folder, g: Grant, key: str, receipt: str) -> bool needs { std.s
     !open || write_or_fail(std.path.join(std.path.join(dir, key), "receipt"), receipt) is .Done
 }
 
+/// Writes the receipt that an account file still has for the journal.
+priv fn Folder.pays(f: Folder, g: Grant, doc: std.json.Value) -> bool needs { std.sys.Fs } { let key = g.replaces(doc); key == "" || f.pay(g, key, g.receipt_from(doc)) }
+
 /// Takes a claim back, unless an outcome has been written in it.
 pub fn drop_claim(dir: str, key: str) -> Heard needs { std.sys.Fs } {
     let path = std.path.join(dir, key)
@@ -411,7 +455,7 @@ pub fn drop_claim(dir: str, key: str) -> Heard needs { std.sys.Fs } {
 }
 
 /// Renamed first, because a claim caught halfway through being deleted would read as unanswered.
-priv fn forget(dir: str, key: str) -> Heard needs { std.sys.Fs } {
+fn forget(dir: str, key: str) -> Heard needs { std.sys.Fs } {
     let gone = std.path.join(dir, ".done-$key")
     try {
         std.sys.Fs.remove_tree(gone)?
@@ -427,12 +471,13 @@ pub fn Folder.perform(f: Folder, path: str, g: Grant, r: Rotation) -> Heard need
     let dir = f.claims(g)
     match r.step {
         .Read => read_whole(path),
-        .Claim { key } => claim(dir, f.dir, key),
+        // The file may be all that knows what the token before this one was used for, and the next refresh writes over that.
+        .Claim { key } => if f.pays(g, r.doc()) { claim(dir, f.dir, key) } else { .Failed },
         // A Codex claim says it already.
         .Mark { key } => if g is .Claude { mark(dir, key) } else { .Done },
-        .Look { key } => look(dir, key),
+        .Look { key } => f.look_up(g, key),
         // Whoever had the token may have written down the answer since the claim was last read.
-        .Last { key } => if f.has_company() || is_open(dir, key) != .Some(true) || f.has_successor(g, key) { .Overtaken } else { mark(dir, key, LAST_TRY) },
+        .Last { key } => if f.has_company() || is_open(dir, key) != .Some(true) || f.has_successor(g, key) || f.is_known_elsewhere(g, key) { .Overtaken } else { mark(dir, key, LAST_TRY) },
         .Unlast { key } => unmark(dir, key),
         .Ask { token } => try { Heard.Answer(Wire.send(g.request(r.doc(), token).by_way_of(r.doc()))?) } catch { e => .Cut(e) },
         .Note { key, receipt } => write_or_fail(std.path.join(std.path.join(dir, key), "receipt"), receipt),
