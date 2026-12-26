@@ -50,6 +50,7 @@ priv struct ResponsesFromClaude {
     spent: Spent,
     complete: bool = false,
     broken: bool = false,
+    bad_input: bool = false,
 }
 
 priv fn responses_from_claude(request: [u8], asked: str) -> ResponsesFromClaude {
@@ -279,6 +280,10 @@ priv fn show_arguments(mut s: ResponsesFromClaude, i: u64, mut out: Vec<str>) {
 priv fn close_work(mut s: ResponsesFromClaude, i: u64, status: str, mut out: Vec<str>) {
     if s.work[i].done || s.broken { return }
     show_work(mut s, i, true, mut out)
+    if s.work[i].patch.is_none() && s.work[i].given != "" {
+        if !confirms_input(s.work[i].given, s.work[i].text) { s.broken = true; s.bad_input = true; return }
+        if s.work[i].given.starts_with(s.work[i].text) { s.work[i].text = s.work[i].given.clone() }
+    }
     show_arguments(mut s, i, mut out)
     if s.broken { return }
     s.work[i].done = true
@@ -489,7 +494,11 @@ priv fn begin_block(mut s: ResponsesFromClaude, e: Json, mut out: Vec<str>) {
             let place = s.next
             if fell_at(mut s.fallbacks, b, if from == "" { named_model(s) } else { from }, model, .Some(("output_index", place))) != "" { progress(mut s, model, mut out) }
         }
-        "text" => begin_text(mut s, mut out),
+        "text" => {
+            begin_text(mut s, mut out)
+            let text = b.get("text").text()
+            if text != "" { response_text(mut s, text, mut out) }
+        }
         "tool_use" => begin_work(mut s, b, block, mut out),
         "server_tool_use" => { if b.get("name").is("web_search") { let _ = begin_search(mut s, b.get("id").text(), block, mut out) } }
         "web_search_tool_result" => {
@@ -520,18 +529,22 @@ priv fn begin_block(mut s: ResponsesFromClaude, e: Json, mut out: Vec<str>) {
     }
 }
 
+priv fn response_text(mut s: ResponsesFromClaude, text: str, mut out: Vec<str>) {
+    if s.place < 0 { s.place = take_place(mut s) }
+    let d = numbered(mut s, "{\"type\":\"response.output_text.delta\",\"sequence_number\":0,\"item_id\":\"\",\"output_index\":0,\"content_index\":0,\"delta\":\"\",\"logprobs\":[]}")
+    let _ = d.put("item_id", s.message)
+    let _ = d.put_int("output_index", s.place)
+    let _ = d.put("delta", text)
+    s.text.push(text)
+    out.push(d.str())
+}
+
 priv fn grow_block(mut s: ResponsesFromClaude, e: Json, mut out: Vec<str>) {
     let x = e.get("delta")
     let block = e.get("index").int()
     let kind = x.get("type").text()
     if kind == "text_delta" && x.get("text").exists() {
-        if s.place < 0 { s.place = take_place(mut s) }
-        let d = numbered(mut s, "{\"type\":\"response.output_text.delta\",\"sequence_number\":0,\"item_id\":\"\",\"output_index\":0,\"content_index\":0,\"delta\":\"\",\"logprobs\":[]}")
-        let _ = d.put("item_id", s.message)
-        let _ = d.put_int("output_index", s.place)
-        let _ = d.put("delta", x.get("text").text())
-        s.text.push(x.get("text").text())
-        out.push(d.str())
+        response_text(mut s, x.get("text").text(), mut out)
     } else if kind == "input_json_delta" {
         let piece = x.get("partial_json")
         for i in 0..s.searches.len() {
@@ -678,7 +691,7 @@ priv fn responses_line(mut s: ClaudeResponsesStream, line: [u8], now: i64, mut o
         responses_event(mut s.made, shown, now, mut events)
     }
     show_events(mut s, events, mut out)
-    if s.made.broken { stop(mut s.front, Failure { status: 502, text: BAD_PATCH }, mut out) }
+    if s.made.broken { stop(mut s.front, Failure { status: 502, text: if s.made.bad_input { MALFORMED } else { BAD_PATCH } }, mut out) }
     else if s.front.failure.is_some() || s.front.ending == "response.completed" { s.front.closed = true }
     else if !more { end_responses(mut s, mut out) }
     note_front(mut s)
@@ -764,6 +777,7 @@ pub fn claude_responses_whole(data: [u8], request: [u8], asked: str, now: i64) -
                     parts.push(Part { block, kind: "message", id: "msg_${s.id}_$messages", cites: [] })
                     messages += 1
                 }
+                parts[message].text.push(b.get("text").text())
                 by_block.insert(block, message)
                 for c in std.mem.replace(mut loose, []) { parts[message].cites.push(c.clone()) }
             } else if what == "tool_use" {
@@ -839,6 +853,10 @@ pub fn claude_responses_whole(data: [u8], request: [u8], asked: str, now: i64) -
     for i in 0..parts.len() {
         // Only the last item was cut short.
         let own: str = if i + 1 == parts.len() { status.clone() } else { "completed" }
+        if parts[i].given != "" && !takes_patch(s.offers, parts[i].name) {
+            if !confirms_input(parts[i].given, parts[i].text) { fail Failure { status: 502, text: MALFORMED } }
+            parts[i].text = parts[i].given.clone()
+        }
         let p = parts[i]
         if p.kind == "reasoning" { thought += p.text.len(); made.push(thinking_item(p.id, own, p.seal, p.text)) }
         else if p.kind == "message" { made.push(message_item(p.id, own, p.text, joined(p.cites))) }

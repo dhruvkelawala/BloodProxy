@@ -44,8 +44,17 @@ priv fn why_ended(reason: str) -> str {
 
 priv fn chat_error(e: Json) -> str { built("{\"error\":{\"message\":\"\",\"type\":\"\"}}", [("error.message", e.get("error.message").text()), ("error.type", e.get("error.type").text())]) }
 
-@derive(Copy)
-priv struct Tool { block: i64, index: i64, sent: bool = false }
+/// An empty input is a placeholder. A populated one is already the whole call.
+priv fn initial_input(b: Json) -> str {
+    let v = b.get("input")
+    if v.is_object() && v.count() > 0 { text_of(v.raw) } else { "" }
+}
+
+priv fn confirms_input(given: str, pieces: str) -> bool {
+    given == "" || given.starts_with(pieces) || compact(given) == compact(pieces)
+}
+
+priv struct Tool { block: i64, index: i64 = 0, id: str = "", name: str = "", sent: bool = false, given: str, pieces: str = "" }
 
 /// Turns Claude's events into chat chunks.
 priv struct ChatFromClaude {
@@ -59,6 +68,7 @@ priv struct ChatFromClaude {
     spent: Spent,
     told: bool = false,
     tools: Vec<Tool>,
+    broken: bool = false,
     calls: i64 = 0,
 }
 
@@ -117,19 +127,23 @@ priv fn claude_chat_event(mut s: ChatFromClaude, event: [u8], now: i64) -> str {
                 if fell != "" { put_fallbacks(mut d, s.fallbacks, fell) } else if to == "" { return "" }
                 return d.str()
             }
+            if b.get("type").is("text") && b.get("text").text() != "" {
+                let d = claude_chunk(s)
+                let _ = d.put("choices.0.delta.content", b.get("text").text())
+                return d.str()
+            }
             if !b.get("type").is("tool_use") { return "" }
             let block = e.get("index").int()
-            let kept: Vec<Tool> = []
-            for t in s.tools { if t.block != block { kept.push(Tool { block: t.block, index: t.index, sent: t.sent }) } }
-            kept.push(Tool { block, index: s.calls })
-            s.tools = kept
+            for i in 0..s.tools.len() { if s.tools[i].block == block { s.broken = true; return "" } }
+            let given = initial_input(b)
+            s.tools.push(Tool { block, index: s.calls, given: given.clone() })
             let d = claude_chunk(s)
             let at: str = "choices.0.delta.tool_calls.0"
             let _ = d.put_int("$at.index", s.calls)
             let _ = d.put("$at.id", b.get("id").text())
             let _ = d.put("$at.type", "function")
             let _ = d.put("$at.function.name", restored(s.names, b.get("name").text()))
-            let _ = d.put("$at.function.arguments", "")
+            let _ = d.put("$at.function.arguments", given)
             s.calls += 1
             d.str()
         }
@@ -141,13 +155,20 @@ priv fn claude_chat_event(mut s: ChatFromClaude, event: [u8], now: i64) -> str {
             if kind == "thinking_delta" && x.get("thinking").exists() { let _ = d.put("choices.0.delta.reasoning_content", x.get("thinking").text()); return d.str() }
             let piece = x.get("partial_json").text()
             if kind != "input_json_delta" || piece == "" { return "" }
-            for i in 0..s.tools.len() { if s.tools[i].block == e.get("index").int() { s.tools[i].sent = true; put_call(mut d, s.tools[i].index, piece); return d.str() } }
+            for i in 0..s.tools.len() {
+                if s.tools[i].block != e.get("index").int() { continue }
+                if s.tools[i].given != "" { s.tools[i].pieces.push(piece); return "" }
+                s.tools[i].sent = true
+                put_call(mut d, s.tools[i].index, piece)
+                return d.str()
+            }
             ""
         }
         "content_block_stop" => {
             for i in 0..s.tools.len() {
                 if s.tools[i].block != e.get("index").int() { continue }
                 let t = s.tools.remove(i) catch { NotFound => return "" }
+                if t.given != "" { s.broken = !confirms_input(t.given, t.pieces); return "" }
                 if t.sent { return "" }
                 let d = claude_chunk(s)
                 put_call(mut d, t.index, "{}")
@@ -156,6 +177,7 @@ priv fn claude_chat_event(mut s: ChatFromClaude, event: [u8], now: i64) -> str {
             ""
         }
         "message_delta" => {
+            for t in s.tools { if !confirms_input(t.given, t.pieces) { s.broken = true; return "" } }
             let u = e.get("usage")
             let (model, more) = if u.exists() { fell_in(mut s.fallbacks, u.get("iterations"), s.asked, .None) } else { ("", false) }
             let d = claude_chunk(s)
@@ -220,6 +242,7 @@ priv fn claude_chat_line(mut s: ClaudeChatStream, line: [u8], now: i64, mut out:
         if is_broken_ending(data) { s.watch.failure = .Some(Failure { status: 502, text: MALFORMED }); return end_claude_chat(mut s, mut out) }
         let shown = whole_as_is(data)
         let chunk = claude_chat_event(mut s.chat, shown, now)
+        if s.chat.broken { s.watch.failure = .Some(Failure { status: 502, text: MALFORMED }); return end_claude_chat(mut s, mut out) }
         let fine = chunk == "" || put_chunk(mut s.sent, chunk, mut out)
         s.started = s.sent.started
         if !fine { s.closed = true; s.failure = why_broken(mut s.watch); return }
@@ -261,7 +284,7 @@ pub fn claude_chat_whole(data: [u8], request: [u8], asked: str, now: i64) -> Who
     let thinks = false
     let fell = no_fallbacks()
     let spent = Spent {}
-    let calls: Vec<(i64, str, str, str)> = []
+    let calls: Vec<Tool> = []
     for raw in events.list {
         let e = json(raw)
         let index = e.get("index").int()
@@ -282,19 +305,18 @@ pub fn claude_chat_whole(data: [u8], request: [u8], asked: str, now: i64) -> Who
                     let from = trim(b.get("from.model").text())
                     if !blank(b.get("to.model")) { model = trim(b.get("to.model").text()) }
                     let _ = fell_at(mut fell, b, if from == "" { asked } else { from }, model, .Some(("content_offset", text.len().to_i64())))
-                } else if b.get("type").is("tool_use") {
-                    let kept: Vec<(i64, str, str, str)> = []
-                    for c in calls { if c.0 != index { kept.push(c.clone()) } }
-                    kept.push((index, b.get("id").text(), b.get("name").text(), ""))
-                    calls = kept
+                } else if b.get("type").is("text") { text.push(b.get("text").text()) }
+                else if b.get("type").is("tool_use") {
+                    if calls.any({ c => c.block == index }) { fail Failure { status: 502, text: MALFORMED } }
+                    calls.push(Tool { block: index, id: b.get("id").text(), name: b.get("name").text(), given: initial_input(b) })
                 }
             }
             "content_block_delta" => {
                 if x.get("type").is("text_delta") { text.push(x.get("text").text()) }
                 else if x.get("type").is("thinking_delta") { if x.get("thinking").exists() { thinks = true; thought.push(x.get("thinking").text()) } }
-                else if x.get("type").is("input_json_delta") { for i in 0..calls.len() { if calls[i].0 == index { calls[i].3.push(x.get("partial_json").text()) } } }
+                else if x.get("type").is("input_json_delta") { for i in 0..calls.len() { if calls[i].block == index { calls[i].pieces.push(x.get("partial_json").text()) } } }
             }
-            "content_block_stop" => { for i in 0..calls.len() { if calls[i].0 == index && calls[i].3 == "" { calls[i].3 = "{}" } } }
+            "content_block_stop" => { for i in 0..calls.len() { if calls[i].block == index && calls[i].pieces == "" && calls[i].given == "" { calls[i].pieces = "{}" } } }
             "message_delta" => {
                 if x.get("stop_reason").exists() { reason = x.get("stop_reason").text() }
                 let u = e.get("usage")
@@ -318,15 +340,16 @@ pub fn claude_chat_whole(data: [u8], request: [u8], asked: str, now: i64) -> Who
     }
     if thinks { let _ = d.put("choices.0.message.reasoning_content", thought) }
     let why = why_ended(reason)
-    calls.sort_by { a, b => a.0.cmp(b.0) }
+    calls.sort_by { a, b => a.block.cmp(b.block) }
     let n: u64 = 0
     for c in calls {
-        if c.0 < 0 { continue }
+        if c.block < 0 { continue }
         let at: str = "choices.0.message.tool_calls.$n"
-        let _ = d.put("$at.id", c.1)
+        let _ = d.put("$at.id", c.id)
         let _ = d.put("$at.type", "function")
-        let _ = d.put("$at.function.name", restored(names, c.2))
-        let _ = d.put("$at.function.arguments", c.3)
+        let _ = d.put("$at.function.name", restored(names, c.name))
+        if !confirms_input(c.given, c.pieces) { fail Failure { status: 502, text: MALFORMED } }
+        let _ = d.put("$at.function.arguments", if c.given != "" { c.given } else { c.pieces })
         n += 1
     }
     if n > 0 && why != "length" { let _ = d.put("choices.0.finish_reason", "tool_calls") }

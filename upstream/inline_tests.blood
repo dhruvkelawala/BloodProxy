@@ -1,0 +1,72 @@
+/// Content Claude sends with a block's opening instead of in its deltas.
+namespace upstream
+
+priv fn inline_answer(piece: str) -> str {
+    let s: str = ""
+    for event in [
+        "{\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"m\"}}",
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"first \"}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"second\"}}",
+        "{\"type\":\"content_block_stop\",\"index\":0}",
+        "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"name\":\"shell\",\"id\":\"a\",\"input\":{\"n\":1}}}",
+        "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":${quoted(piece, true)}}}",
+        "{\"type\":\"content_block_stop\",\"index\":1}",
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}",
+        "{\"type\":\"message_stop\"}",
+    ] { s.push("data: $event\n\n") }
+    s
+}
+
+test "Chat keeps Claude's initial text and tool input once" {
+    let input = "{\"n\":1}"
+    for piece in ["", input.clone()] {
+        let data = inline_answer(piece)
+        let chat = whole_for(0, data)
+        let m = json(chat).get("choices.0.message")
+        assert m.get("content").is("first second")
+        assert m.get("tool_calls.0.function.arguments").is(input)
+        let seen = run_through(1, data, [])
+        assert seen.failure == "" && ended_as(1, seen.text) == "finished"
+        let words: str = ""
+        let arguments: str = ""
+        for line in read_as_client(seen.text) {
+            let d = json(line).get("choices.0.delta")
+            words.push(d.get("content").text())
+            arguments.push(d.get("tool_calls.0.function.arguments").text())
+        }
+        assert words == "first second" && arguments == input
+    }
+}
+
+test "Responses keeps Claude's initial text and tool input once" {
+    let input = "{\"n\":1}"
+    for piece in ["", input.clone()] {
+        let data = inline_answer(piece)
+        let body = whole_for(1, data)
+        assert json(body).get("output.0.content.0.text").is("first second")
+        assert json(body).get("output.1.arguments").is(input)
+        let seen = run_through(2, data, [])
+        assert seen.failure == "" && ended_as(2, seen.text) == "finished"
+        let words: str = ""
+        let arguments: str = ""
+        for line in read_as_client(seen.text) {
+            let e = json(line)
+            if e.get("type").is("response.output_text.delta") { words.push(e.get("delta").text()) }
+            if e.get("type").is("response.function_call_arguments.delta") { arguments.push(e.get("delta").text()) }
+            if e.get("type").is("response.completed") {
+                assert e.get("response.output.0.content.0.text").is("first second")
+                assert e.get("response.output.1.arguments").is(input)
+            }
+        }
+        assert words == "first second" && arguments == input
+    }
+}
+
+test "Claude cannot replace initial tool input with contradictory deltas" {
+    let data = inline_answer("{\"n\":2}")
+    for which in 1..3u64 {
+        assert whole_for(which - 1, data) == "failed"
+        let seen = run_through(which, data, [])
+        assert seen.failure != "" && ended_as(which, seen.text) == "failed"
+    }
+}
