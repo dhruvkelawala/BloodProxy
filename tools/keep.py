@@ -39,7 +39,7 @@ class Kept:
 
     def start(self):
         with open(self.p.dir / "said", "ab") as out:
-            self.proc = subprocess.Popen([self.bin, "--keep", "--config", self.p.config], stdout=out, stderr=out, cwd=self.p.dir,
+            self.proc = subprocess.Popen([self.bin, "--keep", "--config", self.p.config, "--local-model"], stdout=out, stderr=out, cwd=self.p.dir,
                                          env={"HOME": str(self.p.dir), "TMPDIR": str(self.p.dir), "PATH": os.defpath})
 
     def said(self): return (self.p.dir / "said").read_text(errors="replace")

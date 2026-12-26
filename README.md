@@ -19,6 +19,19 @@ blood build gateway.main -o build/blood-cliproxy
 build/blood-cliproxy --config "$config" --check
 ```
 
+### Model catalogues
+
+The proxy starts with bundled definitions. In the background it checks for new models and Codex client templates at startup and every three hours. Each list has its own fallback mirror. A failed read keeps the last good version. The dashboard refresh button retries both sources immediately and reports a failure if either fails.
+
+To supply your own lists, set `models.catalog` for model definitions and `models.codex-catalog` for Codex client templates. Each accepts an absolute path or an HTTP(S) URL. Run with `--local-model` to skip the default downloads. Explicit sources still apply, so for a fully local setup use file paths.
+
+```yaml
+models:
+  catalog: /absolute/path/to/models.json
+```
+
+The proxy watches local files for changes. A valid file replaces its whole list. For example, a file containing only `claude` removes the GPT plan definitions. Codex templates describe models a plan already offers. They cannot add a model to a plan.
+
 ### Keep the accounts separate
 
 The example sets `oauth.auth-dir` to `~/.blood-proxy/accounts`. Create a new folder with `mkdir -p "$HOME/.blood-proxy/accounts"`.

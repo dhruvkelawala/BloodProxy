@@ -34,3 +34,145 @@ fn reseat(k: accounts.Keeper, move next: Registry, config: u64) -> bool needs { 
     tell_tokens(k)
     true
 }
+
+@derive(Eq)
+struct Source {
+    templates: bool
+    location: str
+    proxy: str = ""
+    embedded: bool = false
+}
+
+fn source_of(s: settings.Settings, templates: bool, local: bool) -> Source {
+    let location = if templates { s.codex_catalog.clone() } else { s.model_catalog.clone() }
+    let embedded = local && location == ""
+    let proxy = if embedded || location.starts_with("/") { "" } else { s.requests.proxy_url.value.trim().clone() }
+    Source { templates, location, proxy, embedded }
+}
+
+fn Source.addresses(s: Source) -> Vec<str> {
+    if s.embedded { return [] }
+    if s.location != "" { return [s.location.clone()] }
+    let file = if s.templates { "codex_client_models.json" } else { "models.json" }
+    ["https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/$file", "https://models.router-for.me/$file"]
+}
+
+priv fn read_source(location: str, proxy: str) -> Option<Vec<u8>> needs { Desk, std.sys.Fs, pipe.Bridge, std.sys.Clock } {
+    if location.starts_with("/") {
+        let b = std.sys.Fs.read_regular_bounded(location, upstream.CATALOG_LIMIT) catch { std.sys.IoError { .. } => return .None }
+        return .Some(std.bytes.Bytes.into_vec(move b))
+    }
+    let call = dashboard.Call { method: "GET", url: location.clone(), proxy: proxy.clone(), timeout: 30_000, headers: [accounts.head("User-Agent", AGENT)] }
+    let got = call_out(call, upstream.CATALOG_LIMIT) catch { dashboard.Unreached { .. } => return .None }
+    if got.status == 200 { .Some(got.body) } else { .None }
+}
+
+/// The general catalogue supplies metadata only for Antigravity. The account's live
+/// list and google.admit still have the final say on every model Google can be asked for.
+priv fn definitions_from(data: [u8]) -> Option<upstream.Definitions> {
+    let d = upstream.read_definitions(data)?
+    for family in ["gemini", "antigravity"] {
+        let kept: Vec<str> = []
+        let raw = d.entries.lookup(family) ?? "[]"
+        for v in upstream.json(raw).items() {
+            let id = v.get("id").text()
+            if (try google.admit(id)) is .Ok(m) && m.name() == id { kept.push(upstream.text_of(v.raw)) }
+        }
+        d.entries.insert(family.clone(), "[${std.text.join(kept, ",")}]")
+    }
+    .Some(d)
+}
+
+priv enum Replacement { General(upstream.Definitions), Client(upstream.Templates) }
+
+priv fn replacement(s: Source) -> Option<Replacement> needs { Desk, std.sys.Fs, pipe.Bridge, std.sys.Clock } {
+    if s.embedded {
+        if s.templates { return .Some(.Client(upstream.embedded_templates())) }
+        return .Some(.General(upstream.embedded_definitions(GEMINI_MODELS, ANTIGRAVITY_MODELS)))
+    }
+    for url in s.addresses() {
+        let .Some(data) = read_source(url, s.proxy) else { continue }
+        if s.templates {
+            if upstream.read_templates(data) is .Some(t) { return .Some(.Client(t)) }
+        } else if definitions_from(data) is .Some(d) { return .Some(.General(d)) }
+    }
+    .None
+}
+
+/// None means failure. A source change invalidates work in flight. Independent successful
+/// reads can finish in either order, and an older answer never undoes a newer publication.
+fn refresh_source(k: accounts.Keeper, s: Source, config: u64) -> Option<bool> needs { Desk, std.sys.Fs, pipe.Bridge, std.sys.Clock } {
+    let ticket = Desk.next_read()
+    let found = replacement(s)?
+    while Desk.config_turn() == config {
+        let next = next_registry()
+        let changed = false
+        match found {
+            .General(d) => {
+                if next.general_read >= ticket { return .Some(false) }
+                changed = !d.same(next.definitions)
+                next.definitions = d.clone()
+                next.general_read = ticket
+            },
+            .Client(t) => {
+                if next.templates_read >= ticket { return .Some(false) }
+                changed = !t.same(next.templates)
+                next.templates = t.clone()
+                next.templates_read = ticket
+            },
+        }
+        if reseat(k, move next, config) { return .Some(changed) }
+    }
+    .None
+}
+
+/// One worker per source. Slow mirrors don't delay startup, inference, or the other list.
+/// Watch a local file's identity too so an editor's atomic rename takes effect promptly.
+fn watch_source(k: accounts.Keeper, templates: bool, local: bool) needs { Around } {
+    let config = Desk.config_turn()
+    let source = source_of(Desk.settings(), templates, local)
+    let next = if source.embedded { std.i64.MAX } else { 0i64 }
+    let stamp = ""
+    while !Front.stopping() {
+        if config != Desk.config_turn() {
+            config = Desk.config_turn()
+            let fresh = source_of(Desk.settings(), templates, local)
+            if fresh != source { source = fresh; next = 0 }
+        }
+        if source.location.starts_with("/") {
+            let current = stamp_of(source.location)
+            if current != stamp { stamp = current; next = 0 }
+        }
+        if accounts.steady_ms() >= next {
+            let result = refresh_source(k, source, config)
+            if config != Desk.config_turn() { next = 0; continue }
+            if result.is_none() { Log.say("warn", "", if templates { "Codex client catalogue unavailable or invalid, keeping previous list" } else { "model catalogue unavailable or invalid, keeping previous list" }) }
+            next = if source.embedded { std.i64.MAX } else { accounts.steady_ms() + 3 * accounts.HOUR }
+        }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}
+
+fn refresh_all(k: accounts.Keeper, local: bool) -> bool needs { Desk, std.sys.Fs, pipe.Bridge, std.sys.Clock, std.tasks.Tasks } fails { dashboard.CatalogError } {
+    let config = Desk.config_turn()
+    let settings = Desk.settings()
+    let failed = std.sync.Atomic.new<u64>(0)
+    let changed = std.sync.Atomic.new<u64>(0)
+    std.tasks.for_n_unordered(3, 3) { i =>
+        if i == 2 {
+            let asked = refresh_catalogs(k, true)
+            if asked.all > 0 && asked.answered == 0 { failed.store(1, .SeqCst) }
+            if asked.answered > 0 { Desk.note_accounts(); changed.store(1, .SeqCst) }
+        } else {
+            let source = source_of(settings, i == 1, local)
+            if !source.embedded {
+                match refresh_source(k, source, config) {
+                    .None => failed.store(1, .SeqCst),
+                    .Some(different) => if different { changed.store(1, .SeqCst) },
+                }
+            }
+        }
+    }
+    if failed.load(.SeqCst) > 0 { fail dashboard.CatalogError { message: "could not refresh one or more model catalogues" } }
+    changed.load(.SeqCst) > 0
+}

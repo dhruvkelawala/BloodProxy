@@ -36,12 +36,12 @@ class Proxy:
         self.file.write_bytes((self.text if encoding == "utf-8" else "\ufeff" + self.text).encode(encoding))
         if mode: self.file.chmod(mode)
 
-    def run(self, *args): return subprocess.run([BIN, "--config", self.config, *args], cwd=self.dir, env=self.env(), capture_output=True, text=True, timeout=20)
+    def run(self, *args): return subprocess.run([BIN, "--local-model", "--config", self.config, *args], cwd=self.dir, env=self.env(), capture_output=True, text=True, timeout=20)
     def env(self): return {"HOME": str(self.dir), "PATH": os.environ["PATH"], "TMPDIR": str(self.dir), **self.more_env}
 
     def start(self, wait=True):
         self.out = open(self.dir / "out", "ab")
-        self.proc = subprocess.Popen([BIN, "--config", self.config], cwd=self.dir, env=self.env(), stdout=self.out, stderr=self.out, umask=self.mask)
+        self.proc = subprocess.Popen([BIN, "--local-model", "--config", self.config], cwd=self.dir, env=self.env(), stdout=self.out, stderr=self.out, umask=self.mask)
         if wait: until(lambda: self.proc.poll() is not None or self.call("GET", "/healthz")[0] == 200, 15)
         return self
 
@@ -240,7 +240,7 @@ def nobody_reads_the_log():
     with proxy(start=False) as p:
         r, w = os.pipe(); os.set_blocking(w, False)
         p.out = open(p.dir / "out", "ab")
-        p.proc = subprocess.Popen([BIN, "--config", p.config], cwd=p.dir, env=p.env(), stdout=w, stderr=p.out)
+        p.proc = subprocess.Popen([BIN, "--local-model", "--config", p.config], cwd=p.dir, env=p.env(), stdout=w, stderr=p.out)
         until(lambda: p.call("GET", "/healthz")[0] == 200)
         for size in (512, 1):   # to the last byte
             with contextlib.suppress(BlockingIOError):

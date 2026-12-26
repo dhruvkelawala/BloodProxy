@@ -3,6 +3,7 @@ namespace gateway
 
 const USAGE: str = """
 blood-cliproxy --config FILE                run the proxy
+               --local-model                use bundled model lists unless the config names a source
 blood-cliproxy --keep --config FILE         run it, start it again after a crash, and on SIGHUP put the version
                                             that is on the disk by then in its place without cutting anybody off
 blood-cliproxy --config FILE --check        read the config, say what's wrong with it, and stop
@@ -20,7 +21,7 @@ const CREW: u64 = 60
 priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
 priv fn complain(line: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("blood-cliproxy: $line"); 1 }
 
-priv struct Asked { words: Vec<str> = [], config: str = "", check: bool = false, keep: bool = false, browser: bool = true, version: bool = false, help: bool = false, wrong: str = "" }
+priv struct Asked { local_models: bool = false, words: Vec<str> = [], config: str = "", check: bool = false, keep: bool = false, browser: bool = true, version: bool = false, help: bool = false, wrong: str = "" }
 
 /// Go takes its flags with one dash or two, and a value after a space or an `=`.
 priv fn read_args(args: Vec<str>) -> Asked {
@@ -33,9 +34,13 @@ priv fn read_args(args: Vec<str>) -> Asked {
         let whole = a.clone()
         a = a[if a.starts_with("--") { 2u64 } else { 1 }..a.len()].clone()
         let (name, value) = router.text.cut(a, "=") ?? (a.clone(), "")
-        if a.contains("=") && name != "config" && !a.starts_with("-") { out.wrong = "$whole: this option takes no value"; continue }
+        if a.contains("=") && name != "config" && name != "local-model" && !a.starts_with("-") { out.wrong = "$whole: this option takes no value"; continue }
         match name {
             "config" => { if a.contains("=") { out.config = value } else if i < args.len() { out.config = args[i].clone(); i += 1 } else { out.wrong = "--config needs a file" } },
+            "local-model" => {
+                if !a.contains("=") { out.local_models = true }
+                else { match value { "1" | "t" | "T" | "true" | "True" | "TRUE" => out.local_models = true, "0" | "f" | "F" | "false" | "False" | "FALSE" => out.local_models = false, _ => out.wrong = "--local-model needs a boolean" } }
+            },
             "check" => out.check = true,
             "keep" => out.keep = true,
             "no-browser" => out.browser = false,
@@ -92,8 +97,8 @@ pub fn main() -> u8 {
             say("$path is fine: port ${ready.settings.server.port}, accounts in ${ready.auth_dir}")
             return 0
         }
-        if asked.keep { return keep(ready) }
-        if asked.words.len() == 0 { return provide { std.tasks.PoolTasks } { run(ready) } }
+        if asked.keep { return keep(ready, asked.local_models) }
+        if asked.words.len() == 0 { return provide { std.tasks.PoolTasks } { run(ready, asked.local_models) } }
         if asked.words[0] == "status" { return status(ready) }
         if asked.words.len() == 2 { sign_in(ready, asked.words[1], asked.browser) } else { complain("sign in to what?\n$USAGE") }
     }
@@ -264,7 +269,7 @@ priv fn listen(s: settings.Settings) -> Result<std.os.Fd, str> needs { std.sys.N
 }
 priv fn kind_name(k: std.sys.IoKind) -> str { match k { .Denied => "not allowed", .Invalid => "no such address", _ => "the system refused" } }
 
-priv fn run(first: Ready) -> u8 needs { std.sys.Host, std.tasks.Tasks, pipe.Bridge, std.os.Libc, pipe.sockets.Socket, std.sys.ProcSys, Keeping } {
+priv fn run(first: Ready, local_models: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks, pipe.Bridge, std.os.Libc, pipe.sockets.Socket, std.sys.ProcSys, Keeping } {
     let r = match settle_config(first) { .Ok(x) => x, .Err(why) => return complain(why) }
     let s = r.settings.clone()
     accounts.make_private_dir(r.auth_dir) catch { std.sys.IoError { .. } => return complain("can't make ${r.auth_dir}") }
@@ -285,8 +290,8 @@ priv fn run(first: Ready) -> u8 needs { std.sys.Host, std.tasks.Tasks, pipe.Brid
     defer dashboard.Dashboard.close(move d)
     provide { Desk.Live(r.file, s, ca), Front.Live, Log.Live } {
         Log.configure(s.observability.log_to_file, logs, s.observability.logs_max_total_mb, s.observability.debug)
-        provide { Wire.Configured, Power.Mac, Outbound.Curl, Notes.Logged, dashboard.Ports.Live, dashboard.ConfigFile.OnDisk(r.path), dashboard.LogFolder.OnDisk(logs), dashboard.Panel.OnDisk(panel), Traffic.Real, Catalog.Real } {
-            serve_all(r, d, k, listener, inherited)
+        provide { Wire.Configured, Power.Mac, Outbound.Curl, Notes.Logged, dashboard.Ports.Live, dashboard.ConfigFile.OnDisk(r.path), dashboard.LogFolder.OnDisk(logs), dashboard.Panel.OnDisk(panel), Traffic.Real, Catalog.Real(local_models) } {
+            serve_all(r, d, k, listener, inherited, local_models)
         }
     }
 }
@@ -295,7 +300,7 @@ priv fn crew(n: u64, from: u64, line: Line, d: dashboard.Dashboard, k: accounts.
     std.tasks.for_n_unordered(n, n) { i => worker(line, from + i, d, k) }
 }
 
-priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener: std.os.Fd, inherited: Inherited) -> u8 needs { Around, std.sys.Stdio, std.sys.ProcSys, Keeping, dashboard.Needs } {
+priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener: std.os.Fd, inherited: Inherited, local_models: bool) -> u8 needs { Around, std.sys.Stdio, std.sys.ProcSys, Keeping, dashboard.Needs } {
     for a in k.all() { if a.provider is .Antigravity { if saved_catalog(a) is .Some(c) { Desk.set_catalog(a.id, .Some(c), 0) } } }
     seat_everyone(k)
     let s = r.settings
@@ -334,6 +339,7 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
             9 => { list_models(k); let _ = ends.others.fetch_add(1, .SeqCst) },
             10 => { ask_for_news(k); let _ = ends.others.fetch_add(1, .SeqCst) },
             11 => { keep_page(d); let _ = ends.others.fetch_add(1, .SeqCst) },
+            12 | 13 => { watch_source(k, i == 13, local_models); let _ = ends.others.fetch_add(1, .SeqCst) },
             _ => { crew(std.num.min(CREW, workers - (i - PLACES) * CREW), (i - PLACES) * CREW, line, d, k); let _ = ends.crews.fetch_add(1, .SeqCst) },
         }
     }
@@ -341,9 +347,9 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
     0
 }
 /// The places in `serve_all` besides the crews', and how many of them the end does and doesn't wait for.
-const PLACES: u64 = 12
+const PLACES: u64 = 14
 const KEEPERS: u64 = 6
-const OTHERS: u64 = 5
+const OTHERS: u64 = 7
 /// Those of the keepers who finish sign-ins.
 const SIGNERS: u64 = 3
 

@@ -17,7 +17,7 @@ with open('starts', 'a') as f:
 with open('output', 'ab') as f:
     os.dup2(f.fileno(), 1)
     os.dup2(f.fileno(), 2)
-os.execve(binary, [binary, '--config', config], {'HOME': folder, 'TMPDIR': folder, 'PATH': os.defpath})
+os.execve(binary, [binary, '--local-model', '--config', config], {'HOME': folder, 'TMPDIR': folder, 'PATH': os.defpath})
 """
 
 
