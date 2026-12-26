@@ -227,3 +227,55 @@ test "an append leaves the new bytes visible with a single write and no disk bar
         assert std.sys.Fs.read_text("/state")? == "oldnew"
     }
 }
+
+test "the replay sweep drops expired sessions and Google signatures but keeps an old turn in active use" {
+    let file = std.bytes.of_str("config-version: 8\nserver: {port: 1}\n")
+    let s = settings.Settings.parse(file)?
+    provide { std.sys.Host, gateway.Log.Live } {
+        let d = std.r#test.TempDir.with_prefix("age")?
+        defer std.r#test.TempDir.close(move d)?
+        let path = "${d.path()}/state"
+        let today = now()
+        let turn = upstream.turn_to_keep(upstream.request_mark("{}"), r#"[{"type":"function_call","call_id":"c","name":"read","arguments":"{}"}]"#)
+        provide { gateway.Desk.Live(file, s, "") } {
+            let j = gateway.Journal { path: path.clone() }
+            gateway.Desk.remember("client\0model", "account", [], [("gone", signature())], today - 604_801)
+            gateway.Desk.remember("client\0model", "account", [], [("recent", signature())], today - 86_400)
+            gateway.Desk.keep_turn("renewed", turn, today - 5400)
+            for i in 0..40 { gateway.Desk.keep_turn("idle$i", turn, today - 3601) }
+            assert gateway.Desk.turns("renewed", today - 2100) == turn
+            j.follow()
+        }
+        let before = std.sys.Fs.stat(path)?.len
+        provide { gateway.Desk.Live(file, s, "") } {
+            let j = gateway.Journal { path: path.clone() }
+            j.follow()
+            let sweep = gateway.Sweep.new()
+            // Startup doesn't collect. Neither does the first, partial scan.
+            j.prune(mut sweep, today, 1, 1)
+            assert std.sys.Fs.stat(path)?.len == before
+            provide { gateway.Desk.Live(file, s, "") } {
+                let peer = gateway.Journal { path: path.clone() }
+                remember("late")
+                peer.follow()
+            }
+            // The earlier view is stale. Don't overwrite an append from a peer.
+            j.prune(mut sweep, today, 1)
+            assert std.sys.Fs.stat(path)?.len > before
+            j.follow()
+            j.prune(mut sweep, today + 301, 1)
+            assert std.sys.Fs.stat(path)?.len < before / 2
+            remember("after")
+            j.follow()
+        }
+        provide { gateway.Desk.Live(file, s, "") } {
+            let j = gateway.Journal { path: path.clone() }
+            j.follow()
+            assert gateway.Desk.turns("renewed", today) == turn
+            assert gateway.Desk.turns("idle0", today).is_empty()
+            assert !known("gone") && known("recent") && known("late") && known("after")
+            // Even with time rolled back the expired records are no longer there.
+            assert gateway.Desk.signature_of("client\0model", "account", "gone", today - 86400).is_none()
+        }
+    }
+}

@@ -57,18 +57,25 @@ priv fn length(header: [u8]) -> Option<u64> {
     if n == 0 || n > MOST_RECORD { .None } else { .Some(FRAME + n) }
 }
 
+/// The caller bounds the file and the record before either allocation.
+fn read_frame(fd: std.os.Fd, path: str, at: u64, end: u64) -> Option<(u64, Change)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if end - at < FRAME { return .None }
+    let head = std.sys.Fs.read_exact_at(fd, at, FRAME)?
+    let .Some(n) = length(head) else { return .None }
+    if n > end - at { return .None }
+    let data = std.sys.Fs.read_exact_at(fd, at + FRAME, n - FRAME)?
+    if !std.bytes.eq(head.view_of()[8..FRAME], checksum(path, data)) { return .None }
+    let text = std.text.from_utf8(data) catch { std.Malformed { .. } => return .None }
+    let c = std.json.decode<Change>(text) catch { std.json.Bad { .. } => return .None }
+    .Some((n, c))
+}
+
 /// Stop at the first damaged record. An I/O error must propagate: it says
 /// nothing about the integrity of bytes the disk wouldn't give us.
 priv fn read_changes(fd: std.os.Fd, path: str, from: u64, size: u64, now: i64) -> u64 needs { Desk, std.sys.Fs } fails { std.sys.IoError } {
     let at = from
-    while size - at >= FRAME {
-        let head = std.sys.Fs.read_exact_at(fd, at, FRAME)?
-        let .Some(n) = length(head) else { break }
-        if n > size - at { break }
-        let data = std.sys.Fs.read_exact_at(fd, at + FRAME, n - FRAME)?
-        if !std.bytes.eq(head.view_of()[8..FRAME], checksum(path, data)) { break }
-        let text = std.text.from_utf8(data) catch { std.Malformed { .. } => break }
-        let c = std.json.decode<Change>(text) catch { std.json.Bad { .. } => break }
+    while at < size {
+        let .Some((n, c)) = read_frame(fd, path, at, size)? else { break }
         // A clock moved backwards doesn't make the rest of the file corrupt.
         if c.at <= now {
             if !c.valid(now) { break }
@@ -77,6 +84,15 @@ priv fn read_changes(fd: std.os.Fd, path: str, from: u64, size: u64, now: i64) -
         at += n
     }
     at
+}
+
+fn copy_span(fd: std.os.Fd, file: std.sys.AtomicFile, from: u64, end: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = from
+    while at < end {
+        let b = std.sys.Fs.read_exact_at(fd, at, std.num.min(end - at, 1_048_576))?
+        file.write_all(b)?
+        at += b.len()
+    }
 }
 
 /// Drop whole oldest records in one go. Copy in small pieces, never holding
@@ -92,11 +108,7 @@ priv fn compact(fd: std.os.Fd, target: str, end: u64, keep: u64, more: [u8]) -> 
     let size = end - at + more.len()
     let file = std.sys.AtomicFile.create(target, accounts.PRIVATE_FILE)?
     let bad: Option<std.sys.IoError> = try {
-        while at < end {
-            let b = std.sys.Fs.read_exact_at(fd, at, std.num.min(end - at, 1_048_576))?
-            file.write_all(b)?
-            at += b.len()
-        }
+        copy_span(fd, file, at, end)?
         file.write_all(more)?
         .None
     } catch { std.sys.IoError { path, kind } => .Some(std.sys.IoError { path, kind }) }
@@ -114,7 +126,8 @@ priv fn exchange(j: Journal, more: [u8], now: i64) -> Option<Position> needs { s
     defer std.sys.Fs.close_quiet(move fd)
     let s = std.sys.Fs.stat_fd(fd)?
     if !(s.kind is .File) || s.len > j.limit || (s.mode & 511) != 384 || more.len() > j.limit { return .None }
-    let from = if j.inode == s.inode && j.end <= s.len { j.end } else { 0 }
+    // A same-length edit wasn't an append. Check it again from the beginning.
+    let from = if j.inode == s.inode && (j.end < s.len || (j.end == s.len && stamp_of(j.path) == j.stamp)) { j.end } else { 0 }
     let end = read_changes(fd, j.path, from, s.len, now)?
     let repaired = end < s.len
     if repaired {
