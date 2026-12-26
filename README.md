@@ -66,6 +66,8 @@ On a Mac, `brew install curl` halves what a large request costs: Homebrew's libc
 
 Ctrl-C stops it once open streams have finished, for as long as `server.shutdown-timeout` allows; a second Ctrl-C stops it at once. It picks up changes to the config and the account folder by itself.
 
+Setting `observability.logs.error-logs-max-files: 0` keeps every failed request's summary without deleting older ones by count, so the log folder grows without a limit unless `observability.logs.logs-max-total-size-mb` is set with file logging on.
+
 To switch, point clients at the new address and use its key. To roll back, start the previous proxy with its own config and restore its address and key in the clients. Leave both account folders untouched.
 
 ## Start again after a crash

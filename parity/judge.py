@@ -899,6 +899,13 @@ def a_failed_requests_log(p):
     p.world.push(CLAUDE, ("status", 400, {"type": "error", "error": {"type": "invalid_request_error", "message": "no"}}))
     trace = claude(p)["headers"]["x-cpa-trace-id"]; time.sleep(0.5)
     return [{"status": p.call("GET", "/v8/management/observability/logs/requests/" + i, headers={"authorization": "Bearer admin-key"})["status"]} for i in (trace, trace[-36:], "nobody")]
+# Zero error-logs-max-files disables count-based deletion, keeping every failure report.
+@scene(logins=(("claude-a", "claude"),), only=("client",), swap=(("routing:", "observability:\n  logs:\n    error-logs-max-files: 0\nrouting:"),))
+def zero_error_file_limit(p):
+    for i in range(11): p.call("POST", "/v1/messages", message(model=f"unknown-model-{i}"), claude_code())
+    time.sleep(0.5)
+    listed = p.call("GET", "/v8/management/observability/logs/errors", headers=ADMIN)
+    return [{"status": [listed["status"], len(list(p.dir.rglob("error-*.log"))), len(json.loads(listed["body"])["files"])]}]
 # A stream that fails after a sign of life ends as each kind of client expects.
 @scene(logins=(("codex-a", "codex"),), only=("client",), swap=(("requests:", "requests:\n  streaming:\n    keepalive-seconds: 1\n    send-keepalive-before-ft: true"),))
 def failing_after_a_sign_of_life(p):
