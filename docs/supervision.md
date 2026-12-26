@@ -70,6 +70,10 @@ systemctl --user daemon-reload
 
 After three starts in a minute systemd blocks the next one. Fix the config, run `systemctl --user reset-failed blood-proxy` and start again.
 
+### In a container
+
+Give it cores and not a share of time: `--cpuset-cpus 0-9`, say, and not `--cpus 10`. With a share, Linux freezes everything in the container for the rest of each tenth of a second in which the share is used up. In a test with 64 clients at once the slowest hundredth of the answers then began after 65 ms, and after 8 ms on ten cores of its own, with twice as many answers a second.
+
 ### Test crash recovery
 
 Run `python3 tools/recovery.py` after building. It uses a temporary job, account folder, pretend provider and free loopback port. It kills its own gateway mid-stream, times the next authenticated answer and checks for replay, a deliberate stop and repeated bad starts. It unloads the job and removes the folder even on Ctrl-C. If the script itself is killed, run the cleanup command it printed.
