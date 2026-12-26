@@ -28,13 +28,15 @@ pub fn peer_text(a: std.sys.SocketAddr) -> str {
 // std.os.recv is read(2) on Unix. Force a nonblocking read even on a blocking socket.
 pub shareable extern service Socket {
     fn poll(@ptr mut fds: [std.os.PollFd], count: std.ffi.CNfds, ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn send(fd: i32, bytes: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send"
     fn recv(fd: i32, mut out: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv"
 }
 
+pub fn dont_wait() -> i32 { if std.os.linux() { 0x40 } else { 0x80 } }
+
 pub fn take(fd: i32, mut out: [u8]) -> i64 needs { Socket } {
-    let dont_wait: i32 = if std.os.linux() { 0x40 } else { 0x80 }
     loop {
-        match try Socket.recv(fd, mut out, dont_wait) {
+        match try Socket.recv(fd, mut out, dont_wait()) {
             .Ok(n) => return n,
             .Err(e) => if e.code != std.os.EINTR { return if e.code == std.os.EAGAIN { -1 } else { -2 } },
         }
@@ -84,4 +86,13 @@ pub fn wait(mut fds: [std.os.PollFd], ms: i32) needs { Socket, std.os.Libc } {
         let junk: [u8; 256] = [0; 256]
         while (std.os.Libc.read(bell.fd, mut junk) ?? 0) > 0 {}
     }
+}
+
+/// Match libcurl's Linux yield before a blocking wait. A poll timeout or an
+/// interrupted poll lets the caller check for shutdown again.
+pub fn wait_readable(fd: i32, wait_ms: u32) -> i32 needs { pipe.Bridge, std.os.Libc } {
+    if std.os.linux() && wait_ms > 0 { let _ = pipe.Bridge.give_way() }
+    let p = std.os.poll_batch(fd, std.os.POLLIN)
+    let ms = std.num.min(wait_ms, 2_147_483_647).to_i32()
+    if (std.os.Libc.poll(mut p, std.ffi.CNfds.from_u64(1), ms) ?? 0) > 0 { 1 } else { 0 }
 }

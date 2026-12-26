@@ -516,13 +516,6 @@ static void after_you(void) {
 #endif
 }
 
-// 1 when `fd` has bytes, a new connection or an end to report; 0 when `wait_ms` passed first.
-int32_t bp_wait_readable(int32_t fd, uint32_t wait_ms) {
-    struct pollfd p = { .fd = fd, .events = POLLIN };
-    if (wait_ms) after_you();
-    return poll(&p, 1, (int)wait_ms) > 0;
-}
-
 static void turn(upstream *u) {
     int running = 0, left = 0;
     if (curl_multi_perform(u->multi, &running) != CURLM_OK) { u->done = true; u->result = CURLE_RECV_ERROR; return; }
@@ -634,34 +627,8 @@ void bp_ready(void) {
     if (r.rlim_cur < want) { r.rlim_cur = want; setrlimit(RLIMIT_NOFILE, &r); }
 }
 
-// Requests waiting for a worker, and whether answers under way have to end now.
-static atomic_int in_line;
-static atomic_bool over;
-void bp_in_line(int32_t more) { atomic_fetch_add(&in_line, more); if (more > 0) atomic_store(&last_in, clock_s()); }
-void bp_end_all(void) { atomic_store(&over, true); }
-
-// How long a client may take nothing while others wait for the worker it holds.
-#define CROWDED_MS 20000
-
-// Sends everything. 0 when done, -1 when the client is gone, -2 when it took nothing for `stall_ms`, or
-// for a shorter time while others wait, or when everything has to end.
-int32_t bp_put(int32_t fd, const uint8_t *p, size_t n, uint32_t stall_ms) {
-    uint32_t still = 0;
-    while (n) {
-        ssize_t k = send(fd, p, n, MSG_DONTWAIT);
-        if (k > 0) { p += k; n -= (size_t)k; still = 0; continue; }
-        if (k < 0 && errno == EINTR) continue;
-        if (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != ENOBUFS) return -1;
-        if (atomic_load(&over) || still >= stall_ms || (still >= CROWDED_MS && atomic_load(&in_line) > 0)) return -2;
-        uint32_t slice = stall_ms - still < 250 ? stall_ms - still : 250;
-        struct pollfd w = { .fd = fd, .events = POLLOUT };
-        int r = poll(&w, 1, (int)slice);
-        if (r == 0) still += slice;
-        if (r < 0 && errno != EINTR) return -1;
-        if (r > 0 && (w.revents & (POLLERR | POLLNVAL))) return -1;
-    }
-    return 0;
-}
+// The libcurl idle pool and glibc trim share this native monotonic clock and atomic.
+void bp_arrived(void) { atomic_store(&last_in, clock_s()); }
 
 // 1 when the client has closed its side.
 int32_t bp_gone(int32_t fd) { bool bytes = false; return hung_up(fd, &bytes); }

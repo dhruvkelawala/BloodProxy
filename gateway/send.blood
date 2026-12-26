@@ -1,0 +1,34 @@
+namespace gateway
+
+pub bundle ToClient = { Front, std.os.Libc, pipe.sockets.Socket }
+
+/// Let a stalled client keep its worker for at most twenty seconds while
+/// another request is waiting. Reconsider at least four times a second.
+fn allowance(still: u32, stall_ms: u32) -> u32 needs { Front } {
+    if still >= stall_ms || Front.over() || (still >= 20_000 && Front.crowded()) { return 0 }
+    std.num.min(stall_ms - still, 250)
+}
+
+/// 0 when done, -1 for a lost client, -2 when it took nothing for too long.
+/// Only a successful send resets the stall timer.
+pub fn put(fd: i32, bytes: [u8], stall_ms: u32) -> i32 needs { ToClient } {
+    let (sent, still) = (0u64, 0u32)
+    while sent < bytes.len() {
+        match try pipe.sockets.Socket.send(fd, bytes[sent..bytes.len()], pipe.sockets.dont_wait()) {
+            .Ok(n) => if n > 0 { sent += n.to_u64(); still = 0; continue },
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                if e.code != std.os.EAGAIN && e.code != std.os.ENOBUFS { return -1 }
+            },
+        }
+        let ms = allowance(still, stall_ms)
+        if ms == 0 { return -2 }
+        let p = std.os.poll_batch(fd, std.os.POLLOUT)
+        // POLLNVAL is 0x20 on Linux and Darwin.
+        match try std.os.Libc.poll(mut p, std.ffi.CNfds.from_u64(1), ms.to_i32()) {
+            .Err(e) => if e.code != std.os.EINTR { return -1 },
+            .Ok(n) => if n == 0 { still += ms } else if (p.items[0].revents & (std.os.POLLERR | 0x20)) != 0 { return -1 },
+        }
+    }
+    0
+}

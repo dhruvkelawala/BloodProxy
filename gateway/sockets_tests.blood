@@ -17,9 +17,9 @@ test "a read never waits, a half-close lets the reply in and closing releases th
         let b: [u8; 4] = [0; 4]
         assert pipe.sockets.peer(fd) == "127.0.0.1" && pipe.sockets.take(me, mut b) == -1 && pipe.sockets.take(fd, mut b) == -1
         pipe.sockets.say_done(fd)
-        assert pipe.Bridge.wait_readable(me, 1000) == 1 && pipe.sockets.take(me, mut b) == 0
+        assert pipe.sockets.wait_readable(me, 1000) == 1 && pipe.sockets.take(me, mut b) == 0
         std.sys.Net.send(client, "x")?
-        assert pipe.Bridge.wait_readable(fd, 1000) == 1 && pipe.sockets.take(fd, mut b) == 1 && b[0] == 'x'
+        assert pipe.sockets.wait_readable(fd, 1000) == 1 && pipe.sockets.take(fd, mut b) == 1 && b[0] == 'x'
         pipe.sockets.hang_up(fd)
         assert pipe.sockets.take(fd, mut b) == -2 && pipe.sockets.peer(fd) == ""
     }
@@ -41,5 +41,38 @@ test "a ring before the wait survives, drains and never hides another ready sock
         assert fds[71].revents != 0 && fds[72].revents != 0
         pipe.sockets.wait(mut fds.items.slice_mut(0, fds.len()), 0)
         assert fds[72].revents == 0 && fds[71].revents != 0
+    }
+}
+
+test "a queue shortens stalls, progress restores the budget and shutdown stops every waiter" {
+    provide { gateway.Front.Live } {
+        assert gateway.allowance(20_000, 30_000) == 250
+        gateway.Front.in_line(1)
+        assert gateway.allowance(19_999, 30_000) == 250 && gateway.allowance(20_000, 30_000) == 0
+        assert gateway.allowance(0, 30_000) == 250
+        gateway.Front.in_line(-1)
+        assert gateway.allowance(29_950, 30_000) == 50 && gateway.allowance(30_000, 30_000) == 0
+        gateway.Front.end_all()
+        assert gateway.allowance(0, 30_000) == 0
+    }
+}
+
+test "a full socket stalls without blocking, reports a timeout and resumes after progress" {
+    provide { std.sys.Host, pipe.Bridge, std.os.Libc, pipe.sockets.Socket, gateway.Front.Live } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move door)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(door)?), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let fd = pipe.Bridge.accept(door.borrow().raw_fd())
+        defer pipe.sockets.hang_up(fd)
+        let me = client.borrow().raw_fd()
+        assert pipe.sockets.wait_readable(me, 0) == 0
+        let block: [u8; 65536] = [1; 65536]
+        let timed = false
+        for _n in 0..1_024u64 { if gateway.put(fd, block, 1) == -2 { timed = true; break } }
+        assert timed && pipe.sockets.wait_readable(me, 1000) == 1
+        while pipe.sockets.take(me, mut block) > 0 {}
+        assert gateway.put(fd, "x", 1_000) == 0
+        assert gateway.put(-1, "x", 0) == -1
     }
 }
