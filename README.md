@@ -219,6 +219,10 @@ parity/router/run.sh          # Go's own tests answered by Blood; each piece has
 
 `AGENTS.md` has the rules for working here.
 
+## Licence
+
+[MIT](LICENSE). Parts come from other projects, which [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) names.
+
 # The quota demo
 
 The first version of this project, kept because its proofs are worth reading. It's a separate program that nothing above uses.
