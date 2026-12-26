@@ -270,7 +270,6 @@ def restrict(k):
     assert k.update(NEW)
     k.p.port = new
     assert owner.until(lambda: len(k.workers()) == 1, 10)
-    mine = k.workers()
 
     def accepts(host):
         try:
@@ -279,6 +278,10 @@ def restrict(k):
 
     other = "::1" if accepts("::1") else "127.0.0.2"
     assert accepts(other)
+    k.p.config.write_text(local.replace("host: 127.0.0.1", "host: 0.0.0.0"))
+    check("the other wildcard inherits both families", k.update(NEW) and accepts(other) and k.answer() == "whole")
+    assert owner.until(lambda: len(k.workers()) == 1, 10)
+    mine = k.workers()
     k.p.config.write_text(local)
     at = len(k.said())
     k.proc.send_signal(signal.SIGHUP)
