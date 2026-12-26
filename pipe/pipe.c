@@ -111,7 +111,9 @@ typedef struct {
 
 // ---- idle connections, HTTP/2 only (see `may_serve_again`). A multi handle keeps the connection of the request it last ran, and only one
 // thread uses it at a time, which is the one way libcurl shares connections between threads safely.
-#define IDLE_MAX 64
+// As many as there are workers, and so requests at once (`WORKERS` in gateway/main.blood): with fewer, each rush of
+// more requests than that began with a TLS handshake for the rest, which costs more than a small request does.
+#define IDLE_MAX 512
 #define IDLE_SECONDS 90
 typedef struct { CURLM *multi; char *key; time_t since; } idle;
 static idle idles[IDLE_MAX];
