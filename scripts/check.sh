@@ -40,6 +40,9 @@ step "the push hook" tools/hook.sh
 step "shell scripts" all_scripts
 step "workflows" actionlint
 step "secrets" gitleaks git --no-banner --redact --log-opts HEAD
-if [[ $(uname) == Darwin && -x build/go/go-proxy ]]; then step "the judge" python3 parity/judge.py; else echo "== the judge: skipped, there is no Go proxy here (parity/setup.sh, macOS only)"; fi
+if [[ $(uname) == Darwin && -x build/go/go-proxy ]]; then
+    step "model catalogues" python3 parity/catalog_tests.py
+    step "the judge" python3 parity/judge.py
+else echo "== the judge: skipped, there is no Go proxy here (parity/setup.sh, macOS only)"; fi
 ((bad == 0)) && echo "all checks passed"
 exit $bad
