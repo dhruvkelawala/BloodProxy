@@ -406,10 +406,10 @@ priv fn failure_text(p: accounts.Provider, e: accounts.LoginError) -> str {
         .Antigravity => match e {
             .Denied(_) => "Authentication failed", .WrongState => "Authentication failed: state mismatch", .NoCode => "Authentication failed: code not found",
             .NoIdentity => "Failed to verify Google account identity", .Project(_) => "Failed to verify project or account eligibility", .Ambiguous(_) => "Failed to save token to file: existing Antigravity credential could not be verified automatically; retry with targeted credential recovery (pass name or auth_index to /v8/management/oauth/auth-url)",
-            .Disk(_) => "Failed to save token to file", _ => "Failed to exchange token",
+            .Disk(_) | .WrongTarget(_) => "Failed to save token to file", _ => "Failed to exchange token",
         },
         _ => match e {
-            .Denied(_) => if p is .Claude { "Bad request" } else { "Bad Request" }, .WrongState => "State code error", .Disk(_) | .Ambiguous(_) => "Failed to save authentication tokens",
+            .Denied(_) => if p is .Claude { "Bad request" } else { "Bad Request" }, .WrongState => "State code error", .Disk(_) | .Ambiguous(_) | .WrongTarget(_) => "Failed to save authentication tokens",
             .Refused { status } => if p is .Claude { "Failed to exchange authorization code for tokens" } else { "Failed to exchange authorization code for tokens: token exchange failed with status $status" },
             _ => "Failed to exchange authorization code for tokens",
         },
@@ -427,7 +427,7 @@ priv fn exchange_and_save(d: Dashboard, k: accounts.Keeper, s: Session, came: ac
     // From here on it can't be cancelled; if it already was, nothing is saved.
     let claimed = d.logins.with_mutex({ mut all => match all.find_index({ x => x.login.state == s.login.state && x.waits() }) { .Some(i) => { all[i].saving = true; true }, .None => false } })
     if !claimed { return .Failed("cancelled") }
-    match try k.save_login(fresh) {
+    match try k.save_login(fresh, s.target is .Some(_)) {
         .Ok(x) => .Saved(adopt(k, s, x.account.id)),
         .Err(.Disk(_)) => { Notes.warn("a ${p.label()} sign-in couldn't be saved. It's kept in memory and saved as soon as the disk takes it, so don't stop the proxy before then"); .Late(accounts.login_key(fresh)) },
         .Err(e) => .Failed(failure_text(p, e)),
@@ -439,6 +439,7 @@ priv fn adopt(k: accounts.Keeper, s: Session, id: str) -> Outcome needs { Needs 
     let out = Outcome { id: id.clone() }
     settle(k)
     let .Some(a) = k.get(id) else { out.adopt_error = "Credential saved to storage, but was not registered in active runtime"; return out }
+    Traffic.signed_in(k, id)
     if s.target is .Some(t) { if t.verify { if (try verify_account(k, a, t.model)) is .Err(e) { out.verify_error = shown_about(a, e.message) } } }
     out
 }

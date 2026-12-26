@@ -111,8 +111,9 @@ pub struct Usage {
 
 priv struct Site { plan: Plan, settings: settings.Settings, access: settings.Access, file: Vec<u8>, turn: u64 = 0 }
 priv struct Flying { id: str, provider: str, since_ms: i64 }
-/// `at_ms` is when Google said so, 0 for a catalogue kept from an earlier run.
-priv struct Catalogue { id: str, catalog: Option<google.Catalog>, at_ms: i64, tried_ms: i64 }
+/// `at_ms` is when Google said so, 0 for a catalogue kept from an earlier run, and `token` a digest of the token it was
+/// asked with.
+priv struct Catalogue { id: str, catalog: Option<google.Catalog>, at_ms: i64, tried_ms: i64, token: str = "" }
 
 priv struct Book { router: router.Router, seats: Vec<Seat>, tallies: Map<str, Tally>, affinity: str }
 @derive(std.Json)
@@ -236,9 +237,10 @@ pub shareable service Desk {
     fn take_usage(most: i64, now_s: i64) -> Vec<str>
 
     fn catalog(id: str) -> Option<google.Catalog>
-    fn set_catalog(id: str, c: Option<google.Catalog>, now_ms: i64)
-    fn catalog_due(id: str, now_ms: i64) -> bool
-    fn catalog_wait(id: str, now_ms: i64) -> i64
+    fn set_catalog(id: str, c: Option<google.Catalog>, now_ms: i64, token: str)
+    fn catalog_due(id: str, now_ms: i64, token: str, has_saved: bool) -> bool
+    /// How long until that, in milliseconds.
+    fn catalog_wait(id: str, now_ms: i64, token: str, has_saved: bool) -> i64
     fn remember(scope: str, id: str, signatures: Vec<str>, calls: Vec<(str, str)>, now: i64)
     /// Which of these signatures another account gave out.
     fn foreign(id: str, signatures: Vec<str>, now: i64) -> Vec<str>
@@ -484,13 +486,19 @@ priv fn take_use(mut r: Rest, most: i64, o: settings.Observability, now_s: i64) 
 const CATALOG_MS: i64 = 1_800_000
 const CATALOG_RETRY_MS: i64 = 60_000
 priv fn catalog_in(r: Rest, id: str) -> Option<google.Catalog> { match r.catalogues.find_index({ c => c.id == id }) { .Some(i) => r.catalogues[i].catalog.clone(), .None => .None } }
-priv fn put_catalog(mut r: Rest, id: str, c: Option<google.Catalog>, now: i64) {
+priv fn put_catalog(mut r: Rest, id: str, c: Option<google.Catalog>, now: i64, token: str) {
     let i = match r.catalogues.find_index({ x => x.id == id }) { .Some(i) => i, .None => { r.catalogues.push(Catalogue { id: id.clone(), catalog: .None, at_ms: 0, tried_ms: 0 }); r.catalogues.len() - 1 } }
     r.catalogues[i].tried_ms = now
+    if token != "" { r.catalogues[i].token = token.clone() }
     if c is .Some(x) { r.catalogues[i].catalog = .Some(x.clone()); r.catalogues[i].at_ms = now }
 }
-priv fn due_catalog(r: Rest, id: str, now: i64) -> bool {
-    match r.catalogues.find_index({ c => c.id == id }) { .Some(i) => now - r.catalogues[i].at_ms > CATALOG_MS && now - r.catalogues[i].tried_ms > CATALOG_RETRY_MS, .None => true }
+/// `has_saved` says that the account's file has a list too. Without one a new token is reason enough to ask at once: the owner
+/// may have signed in to an account whose old one was dead.
+priv fn due_catalog(r: Rest, id: str, now: i64, token: str, has_saved: bool) -> bool { catalog_left(r, id, now, token, has_saved) <= 0 }
+priv fn catalog_left(r: Rest, id: str, now: i64, token: str, has_saved: bool) -> i64 {
+    let .Some(i) = r.catalogues.find_index({ c => c.id == id }) else { return 0 }
+    if token != "" && r.catalogues[i].token != token && (!has_saved || r.catalogues[i].catalog is .None) { return 0 }
+    std.num.max(r.catalogues[i].at_ms + CATALOG_MS, r.catalogues[i].tried_ms + CATALOG_RETRY_MS) + 1 - now
 }
 /// Drops what was kept for accounts that aren't there any more. The same file added again starts afresh.
 priv fn forget_gone(mut r: Rest, all: Vec<Seat>) {
@@ -642,14 +650,9 @@ pub layer Desk.Live(file: Vec<u8>, first: settings.Settings, ca: str): Desk {
     fn take_usage(most: i64, now_s: i64) -> Vec<str> { let o = observability_of(site); rest.with_mutex({ mut r => take_use(mut r, most, o, now_s) }) }
 
     fn catalog(id: str) -> Option<google.Catalog> { rest.with_mutex({ mut r => catalog_in(r, id) }) }
-    fn set_catalog(id: str, c: Option<google.Catalog>, now_ms: i64) { rest.with_mutex({ mut r => put_catalog(mut r, id, c, now_ms) }) }
-    fn catalog_due(id: str, now_ms: i64) -> bool { rest.with_mutex({ mut r => due_catalog(r, id, now_ms) }) }
-    fn catalog_wait(id: str, now_ms: i64) -> i64 {
-        rest.with_mutex({ mut r => match r.catalogues.find_index({ c => c.id == id }) {
-            .Some(i) => std.num.max(r.catalogues[i].at_ms + CATALOG_MS, r.catalogues[i].tried_ms + CATALOG_RETRY_MS) + 1 - now_ms,
-            .None => 0i64,
-        } })
-    }
+    fn set_catalog(id: str, c: Option<google.Catalog>, now_ms: i64, token: str) { rest.with_mutex({ mut r => put_catalog(mut r, id, c, now_ms, token) }) }
+    fn catalog_due(id: str, now_ms: i64, token: str, has_saved: bool) -> bool { rest.with_mutex({ mut r => due_catalog(r, id, now_ms, token, has_saved) }) }
+    fn catalog_wait(id: str, now_ms: i64, token: str, has_saved: bool) -> i64 { rest.with_mutex({ mut r => catalog_left(r, id, now_ms, token, has_saved) }) }
     fn remember(scope: str, id: str, signatures: Vec<str>, calls: Vec<(str, str)>, now: i64) { if signatures.is_empty() && calls.is_empty() { return }; memory.with_mutex({ mut r => r.remember(scope, id, signatures, calls, now) }) }
     fn foreign(id: str, signatures: Vec<str>, now: i64) -> Vec<str> { memory.with_mutex({ mut r => r.foreign(id, signatures, now) }) }
     fn signature_of(scope: str, id: str, call: str, now: i64) -> Option<str> { memory.with_mutex({ mut r => r.signature(scope, id, call, now) }) }

@@ -1450,6 +1450,17 @@ def testing_an_account_that_is_off(p):
     sd = json.loads(sr["body"])
     out.append({"status": [sr["status"], sd.get("status"), sd.get("verification_error"), sd.get("inference_verified")]})
     return out
+# Re-signing in by name to an older Antigravity file without antigravity_account_binding updates it in place, even with a dead token.
+@scene(logins=(("google-a", "antigravity"),), before=trades_codes, only=("client", "left"))
+def old_google_file_named_sign_in(p):
+    p.world.tokens = {t: a for t, a in p.world.tokens.items() if a != "google-a"}
+    r = p.call("GET", "/v8/management/oauth/auth-url?provider=antigravity&name=google-a.json", headers=ADMIN)
+    st = json.loads(r["body"])["state"]
+    cb = p.call("POST", "/v8/management/oauth/callback", {"provider": "antigravity", "state": st, "code": "google-a"}, ADMIN)
+    within(15, lambda: json.loads(p.call("GET", f"/v8/management/oauth/status?state={st}", headers=ADMIN)["body"]).get("status") != "wait")
+    sr = p.call("GET", f"/v8/management/oauth/status?state={st}", headers=ADMIN)
+    within(5, lambda: "antigravity_capability_hints" in json.loads((p.dir / "auth/google-a.json").read_text()))
+    return [cb, sr]
 @scene()
 def stops_cleanly(p):
     p.world.gap = 0.3

@@ -331,14 +331,16 @@ fn catalog_value(a: accounts.Account, c: google.Catalog, base: str, now: i64) ->
 @derive(Copy)
 pub struct Lists { pub all: u32 = 0, pub answered: u32 = 0 }
 
-/// Asks Google what each account may use, when that's due.
-pub fn refresh_catalogs(k: accounts.Keeper, now_or_never: bool) -> Lists needs { Desk, pipe.Bridge, std.sys.Fs, std.sys.Clock } {
+/// Asks Google what each account may use, when that's due, or only what this one may.
+pub fn refresh_catalogs(k: accounts.Keeper, now_or_never: bool, only: str = "") -> Lists needs { Desk, pipe.Bridge, std.sys.Fs, std.sys.Clock } {
     let asked = Lists {}
     // The accounts may move to another folder while Google thinks.
     let f = k.folder()
     for a in k.all() {
+        if only != "" && a.id != only { continue }
         let now = accounts.now_ms()
-        if !(a.provider is .Antigravity) || a.is_disabled() || !a.has_valid_token(now) || (!now_or_never && !Desk.catalog_due(a.id, now)) { continue }
+        let token = mark_of(a.access_token())
+        if !(a.provider is .Antigravity) || a.is_disabled() || !a.has_valid_token(now) || (!now_or_never && !Desk.catalog_due(a.id, now, token, saved_catalog(a) is .Some(_))) { continue }
         let .Some(seat) = Desk.seat(a.id) else { continue }
         asked.all += 1
         let who = google.request.Account { token: a.access_token(), project: seat.project.clone(), base_url: seat.base_url.clone(), unified: seat.unified }
@@ -347,7 +349,7 @@ pub fn refresh_catalogs(k: accounts.Keeper, now_or_never: bool) -> Lists needs {
         let c: Option<google.Catalog> = match got { .Some(r) => if r.status == 200 { google.read_catalog(r.body) } else { .None }, .None => .None }
         if c is .Some(x) {
             if x.models.len() > 0 {
-                Desk.set_catalog(a.id, .Some(x.clone()), now)
+                Desk.set_catalog(a.id, .Some(x.clone()), now, token)
                 asked.answered += 1
                 let old = accounts.section(a.doc, CATALOG_FIELD)
                 let fresh = catalog_value(a, x, google.request.address(who), now)
@@ -357,7 +359,7 @@ pub fn refresh_catalogs(k: accounts.Keeper, now_or_never: bool) -> Lists needs {
                 continue
             }
         }
-        Desk.set_catalog(a.id, .None, now)
+        Desk.set_catalog(a.id, .None, now, token)
     }
     if asked.answered > 0 { let _ = try k.reload() }
     asked
@@ -369,7 +371,7 @@ fn next_catalog(k: accounts.Keeper) -> i64 needs { Desk, std.sys.Clock } {
     let now = accounts.now_ms()
     let wait = CATALOG_MS
     for a in k.all() {
-        if a.provider is .Antigravity && !a.is_disabled() { wait = std.num.min(wait, Desk.catalog_wait(a.id, now)) }
+        if a.provider is .Antigravity && !a.is_disabled() { wait = std.num.min(wait, Desk.catalog_wait(a.id, now, mark_of(a.access_token()), saved_catalog(a) is .Some(_))) }
     }
     std.num.max(200, wait)
 }

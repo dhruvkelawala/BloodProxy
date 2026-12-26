@@ -44,8 +44,8 @@ priv struct Unsaved { id: str, path: str, place: u64, r: Rotation, failure: Fail
 /// A receipt that the journal wouldn't take, of a token that's in its account file.
 priv struct Owed { place: u64, grant: Grant, key: str, receipt: str }
 /// A finished sign-in that the disk wouldn't take, or that waits for somebody who has the account (`busy`), with what
-/// the folder held when it began to wait and what this process has got for that since.
-priv struct Homeless { login: Account, before: Before, busy: bool = false }
+/// the folder held when it began to wait and what this process has got for that since. `targeted` as for `save_login`.
+priv struct Homeless { login: Account, before: Before, busy: bool = false, targeted: bool = false }
 /// Anthropic asked for no more refreshes with this token until then, by the steady clock.
 priv struct Block { key: str, until: i64 }
 
@@ -691,8 +691,9 @@ priv fn Keeper.block(k: Keeper, key: str, wait: i64) needs { std.sys.Clock } { k
 /// its code is used up, so the owner would have to start over. An older one that waits for the same account
 /// is dropped, now that there's a newer one.
 ///
-/// While somebody refreshes the account it waits for them, and nobody has to wait for it.
-pub fn Keeper.save_login(k: Keeper, fresh: Account) -> Saved needs { std.sys.Fs, Wire, std.sys.Clock } fails { LoginError } {
+/// While somebody refreshes the account it waits for them, and nobody has to wait for it. `targeted` says that the owner
+/// named the file it's for.
+pub fn Keeper.save_login(k: Keeper, fresh: Account, targeted: bool = false) -> Saved needs { std.sys.Fs, Wire, std.sys.Clock } fails { LoginError } {
     let done = k.filing.with_mutex({ mut turn =>
         turn += 1
         // Looked at before the first go, so that whatever comes after that is newer than this one.
@@ -700,11 +701,11 @@ pub fn Keeper.save_login(k: Keeper, fresh: Account) -> Saved needs { std.sys.Fs,
         let before = f.logins(fresh.provider)
         // Some of it may not be readable now. What was there is in the book.
         if !before.sure { for a in k.all() { if a.provider == fresh.provider { before.known.push(mark_of(a.doc, a.provider)) } } }
-        let done = try f.place_login(fresh, .None, false)
+        let done = try f.place_login(fresh, .None, false, targeted)
         let now = steady_ms()
         k.book.with_mutex({ mut b => match done {
             .Ok(.Saved(_)) => { b.homeless.forget({ old => is_same_login(old.login, fresh) }); b.behind = true },
-            .Ok(_) | .Err(.Disk(_)) => { b.homeless.forget({ old => is_same_login(old.login, fresh) }); let _ = b.homeless.add(Homeless { login: fresh.clone(), before, busy: done is .Ok(_) }, now) },
+            .Ok(_) | .Err(.Disk(_)) => { b.homeless.forget({ old => is_same_login(old.login, fresh) }); let _ = b.homeless.add(Homeless { login: fresh.clone(), before, busy: done is .Ok(_), targeted }, now) },
             .Err(_) => {},
         } })
         done
@@ -768,7 +769,7 @@ priv fn Keeper.house_logins(k: Keeper, only: Option<Provider>, key: str = "") ne
 priv fn Keeper.house_one(k: Keeper, number: u64, only: Option<Provider>) needs { std.sys.Fs, Wire, std.sys.Clock } {
     let .Some(h) = k.book.with_mutex({ mut b => b.homeless.held(number) }) else { return }
     if !is_of(h.login.provider, only) { return }
-    let done = try k.folder().place_login(h.login, .Some(h.before.clone()), false)
+    let done = try k.folder().place_login(h.login, .Some(h.before.clone()), false, h.targeted)
     if done is .Ok(.Busy) { return }
     // Google may have to be asked whose an old file is, and it can be out of reach.
     let waits = done is .Err(.Disk(_)) || done is .Err(.Wire(_))

@@ -59,6 +59,7 @@ pub layer Busy: dashboard.Traffic needs { Stage, std.sys.Fs, std.sys.Clock, acco
     fn config_trouble(file: Vec<u8>) -> Option<str> { if std.text.from_utf8_lossy(file).contains("port: 0") { .Some("server.port has to be from 1 to 65535") } else { .None } }
     fn config_saved(_file: Vec<u8>) { Stage.count(true) }
     fn accounts_changed() { Stage.count(false) }
+    fn signed_in(_k: accounts.Keeper, _id: str) {}
 }
 pub layer Few: dashboard.Catalog {
     fn served(_id: str) -> Vec<dashboard.Model> { [dashboard.Model { id: "m1", kind: "claude" }] }
@@ -371,6 +372,31 @@ test "signing in again: the wrong person is turned away, and the account keeps i
         while d.tend(k) == 0 {}
         assert part(d.answer(k, ask("GET", "/v8/management/oauth/status?state=$state")), "error") == "Authenticated account does not match target credential"
         assert k.all().len() == 2
+    }? }
+}
+
+test "an older Antigravity file without a binding can be signed in to again by its name" {
+    provide { World, Stage.At(NOON), dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } { staged() { d, k =>
+        assert (try std.sys.write_text("$DIR/google-a.json", "{\"type\":\"antigravity\",\"email\":\"new@example.com\",\"access_token\":\"dead-tok\",\"refresh_token\":\"old-ref\",\"priority\":5,\"disabled\":false}")).is_ok()
+        assert (try std.sys.write_text("$DIR/google-other.json", "{\"type\":\"antigravity\",\"email\":\"new@example.com\",\"access_token\":\"other-tok\",\"refresh_token\":\"other-ref\",\"antigravity_account_binding\":\"0000000000000000000000000000000000000000000000000000000000000000\"}")).is_ok()
+        assert (try k.reload()).is_ok()
+        // Targeted sign-in to the unmarked file saves the new tokens, adds the binding, and keeps owner settings.
+        let state = part(d.answer(k, ask("GET", "/v8/management/oauth/auth-url?provider=antigravity&name=google-a.json")), "state")
+        assert d.answer(k, ask("POST", "/v8/management/oauth/callback", "{\"provider\":\"antigravity\",\"state\":\"$state\",\"code\":\"code-secret\"}")).status == 200
+        while d.tend(k) == 0 {}
+        let done = d.answer(k, ask("GET", "/v8/management/oauth/status?state=$state"))
+        assert part(done, "status") == "ok" && part(done, "auth_id") == "google-a.json"
+        let doc = accounts.parse_doc(std.sys.Fs.read_text("$DIR/google-a.json") ?? "") ?? accounts.empty_doc()
+        assert accounts.field(doc, "antigravity_account_binding") == accounts.google.binding("1")
+        assert accounts.field(doc, "refresh_token") == "ref-c-secret" && (doc.get("priority") ?? std.json.Value.Null).as_i64() == .Some(5)
+        // Targeted sign-in to a file already bound to a different Google subject is refused.
+        let wrong = part(d.answer(k, ask("GET", "/v8/management/oauth/auth-url?provider=antigravity&name=google-other.json")), "state")
+        assert d.answer(k, ask("POST", "/v8/management/oauth/callback", "{\"provider\":\"antigravity\",\"state\":\"$wrong\",\"code\":\"code-secret\"}")).status == 200
+        while d.tend(k) == 0 {}
+        let bad = d.answer(k, ask("GET", "/v8/management/oauth/status?state=$wrong"))
+        assert part(bad, "status") == "error" && part(bad, "error") == "Failed to save token to file"
+        assert accounts.field(accounts.parse_doc(std.sys.Fs.read_text("$DIR/google-other.json") ?? "") ?? accounts.empty_doc(), "refresh_token") == "other-ref"
+        assert k.only_here().len() == 0
     }? }
 }
 

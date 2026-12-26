@@ -23,6 +23,8 @@ pub enum LoginError {
     /// Another file may belong to the same Google account, and it can't be proved. Remove or mend the
     /// old file, then sign in again.
     Ambiguous(str),
+    /// The file that the owner named for this sign-in is somebody else's, or no account.
+    WrongTarget(str),
     Disk(str),
     /// The callback port is taken, probably by another sign-in.
     PortTaken(u32),
@@ -291,9 +293,10 @@ pub struct Saved {
 
 /// Saves a finished sign-in. It replaces the file of the same account and keeps the owner's settings from
 /// it, including being turned off. A file that isn't a usable account is left alone, and the sign-in goes
-/// under another name beside it.
-pub fn Folder.save_login(f: Folder, fresh: Account) -> Saved needs { std.sys.Fs, Wire } fails { LoginError } {
-    f.put_login(fresh, .None)? ?? fail .Disk("somebody else has signed in")
+/// under another name beside it. `targeted` says that the owner named the file, which is how an old Antigravity one that
+/// doesn't say whose it is can be signed in to again.
+pub fn Folder.save_login(f: Folder, fresh: Account, targeted: bool = false) -> Saved needs { std.sys.Fs, Wire } fails { LoginError } {
+    f.put_login(fresh, .None, targeted)? ?? fail .Disk("somebody else has signed in")
 }
 
 /// What tells one sign-in in a file from another.
@@ -339,8 +342,8 @@ pub fn Folder.logins(f: Folder, p: Provider) -> Before needs { std.sys.Fs } {
 
 /// The same for a sign-in that had to wait since the folder held the sign-ins in `before`. `.None` when somebody has
 /// signed in to the account since: theirs is the newer one, and stays.
-pub fn Folder.put_login(f: Folder, fresh: Account, before: Option<Before>) -> Option<Saved> needs { std.sys.Fs, Wire } fails { LoginError } {
-    match f.place_login(fresh, before, true)? { .Saved(s) => .Some(s.clone()), _ => .None }
+pub fn Folder.put_login(f: Folder, fresh: Account, before: Option<Before>, targeted: bool = false) -> Option<Saved> needs { std.sys.Fs, Wire } fails { LoginError } {
+    match f.place_login(fresh, before, true, targeted)? { .Saved(s) => .Some(s.clone()), _ => .None }
 }
 
 enum Placed {
@@ -351,13 +354,25 @@ enum Placed {
     Busy,
 }
 /// The same, and without `waits` it doesn't wait for an account that somebody has.
-fn Folder.place_login(f: Folder, fresh: Account, before: Option<Before>, waits: bool) -> Placed needs { std.sys.Fs, Wire } fails { LoginError } {
+fn Folder.place_login(f: Folder, fresh: Account, before: Option<Before>, waits: bool, targeted: bool = false) -> Placed needs { std.sys.Fs, Wire } fails { LoginError } {
     make_private_dir(f.dir) catch { std.sys.IoError { .. } => fail .Disk("the auth folder can't be made") }
     let found = f.scan() catch { std.sys.IoError { .. } => fail .Disk("the auth folder can't be read") }
     let a = fresh.clone()
     let blocked: Option<BadFile> = .None
     let old: Option<Account> = .None
-    if a.provider is .Antigravity { old = f.same_google_account(found, a)?; if old is .Some(o) { a.id = o.id.clone() } }
+    if a.provider is .Antigravity {
+        if targeted {
+            if found.accounts.find_index({ x => std.text.eq_ignore_ascii_case(x.id, a.id) }) is .Some(i) {
+                let known = match before { .Some(b) => b.sure, .None => true }
+                if !is_meant(found.accounts[i], a, known) { fail .WrongTarget("the file belongs to another account") }
+                old = .Some(found.accounts[i].clone())
+                a.id = found.accounts[i].id.clone()
+            } else if found.bad.any({ b => std.text.eq_ignore_ascii_case(b.id, a.id) }) { fail .WrongTarget("the file isn't a usable account") }
+        } else {
+            old = f.same_google_account(found, a)?
+            if old is .Some(o) { a.id = o.id.clone() }
+        }
+    }
     else {
         let stem = a.id[0..a.id.len() - 5].clone()
         let n: u32 = 1
@@ -386,6 +401,16 @@ fn Folder.place_login(f: Folder, fresh: Account, before: Option<Before>, waits: 
     let off = as_flag(a.doc.get_view("disabled")) ?? false
     a.standing = Standing { disabled: off, status: if off { .Disabled } else { .Active } }
     .Saved(Saved { account: a, in_the_way: blocked, leftover })
+}
+
+/// Whether the Antigravity file that the owner named can be this sign-in's. Since they named it, the accounts may have moved
+/// to a folder that has somebody else's under that name. A file that says nothing of its owner is only taken when it's
+/// `known` to be the one they saw.
+priv fn is_meant(there: Account, a: Account, known: bool) -> bool {
+    let (its, email) = (field(there.doc, BINDING), google.clean_email(field(there.doc, "email")))
+    if !(there.provider is .Antigravity) { return false }
+    if its != "" { return its == field(a.doc, BINDING) }
+    if email == "" { known } else { std.text.eq_ignore_ascii_case(email, google.clean_email(field(a.doc, "email"))) }
 }
 
 /// Writes the sign-in over the file as it is now, provided that's still the account it was a moment ago.
