@@ -83,7 +83,7 @@ oauth:
         assert j.codex(p, model=GPT)["status"] == 200
         assert json.loads(p.world.work()[-1]["raw"])["model"] == GPT
         assert "gpt-6.1-sol" not in ids(p)
-        for bad in ["{", '{"claude":[null]}', '{"claude":[{"id":"claude-x"},{"id":"claude-x"}]}', " " * (8 * 1024**2 + 1)]:
+        for bad in ["{", '{"extra":tru}', '{"claude":[null]}', '{"claude":[{"id":"claude-x"},{"id":"claude-x"}]}', " " * (8 * 1024**2 + 1)]:
             file.write_text(bad)
             refresh(p, False)
             assert {CLAUDE, GPT} <= ids(p)
@@ -108,11 +108,11 @@ def failover():
         w.catalogs[address(MIRROR, CLIENT)] = json.dumps({"models": [TEMPLATE]}).encode()
     with proxy("-local-model=false", logins=BOTH, before=setup) as p:
         until(lambda: {CLAUDE, GPT} <= ids(p))
+        menu = lambda: get(p, "/v1/models?client_version=1", j.codex_cli())["models"]
+        until(lambda: any(m["slug"] == GPT and m["display_name"] == "Tomorrow" for m in menu()))
         assert sorted(hits(p)) == sorted(address(src, file) for src in (PRIMARY, MIRROR) for file in (GENERAL, CLIENT))
         exact(p, CLAUDE)
         assert j.codex(p, model=GPT)["status"] == 200
-        menu = lambda: get(p, "/v1/models?client_version=1", j.codex_cli())["models"]
-        assert any(m["slug"] == GPT and m["display_name"] == "Tomorrow" for m in menu())
         p.world.catalogs.clear()
         refresh(p, False)
         assert {CLAUDE, GPT} <= ids(p)
