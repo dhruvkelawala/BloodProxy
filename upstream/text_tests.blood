@@ -1,0 +1,80 @@
+/// Text can arrive in pieces, with a finished part or message, or only at the end.
+namespace upstream
+
+priv fn streamed_words(which: u64, data: str) -> str {
+    let seen = run_through(which, data, [])
+    if seen.failure != "" || ended_as(which, seen.text) != "finished" { return "failed" }
+    let text: str = ""
+    for line in read_as_client(seen.text) {
+        let e = json(line)
+        text.push(e.get(if which == 4 { "choices.0.delta.content" } else { "delta.text" }).text())
+    }
+    text
+}
+
+priv fn message_at(id: str, text: str) -> str {
+    "{\"type\":\"message\",\"id\":\"$id\",\"content\":[{\"type\":\"output_text\",\"text\":\"$text\"}]}"
+}
+
+priv fn prefix_events() -> Vec<str> {
+    [
+        "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m\"}}",
+        "{\"type\":\"response.output_text.delta\",\"item_id\":\"m\",\"output_index\":0,\"content_index\":0,\"delta\":\"é\"}",
+    ]
+}
+
+test "Chat recovers a Codex text tail from the item or the completed response once" {
+    let item = message_at("m", "é漢")
+    let events = prefix_events()
+    assert streamed_words(4, codex_events(events, [item.clone()])) == "é漢"
+    events.push("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":$item}")
+    assert streamed_words(4, codex_events(events, [item])) == "é漢"
+}
+
+test "Messages recovers a Codex text tail from the item or the completed response once" {
+    let item = message_at("m", "é漢")
+    let events = prefix_events()
+    assert streamed_words(5, codex_events(events, [item.clone()])) == "é漢"
+    events.push("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":$item}")
+    assert streamed_words(5, codex_events(events, [item])) == "é漢"
+}
+
+test "a conflicting message item or completed response breaks the stream" {
+    for which in [4u64, 5u64] {
+        let events = prefix_events()
+        for _ in 0..2 {
+            let seen = run_through(which, codex_events(events, [message_at("m", "è")]), [])
+            assert seen.failure != "" && ended_as(which, seen.text) == "failed"
+            events.push("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":${message_at("m", "é")}}")
+        }
+    }
+}
+
+test "a recovered part precedes later text and keeps its citation in place" {
+    let events = prefix_events()
+    events.push("{\"type\":\"response.output_text.done\",\"item_id\":\"m\",\"content_index\":0,\"text\":\"é漢\"}")
+    events.push("{\"type\":\"response.content_part.done\",\"item_id\":\"m\",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"é漢\"}}")
+    events.push("{\"type\":\"response.output_text.delta\",\"item_id\":\"m\",\"content_index\":1,\"delta\":\"a\"}")
+    let item = "{\"type\":\"message\",\"id\":\"m\",\"content\":[{\"type\":\"output_text\",\"text\":\"é漢\"},{\"type\":\"output_text\",\"text\":\"ab\",\"annotations\":[${note("1", "2", "https://b")}]}]}"
+    events.push("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":$item}")
+    let data = codex_events(events, [item])
+    for which in [4u64, 5u64] { assert streamed_words(which, data) == "é漢ab" }
+    assert cited(run_through(4, data, []).text, false) == [("https://b", "b")]
+}
+
+test "completed messages alone keep their order and normal Chat separators" {
+    let data = codex_events([], [message_at("m", "one"), message_at("n", "two")])
+    assert streamed_words(4, data) == "one\n\ntwo"
+    assert streamed_words(5, data) == "onetwo"
+}
+
+test "a text tail cannot be appended after a later message" {
+    let events = prefix_events()
+    events.push("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":${message_at("m", "é")}}")
+    events.push("{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":${message_at("n", "next")}}")
+    let data = codex_events(events, [message_at("m", "é漢"), message_at("n", "next")])
+    for which in [4u64, 5u64] {
+        let seen = run_through(which, data, [])
+        assert seen.failure != "" && ended_as(which, seen.text) == "failed"
+    }
+}

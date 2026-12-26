@@ -1,0 +1,71 @@
+/// Compare the raw words before either translator adds separators or escapes them.
+namespace upstream
+
+/// A final value can only add to the prefix already sent. starts_with also
+/// proves that the byte offset is a character boundary in the final value.
+priv fn missing(prefix: str, full: str) -> Option<str> {
+    if full.starts_with(prefix) { .Some(full[prefix.len()..].clone()) } else { .None }
+}
+
+priv struct Prefix {
+    words: str = "",
+    /// A part's done event repeats just that part, whereas an item repeats all parts.
+    part: Option<i64> = .None,
+    start: u64 = 0,
+}
+
+priv fn remember(mut p: Prefix, part: Option<i64>, text: str) -> bool {
+    if part is .Some(i) {
+        if p.part is .Some(previous) && i < previous { return false }
+        if i != (p.part ?? 0) { p.start = p.words.len() }
+        p.part = part
+    }
+    p.words.push(text)
+    true
+}
+
+/// A part may be repeated by both output_text.done and content_part.done.
+priv fn part_tail(p: Prefix, e: Json) -> Option<str> {
+    let part = e.get("part")
+    let full = if part.exists() { part } else { e }
+    if !full.get("text").is_text() && !full.get("refusal").is_text() { return .Some("") }
+    let text = if full.get("refusal").is_text() { full.get("refusal").text() } else { full.get("text").text() }
+    if part_of(e) is .Some(i) && p.part is .Some(last) && i != last {
+        if i < last { return .None }
+        return .Some(text)
+    }
+    missing(p.words[p.start..], text)
+}
+
+/// Split the missing suffix at part boundaries so a recovered citation stays
+/// relative to the right words. Empty content lists carry no new information.
+priv fn message_tail(mut p: Prefix, item: Json) -> Option<Vec<(i64, str)>> {
+    let tail: Vec<(i64, str)> = []
+    let parts = item.get("content").items()
+    let offset: u64 = 0
+    let before = p.words.len()
+    let last = p.part
+    let start = p.start
+    let any = false
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if !is_said_part(part) { continue }
+        any = true
+        if last is .Some(j) && j == i.to_i64() && offset != start { return .None }
+        let text = refusal_of(part)
+        let n = std.num.min(text.len(), before - offset)
+        // Compare bytes first: a conflicting value may split a UTF-8 character.
+        let words: [u8] = p.words
+        let bytes: [u8] = text
+        if !words[offset..offset + n].eq(bytes[..n]) { return .None }
+        offset += n
+        if n < text.len() {
+            if !text.is_char_boundary(n) { return .None }
+            let rest = text[n..].clone()
+            if !remember(mut p, .Some(i.to_i64()), rest) { return .None }
+            tail.push((i.to_i64(), rest))
+        }
+    }
+    if any && offset != before { return .None }
+    .Some(tail)
+}
