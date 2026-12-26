@@ -150,57 +150,101 @@ priv fn is_handover(item: Json) -> bool {
 
 priv fn is_output(item: Json) -> bool { let t = item.get("type"); t.is("function_call_output") || t.is("custom_tool_call_output") }
 
+/// Insert in reverse order so equal ids come out in conversation order.
+priv struct OutputSlots { slots: Map<str, Vec<u64>> = Map.new() }
+fn OutputSlots.add(mut s: OutputSlots, id: str, at: u64) {
+    let all = s.slots.remove(id) ?? []
+    all.push(at)
+    s.slots.insert(id.clone(), move all)
+}
+fn OutputSlots.take(mut s: OutputSlots, id: str) -> Option<u64> {
+    let all = s.slots.remove(id)?
+    let at = all.pop() ?? return .None
+    if all.len() > 0 { s.slots.insert(id.clone(), move all) }
+    .Some(at)
+}
+
 /// Works out which call each output without an id belongs to: by id, then by name, then in order.
 /// Answers an id per item, empty where nothing changes.
 priv fn match_outputs(items: Vec<Json>) -> Vec<str> {
     let ids: Vec<str> = []
     let found: Vec<str> = []
-    let left: Map<str, i64> = Map.new()
+    let left: Map<str, u64> = Map.new()
+    let loose = false
     for it in items {
         let id = call_id(it)
         ids.push(id.clone())
         found.push("")
-        if is_output(it) && id != "" { let n = left.get(id) catch { NotFound => 0 }; left.insert(id, n + 1) }
+        if !is_output(it) { continue }
+        if id == "" { if !is_handover(it) { loose = true }; continue }
+        let n = left.lookup(id) ?? 0
+        left.insert(id, n + 1)
     }
+    let pending: Map<str, u64> = Map.new()
     let waiting: Vec<str> = []
     // Two calls with one id share the later one's name.
     let names: Map<str, str> = Map.new()
     let i: u64 = 0
     while i < items.len() {
         let t = items[i].get("type")
-        if t.is("function_call") || t.is("custom_tool_call") {
-            if ids[i] != "" { waiting.push(ids[i].clone()); names.insert(ids[i].clone(), items[i].get("name").text()) }
-            i += 1
-            continue
+        let id = ids[i].clone()
+        if (t.is("function_call") || t.is("custom_tool_call")) && id != "" {
+            let n = pending.lookup(id) ?? 0
+            pending.insert(id.clone(), n + 1)
+            if loose { waiting.push(id.clone()); names.insert(id, items[i].get("name").text()) }
         }
         if !is_output(items[i]) { i += 1; continue }
         let start = i
-        while i < items.len() && is_output(items[i]) { i += 1 }
-        let used: Vec<bool> = []
-        for _k in start..i { used.push(false) }
-        let got: Vec<u64> = []
-        for w in waiting {
-            let hit = NOWHERE
-            for k in start..i { if !used[k - start] && ids[k] == w { hit = k; break } }
-            if hit != NOWHERE { used[hit - start] = true; let n = left.get(w) catch { NotFound => 0 }; left.insert(w.clone(), n - 1) }
-            got.push(hit)
+        let anonymous = false
+        while i < items.len() && is_output(items[i]) {
+            let own = ids[i].clone()
+            if own == "" { if !is_handover(items[i]) { anonymous = true } }
+            else if pending.lookup(own) is .Some(n) && n > 0 {
+                pending.insert(own.clone(), n - 1)
+                left.insert(own.clone(), (left.lookup(own) ?? 0).saturating_sub(1))
+                if items[i].get("call_id").text() != own { found[i] = own }
+            }
+            i += 1
+        }
+        if !anonymous { continue }
+        // Explicit outputs consumed the earliest calls with each id. Keep
+        // only the pending suffix of each, preserving their relative order.
+        let seen: Map<str, u64> = Map.new()
+        let keep = Vec.filled(waiting.len(), false)
+        for k in 0..waiting.len() {
+            let at = waiting.len() - 1 - k
+            let w = waiting[at].clone()
+            let n = seen.lookup(w) ?? 0
+            keep[at] = n < (pending.lookup(w) ?? 0)
+            seen.insert(w, n + 1)
+        }
+        let by_name = OutputSlots {}
+        let free = OutputSlots {}
+        let used = Vec.filled(i - start, false)
+        for k in start..i {
+            let at = i - 1 - (k - start)
+            if ids[at] != "" || is_handover(items[at]) { continue }
+            by_name.add(trim(items[at].get("name").text()), at)
+            free.add("", at)
         }
         for named in [true, false] {
             for p in 0..waiting.len() {
-                let name = names.lookup(waiting[p]) ?? ""
-                if got[p] != NOWHERE || (left.get(waiting[p]) catch { NotFound => 0 }) > 0 || (named && name == "") { continue }
-                for k in start..i {
-                    if used[k - start] || ids[k] != "" || is_handover(items[k]) { continue }
-                    let own = trim(items[k].get("name").text())
-                    if own == name && own != "" || (!named && (own == "" || name == "")) { used[k - start] = true; got[p] = k; break }
+                if !keep[p] { continue }
+                let w = waiting[p].clone()
+                let name = names.lookup(w) ?? ""
+                if (left.lookup(w) ?? 0) > 0 || (named && name == "") { continue }
+                let hit = if named { by_name.take(name) } else if name != "" { by_name.take("") } else { free.take("") }
+                while hit is .Some(k) && used[k - start] { hit = if name != "" { by_name.take("") } else { free.take("") } }
+                if hit is .Some(k) {
+                    used[k - start] = true
+                    keep[p] = false
+                    pending.insert(w.clone(), (pending.lookup(w) ?? 0).saturating_sub(1))
+                    found[k] = w
                 }
             }
         }
         let rest: Vec<str> = []
-        for p in 0..waiting.len() {
-            if got[p] == NOWHERE { rest.push(waiting[p].clone()) }
-            else if items[got[p]].get("call_id").text() != waiting[p] { found[got[p]] = waiting[p].clone() }
-        }
+        for p in 0..waiting.len() { if keep[p] { rest.push(waiting[p].clone()) } }
         waiting = move rest
     }
     found

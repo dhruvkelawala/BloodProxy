@@ -330,14 +330,15 @@ priv fn think_back(mut t: Talk, item: Json) {
 }
 
 /// Gives calls ids Claude accepts, no two alike.
-priv struct CallIds { kept: Set<str>, used: Set<str>, given: Map<str, str> }
+priv struct CallIds { kept: Set<str>, used: Map<str, u64>, given: Map<str, str> }
 
 priv fn claim_id(mut c: CallIds, raw: str, turn: u64) -> str {
     let base = claude_call_id(raw, turn, 0)
     let made = base.clone()
-    let n: u64 = 1
+    let n = c.used.lookup(base) ?? 1
     while c.used.contains(made) || (made != raw && c.kept.contains(made)) { n += 1; made = "${base}_$n" }
-    let _ = c.used.insert(made.clone())
+    if n > 1 && c.used.contains(base) { c.used.insert(base, n) }
+    c.used.insert(made.clone(), 1)
     if raw != "" { c.given.insert(raw.clone(), made.clone()) }
     made
 }
@@ -410,19 +411,20 @@ priv fn ids_of(turn: str, kind: str, field: str) -> Vec<str> {
 priv fn pair_calls(turns: Vec<str>) -> Vec<str> {
     let all = turns.clone()
     let out: Vec<str> = []
-    let open: Vec<str> = []
+    let open: Set<str> = Set.new()
     for i in 0..all.len() {
         let m = json(all[i])
         if m.get("role").is("user") { all[i] = results_first(all[i], open) }
         out.push(all[i].clone())
-        open = []
+        open = Set.new()
         if !json(all[i]).get("role").is("assistant") { continue }
-        for id in ids_of(all[i], "tool_use", "id") { if id != "" { open.push(id.clone()) } }
+        for id in ids_of(all[i], "tool_use", "id") { if id != "" { let _ = open.insert(id.clone()) } }
         if open.len() == 0 { continue }
         let next = i + 1 < all.len() && json(all[i + 1]).get("role").is("user")
-        let answered: Vec<str> = if next { ids_of(all[i + 1], "tool_result", "tool_use_id") } else { [] }
+        let answered: Set<str> = Set.new()
+        if next { for id in ids_of(all[i + 1], "tool_result", "tool_use_id") { let _ = answered.insert(id.clone()) } }
         let parts: Vec<str> = []
-        for id in open { if !answered.contains(id) { parts.push(built("{\"type\":\"tool_result\",\"tool_use_id\":\"\",\"is_error\":true,\"content\":\"Tool call was interrupted before any output was recorded.\"}", [("tool_use_id", id.clone())])) } }
+        for id in open.items_view() { if !answered.contains(id) { parts.push(built("{\"type\":\"tool_result\",\"tool_use_id\":\"\",\"is_error\":true,\"content\":\"Tool call was interrupted before any output was recorded.\"}", [("tool_use_id", id.clone())])) } }
         if parts.len() == 0 { continue }
         if !next { out.push("{\"role\":\"user\",\"content\":${joined(parts)}}"); continue }
         let c = json(all[i + 1]).get("content")
@@ -433,7 +435,7 @@ priv fn pair_calls(turns: Vec<str>) -> Vec<str> {
 }
 
 /// Moves the results of `calls` to the front of a turn, and turns any others into text.
-priv fn results_first(turn: str, calls: Vec<str>) -> str {
+priv fn results_first(turn: str, calls: Set<str>) -> str {
     let c = json(turn).get("content")
     if !c.is_array() { return turn.clone() }
     let results: Vec<str> = []
@@ -528,7 +530,7 @@ pub fn responses_to_claude(body: [u8], model: str, stream: bool, selected: Selec
         let given = match_outputs(items)
         let ids: Vec<str> = []
         let last: Map<str, u64> = Map.new()
-        let calls = CallIds { kept: Set.new(), used: Set.new(), given: Map.new() }
+        let calls = CallIds { kept: Set.new(), used: Map.new(), given: Map.new() }
         for i in 0..items.len() {
             let id: str = if given[i] == "" { call_id(items[i]) } else { given[i].clone() }
             ids.push(id.clone())

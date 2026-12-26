@@ -5,7 +5,7 @@ namespace upstream
 /// A custom tool's own definition, which chat clients may nest under `custom`.
 priv fn custom_part(tool: Json) -> Json from { tool } { let c = tool.get("custom"); if c.is_object() { c } else { tool } }
 
-priv fn add_name(mut names: Vec<str>, name: str) { if name != "" && !names.contains(name) { names.push(name.clone()) } }
+priv fn add_name(mut names: Vec<str>, name: str) { if name != "" && (names.len() == 0 || names[names.len() - 1] != name) { names.push(name.clone()) } }
 
 /// Every tool name a chat request mentions, in the order Go meets them.
 priv fn chat_names(b: Json) -> Names {
@@ -110,7 +110,8 @@ priv struct Calls {
     all: Vec<Waiting>,
     /// Where the calls of the latest assistant turn start in `all`.
     batch: u64 = 0,
-    doubled: Vec<str>,
+    doubled: Set<str>,
+    recent: Map<str, u64> = Map.new(),
     by_asked: Map<str, u64>,
     by_id: Map<str, u64>,
     unclear: Set<str>,
@@ -138,10 +139,13 @@ priv fn mark_unclear(mut c: Calls, asked: str, id: str) {
 /// The call a tool message answers.
 priv fn answered_call(mut c: Calls, id: str) -> Option<u64> {
     let found = NOWHERE
-    if id == "" { for i in c.batch..c.all.len() { if !c.all[i].answered { found = i; break } } }
+    if id == "" {
+        while c.batch < c.all.len() && c.all[c.batch].answered { c.batch += 1 }
+        if c.batch < c.all.len() { found = c.batch }
+    }
     else {
         if c.doubled.contains(id) { return .None }
-        for i in c.batch..c.all.len() { if !c.all[i].answered && (c.all[i].asked == id || c.all[i].id == id) { found = i; break } }
+        if c.recent.lookup(id) is .Some(i) && !c.all[i].answered { found = i }
         if found == NOWHERE && !c.unclear.contains(id) {
             if c.by_asked.lookup(id) is .Some(x) && !c.all[x].answered { found = x }
             else if c.by_id.lookup(id) is .Some(x) && !c.all[x].answered { found = x }
@@ -172,16 +176,15 @@ priv fn short_call_id(id: str) -> str {
 }
 
 priv fn add_calls(mut c: Calls, turn: u64, list: Vec<Json>, customs: Vec<str>, names: Names, mut input: Vec<str>) {
-    let ids: Vec<str> = []
+    let ids: Set<str> = Set.new()
     for t in list {
         let id = t.get("id").text()
         if id == "" || read_call(t, customs) is .None { continue }
         let _ = c.used.insert(id.clone())
-        if ids.contains(id) && !c.doubled.contains(id) { c.doubled.push(id.clone()) }
-        ids.push(id)
+        if !ids.insert(id.clone()) { let _ = c.doubled.insert(id) }
     }
     let doubled = c.doubled.clone()
-    for id in doubled { if c.by_asked.contains(id) || c.by_id.contains(id) { mark_unclear(mut c, id, id) } }
+    for id in doubled.items_view() { if c.by_asked.contains(id) || c.by_id.contains(id) { mark_unclear(mut c, id, id) } }
     for j in 0..list.len() {
         let .Some(call) = read_call(list[j], customs) else { continue }
         let asked = list[j].get("id").text()
@@ -202,6 +205,9 @@ priv fn add_calls(mut c: Calls, turn: u64, list: Vec<Json>, customs: Vec<str>, n
             id = short
         }
         let at = c.all.len()
+        // Generated ids avoid every literal id, including later ones.
+        c.recent.insert(id.clone(), at)
+        if asked != "" && asked != id { c.recent.insert(asked.clone(), at) }
         c.all.push(Waiting { id: id.clone(), asked: asked.clone(), custom: call.custom })
         if asked != "" {
             if c.unclear.contains(asked) || c.unclear.contains(id) || c.by_asked.contains(asked) || c.by_id.contains(id) { mark_unclear(mut c, asked, id) }
@@ -268,7 +274,7 @@ pub fn chat_to_codex(body: [u8], model: str, stream: bool) -> Doc fails { Refuse
     let _ = d.put("model", model)
     let names = chat_names(b)
     let customs = chat_customs(b)
-    let calls = Calls { all: [], doubled: [], by_asked: Map.new(), by_id: Map.new(), unclear: Set.new(), used: Set.new() }
+    let calls = Calls { all: [], doubled: Set.new(), by_asked: Map.new(), by_id: Map.new(), unclear: Set.new(), used: Set.new() }
     let input: Vec<str> = []
     let drops = Drops {}
     let refused: str = ""
@@ -289,7 +295,8 @@ pub fn chat_to_codex(body: [u8], model: str, stream: bool) -> Doc fails { Refuse
                 continue
             }
             calls.batch = calls.all.len()
-            calls.doubled = []
+            calls.doubled = Set.new()
+            calls.recent = Map.new()
             let parts = chat_turn(m, role, mut drops, mut refused)
             if role != "assistant" || parts.len() > 0 {
                 let t = doc(built("{\"type\":\"message\"}", [("role", if role == "system" { "developer" } else { role.clone() })]))
