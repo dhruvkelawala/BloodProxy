@@ -15,6 +15,7 @@ A drop-in replacement for the owner's CLIProxyAPI (Go), written in Blood 0.0.21,
 
 ## What must stay true
 
+- **Blood first.** Use C only for what Blood’s library lacks. Every C function must say in a comment what is missing.
 - **Match Go.** `parity/judge.py` runs the owner's real Go proxy and this one through the same scenes and has to say every scene is the same. A difference is a bug here unless `meant` in that file gives a reason. Adding a reason is Dhruv's decision.
 - **Never change the model a client asked for,** and never send a model that isn't Google's to Antigravity.
 - **Don't disguise clients.** Go passes clients off as Claude Code, codex-tui or Google's desktop app, and copies browser TLS fingerprints. This proxy passes a client's own headers through and calls itself `blood-proxy`.

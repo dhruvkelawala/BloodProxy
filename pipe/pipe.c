@@ -74,6 +74,7 @@ static curl_calls lib = { CURL_CALLS(LINKED) };
 
 // Keeps the system's libcurl unless the other one loads, has every call, is no older than the headers this was built
 // with, and speaks TLS and HTTP/2. BLOOD_PROXY_CURL names another file to try; empty, it means the system's.
+// Blood has no libcurl loader for a table of variadic C functions.
 static void pick_curl(void) {
     const char *path = getenv("BLOOD_PROXY_CURL");
     if (!path) path = BREW_CURL;
@@ -88,6 +89,7 @@ static void pick_curl(void) {
     else dlclose(image);
 }
 #else
+// Blood has no libcurl loader for a table of variadic C functions.
 static void pick_curl(void) {}
 #endif
 
@@ -120,8 +122,10 @@ static idle idles[IDLE_MAX];
 static size_t idle_n;
 static pthread_mutex_t idle_lock = PTHREAD_MUTEX_INITIALIZER;
 
+// The native CURLM cache and malloc_trim timer need the same CLOCK_MONOTONIC time_t.
 static time_t clock_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec; }
 
+// Only the native pool owns the reusable CURLM handles and their mutex.
 static CURLM *take_idle(const char *key) {
     CURLM *m = NULL;
     pthread_mutex_lock(&idle_lock);
@@ -134,6 +138,7 @@ static CURLM *take_idle(const char *key) {
 }
 
 // Takes `key` over.
+// Eviction calls curl_multi_cleanup on native handles outside the pool mutex.
 static void keep_idle(CURLM *m, char *key) {
     CURLM *old = NULL; char *old_key = NULL;
     pthread_mutex_lock(&idle_lock);
@@ -155,6 +160,7 @@ static _Atomic time_t last_in;
 // Gives memory back once nobody has asked for anything for a moment. glibc keeps what each thread has freed, and
 // after 150 long requests at once that was hundreds of megabytes for good. Its settings for giving it back at once
 // cost every long request 40% more processor time.
+// Blood has no glibc malloc_trim or access to this pool’s last arrival.
 static void give_back(void) {
 #ifdef __GLIBC__
     static time_t done;   // only `bp_tidy`'s one caller comes here
@@ -166,6 +172,7 @@ static void give_back(void) {
 }
 
 // Closes connections nobody has used for a while, and gives memory back. Call it now and then, from one thread.
+// This walks the native CURLM pool and frees libcurl-owned connection state.
 void bp_tidy(void) {
     give_back();
     for (;;) {
@@ -178,6 +185,7 @@ void bp_tidy(void) {
     }
 }
 
+// Only the libcurl debug callback sees outgoing header and data notifications.
 static int on_debug(CURL *e, curl_infotype kind, char *p, size_t n, void *arg) {
     (void)e; (void)p; (void)n;
     upstream *u = arg;
@@ -187,6 +195,7 @@ static int on_debug(CURL *e, curl_infotype kind, char *p, size_t n, void *arg) {
 
 // libcurl sends a request again by itself when a kept connection turns out dead. A provider may have
 // begun the first one, so once any of it has left there is no second.
+// The libcurl prerequisite callback must veto a retry before any bytes go out.
 static int on_ready(void *arg, char *ip, char *local, int port, int local_port) {
     (void)ip; (void)local; (void)port; (void)local_port;
     upstream *u = arg;
@@ -196,14 +205,17 @@ static int on_ready(void *arg, char *ip, char *local, int port, int local_port) 
 }
 
 static pthread_once_t once = PTHREAD_ONCE_INIT;
+// The dynamically selected curl_global_init must run under the native pthread_once.
 static void init_curl(void) { pick_curl(); curl_global_init(CURL_GLOBAL_DEFAULT); }
 
+// libcurl keeps these NUL-terminated buffers past the Blood borrow.
 static char *copy(const uint8_t *p, size_t n) {
     char *s = malloc(n + 1);
     if (s) { if (n) memcpy(s, p, n); s[n] = 0; }
     return s;
 }
 
+// The libcurl write callback must be able to return CURL_WRITEFUNC_PAUSE.
 static size_t on_body(char *p, size_t size, size_t n, void *arg) {
     upstream *u = arg;
     size_t bytes = size * n;
@@ -220,6 +232,7 @@ static size_t on_body(char *p, size_t size, size_t n, void *arg) {
     return bytes;
 }
 
+// Copies a non-terminated callback field into the native transfer before libcurl reuses it.
 static void keep(char *dst, size_t cap, const char *p, size_t n) {
     while (n && (*p == ' ' || *p == '\t')) { p++; n--; }
     while (n && (p[n - 1] == '\r' || p[n - 1] == '\n' || p[n - 1] == ' ')) n--;
@@ -228,6 +241,7 @@ static void keep(char *dst, size_t cap, const char *p, size_t n) {
     dst[n] = 0;
 }
 
+// Only the libcurl header callback sees the raw status and header lines here.
 static size_t on_header(char *p, size_t size, size_t n, void *arg) {
     upstream *u = arg;
     size_t bytes = size * n;
@@ -258,12 +272,14 @@ static size_t on_header(char *p, size_t size, size_t n, void *arg) {
 // Over HTTP/1.1 only its place in the stream does: bytes left behind the answer, such as an answer sent
 // twice, would be the next client's. They may sit inside TLS, where libcurl doesn't tell of them, so such a
 // connection serves one request.
+// The negotiated version comes from variadic curl_easy_getinfo.
 static bool may_serve_again(upstream *u) {
     long version = 0;
     return u->key && u->done && curl_easy_getinfo(u->easy, CURLINFO_HTTP_VERSION, &version) == CURLE_OK && version == CURL_HTTP_VERSION_2_0;
 }
 
 static void turn(upstream *u);
+// Blood cannot release the easy handle, multi handle and slist that libcurl owns.
 void bp_close(uint64_t h) {
     upstream *u = (upstream *)(uintptr_t)h;
     if (!u) return;
@@ -282,6 +298,7 @@ void bp_close(uint64_t h) {
 
 // Starts a request. An empty `body` sends a GET. `headers` is one header per line. `ca` names a CA
 // bundle to trust instead of the system's. Verification can't be turned off. Returns 0 on failure.
+// Uses variadic curl_easy_setopt and installs the native transfer callbacks.
 uint64_t bp_open(const uint8_t *url, size_t url_n, const uint8_t *headers, size_t headers_n,
                  const uint8_t *body, size_t body_n, const uint8_t *ca, size_t ca_n, uint32_t connect_ms) {
     pthread_once(&once, init_curl);
@@ -330,6 +347,7 @@ uint64_t bp_open(const uint8_t *url, size_t url_n, const uint8_t *headers, size_
     return (uint64_t)(uintptr_t)u;
 }
 
+// Compares NUL-terminated fields in the native libcurl option buffer in place.
 static bool same_word(const char *a, const char *b) { return !strcasecmp(a, b); }
 
 // Starts an ordinary request, on a kept connection when there is one. `line` holds four lines: the
@@ -337,6 +355,7 @@ static bool same_word(const char *a, const char *b) { return !strcasecmp(a, b); 
 // With `unpack` the answer may come compressed and is given out plain. Returns 0 on failure.
 // With `lent`, `body` isn't copied: libcurl sends from the caller's own bytes, which have to stay where
 // they are and as they are until `bp_close` has returned. That is as long as the copy is kept.
+// This builds the libcurl slist and sets typed options on the easy handle.
 static uint64_t ask(const uint8_t *line, size_t line_n, const uint8_t *headers, size_t headers_n, const uint8_t *body, size_t body_n, uint32_t unpack, uint32_t connect_ms, bool lent) {
     pthread_once(&once, init_curl);
     char *all = copy(line, line_n), *rest = all, *lines = copy(headers, headers_n), *more_lines = lines, *one;
@@ -408,10 +427,12 @@ static uint64_t ask(const uint8_t *line, size_t line_n, const uint8_t *headers, 
     return (uint64_t)(uintptr_t)u;
 }
 
+// This libcurl entry point owns its copy of the upload past the call.
 uint64_t bp_ask(const uint8_t *line, size_t line_n, const uint8_t *headers, size_t headers_n, const uint8_t *body, size_t body_n, uint32_t unpack, uint32_t connect_ms) {
     return ask(line, line_n, headers, headers_n, body, body_n, unpack, connect_ms, false);
 }
 
+// This libcurl entry point lends the original pointer to CURLOPT_POSTFIELDS.
 uint64_t bp_ask_lent(const uint8_t *line, size_t line_n, const uint8_t *headers, size_t headers_n, const uint8_t *body, size_t body_n, uint32_t unpack, uint32_t connect_ms) {
     return ask(line, line_n, headers, headers_n, body, body_n, unpack, connect_ms, true);
 }
@@ -419,6 +440,7 @@ uint64_t bp_ask_lent(const uint8_t *line, size_t line_n, const uint8_t *headers,
 // Turns a request that hasn't started into one that is sent once, on its own connection, with `method`,
 // and whose compressed answer is decoded. Sign-in and refresh use it: their tokens work only once, so
 // libcurl must never repeat a request on a second connection by itself. Returns 0 on failure.
+// Configures the libcurl connection and retry options through variadic setopt.
 int32_t bp_once(uint64_t h, const uint8_t *method, size_t n) {
     upstream *u = (upstream *)(uintptr_t)h;
     char *m = copy(method, n);
@@ -432,6 +454,7 @@ int32_t bp_once(uint64_t h, const uint8_t *method, size_t n) {
 }
 
 // Sends a request that hasn't started through a proxy, unless `proxy` is empty.
+// Proxy and proxy CA options require variadic curl_easy_setopt.
 int32_t bp_via(uint64_t h, const uint8_t *proxy, size_t proxy_n, const uint8_t *ca, size_t ca_n) {
     upstream *u = (upstream *)(uintptr_t)h;
     if (!proxy_n) return 1;
@@ -448,6 +471,7 @@ int32_t bp_via(uint64_t h, const uint8_t *proxy, size_t proxy_n, const uint8_t *
 // Whether any byte of the request may have reached the wire. Unsure counts as sent. The clock that
 // starts once the connection and TLS are up is the test: CURLINFO_REQUEST_SIZE stays 0 until the
 // answer arrives, so it calls a request that got no answer unsent.
+// The wire evidence lives in libcurl callback state and variadic getinfo.
 int32_t bp_sent(uint64_t h) {
     upstream *u = (upstream *)(uintptr_t)h;
     curl_off_t ready_us = 0;
@@ -458,6 +482,7 @@ int32_t bp_sent(uint64_t h) {
 
 // The response's header lines, each ending in CRLF. Answers how long they are; when that's more than
 // `cap`, nothing was written.
+// Copies raw bytes retained by the native libcurl header callback.
 uint64_t bp_head_lines(uint64_t h, uint8_t *out, size_t cap) {
     upstream *u = (upstream *)(uintptr_t)h;
     if (u->head_len && u->head_len <= cap) memcpy(out, u->head, u->head_len);
@@ -465,6 +490,7 @@ uint64_t bp_head_lines(uint64_t h, uint8_t *out, size_t cap) {
 }
 
 // Whether the peer of socket `fd` has gone. Pipelined bytes don't count as gone, but are told of.
+// The libcurl loop needs MSG_PEEK with MSG_DONTWAIT. std.os.recv consumes the byte.
 static bool hung_up(int fd, bool *bytes) {
     if (fd < 0) return false;
     char c;
@@ -477,6 +503,7 @@ static bool hung_up(int fd, bool *bytes) {
 // a blocked C call keeps its thread, so there must be one per worker. Blood reads BLOOD_THREADS from
 // the memory the kernel passed to exec, where setenv can't reach, so only a new exec will do.
 // Returns when the variable is already set, or on a system where this isn't written.
+// exec_replace takes text argv. This early exec must retain the original OS argument bytes, including argv[0].
 void bp_threads(uint32_t n) {
     if (getenv("BLOOD_THREADS")) return;
     char text[16], path[4096], **argv = NULL;
@@ -510,12 +537,14 @@ void bp_threads(uint32_t n) {
 // Before a thread sleeps until something comes, whoever waits for its processor may go first. On a full machine that is
 // often the one who is about to send, and then nobody needs to be woken. With nobody waiting it costs next to nothing.
 // Not measured on macOS, so left alone there.
+// Linux sched_yield belongs inside the native libcurl wait loop, before poll.
 static void after_you(void) {
 #ifdef __linux__
     sched_yield();
 #endif
 }
 
+// Advances the native CURLM handle and consumes CURLMSG_DONE.
 static void turn(upstream *u) {
     int running = 0, left = 0;
     if (curl_multi_perform(u->multi, &running) != CURLM_OK) { u->done = true; u->result = CURLE_RECV_ERROR; return; }
@@ -523,11 +552,13 @@ static void turn(upstream *u) {
         if (m->msg == CURLMSG_DONE) { u->done = true; u->result = m->data.result; }
 }
 
+// The callback offsets and CURLM completion flag are private to the native transfer.
 static bool ready(const upstream *u, bool head) { return u->done || (head ? u->have_head : u->len > u->off); }
 
 // Waits for the transfer, or for the client when `client` isn't -1, at most `ms`. True when the client has
 // something to say. libcurl's own wait can't do this: on macOS it goes through `select`, which knows only
 // the first 1024 files, and clients are above them (see `bp_accept`).
+// Combines curl_multi_fdset and curl_multi_timeout with the client descriptor.
 static bool wait_on(upstream *u, int client, uint32_t ms) {
     after_you();
     fd_set in, out, odd;
@@ -550,6 +581,7 @@ static bool wait_on(upstream *u, int client, uint32_t ms) {
 }
 
 // Runs the transfer until the head (or some body) is here, or `wait_ms` pass. False: client gone.
+// Drives libcurl and checks native callback state without re-entering Blood.
 static bool drive(upstream *u, bool head, int client, uint32_t wait_ms) {
     if (!u->done) turn(u);
     if (ready(u, head)) return true;
@@ -560,6 +592,7 @@ static bool drive(upstream *u, bool head, int client, uint32_t wait_ms) {
 }
 
 // The status once the head is here; 0 to ask again; -1 the client left; below -1, -1 - CURLcode.
+// The response code is a variadic curl_easy_getinfo result.
 int32_t bp_head(uint64_t h, int32_t client, uint32_t wait_ms) {
     upstream *u = (upstream *)(uintptr_t)h;
     if (!drive(u, true, client, wait_ms)) return -1;
@@ -573,6 +606,7 @@ int32_t bp_head(uint64_t h, int32_t client, uint32_t wait_ms) {
 }
 
 // Bytes copied into `out`; 0 to ask again; -1 the client left; -2 a clean end; below -2, -2 - CURLcode.
+// Resuming a paused transfer needs curl_easy_pause and the callback buffer.
 int64_t bp_read(uint64_t h, int32_t client, uint32_t wait_ms, uint8_t *out, size_t cap) {
     upstream *u = (upstream *)(uintptr_t)h;
     if (u->len == u->off) {
@@ -587,6 +621,7 @@ int64_t bp_read(uint64_t h, int32_t client, uint32_t wait_ms, uint8_t *out, size
     return -2 - (int64_t)u->result;
 }
 
+// Copies a bounded native C string before its libcurl owner can release it.
 static uint32_t give(const char *s, uint8_t *out, size_t cap) {
     size_t n = strlen(s);
     if (n > cap) n = cap;
@@ -595,6 +630,7 @@ static uint32_t give(const char *s, uint8_t *out, size_t cap) {
 }
 
 // 0 content-type, 1 retry-after, 2 request id, 3 libcurl's last error, 4 the TLS version in use.
+// Reads libcurl’s native error buffer and variadic TLS verification results.
 uint32_t bp_info(uint64_t h, uint32_t what, uint8_t *out, size_t cap) {
     upstream *u = (upstream *)(uintptr_t)h;
     switch (what) {
@@ -613,13 +649,13 @@ uint32_t bp_info(uint64_t h, uint32_t what, uint8_t *out, size_t cap) {
     }
 }
 
+// Queries the libcurl image actually selected by the native loader.
 uint32_t bp_curl_version(uint8_t *out, size_t cap) { pthread_once(&once, init_curl); return give(curl_version(), out, cap); }
 
 
 // ---- sockets
 
-// Before anything else: a write to a closed socket is an error and not a signal, and as many files may
-// be open as the system lets us.
+// Blood has no getrlimit/setrlimit for the soft RLIMIT_NOFILE ceiling.
 void bp_ready(void) {
     struct rlimit r;
     if (getrlimit(RLIMIT_NOFILE, &r)) return;
@@ -631,15 +667,19 @@ void bp_ready(void) {
 void bp_arrived(void) { atomic_store(&last_in, clock_s()); }
 
 // 1 when the client has closed its side.
+// Expose the libcurl loop’s non-consuming peek. Net.readable cannot distinguish idle from EOF.
 int32_t bp_gone(int32_t fd) { bool bytes = false; return hung_up(fd, &bytes); }
 
 static volatile sig_atomic_t told;
 // The third time it's over at once, even if whoever acts on the first two is stuck, on a terminal that takes no
 // more output, say.
+// Signals has no async handler for _exit while all Blood threads are blocked.
 static void on_told(int s) { (void)s; if (++told > 2) _exit(130); }
 // Counts SIGINT and SIGTERM from now on instead of dying of them.
+// Unlike a thread-local signal mask, sigaction covers existing pool threads.
 void bp_listen_for_stop(void) { struct sigaction a = { .sa_handler = on_told }; sigemptyset(&a.sa_mask); sigaction(SIGINT, &a, NULL); sigaction(SIGTERM, &a, NULL); }
 // How long the machine has slept since it started: a clock that goes on meanwhile, less one that doesn't.
+// Clock has no pair of suspend-inclusive and suspend-exclusive monotonic clocks.
 int64_t bp_slept_ms(void) {
 #ifdef __APPLE__
     int64_t up = (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW), all = (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
@@ -651,22 +691,29 @@ int64_t bp_slept_ms(void) {
 #endif
     return ms > 0 ? ms : 0;   // nobody looks at both at once, so a machine that never slept can seem to be a little behind
 }
+// Blood cannot directly read the handler’s volatile sig_atomic_t.
 uint32_t bp_told_to_stop(void) { return (uint32_t)told; }
 
 // The next visitor, ready to be read without waiting; -1 when there is none. Its number is above 1023
 // if at all possible: on macOS libcurl calls a connection with a higher one broken, so the low ones are
 // kept for it.
+// Net.accept_nonblocking lacks F_DUPFD_CLOEXEC with a minimum number and SO_KEEPALIVE.
 int32_t bp_accept(int32_t listener) {
     int fd = accept(listener, NULL, NULL), on = 1;
     if (fd < 0) return -1;
     int high = fcntl(fd, F_DUPFD_CLOEXEC, FD_SETSIZE);
     if (high >= 0) { close(fd); fd = high; }
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    // Even MSG_DONTWAIT can block a Darwin send on a blocking socket.
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(fd);
+        return -1;
+    }
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
     setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on);
     return fd;
 }
 
 // Stops listening: whoever comes from now on is refused. The number stays taken until its owner closes it.
+// Blood has no dup2 for atomically replacing a live listener while reserving its number.
 void bp_shut_door(int32_t listener) { int n = open("/dev/null", O_RDONLY | O_CLOEXEC); if (n >= 0) { dup2(n, listener); close(n); } }
