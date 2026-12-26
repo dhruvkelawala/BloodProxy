@@ -76,8 +76,8 @@ pub fn arrange(models: Vec<upstream.Served>, excluded: Vec<str>, aliases: Vec<se
 }
 
 /// Google's models an account has, bare families too.
-pub fn google_models(c: google.Catalog) -> Vec<upstream.Served> {
-    let known = upstream.json(ANTIGRAVITY_MODELS).items()
+pub fn google_models(c: google.Catalog, defs: upstream.Definitions) -> Vec<upstream.Served> {
+    let known = upstream.json(defs.entries.lookup("antigravity") ?? "[]").items()
     let out: Vec<upstream.Served> = []
     for o in google.api.offers(c) {
         let id = o.model.name()
@@ -147,7 +147,7 @@ fn owner_of(a: accounts.Account) -> str {
 }
 
 /// One saved login as a seat and as the router's account.
-pub fn seat_of(a: accounts.Account, path: str, s: settings.Settings, catalog: Option<google.Catalog>) -> (Seat, router.account.Account) {
+pub fn seat_of(a: accounts.Account, path: str, s: settings.Settings, catalog: Option<google.Catalog>, defs: upstream.Definitions) -> (Seat, router.account.Account) {
     let provider = a.provider.label()
     let d = a.doc
     let kind = std.text.lower(accounts.field(d, "type"))
@@ -157,7 +157,7 @@ pub fn seat_of(a: accounts.Account, path: str, s: settings.Settings, catalog: Op
     if excluded.len() == 0 { excluded = s.oauth.excluded_models.lookup(provider) ?? [] }
     let aliases = aliases_of(d, s.oauth.model_alias.lookup(provider) ?? [])
     let prefix = clean_prefix(accounts.field(d, "prefix"))
-    let all = match a.provider { .Claude => upstream.served("claude"), .Codex => upstream.served(codex_family(plan)), .Antigravity => match catalog { .Some(c) => google_models(c), .None => [] } }
+    let all = match a.provider { .Claude => defs.served("claude"), .Codex => defs.served(codex_family(plan)), .Antigravity => match catalog { .Some(c) => google_models(c, defs), .None => [] } }
     let offered = arrange(all, excluded, aliases, prefix, s.routing.force_model_prefix)
     let account_id = text_at(d, ["account_id"])
     if a.provider is .Codex && account_id == "" { if accounts.read_claims(accounts.field(d, "id_token")) is .Some(c) { account_id = c.account_id.clone() } }
@@ -179,10 +179,10 @@ pub fn seat_of(a: accounts.Account, path: str, s: settings.Settings, catalog: Op
 }
 
 /// An upstream key's models: the ones its config lists, or the provider's own.
-priv fn key_models(k: settings.UpstreamKey, provider: str) -> (Vec<upstream.Served>, Vec<settings.ModelAlias>) {
-    let all: Vec<upstream.Served> = if provider == "claude" { upstream.served("claude") } else if provider == "codex" { upstream.served("codex-pro") } else {
+priv fn key_models(k: settings.UpstreamKey, provider: str, defs: upstream.Definitions) -> (Vec<upstream.Served>, Vec<settings.ModelAlias>) {
+    let all: Vec<upstream.Served> = if provider == "claude" { defs.served("claude") } else if provider == "codex" { defs.served("codex-pro") } else {
         let out: Vec<upstream.Served> = []
-        for m in upstream.json(GEMINI_MODELS).items() { out.push(upstream.Served { entry: upstream.text_of(m.raw), by: ["gemini"] }) }
+        for m in upstream.json(defs.entries.lookup("gemini") ?? "[]").items() { out.push(upstream.Served { entry: upstream.text_of(m.raw), by: ["gemini"] }) }
         out
     }
     if k.models.len() == 0 { return (all, []) }
@@ -201,8 +201,8 @@ priv fn key_models(k: settings.UpstreamKey, provider: str) -> (Vec<upstream.Serv
     (listed, aliases)
 }
 
-priv fn key_seat(u: dashboard.UpKey, k: settings.UpstreamKey, s: settings.Settings) -> (Seat, router.account.Account) {
-    let (all, aliases) = key_models(k, u.provider)
+priv fn key_seat(u: dashboard.UpKey, k: settings.UpstreamKey, s: settings.Settings, defs: upstream.Definitions) -> (Seat, router.account.Account) {
+    let (all, aliases) = key_models(k, u.provider, defs)
     let prefix = clean_prefix(k.prefix)
     let offered = arrange(all, k.excluded_models, [], prefix, s.routing.force_model_prefix)
     let headers: Vec<(str, str)> = []
@@ -217,18 +217,18 @@ priv fn key_seat(u: dashboard.UpKey, k: settings.UpstreamKey, s: settings.Settin
 
 /// Everyone who can serve requests under these settings. One account file read twice, through a link or
 /// a copy with the same id, counts once.
-pub fn everyone(all: Vec<(accounts.Account, u64)>, folder: accounts.Folder, s: settings.Settings) -> (Vec<Seat>, Vec<router.account.Account>) needs { Desk } {
+pub fn everyone(all: Vec<(accounts.Account, u64)>, folder: accounts.Folder, s: settings.Settings, defs: upstream.Definitions) -> (Vec<Seat>, Vec<router.account.Account>) needs { Desk } {
     let seats: Vec<Seat> = []
     let states: Vec<router.account.Account> = []
     for (a, turn) in all {
         let catalog = if a.provider is .Antigravity { Desk.catalog(a.id) } else { Option<google.Catalog>.None }
-        let (seat, state) = seat_of(a, folder.path(a.id), s, catalog)
+        let (seat, state) = seat_of(a, folder.path(a.id), s, catalog, defs)
         seat.marks = marks_of(a, turn)
         seats.push(seat); states.push(state)
     }
     for u in dashboard.up_keys(s) {
         let k: Option<settings.UpstreamKey> = match u.provider { "claude" => if u.at < s.claude_keys.len() { .Some(s.claude_keys[u.at].common.clone()) } else { .None }, "codex" => if u.at < s.codex_keys.len() { .Some(s.codex_keys[u.at].common.clone()) } else { .None }, _ => if u.at < s.gemini_keys.len() { .Some(s.gemini_keys[u.at].common.clone()) } else { .None } }
-        if k is .Some(x) { let (seat, state) = key_seat(u, x, s); seats.push(seat); states.push(state) }
+        if k is .Some(x) { let (seat, state) = key_seat(u, x, s, defs); seats.push(seat); states.push(state) }
     }
     (seats, states)
 }
@@ -238,11 +238,11 @@ priv fn mark_of(token: str) -> str { if token == "" { "" } else { accounts.short
 
 /// Puts the accounts as `accounts` knows them before the router, with any token or trouble that is new.
 pub fn seat_everyone(k: accounts.Keeper) needs { Desk, std.sys.Fs, std.sys.Clock } {
-    let now = gateway.seam.now_ns()
-    let all = k.all_seen()
-    let (seats, states) = everyone(all, k.folder, Desk.settings())
-    Desk.seat_all(seats, states, now)
-    tell_tokens(k)
+    loop {
+        let config = Desk.config_turn()
+        let next = next_registry()
+        if reseat(k, move next, config) { return }
+    }
 }
 
 /// Tells the router of tokens that were renewed, or couldn't be, since it was last told.

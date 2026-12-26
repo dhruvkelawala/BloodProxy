@@ -118,6 +118,7 @@ priv struct Book { router: router.Router, seats: Vec<Seat>, tallies: Map<str, Ta
 priv struct Threads { version: u32 = 1, profiles: Vec<upstream.ThreadNote> = [], owners: Vec<router.Owner> = [] }
 
 priv struct Rest {
+    read_number: u64 = 0
     flying: Vec<Flying> = []
     usage: Vec<(i64, str)> = []
     signatures: Ring = Ring { list: [] }
@@ -188,9 +189,11 @@ pub shareable service Desk {
     fn seat(id: str) -> Option<Seat>
     /// The seat for a request, without the list of what it offers (`Seat.lean`).
     fn lean_seat(id: str) -> Option<Seat>
-    fn seats() -> Vec<Seat>
+    fn registry() -> std.sync.Shared<Registry>
+    fn next_read() -> u64
+    fn codex_menu(client: str) -> std.bytes.Bytes
     /// Takes the accounts as they are now. What is known of the ones that stay is kept.
-    fn seat_all(all: Vec<Seat>, states: Vec<router.account.Account>, now: i64)
+    fn publish(move next: Registry, states: Vec<router.account.Account>, now: i64, config: u64) -> bool
     /// Tells the router of an account's tokens, once, however many saw them change.
     fn token(id: str, marks: Marks, t: router.account.Renewal, now: i64)
     fn no_token(id: str, turn: u64, trouble: str, why: router.failure.Failure, now: i64)
@@ -309,7 +312,7 @@ priv fn Book.at(b: Book, id: str) -> Option<u64> { b.seats.find_index({ s => s.i
 priv fn seat_them(mut b: Book, all: Vec<Seat>, states: Vec<router.account.Account>, now: i64) {
     let next: Vec<Seat> = []
     for s in all {
-        let n = s.clone()
+        let n = s.lean()
         if b.at(s.id) is .Some(i) {
             n.marks = b.seats[i].marks.clone()
             n.trouble = b.seats[i].trouble.clone()
@@ -356,15 +359,30 @@ priv fn available(a: router.account.Account) -> bool {
     !a.off() && !a.shut && !a.signed_out() && !(a.sign_in && a.any_rejected())
 }
 
-priv fn offered_by(b: Book) -> Vec<upstream.Served> {
+/// Capture only eligibility under the router lock. The entries themselves stay in the immutable registry.
+priv struct Available { at: u64, refused: Vec<str> = [] }
+priv fn available_now(b: Book) -> Vec<Available> {
+    let out: Vec<Available> = []
+    for i in 0..b.seats.len() {
+        let id = b.seats[i].id.clone()
+        let .Some(j) = b.router.accounts.find_index({ a => a.id == id }) else { continue }
+        if !available(b.router.accounts[j]) { continue }
+        let on = Available { at: i }
+        for m in b.router.accounts[j].models { if m.refused_token() { on.refused.push(router.model.key(m.name)) } }
+        out.push(on)
+    }
+    out
+}
+
+priv fn offers_of(r: Registry, id: str) -> Vec<upstream.Served> {
+    match r.seats.find_index({ x => x.id == id }) { .Some(i) => r.seats[i].offered.clone(), .None => [] }
+}
+
+priv fn offered_by(r: Registry, on: Vec<Available>) -> Vec<upstream.Served> {
     let out: Vec<upstream.Served> = []
-    for s in b.seats {
-        let id = s.id.clone()
-        let .Some(i) = b.router.accounts.find_index({ a => a.id == id }) else { continue }
-        if !available(b.router.accounts[i]) { continue }
-        for m in s.offered {
-            let name = upstream.json(m.entry).get("id").text()
-            if b.router.accounts[i].find(name) is .Some(j) && b.router.accounts[i].models[j].refused_token() { continue }
+    for a in on {
+        for m in r.seats[a.at].offered {
+            if !a.refused.is_empty() && a.refused.contains(router.model.key(upstream.json(m.entry).get("id").text())) { continue }
             out.push(m.clone())
         }
     }
@@ -496,9 +514,18 @@ priv fn shared_rest() -> std.sync.Shared<std.sync.Mutex<Rest>> { std.sync.Shared
 
 priv fn shared_memory() -> std.sync.Shared<std.sync.Mutex<upstream.Memory>> { std.sync.Shared.new_mutex<upstream.Memory>(upstream.Memory.new(upstream.Limits {})) }
 
+priv fn shared_registry() -> std.sync.Shared<std.sync.Mutex<std.sync.Shared<Registry>>> {
+    std.sync.Shared.new_mutex<std.sync.Shared<Registry>>(std.sync.Shared.new<Registry>(initial_registry()))
+}
+priv fn close_registry(move r: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Registry>>>) {
+    std.sync.Shared.release_mutex_with<std.sync.Shared<Registry>>(move r, { move last: std.sync.Shared<Registry> => std.sync.Shared.release(move last) })
+}
+
 pub layer Desk.Live(file: Vec<u8>, first: settings.Settings, ca: str): Desk {
     let site: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Site>>> = shared_site(file, first, ca)
     defer close_site(move site)
+    let models: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Registry>>> = shared_registry()
+    defer close_registry(move models)
     let book: std.sync.Shared<std.sync.Mutex<Book>> = shared_book(first)
     let rest: std.sync.Shared<std.sync.Mutex<Rest>> = shared_rest()
     let memory: std.sync.Shared<std.sync.Mutex<upstream.Memory>> = shared_memory()
@@ -524,17 +551,55 @@ pub layer Desk.Live(file: Vec<u8>, first: settings.Settings, ca: str): Desk {
     fn in_force(file: Vec<u8>) -> bool { let c = in_force_now(site); defer std.sync.Shared.release(move c); c.with({ s => s.file == file }) }
     fn config_turn() -> u64 { let c = in_force_now(site); defer std.sync.Shared.release(move c); c.with({ s => s.turn }) }
 
-    fn seat(id: str) -> Option<Seat> { book.with_mutex({ mut b => match b.at(id) { .Some(i) => Option<Seat>.Some(b.seats[i].clone()), .None => Option<Seat>.None } }) }
+    fn registry() -> std.sync.Shared<Registry> { models.with_mutex({ mut r => r.share() }) }
+    fn next_read() -> u64 { rest.with_mutex({ mut r => { r.read_number += 1; r.read_number } }) }
+    fn seat(id: str) -> Option<Seat> {
+        let lean: Option<Seat> = .None
+        let current = models.with_mutex({ mut r =>
+            lean = book.with_mutex({ mut b => match b.at(id) { .Some(i) => Option<Seat>.Some(b.seats[i].lean()), .None => Option<Seat>.None } })
+            r.share()
+        })
+        defer std.sync.Shared.release(move current)
+        let .Some(s) = lean else { return .None }
+        let full = s
+        full.offered = current.with({ r => offers_of(r, id) })
+        .Some(full)
+    }
     fn lean_seat(id: str) -> Option<Seat> { book.with_mutex({ mut b => match b.at(id) { .Some(i) => Option<Seat>.Some(b.seats[i].lean()), .None => Option<Seat>.None } }) }
-    fn seats() -> Vec<Seat> { book.with_mutex({ mut b => b.seats.clone() }) }
-    fn seat_all(all: Vec<Seat>, states: Vec<router.account.Account>, now: i64) {
-        book.with_mutex({ mut b => seat_them(mut b, all, states, now) })
-        rest.with_mutex({ mut r => forget_gone(mut r, all) })
+    fn publish(move next: Registry, states: Vec<router.account.Account>, now: i64, config: u64) -> bool {
+        let seats = [s.lean() for s in next.seats]
+        let revision = next.revision
+        let ready = std.sync.Shared.new<Registry>(move next)
+        defer std.sync.Shared.release(move ready)
+        // Lock order matches use_settings. No I/O, catalogue parsing or menu copies in this section.
+        site.with_mutex({ mut s =>
+            if s.with({ x => x.turn }) != config { false } else {
+                models.with_mutex({ mut r =>
+                    if r.with({ x => x.revision }) + 1 != revision { false } else {
+                        book.with_mutex({ mut b => seat_them(mut b, seats, states, now) })
+                        rest.with_mutex({ mut x => forget_gone(mut x, seats) })
+                        std.sync.Shared.release(move std.mem.replace(mut r, ready.share()))
+                        true
+                    }
+                })
+            }
+        })
     }
     fn token(id: str, marks: Marks, t: router.account.Renewal, now: i64) { book.with_mutex({ mut b => tell_token(mut b, id, marks, t, now) }) }
     fn no_token(id: str, turn: u64, trouble: str, why: router.failure.Failure, now: i64) { book.with_mutex({ mut b => tell_trouble(mut b, id, turn, trouble, why, now) }) }
     fn sends(mut run: router.Run, id: str, marks: Marks) { book.with_mutex({ mut b => if b.at(id) is .Some(i) { if b.seats[i].marks.same(marks) { b.router.holds_newest(mut run) } } }) }
-    fn offered() -> Vec<upstream.Served> { book.with_mutex({ mut b => offered_by(b) }) }
+    fn offered() -> Vec<upstream.Served> {
+        let on: Vec<Available> = []
+        let current = models.with_mutex({ mut r => { on = book.with_mutex({ mut b => available_now(b) }); r.share() } })
+        defer std.sync.Shared.release(move current)
+        current.with({ r => offered_by(r, on) })
+    }
+    fn codex_menu(client: str) -> std.bytes.Bytes {
+        let on: Vec<Available> = []
+        let current = models.with_mutex({ mut r => { on = book.with_mutex({ mut b => available_now(b) }); r.share() } })
+        defer std.sync.Shared.release(move current)
+        current.with({ r => r.templates.menu(listed_for(offered_by(r, on), .Responses), client) })
+    }
 
     fn providers(model: str) -> Vec<str> { book.with_mutex({ mut b => b.router.providers(model) }) }
     fn real_name(id: str, model: str) -> str { book.with_mutex({ mut b => real_name_in(b, id, model) }) }

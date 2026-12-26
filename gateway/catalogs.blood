@@ -1,0 +1,36 @@
+/// One immutable view of model definitions, Codex templates and the offers derived from them.
+namespace gateway
+
+pub struct Registry {
+    definitions: upstream.Definitions
+    templates: upstream.Templates
+    seats: Vec<Seat> = []
+    revision: u64 = 0
+    general_read: u64 = 0
+    templates_read: u64 = 0
+}
+
+pub fn initial_registry() -> Registry {
+    Registry { definitions: upstream.embedded_definitions(GEMINI_MODELS, ANTIGRAVITY_MODELS), templates: upstream.embedded_templates() }
+}
+
+fn next_registry() -> Registry needs { Desk } {
+    let current = Desk.registry()
+    defer std.sync.Shared.release(move current)
+    current.with({ r => Registry { definitions: r.definitions.clone(), templates: r.templates.clone(), revision: r.revision + 1, general_read: r.general_read, templates_read: r.templates_read } })
+}
+
+fn selection(s: Seat, model: str) -> upstream.Selection needs { Desk } {
+    let current = Desk.registry()
+    defer std.sync.Shared.release(move current)
+    let family = if s.provider == "claude" { "claude" } else { codex_family(s.plan) }
+    current.with({ r => r.definitions.select(r.templates, s.provider, family, model, s.provider == "codex" && s.key == "") })
+}
+
+fn reseat(k: accounts.Keeper, move next: Registry, config: u64) -> bool needs { Desk, std.sys.Fs, std.sys.Clock } {
+    let (seats, states) = everyone(k.all_seen(), k.folder, Desk.settings(), next.definitions)
+    next.seats = seats
+    if !Desk.publish(move next, states, gateway.seam.now_ns(), config) { return false }
+    tell_tokens(k)
+    true
+}
