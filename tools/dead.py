@@ -75,6 +75,16 @@ def taken_and_silent():
         owner.check("the request isn't sent again, since it may have been served", n == 2, n)
         owner.check("and the account doesn't rest for it", fine(got[2]), got)
     with_proxy(f, None, "mute", rounds=2)
+def on_a_low_number():
+    def f(p, v):
+        if not can_ping(p): return print("--    the same on a socket with a low number: skipped, this libcurl can't ask it")
+        # libcurl waits for a pipe of its own as well, mostly with a lower number than the connection. Here some of six
+        # connections break, and those that take the place of the wound up ones get their numbers.
+        def rush(n):
+            with cf.ThreadPoolExecutor(n) as pool: return list(pool.map(ask, [p] * n))
+        got = [rush(6)]; time.sleep(0.5); got += [[ask(p) for _ in range(3)], rush(3)]
+        owner.check("the same on a socket with a low number", all(map(fine, got[0])) and [r[0] for r in got[1] + got[2]] == [500] * 3 + [504] * 3 and all(r[2] < 10 for r in got[2]), got)
+    with_proxy(f, *[1] * 6, *["reset"] * 3, *["goaway"] * 3, *["mute"] * 3)
 def long_thought():
     def f(p, v):
         got = twice(p)
@@ -115,7 +125,7 @@ def moved(what, line):
 with tempfile.TemporaryDirectory(prefix="dead-") as d:
     CERTS = pathlib.Path(d)
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", CERTS / "k.pem", "-out", CERTS / "c.pem", "-days", "2", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"], check=True, capture_output=True)
-    checks = [a_healthy_one_is_kept, taken_and_silent, long_thought, slow_reader, not_looked_at, refused_for_good, looked_at]
+    checks = [a_healthy_one_is_kept, taken_and_silent, on_a_low_number, long_thought, slow_reader, not_looked_at, refused_for_good, looked_at]
     if sys.platform == "linux":   # macOS has no way to do this to a program from outside
         subprocess.run([os.environ.get("BLOOD_CC", "clang"), "-shared", "-fPIC", "-O1", "-Wall", "-Werror", "-o", CERTS / "dead.so", HERE / "dead.c"], check=True)
         checks += [moved("a sleep", "5000 1"), moved("a change of address", "0 2")]

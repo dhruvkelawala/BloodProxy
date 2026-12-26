@@ -118,7 +118,6 @@ typedef struct {
     bool wrote;         // part of the request has left (only known when `key` is set)
     bool chatty;        // the client sent more before its answer, so its socket can't be waited on
     standing from;      // how the machine stood when the request was made
-    int fd;             // the connection's socket, once the request is on it and was waited for; -1 before
     size_t body_n, out; // how long the body is, and how much of it libcurl has sent
     unsigned stream;    // the request's number on an HTTP/2 connection, as libcurl tells it
     bool unseen;        // the provider said that it never looked at the request
@@ -298,7 +297,7 @@ static int on_ready(void *arg, char *ip, char *local, int port, int local_port) 
     upstream *u = arg;
     if (u->wrote && (!u->unseen || u->again)) return CURL_PREREQFUNC_ABORT;
     if (u->wrote) u->again = true;
-    u->aimed = true; u->wrote = u->unseen = false; u->out = 0; u->stream = 0; u->fd = -1;
+    u->aimed = true; u->wrote = u->unseen = false; u->out = 0; u->stream = 0;
     return CURL_PREREQFUNC_OK;
 }
 
@@ -462,7 +461,7 @@ static uint64_t ask(const uint8_t *line, size_t line_n, const uint8_t *headers, 
     upstream *u = calloc(1, sizeof *u);
     bool ok = u && lines && proxy;
     if (ok) {
-        u->fd = -1; u->body_n = body_n; u->from = stand();
+        u->body_n = body_n; u->from = stand();
         u->url = copy((const uint8_t *)url, strlen(url));
         if (!lent) u->body = copy(body, body_n);
         // Scheme and authority: what comes before the path.
@@ -673,7 +672,7 @@ static bool wait_on(upstream *u, int client, uint32_t ms) {
     p[n++] = (struct pollfd){ .fd = client, .events = POLLIN };   // -1 is skipped by poll
     for (int fd = 0; fd <= last && n < 16; fd++) {
         short want = (short)((FD_ISSET(fd, &in) ? POLLIN : 0) | (FD_ISSET(fd, &out) ? POLLOUT : 0));
-        if (want) { p[n++] = (struct pollfd){ .fd = fd, .events = want }; if (u->aimed) u->fd = fd; }
+        if (want) p[n++] = (struct pollfd){ .fd = fd, .events = want };
     }
     // Without a socket it's doing something it can't be waited on for, such as looking up a name.
     if (n == 1 && ms > 20) ms = 20;
@@ -697,19 +696,34 @@ static bool drive(upstream *u, bool head, int client, uint32_t wait_ms) {
 // Blood's getsockopt gives 128 bytes, and on Linux the counts of bytes that came and went lie behind those.
 int32_t bp_pulse(uint64_t h, int64_t *out, size_t n) {
     upstream *u = (upstream *)(uintptr_t)h;
-    int left = 0;
-    if (n < 4 || u->fd < 0 || u->done || !u->wrote) return 0;
+    int left = 0, fd = -1;
+    if (n < 4 || u->done || !u->wrote) return 0;
 #ifdef __APPLE__
-    struct tcp_connection_info t = {0}; socklen_t size = sizeof t, small = sizeof left;
-    if (getsockopt(u->fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &t, &size) || getsockopt(u->fd, SOL_SOCKET, SO_NWRITE, &left, &small)) return 0;
-    out[0] = (int64_t)t.tcpi_rxbytes; out[2] = (int64_t)t.tcpi_txbytes;
+    enum { INFO = TCP_CONNECTION_INFO };
+    struct tcp_connection_info t = {0};
 #else
     // Older system headers end their `struct tcp_info` before these two. The kernel only ever adds to its end, so they are
     // where linux/tcp.h has them. One before 4.19 doesn't know the second and leaves it 0: then no PING ever counts as
     // sent, and what is confirmed is known all the same.
-    enum { BYTES_RECEIVED = 128, BYTES_SENT = 200 };
-    uint8_t t[BYTES_SENT + 8] = {0}; socklen_t size = sizeof t; uint64_t came, went;
-    if (getsockopt(u->fd, IPPROTO_TCP, TCP_INFO, t, &size) || ioctl(u->fd, TIOCOUTQ, &left)) return 0;
+    enum { INFO = TCP_INFO, BYTES_RECEIVED = 128, BYTES_SENT = 200 };
+    uint8_t t[BYTES_SENT + 8] = {0}; uint64_t came, went;
+#endif
+    // Next to the connection libcurl waits for a pipe of its own, and that has nothing to say here. CURLINFO_ACTIVESOCKET
+    // names the connection only when the request is over, except in the newest versions.
+    fd_set in, sending, odd;
+    FD_ZERO(&in); FD_ZERO(&sending); FD_ZERO(&odd);
+    curl_multi_fdset(u->multi, &in, &sending, &odd, &fd);
+    for (; fd >= 0; fd--) {
+        socklen_t size = sizeof t;
+        if ((FD_ISSET(fd, &in) || FD_ISSET(fd, &sending)) && !getsockopt(fd, IPPROTO_TCP, INFO, &t, &size)) break;
+    }
+    if (fd < 0) return 0;
+#ifdef __APPLE__
+    socklen_t small = sizeof left;
+    if (getsockopt(fd, SOL_SOCKET, SO_NWRITE, &left, &small)) return 0;
+    out[0] = (int64_t)t.tcpi_rxbytes; out[2] = (int64_t)t.tcpi_txbytes;
+#else
+    if (ioctl(fd, TIOCOUTQ, &left)) return 0;
     memcpy(&came, t + BYTES_RECEIVED, 8); memcpy(&went, t + BYTES_SENT, 8);
     out[0] = (int64_t)came; out[2] = (int64_t)went;
 #endif
