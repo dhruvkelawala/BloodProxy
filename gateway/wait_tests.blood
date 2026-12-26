@@ -88,3 +88,28 @@ test "the account watch follows a move, including both state files, and leaves t
         }
     }
 }
+
+test "a sign-in that waited for the disk wakes those who finish sign-ins once it's saved, and nothing wakes them before" {
+    let cfg = "server:\n  port: 8317\naccess:\n  api-keys: [k]\n"
+    let s = settings.Settings.parse(cfg)?
+    provide { std.sys.ProcSys, pipe.Bridge, std.os.Libc, pipe.sockets.Socket, Front.Live, std.sys.Clock.Live, std.sys.MemFs, std.sys.Random.Live, std.tasks.PoolTasks, accounts.fakes.Control.Fake(accounts.fakes.Provider { sent: ["x"] }), accounts.fakes.Wired, accounts.Power.Always, gateway.silence.NoLog, Zlib, Desk.Live(std.bytes.of_str(cfg), s, "") } {
+        std.sys.Fs.make_dir_all("/auth")?
+        let k = accounts.Keeper.open("/auth", accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        let .Ok(fresh) = accounts.read_account("claude-me.json", accounts.fakes.file(.Claude, "r1", "2030-01-01T00:00:00Z")) else { assert false; return }
+        let b = Bells.open()?
+        defer b.close()
+        provide { accounts.keeper_tests.Stuck("/auth") } { assert (try k.save_login(fresh)) is .Err(.Disk(_)) }
+        let (early, woken) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+        std.tasks.for_n_unordered(2, 2) { i =>
+            if i == 0 { maintenance(k, b); return }
+            for x in b.finish { if pipe.sockets.wait_readable(x.reader, 300) != 0 { let _ = early.fetch_add(1, .SeqCst) } }
+            if k.became(accounts.login_key(fresh)) is .Waits { let _ = k.tend_disk() }
+            for x in b.finish { if pipe.sockets.wait_readable(x.reader, 2_000) == 1 { let _ = woken.fetch_add(1, .SeqCst) } }
+            Front.stop(0)
+            b.stop.ring()
+        }
+        assert k.became(accounts.login_key(fresh)) is .Saved(_)
+        assert (early.load(.SeqCst), woken.load(.SeqCst)) == (0, 3)
+    }
+}
