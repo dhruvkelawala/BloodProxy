@@ -104,11 +104,7 @@ pub struct Usage {
     pub output_includes_reasoning: bool = true
 }
 
-/// A signature Google gave out and the account it belongs to, or a tool call and its signature.
-priv struct Known { key: str, value: str }
-
 priv struct Site { plan: Plan, settings: settings.Settings, access: settings.Access, file: Vec<u8>, turn: u64 = 0 }
-priv struct Ring { list: Vec<Known>, at: u64 = 0 }
 priv struct Flying { id: str, provider: str, since_ms: i64 }
 /// `at_ms` is when Google said so, 0 for a catalogue kept from an earlier run.
 priv struct Catalogue { id: str, catalog: Option<google.Catalog>, at_ms: i64, tried_ms: i64 }
@@ -122,8 +118,6 @@ priv struct Rest {
     flying: Vec<Flying> = []
     usage: Vec<(i64, str)> = []
     usage_bytes: u64 = 0
-    signatures: Ring = Ring { list: [] }
-    calls: Ring = Ring { list: [] }
     catalogues: Vec<Catalogue> = []
     questions: Vec<Question> = []
     used: Vec<str> = []
@@ -160,16 +154,6 @@ const MOST_QUESTIONS: u64 = 256
 pub fn answer_to(all: Vec<Question>, id: str, probe: u64, ticket: u64) -> Option<Told> {
     match all.find_index({ q => q.id == id && q.probe == probe }) { .Some(i) => if all[i].number >= ticket && !all[i].open { all[i].answer } else { .None }, .None => .None }
 }
-
-const REMEMBERED: u64 = 4096
-/// Remembers the latest few thousand.
-priv fn Ring.put(mut r: Ring, key: str, value: str) {
-    for i in 0..r.list.len() { if r.list[i].key == key { r.list[i].value = value.clone(); return } }
-    if r.list.len() < REMEMBERED { r.list.push(Known { key: key.clone(), value: value.clone() }); return }
-    r.list[r.at] = Known { key: key.clone(), value: value.clone() }
-    r.at = (r.at + 1) % REMEMBERED
-}
-priv fn Ring.get(r: Ring, key: str) -> Option<str> { for k in r.list { if k.key == key { return .Some(k.value.clone()) } }; .None }
 
 pub shareable service Desk {
     fn plan() -> Plan
@@ -249,15 +233,17 @@ pub shareable service Desk {
     fn catalog(id: str) -> Option<google.Catalog>
     fn set_catalog(id: str, c: Option<google.Catalog>, now_ms: i64)
     fn catalog_due(id: str, now_ms: i64) -> bool
-    fn remember(id: str, signatures: Vec<str>, calls: Vec<(str, str)>)
+    fn remember(scope: str, id: str, signatures: Vec<str>, calls: Vec<(str, str)>, now: i64)
     /// Which of these signatures another account gave out.
-    fn foreign(id: str, signatures: Vec<str>) -> Vec<str>
-    fn signature_of(call: str) -> Option<str>
+    fn foreign(id: str, signatures: Vec<str>, now: i64) -> Vec<str>
+    fn signature_of(scope: str, id: str, call: str, now: i64) -> Option<str>
 
     /// What `upstream.Memory` holds. Moments are whole seconds.
     fn turns(key: str, now_s: i64) -> Vec<str>
     fn keep_turn(key: str, turn: Vec<str>, now_s: i64)
-    fn forget_turns(key: str)
+    fn forget_turns(key: str, now: i64)
+    fn drain_replay() -> std.OrderedMap<u64, Change>
+    fn learn(change: Change)
     fn profile(scope: str, message: str, now_s: i64) -> Option<upstream.Profile>
     fn keep_profile(scope: str, message: str, p: upstream.Profile, now_s: i64)
 
@@ -501,15 +487,6 @@ priv fn forget_gone(mut r: Rest, all: Vec<Seat>) {
     r.catalogues.retain({ c => all.any({ s => s.id == c.id }) })
     r.used.retain({ u => all.any({ s => s.id == u }) })
 }
-priv fn remember_in(mut r: Rest, id: str, signatures: Vec<str>, calls: Vec<(str, str)>) {
-    for s in signatures { r.signatures.put(accounts.hash_hex(s), id) }
-    for c in calls { r.calls.put(c.0, c.1) }
-}
-priv fn foreign_in(r: Rest, id: str, signatures: Vec<str>) -> Vec<str> {
-    let out: Vec<str> = []
-    for s in signatures { if r.signatures.get(accounts.hash_hex(s)) is .Some(owner) { if owner != id { out.push(s.clone()) } } }
-    out
-}
 priv fn take_notes(mut r: Rest) -> (bool, bool) { let out = (r.accounts_changed, r.config_changed); r.accounts_changed = false; r.config_changed = false; out }
 
 priv fn new_site(file: Vec<u8>, s: settings.Settings, ca: str) -> Site { let plan = plan_of(s); plan.ca = ca.clone(); Site { plan, settings: s.clone(), access: s.access(), file: file.clone() } }
@@ -523,7 +500,7 @@ priv fn in_force_now(site: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Site>>
 priv fn shared_book(s: settings.Settings) -> std.sync.Shared<std.sync.Mutex<Book>> { std.sync.Shared.new_mutex<Book>(Book { router: new_router(s), seats: [], tallies: Map.new(), affinity: affinity_of(s) }) }
 priv fn shared_rest() -> std.sync.Shared<std.sync.Mutex<Rest>> { std.sync.Shared.new_mutex<Rest>(Rest {}) }
 
-priv fn shared_memory() -> std.sync.Shared<std.sync.Mutex<upstream.Memory>> { std.sync.Shared.new_mutex<upstream.Memory>(upstream.Memory.new(upstream.Limits {})) }
+priv fn shared_memory() -> std.sync.Shared<std.sync.Mutex<Replay>> { std.sync.Shared.new_mutex<Replay>(Replay.new()) }
 
 priv fn shared_registry() -> std.sync.Shared<std.sync.Mutex<std.sync.Shared<Registry>>> {
     std.sync.Shared.new_mutex<std.sync.Shared<Registry>>(std.sync.Shared.new<Registry>(initial_registry()))
@@ -539,7 +516,7 @@ pub layer Desk.Live(file: Vec<u8>, first: settings.Settings, ca: str): Desk {
     defer close_registry(move models)
     let book: std.sync.Shared<std.sync.Mutex<Book>> = shared_book(first)
     let rest: std.sync.Shared<std.sync.Mutex<Rest>> = shared_rest()
-    let memory: std.sync.Shared<std.sync.Mutex<upstream.Memory>> = shared_memory()
+    let memory: std.sync.Shared<std.sync.Mutex<Replay>> = shared_memory()
 
     fn plan() -> Plan { let c = in_force_now(site); defer std.sync.Shared.release(move c); c.with({ s => s.plan.clone() }) }
     fn settings() -> settings.Settings { let c = in_force_now(site); defer std.sync.Shared.release(move c); c.with({ s => s.settings.clone() }) }
@@ -639,11 +616,11 @@ pub layer Desk.Live(file: Vec<u8>, first: settings.Settings, ca: str): Desk {
     fn saved(now: i64) -> str { book.with_mutex({ mut b => b.router.saved(now) }) }
     fn restore(text: str, now: i64) -> bool { book.with_mutex({ mut b => b.router.restore(text, now) }) }
     fn thread_turn() -> u64 { rest.with_mutex({ mut r => r.thread_turn }) }
-    fn saved_threads() -> str { std.json.encode(Threads { profiles: memory.with_mutex({ mut m => m.thread_notes() }), owners: book.with_mutex({ mut b => b.router.thread_owners() }) }) }
+    fn saved_threads() -> str { std.json.encode(Threads { profiles: memory.with_mutex({ mut m => m.memory.thread_notes() }), owners: book.with_mutex({ mut b => b.router.thread_owners() }) }) }
     fn restore_threads(text: str, now: i64) -> bool {
         let t: Threads = std.json.decode(text) catch { std.json.Bad { .. } => return false }
         if t.version != 1 { return false }
-        memory.with_mutex({ mut m => m.take_notes(t.profiles, gateway.seam.seconds(now)) })
+        memory.with_mutex({ mut m => m.memory.take_notes(t.profiles, gateway.seam.seconds(now)) })
         book.with_mutex({ mut b => b.router.take_owners(t.owners, now) })
         true
     }
@@ -657,15 +634,17 @@ pub layer Desk.Live(file: Vec<u8>, first: settings.Settings, ca: str): Desk {
     fn catalog(id: str) -> Option<google.Catalog> { rest.with_mutex({ mut r => catalog_in(r, id) }) }
     fn set_catalog(id: str, c: Option<google.Catalog>, now_ms: i64) { rest.with_mutex({ mut r => put_catalog(mut r, id, c, now_ms) }) }
     fn catalog_due(id: str, now_ms: i64) -> bool { rest.with_mutex({ mut r => due_catalog(r, id, now_ms) }) }
-    fn remember(id: str, signatures: Vec<str>, calls: Vec<(str, str)>) { if signatures.is_empty() && calls.is_empty() { return }; rest.with_mutex({ mut r => remember_in(mut r, id, signatures, calls) }) }
-    fn foreign(id: str, signatures: Vec<str>) -> Vec<str> { rest.with_mutex({ mut r => foreign_in(r, id, signatures) }) }
-    fn signature_of(call: str) -> Option<str> { rest.with_mutex({ mut r => r.calls.get(call) }) }
+    fn remember(scope: str, id: str, signatures: Vec<str>, calls: Vec<(str, str)>, now: i64) { if signatures.is_empty() && calls.is_empty() { return }; memory.with_mutex({ mut r => r.remember(scope, id, signatures, calls, now) }) }
+    fn foreign(id: str, signatures: Vec<str>, now: i64) -> Vec<str> { memory.with_mutex({ mut r => r.foreign(id, signatures, now) }) }
+    fn signature_of(scope: str, id: str, call: str, now: i64) -> Option<str> { memory.with_mutex({ mut r => r.signature(scope, id, call, now) }) }
 
     fn turns(key: str, now_s: i64) -> Vec<str> { memory.with_mutex({ mut m => m.turns(key, now_s) }) }
-    fn keep_turn(key: str, turn: Vec<str>, now_s: i64) { memory.with_mutex({ mut m => m.keep_turn(key, turn, now_s) }) }
-    fn forget_turns(key: str) { memory.with_mutex({ mut m => m.forget_turns(key) }) }
-    fn profile(scope: str, message: str, now_s: i64) -> Option<upstream.Profile> { memory.with_mutex({ mut m => m.profile(scope, message, now_s) }) }
-    fn keep_profile(scope: str, message: str, p: upstream.Profile, now_s: i64) { memory.with_mutex({ mut m => m.keep_profile(scope, message, p, now_s) }); rest.with_mutex({ mut r => r.thread_turn += 1 }) }
+    fn keep_turn(key: str, turn: Vec<str>, now_s: i64) { if key != "" && !turn.is_empty() { memory.with_mutex({ mut r => r.record(Change { kind: "turn", slot: accounts.hash_hex(key), at: now_s, items: turn.clone() }) }) } }
+    fn forget_turns(key: str, now: i64) { memory.with_mutex({ mut r => r.record(Change { kind: "forget", slot: accounts.hash_hex(key), at: now, items: [] }) }) }
+    fn drain_replay() -> std.OrderedMap<u64, Change> { memory.with_mutex({ mut r => r.drain() }) }
+    fn learn(change: Change) { memory.with_mutex({ mut r => r.learn(change) }) }
+    fn profile(scope: str, message: str, now_s: i64) -> Option<upstream.Profile> { memory.with_mutex({ mut m => m.memory.profile(scope, message, now_s) }) }
+    fn keep_profile(scope: str, message: str, p: upstream.Profile, now_s: i64) { memory.with_mutex({ mut m => m.memory.keep_profile(scope, message, p, now_s) }); rest.with_mutex({ mut r => r.thread_turn += 1 }) }
 
     fn ask_first(p: router.Probe) -> u64 { rest.with_mutex({ mut r => first_to_ask(mut r.questions, p.account, p.number) }) }
     fn asked(p: router.Probe, answer: Told) { rest.with_mutex({ mut r => answered(mut r.questions, p.account, p.number, answer) }) }

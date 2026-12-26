@@ -1,0 +1,115 @@
+/// A worker records changes in the same order it makes them. Only the watcher
+/// takes them away, so no request ever waits on a file or encodes a snapshot.
+namespace gateway
+
+@derive(std.Json)
+pub struct Change { kind: str, slot: str, at: i64, items: Vec<str> }
+
+/// Both Google's indexes have a limit in bytes as well as in entries. A call
+/// id alone isn't unique across clients, models or accounts.
+priv struct Known { value: str, at: i64 }
+priv struct Ring { list: std.OrderedMap<str, Known>, bytes: u64 = 0 }
+priv const WEEK: i64 = 604_800
+priv const RING_BYTES: u64 = 33_554_432
+
+priv fn Ring.put(mut r: Ring, c: Change) {
+    if r.list.remove(c.slot) is .Some(old) { r.bytes -= old.value.len() }
+    r.bytes += c.items[0].len()
+    r.list.insert(c.slot.clone(), Known { value: c.items[0].clone(), at: c.at })
+    while r.list.len() > 4096 || r.bytes > RING_BYTES {
+        let key = r.list.key_at(0) catch { NotFound => break }
+        if r.list.remove(key) is .Some(old) { r.bytes -= old.value.len() }
+    }
+}
+
+priv fn Ring.get(r: Ring, slot: str, now: i64) -> Option<str> {
+    let .Some(k) = r.list.get_view(slot) else { return .None }
+    if now - k.at > WEEK { .None } else { .Some(k.value.clone()) }
+}
+
+priv fn call_slot(scope: str, id: str, call: str) -> str { accounts.hash_hex("$scope\0$id\0$call") }
+
+struct Replay {
+    memory: upstream.Memory
+    signatures: Ring
+    calls: Ring
+    pending: std.OrderedMap<u64, Change>
+    next: u64 = 0
+    bytes: u64 = 0
+}
+
+fn Replay.new() -> Replay {
+    Replay { pending: std.OrderedMap.new(), memory: upstream.Memory.new(upstream.Limits {}), signatures: Ring { list: std.OrderedMap.new() }, calls: Ring { list: std.OrderedMap.new() } }
+}
+
+priv fn Change.size(c: Change) -> u64 {
+    let n = 128 + 24 * c.items.len()
+    for item in c.items { n += item.len() }
+    n
+}
+
+/// An unwritable disk can't keep an unbounded queue alive.
+fn Replay.queue(mut r: Replay, move c: Change) {
+    r.bytes += c.size()
+    r.pending.insert(r.next, move c)
+    r.next += 1
+    while r.bytes > 67_108_864 || r.pending.len() > 8192 {
+        let first = r.pending.key_at(0) catch { NotFound => break }
+        let .Some(gone) = r.pending.remove(first) else { break }
+        r.bytes -= gone.size()
+    }
+}
+
+fn Replay.drain(mut r: Replay) -> std.OrderedMap<u64, Change> {
+    r.bytes = 0
+    r.next = 0
+    std.mem.replace(mut r.pending, std.OrderedMap.new())
+}
+
+/// Apply a peer's records without sending them back to it.
+fn Replay.apply(mut r: Replay, c: Change) {
+    match c.kind {
+        "turn" | "use" => r.memory.keep_at(c.slot, c.items, c.at),
+        "forget" => r.memory.forget_slot(c.slot),
+        "owner" => r.signatures.put(c),
+        "call" => r.calls.put(c),
+        _ => {},
+    }
+}
+
+/// A peer's change precedes anything still waiting here. In particular, it
+/// mustn't undo a local refusal, or discard a subsequent fresh turn.
+fn Replay.learn(mut r: Replay, c: Change) {
+    r.apply(c)
+    if r.pending.is_empty() || c.kind == "use" { return }
+    for i in 0..r.pending.len() {
+        let .Some(local) = r.pending.value_view_at(i) else { break }
+        if local.slot == c.slot { let own = local.clone(); r.apply(own) }
+    }
+}
+
+fn Replay.record(mut r: Replay, move c: Change) {
+    r.apply(c)
+    r.queue(move c)
+}
+
+fn Replay.turns(mut r: Replay, key: str, now: i64) -> Vec<str> {
+    let kept = r.memory.turns(key, now)
+    if !kept.is_empty() { r.queue(Change { kind: "use", slot: accounts.hash_hex(key), at: now, items: [] }) }
+    kept
+}
+
+fn Replay.remember(mut r: Replay, scope: str, id: str, signatures: Vec<str>, calls: Vec<(str, str)>, now: i64) {
+    for s in signatures { r.record(Change { kind: "owner", slot: accounts.hash_hex(s), at: now, items: [accounts.hash_hex(id)] }) }
+    for c in calls { r.record(Change { kind: "call", slot: call_slot(scope, id, c.0), at: now, items: [c.1.clone()] }) }
+}
+
+fn Replay.foreign(r: Replay, id: str, signatures: Vec<str>, now: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in signatures { if r.signatures.get(accounts.hash_hex(s), now) is .Some(owner) { if owner != accounts.hash_hex(id) { out.push(s.clone()) } } }
+    out
+}
+
+fn Replay.signature(r: Replay, scope: str, id: str, call: str, now: i64) -> Option<str> {
+    r.calls.get(call_slot(scope, id, call), now)
+}

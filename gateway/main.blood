@@ -336,6 +336,8 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
     let threads = "${r.auth_dir}/blood-threads.state"
     let before: Option<str> = try std.sys.Fs.read_text(threads)
     if before is .Some(text) { if !Desk.restore_threads(text, gateway.seam.now_ns()) { Log.say("warn", "", "the saved threads couldn't be read; clients have to start theirs over") } }
+    let journal = Journal { path: "${r.auth_dir}/blood-replay.state" }
+    journal.follow()
     // The host may allow fewer threads than asked for.
     let workers = std.num.max(std.num.min(WORKERS, std.num.min(std.tasks.Tasks.width(), std.tasks.Tasks.carrier_limit()).saturating_sub(24)), 4)
     let bell = pipe.sockets.Bell.open() catch { std.os.Errno { .. } => return complain("cannot wake the lobby") }
@@ -357,7 +359,7 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
     // Whatever may wait for somebody else has a place of its own, so that it keeps nothing but itself waiting.
     std.tasks.for_n_unordered(crews + PLACES, crews + PLACES) { i =>
         match i {
-            0 => watch(r, d, k, state, threads, crews, ends, bell, inherited.life),
+            0 => watch(r, d, k, state, threads, journal, crews, ends, bell, inherited.life),
             1 => { nurse(k, .Claude, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
             2 => { nurse(k, .Codex, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
             3 => { nurse(k, .Antigravity, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
@@ -543,12 +545,13 @@ pub fn parting(past: i64, done: bool, at_stake: bool) -> Parting {
 }
 
 /// Follows the config and the account folder, and hears the signals until the very end.
-priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, threads: str, crews: u64, ends: Ends, bell: pipe.sockets.Bell, life: i32) needs { Around, std.sys.ProcSys, Keeping } {
+priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, threads: str, start: Journal, crews: u64, ends: Ends, bell: pipe.sockets.Bell, life: i32) needs { Around, std.sys.ProcSys, Keeping } {
     let told: u32 = 0
     let config = Follower {}
     let folder = look_at(r.auth_dir)
     let looked = accounts.steady_ms()
     let limits = Cooldowns { path: state.clone() }
+    let journal = start.clone()
     // From nothing, and not from what there is by now: a request may have been quicker than this.
     let notes = ThreadFile { path: threads.clone() }
     let end = 0i64
@@ -558,6 +561,7 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, 
         if (heard && Front.stopping()) || now_told > told + 1 {
             limits.save()
             notes.save()
+            journal.follow()
             Log.say("warn", "", "told twice: stopping now")
             Log.finish()
             for _n in 0..2u64 { if Log.drained() { break }; std.sys.Clock.sleep(std.time.millis(10)) }
@@ -581,6 +585,7 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, 
             }
         } else if Front.stopping() && end == 0 { end = now }
         // Until the last answer here is over, whoever serves now has to know at once what it teaches.
+        journal.follow()
         notes.follow()
         if Front.leaving() { notes.save() }
         if Front.stopping() {
@@ -590,6 +595,7 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, 
             // Every answer is over, and what the last ones taught counts too.
             if !Front.leaving() { limits.save() }
             notes.save()
+            journal.follow()
             if how is .GiveUp { Log.say("warn", "", "a sign-in's token never came; leaving without it") }
             Log.say("info", "", "stopped")
             Log.finish()

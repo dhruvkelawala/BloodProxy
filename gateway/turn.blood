@@ -378,8 +378,12 @@ fn make(job: Job, send: router.Send, seat: Seat, token: str, rules: Option<setti
 priv fn bad_google(e: google.request.BadRequest) -> router.failure.Failure { refused(e.status.to_u32(), e.message) }
 priv fn not_google(e: google.NotGoogle) -> router.failure.Failure { let f = refused(400, "${e.asked} isn't one of Google's models, and only those go to Google"); f.stop = true; f }
 
+/// A Google tool call belongs to this caller and model. The desk adds the
+/// account and call id before hashing the slot.
+priv fn Job.call_scope(job: Job) -> str { "${job.scope}\0${job.model}" }
+
 /// A request to Google. Whatever the router or an alias says, only a model `google.choose` admits goes.
-priv fn make_google(job: Job, send: router.Send, seat: Seat, token: str) -> Made needs { Desk, std.sys.Random } fails { router.failure.Failure } {
+priv fn make_google(job: Job, send: router.Send, seat: Seat, token: str) -> Made needs { Desk, std.sys.Clock, std.sys.Random } fails { router.failure.Failure } {
     let verb: google.request.Verb = if job.kind is .GeminiCount { .Count } else if job.stream { .Stream } else { .Generate }
     let raw = upstream.text_of(job.body)
     let body = google.json.parse(raw) catch { google.json.NotJson { .. } => fail refused(400, "request body must be a JSON object") }
@@ -392,12 +396,14 @@ priv fn make_google(job: Job, send: router.Send, seat: Seat, token: str) -> Made
     let catalog = Desk.catalog(seat.id) ?? google.Catalog {}
     let choice = google.choose(catalog, send.model, google.think.level_asked(body, dialect, suffix)) catch { google.NotGoogle { asked } => fail not_google(google.NotGoogle { asked }) }
     let e = google.request.build(choice, body, dialect, suffix, verb) catch { google.request.BadRequest { status, message } => fail bad_google(google.request.BadRequest { status, message }) }
+    let now = gateway.seam.seconds(gateway.seam.now_ns())
     if dialect == .OpenAi {
+        let scope = job.call_scope()
         let kept: Vec<google.chat.Kept> = []
-        for id in call_ids(job.body) { if Desk.signature_of(id) is .Some(s) { kept.push(google.chat.Kept { call: id.clone(), signature: s.clone() }) } }
+        for id in call_ids(job.body) { if Desk.signature_of(scope, seat.id, id, now) is .Some(s) { kept.push(google.chat.Kept { call: id.clone(), signature: s.clone() }) } }
         if kept.len() > 0 { google.chat.give_back(mut e.json, kept) }
     }
-    let strange = Desk.foreign(seat.id, google.request.replays(e))
+    let strange = Desk.foreign(seat.id, google.request.replays(e), now)
     if strange.len() > 0 { google.request.disown(mut e, strange) }
     let who = google.request.Account { token: token.clone(), project: seat.project.clone(), base_url: seat.base_url.clone(), unified: seat.unified }
     let s = google.request.seal(e, who, google.request.Ids { request: new_id(), account: seat.id.clone() }, job.alt, job.headers) catch { google.request.BadRequest { status, message } => fail bad_google(google.request.BadRequest { status, message }) }
@@ -738,7 +744,7 @@ priv fn whole(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keep
                         let mv = g.get("response.modelVersion").text().trim().clone()
                         if mv == "" { mv = g.get("modelVersion").text().trim().clone() }
                         tr.response_model = if mv != "" { mv } else if ran != "" { ran.clone() } else { send.model.clone() }
-                        Desk.remember(seat.id, w.signatures, pairs_of(w.kept))
+                        Desk.remember(job.call_scope(), seat.id, w.signatures, pairs_of(w.kept), s)
                         done = std.bytes.of_str(w.body)
                         own_pause(job, seat, body, now)
                     },
@@ -1186,7 +1192,7 @@ fn stream(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, 
 /// What a streamed answer that is over says about its account, and what is remembered of it for the next request.
 priv fn outcome(job: Job, seat: Seat, made: Made, headers: Vec<(str, str)>, flow: Flow, how: Ending, broke: Option<str>, google_failure: Option<router.failure.Failure>, legs: u64, now: i64) -> Tried needs { Desk, std.sys.Random } {
     let begun = flow.started()
-    Desk.remember(seat.id, flow.signatures(), flow.kept())
+    if flow.lane is .Google { Desk.remember(job.call_scope(), seat.id, flow.signatures(), flow.kept(), gateway.seam.seconds(now)) }
     if flow.continuation() != "" && job.kind is .Gemini { Desk.own_continuation(job.scope, flow.continuation(), seat.id, now) }
     // Go asks for a later part again itself, and never for the ones the client may have seen.
     if google_failure is .Some(f) { let t = failed(f, begun); t.last = legs > 1; return t }
