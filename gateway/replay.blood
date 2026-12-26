@@ -34,12 +34,14 @@ struct Replay {
     signatures: Ring
     calls: Ring
     pending: std.OrderedMap<u64, Change>
+    /// On their way into the file. Until they're there, a peer's change counts as older than these too.
+    leaving: std.OrderedMap<u64, Change>
     next: u64 = 0
     bytes: u64 = 0
 }
 
 fn Replay.new() -> Replay {
-    Replay { pending: std.OrderedMap.new(), memory: upstream.Memory.new(upstream.Limits {}), signatures: Ring { list: std.OrderedMap.new() }, calls: Ring { list: std.OrderedMap.new() } }
+    Replay { pending: std.OrderedMap.new(), leaving: std.OrderedMap.new(), memory: upstream.Memory.new(upstream.Limits {}), signatures: Ring { list: std.OrderedMap.new() }, calls: Ring { list: std.OrderedMap.new() } }
 }
 
 priv fn Change.size(c: Change) -> u64 {
@@ -60,10 +62,24 @@ fn Replay.queue(mut r: Replay, move c: Change) {
     }
 }
 
+/// What to write next. The same again until `written`.
 fn Replay.drain(mut r: Replay) -> std.OrderedMap<u64, Change> {
-    r.bytes = 0
-    r.next = 0
-    std.mem.replace(mut r.pending, std.OrderedMap.new())
+    if r.leaving.is_empty() {
+        r.bytes = 0
+        r.next = 0
+        r.leaving = std.mem.replace(mut r.pending, std.OrderedMap.new())
+    }
+    r.leaving.clone()
+}
+fn Replay.written(mut r: Replay) { r.leaving = std.OrderedMap.new() }
+
+/// Goes over a peer's change again with what this one knew of the same slot.
+priv fn Replay.overlay(mut r: Replay, slot: str, late: bool) {
+    let n = if late { r.pending.len() } else { r.leaving.len() }
+    for i in 0..n {
+        let .Some(local) = if late { r.pending.value_view_at(i) } else { r.leaving.value_view_at(i) } else { break }
+        if local.slot == slot { let own = local.clone(); r.apply(own) }
+    }
 }
 
 /// Apply a peer's records without sending them back to it.
@@ -81,11 +97,9 @@ fn Replay.apply(mut r: Replay, c: Change) {
 /// mustn't undo a local refusal, or discard a subsequent fresh turn.
 fn Replay.learn(mut r: Replay, c: Change) {
     r.apply(c)
-    if r.pending.is_empty() || c.kind == "use" { return }
-    for i in 0..r.pending.len() {
-        let .Some(local) = r.pending.value_view_at(i) else { break }
-        if local.slot == c.slot { let own = local.clone(); r.apply(own) }
-    }
+    if c.kind == "use" { return }
+    r.overlay(c.slot, false)
+    r.overlay(c.slot, true)
 }
 
 fn Replay.record(mut r: Replay, move c: Change) {

@@ -133,9 +133,6 @@ priv fn exchange(j: Journal, more: [u8], now: i64) -> Option<Position> needs { s
         if end == 0 { return .None }
         std.sys.Fs.truncate(fd, end)?
     }
-    // A concurrent flush may have changed the same slot. Our own batch
-    // goes last in the file and must win in memory too.
-    if end > from { for (_, c) in j.waiting { Desk.learn(c) } }
     if more.len() == 0 { return .Some(Position { repaired, inode: s.inode, end }) }
     if end + more.len() > j.limit {
         let keep = std.num.min(j.limit - more.len(), j.limit / 3 * 2)
@@ -146,28 +143,39 @@ priv fn exchange(j: Journal, more: [u8], now: i64) -> Option<Position> needs { s
     .Some(Position { repaired, inode: s.inode, end: end + more.len() })
 }
 
-pub fn Journal.follow(mut j: Journal) needs { Desk, Log, std.sys.Fs, std.sys.Clock } {
+/// Reads what others wrote and adds what was learned here. Whoever calls it hears the signals too, so it never waits for
+/// the lock: another proxy may be reading or copying the whole file. False when there's more to do.
+pub fn Journal.follow(mut j: Journal) -> bool needs { Desk, Log, std.sys.Fs, std.sys.Clock } {
     let stamp = stamp_of(j.path)
-    if j.refused && j.stamp == stamp { return }
+    if j.refused && j.stamp == stamp { return true }
     if j.waiting.is_empty() { j.waiting = std.OrderedMap.into_entries(Desk.drain_replay()) }
-    if j.waiting.is_empty() && (stamp == "gone" || stamp == j.stamp) { return }
+    if j.waiting.is_empty() && (stamp == "gone" || stamp == j.stamp) { return true }
     let more = frames(j.path, j.waiting)
     let path = j.path.clone()
-    let wrote = accounts.with_file_lock(path, { =>
+    let held = accounts.try_file_lock(path, { =>
         let pos = try exchange(j, more, gateway.seam.seconds(gateway.seam.now_ns()))
         (pos, stamp_of(path))
-    }) catch { std.sys.IoError { .. } => return }
-    let .Ok(position) = wrote.0 else { return }
+    }) catch { std.sys.IoError { .. } => return false }
+    let .Some(wrote) = held else { return false }
+    let .Ok(position) = wrote.0 else { return false }
     j.stamp = wrote.1.clone()
     j.refused = position.is_none()
     let .Some(pos) = position else {
         Log.say("warn", "", "the replay file is unusable and was left alone; new answers stay in memory")
-        return
+        return true
     }
     if pos.repaired { Log.say("warn", "", "discarded a damaged tail of the replay file; earlier answers were kept") }
     j.inode = pos.inode
     j.end = pos.end
     j.waiting = []
+    Desk.replay_written()
+    true
+}
+
+/// The same, but it gives whoever holds the file a moment to be done: at the start, and once every answer is over.
+pub fn Journal.settle(mut j: Journal, patience_ms: i64) needs { Desk, Log, std.sys.Fs, std.sys.Clock } {
+    let end = accounts.steady_ms() + patience_ms
+    while !j.follow() && accounts.steady_ms() < end { std.sys.Clock.sleep(std.time.millis(20)) }
 }
 
 /// A process kill leaves writes in the OS cache. After a power loss the
