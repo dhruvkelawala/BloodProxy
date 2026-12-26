@@ -236,6 +236,29 @@ def odd_account_files():
         t = time.time(); p.stop(); check("nor the stop", time.time() - t < 3, time.time() - t)
 
 
+ACCOUNT = {"type": "claude", "email": "a@example.com", "access_token": "pretend", "refresh_token": "pretend", "expired": "2099-01-01T00:00:00Z"}
+def account_folder(at, *names):
+    at.mkdir(mode=0o700)
+    for n in names: (at / n).write_text(json.dumps(ACCOUNT))
+def listed(p): return {f["name"]: f.get("file_error", "") for f in json.loads(p.call("GET", "/v8/management/credentials")[1])["files"]}
+
+
+def the_account_folder_goes_away():
+    """An account that still serves is listed, whatever has become of the folder."""
+    with proxy(start=False) as p:
+        folder, aside, model = p.dir / "auth", p.dir / "aside", b"claude-opus-5-6"
+        account_folder(folder, "claude-a.json"); p.start()
+        check("an account in the folder is listed", listed(p) == {"claude-a.json": ""}, listed(p))
+        folder.rename(aside); time.sleep(1.6)
+        serves = model in p.call("GET", "/v1/models", headers={"authorization": "Bearer client-key"})[1]
+        check("one that serves without its folder is still listed, with what's wrong", serves and listed(p) == {"claude-a.json": "the account folder isn't there"}, (serves, listed(p)))
+        check("and the log says so once", p.log().count("the account folder can't be read") == 1, p.log())
+        aside.rename(folder)
+        check("with the folder back all is well", until(lambda: listed(p) == {"claude-a.json": ""} and "accounts read again: 1" in p.log()), p.log())
+        (folder / "claude-a.json").unlink()
+        check("and one whose file is gone stops", until(lambda: listed(p) == {}), listed(p))
+
+
 def nobody_reads_the_log():
     """Blocked stdout never stops requests, keeps written lines whole and ordered with drop counts, and honors signals."""
     # 1. Requests keep answering on a full pipe; once drained, lines are whole, ordered, and report drops.
@@ -654,7 +677,7 @@ def signing_in_here():
                     if q.poll() is None: q.kill(); q.wait()
 
 
-SCENES = [command_line, which_curl, signing_in_here, example_keys, callers_behind_a_proxy, google_lists, long_bodies, quiet_after_a_rush, wrapped_bodies, redirects, encodings, edited_while_starting, edited_while_saving, many_at_once, read_only, links, saved_and_put_back, unusable, broken_and_edited, put_back_at_once, config_in_chunks, odd_account_files, nobody_reads_the_log, no_keys, saved_with_a_warning, told_twice]
+SCENES = [command_line, which_curl, signing_in_here, example_keys, callers_behind_a_proxy, google_lists, long_bodies, quiet_after_a_rush, wrapped_bodies, redirects, encodings, edited_while_starting, edited_while_saving, many_at_once, read_only, links, saved_and_put_back, unusable, broken_and_edited, put_back_at_once, config_in_chunks, odd_account_files, the_account_folder_goes_away, nobody_reads_the_log, no_keys, saved_with_a_warning, told_twice]
 
 if __name__ == "__main__":
     wanted = [f for f in SCENES if len(sys.argv) < 2 or f.__name__ in sys.argv[1:]]

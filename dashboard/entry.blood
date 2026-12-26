@@ -5,7 +5,7 @@ priv const SLOT: i64 = 600_000
 priv const SLOTS: i64 = 20
 
 /// An account with everything the list shows about it. `trouble` is what's wrong with its file, if it goes on without.
-priv struct Row { a: accounts.Account, live: Live, path: str, size: i64, modified_ns: i64, trouble: str = "" }
+priv struct Row { a: accounts.Account, live: Live, path: str, file: Option<std.sys.Stat> = .None, trouble: str = "" }
 
 /// The account's file name, by which the dashboard and its scripts call it.
 priv fn base_name(id: str) -> str { match id.rfind("/") catch { NotFound { .. } => return id.clone() } { at => id[at + 1..id.len()].clone() } }
@@ -123,15 +123,17 @@ priv fn entry(r: Row, v8: bool, now: i64) -> std.json.Value needs { std.sys.Cloc
     let h = health(a, live, now)
     let s = shown(h, now)
     let label = { let e = accounts.field_raw(a.doc, "email"); if e == "" { a.provider.label() } else { e } }
-    let modified = text(time_text(r.modified_ns))
-    let updated = if a.standing.last_refreshed > r.modified_ns.div_floor(1_000_000) { text(ms_text(a.standing.last_refreshed)) } else { modified.clone() }
+    let written = match r.file { .Some(f) => f.modified.ns.div_floor(1_000_000), .None => NEVER }
+    let since = std.num.max(written, a.standing.last_refreshed)
     let message = shown_about(a, s.message)
     let out: Vec<(str, std.json.Value)> = [
         ("id", text(a.id)), ("auth_index", text(account_index(a, r.path))), ("name", text(a.id)), ("type", text(a.provider.label())), ("provider", text(a.provider.label())),
         ("label", text(label)), ("disabled", flag(h.disabled)), ("unavailable", flag(s.unavailable)), ("status", text(s.status)), ("runtime_only", flag(false)),
-        ("source", text("file")), ("path", text(r.path)), ("size", num(r.size)), ("modtime", modified.clone()), ("created_at", modified), ("updated_at", updated),
+        ("source", text("file")), ("path", text(r.path)), 
         ("success", num(live.success)), ("failed", num(live.failed)), ("recent_requests", recent_requests(live, now)), ("quota", quota_json(a.provider, live.quota)),
     ]
+    if r.file is .Some(f) { let at = time_text(f.modified.ns); out.push(("size", num(f.len.to_i64()))); out.push(("modtime", text(at))); out.push(("created_at", text(at))); if since == written { out.push(("updated_at", text(at))) } }
+    if since > written { out.push(("updated_at", text(ms_text(since)))) }
     if r.trouble != "" { out.push(("file_error", text(r.trouble))) }
     let by_model: Vec<(str, std.json.Value)> = []
     if !(a.provider is .Antigravity) { for m in live.models { if m.quota.observed_at != NEVER || m.quota.signals.len() > 0 { by_model.push((m.model.clone(), quota_json(a.provider, m.quota))) } } }
@@ -150,7 +152,7 @@ priv fn entry(r: Row, v8: bool, now: i64) -> std.json.Value needs { std.sys.Cloc
     if whole(a.doc.get_view("weight")) is .Some(n) { out.push(("weight", num(std.num.max(n, 0)))) }
     if yes_no(a.doc.get_view("websockets")) is .Some(b) { out.push(("websockets", flag(b))) }
     if whole(a.doc.get_view("request_retry")) is .Some(n) { if n >= 0 { out.push(("request_retry", num(n))) } }
-    if v8 { v8_fields(mut out, a, live, h, now, message, std.num.max(r.modified_ns.div_floor(1_000_000), a.standing.last_refreshed)) } else {
+    if v8 { v8_fields(mut out, a, live, h, now, message, since) } else {
         out.push(("status_message", text(message)))
         if a.doc.get_view("quota_probe") is .Some(p) { if !p.is_null() { out.push(("supports_quota", flag(true))); out.push(("quota_probe", p.to_owned())) } }
     }
@@ -177,7 +179,7 @@ priv fn v8_fields(mut out: Vec<(str, std.json.Value)>, a: accounts.Account, live
     out.push(("quota_blocked", flag(stage == "quota_blocked")))
     out.push(("recovery_stage", text(stage)))
     out.push(("adopted", flag(true)))
-    out.push(("adopted_at", text(seconds_text(since))))
+    if since != NEVER { out.push(("adopted_at", text(seconds_text(since)))) }
     out.push(("inference_verified", flag(live.verified_at != NEVER)))
     if live.verified_at != NEVER { out.push(("last_inference_verified_at", text(seconds_text(live.verified_at)))) }
     out.push(("renewal_verified", flag(s.last_refreshed != NEVER)))
