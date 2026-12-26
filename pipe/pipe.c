@@ -11,6 +11,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -504,9 +505,19 @@ void bp_threads(uint32_t n) {
     execv(path, argv);
 }
 
+// Before a thread sleeps until something comes, whoever waits for its processor may go first. On a full machine that is
+// often the one who is about to send, and then nobody needs to be woken. With nobody waiting it costs next to nothing.
+// Not measured on macOS, so left alone there.
+static void after_you(void) {
+#ifdef __linux__
+    sched_yield();
+#endif
+}
+
 // 1 when `fd` has bytes, a new connection or an end to report; 0 when `wait_ms` passed first.
 int32_t bp_wait_readable(int32_t fd, uint32_t wait_ms) {
     struct pollfd p = { .fd = fd, .events = POLLIN };
+    if (wait_ms) after_you();
     return poll(&p, 1, (int)wait_ms) > 0;
 }
 
@@ -523,6 +534,7 @@ static bool ready(const upstream *u, bool head) { return u->done || (head ? u->h
 // something to say. libcurl's own wait can't do this: on macOS it goes through `select`, which knows only
 // the first 1024 files, and clients are above them (see `bp_accept`).
 static bool wait_on(upstream *u, int client, uint32_t ms) {
+    after_you();
     fd_set in, out, odd;
     FD_ZERO(&in); FD_ZERO(&out); FD_ZERO(&odd);
     int last = -1;
