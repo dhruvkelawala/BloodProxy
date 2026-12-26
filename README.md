@@ -15,6 +15,27 @@ cp -n local.example.yaml config.yaml
 # Edit config.yaml before continuing.
 blood build gateway.main -o build/blood-cliproxy
 build/blood-cliproxy --config config.yaml --check
+```
+
+### Keep the accounts separate
+
+Before the first login, check `oauth.auth-dir` in both configs. The example sets Blood's to `~/.blood-proxy/accounts`. Substitute the actual paths below. For a new Blood folder only, create it first with `mkdir -p "$HOME/.blood-proxy/accounts"`. Refresh tokens work once, so sharing a folder or copying a login can sign the other proxy out.
+
+```sh
+previous="$HOME/.go-proxy/accounts"
+blood="$HOME/.blood-proxy/accounts"
+if [ ! -d "$previous" ] || [ ! -d "$blood" ]; then
+  echo "STOP: missing folder or broken link. Check both paths."
+elif [ "$previous" -ef "$blood" ]; then
+  echo "STOP: both paths lead to the same folder."
+else
+  echo "Separate folders"
+fi
+```
+
+`-ef` compares the directories themselves through symlinks without opening account files. Continue only after “Separate folders”. Sign in to each proxy separately.
+
+```sh
 build/blood-cliproxy login claude --config config.yaml   # or codex, or antigravity
 build/blood-cliproxy status --config config.yaml
 build/blood-cliproxy --config config.yaml
@@ -26,7 +47,9 @@ If the browser is on another machine, sign in there, copy the address of the pag
 
 On a Mac, `brew install curl` halves what a large request costs: Homebrew's libcurl uses the processor's encryption instructions and the Mac's own doesn't. The proxy finds it by itself when it starts, says in its first log line which one it uses, and falls back on the Mac's. After a `brew upgrade` of curl, restart it. `BLOOD_PROXY_CURL=` (empty) forces the Mac's own.
 
-Ctrl-C stops it once open streams have finished, for as long as `server.shutdown-timeout` allows; a second Ctrl-C stops it at once. It picks up changes to the config and the account folder by itself. Give it an account folder of its own: refresh tokens work once, so sharing one with the Go proxy would sign one of them out.
+Ctrl-C stops it once open streams have finished, for as long as `server.shutdown-timeout` allows; a second Ctrl-C stops it at once. It picks up changes to the config and the account folder by itself.
+
+To switch, point clients at the new address and use its key. To roll back, start the previous proxy with its own config and restore its address and key in the clients. Leave both account folders untouched.
 
 ## Start again after a crash
 
