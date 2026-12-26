@@ -63,10 +63,10 @@ priv fn looks_like(s: str, shape: str) -> bool {
 }
 /// Whether this proxy gives a full `main.log` such a name.
 pub fn is_old_log(name: str) -> bool { looks_like(name, "main-0000-00-00T00-00-00.000.log") }
-/// Whether it's a name that `failure_name` gives.
-pub fn is_failure(name: str) -> bool {
-    if !name.starts_with("error-") || !name.ends_with(".log") { return false }
-    let (from, to) = (7u64, name.len() - 4)
+/// Whether it's a name that `failure_name` or `request_name` gives.
+priv fn has_report_stamp(name: str, from: u64) -> bool {
+    if !name.ends_with(".log") || name.len() < from + 4 { return false }
+    let to = name.len() - 4
     let stamp: str = "-0000-00-00T000000-"
     for i in from..to {
         let end = i + stamp.len()
@@ -74,6 +74,10 @@ pub fn is_failure(name: str) -> bool {
     }
     false
 }
+/// Whether it's a name that `failure_name` gives.
+pub fn is_failure(name: str) -> bool { name.starts_with("error-") && has_report_stamp(name, 7) }
+/// Whether it's a name that `request_name` gives.
+pub fn is_request_log(name: str) -> bool { !name.starts_with("error-") && has_report_stamp(name, 1) }
 
 /// Removes the oldest logs until all of them together fit. The folder may be somebody else's too, so only
 /// files named as this proxy names its own count, and only while it writes its log there.
@@ -82,7 +86,7 @@ priv fn tidy(b: Book_) needs { std.sys.Fs } {
     let all: Vec<(i64, u64, str)> = []
     let list = std.sys.Fs.list(b.folder) catch { std.sys.IoError { .. } => return }
     for e in list {
-        if e.kind is .Dir || !(is_old_log(e.name) || is_failure(e.name)) { continue }
+        if e.kind is .Dir || !(is_old_log(e.name) || is_failure(e.name) || is_request_log(e.name)) { continue }
         if (try std.sys.Fs.stat("${b.folder}/${e.name}")) is .Ok(s) { all.push((s.modified.ns, s.len, e.name.clone())) }
     }
     all.sort_by({ (x: (i64, u64, str), y: (i64, u64, str)) -> Ordering => y.0.cmp(x.0) })
@@ -102,15 +106,24 @@ priv fn write_failure(b: Book_, name: str, text: str, most: i64) needs { std.sys
     for i in 0..all.len() { if i.to_i64() >= most { let _ = try std.sys.Fs.remove("${b.folder}/${all[i].1}") } }
 }
 
-/// Go's name for a failed request's file: `error-v1-messages-2026-12-24T195811-a1b2c3d4.log`.
-pub fn failure_name(path: str, id: str, now: i64) -> str needs { std.sys.Clock } {
+priv fn safe_path(path: str) -> str {
     let safe: str = ""
     for i in 0..path.len() { let c = path.byte(i); if std.text.is_ascii_alnum(c) || c == '.' || c == '_' { safe.push_byte(c & 127) } else if safe != "" && !safe.ends_with("-") { safe.push("-") } }
     while safe.ends_with("-") { safe = safe[0..safe.len() - 1].clone() }
     if safe.len() > 80 { safe = safe[0..80].clone() }
-    if safe == "" { safe = "root" }
+    if safe == "" { "root" } else { safe }
+}
+
+/// Go's name for a failed request's file: `error-v1-messages-2026-12-24T195811-a1b2c3d4.log`.
+pub fn failure_name(path: str, id: str, now: i64) -> str needs { std.sys.Clock } {
     let t = local_stamp(now, false).replace(" ", "T").replace(":", "")
-    "error-$safe-$t-${short_id(id)}.log"
+    "error-${safe_path(path)}-$t-${short_id(id)}.log"
+}
+
+/// Go's name for a successful request's file: `v1-messages-2026-12-24T195811-a1b2c3d4.log`.
+pub fn request_name(path: str, id: str, now: i64) -> str needs { std.sys.Clock } {
+    let t = local_stamp(now, false).replace(" ", "T").replace(":", "")
+    "${safe_path(path)}-$t-${short_id(id)}.log"
 }
 
 pub layer Notes.Logged: dashboard.Notes needs { Log } { fn warn(line: str) { Log.say("warn", "", line) } }

@@ -906,6 +906,24 @@ def zero_error_file_limit(p):
     time.sleep(0.5)
     listed = p.call("GET", "/v8/management/observability/logs/errors", headers=ADMIN)
     return [{"status": [listed["status"], len(list(p.dir.rglob("error-*.log"))), len(json.loads(listed["body"])["files"])]}]
+# With request-log on, successful and failed requests can both be looked up by full trace id or its last 36 chars.
+# Body contents and sizes are omitted from this comparison because this proxy writes a redacted summary without bodies or headers.
+@scene(logins=(("claude-a", "claude"),), only=("client",), swap=(("routing:", "observability:\n  logs:\n    logging-to-file: true\n    request-log: true\nrouting:"),))
+def request_log_records_every_request(p):
+    out = []
+    for fail in (False, True):
+        if fail: p.world.push(CLAUDE, ("status", 400, {"type": "error", "error": {"type": "invalid_request_error", "message": "no"}}))
+        r = claude(p); trace = r["headers"]["x-cpa-trace-id"]; time.sleep(0.5)
+        out.append({"status": [r["status"]] + [p.call("GET", "/v8/management/observability/logs/requests/" + i, headers=ADMIN)["status"] for i in (trace, trace[-36:], "nobody")]})
+    listed = p.call("GET", "/v8/management/observability/logs/errors", headers=ADMIN)
+    prefixes = sorted({re.sub(r"\d{4}-.*", "", f.name) for f in (p.dir / "auth/logs").iterdir()})
+    return out + [{"status": [listed["status"], len(json.loads(listed["body"])["files"]), prefixes]}]
+# Switching request-log on from the dashboard enables per-request lookup without a restart.
+@scene(logins=(("claude-a", "claude"),), only=("client",), swap=(("routing:", "observability:\n  logs:\n    logging-to-file: true\nrouting:"),))
+def request_log_switched_on_at_runtime(p):
+    put = p.call("PUT", "/v8/management/config/observability/logs/request-log", True, ADMIN); time.sleep(1.0)
+    r = claude(p); trace = r["headers"]["x-cpa-trace-id"]; time.sleep(0.5)
+    return [{"status": [put["status"], r["status"]] + [p.call("GET", "/v8/management/observability/logs/requests/" + i, headers=ADMIN)["status"] for i in (trace, trace[-36:])]}]
 # A stream that fails after a sign of life ends as each kind of client expects.
 @scene(logins=(("codex-a", "codex"),), only=("client",), swap=(("requests:", "requests:\n  streaming:\n    keepalive-seconds: 1\n    send-keepalive-before-ft: true"),))
 def failing_after_a_sign_of_life(p):

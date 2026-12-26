@@ -11,6 +11,13 @@ LOGS = """observability:
     error-logs-max-files: 3
 """
 
+REQUEST_LOGS = """observability:
+  logs:
+    logging-to-file: true
+    request-log: true
+    error-logs-max-files: 3
+"""
+
 
 def require(ok, reason):
     if not ok: raise SystemExit("FAIL " + reason)
@@ -55,7 +62,36 @@ def main():
             for status in statuses:
                 require(any(f"{status} |".encode() in line and b'POST "/v1/messages"' in line for line in lines),
                         f"missing HTTP {status} in {path.name}")
-    print("ok    successful and failed requests keep keys, credentials and bodies out of both logs")
+    with pretend.gateway(REQUEST_LOGS) as (p, net, headers, credential):
+        text = secrets.token_urlsafe(24) + '/+"\\ ' + secrets.token_urlsafe(24)
+        extra_header = secrets.token_urlsafe(20)
+        req_headers = {**headers, "x-secret-probe": extra_header}
+        markers = {"client key": headers["authorization"].removeprefix("Bearer "),
+                   "provider credential": credential, "request body": text, "request header": extra_header}
+        check_forms(markers)
+        try:
+            p.start()
+            for status in (200, 400):
+                if status == 400:
+                    net.push(pretend.world.CLAUDE, ("status", 400, {"error": {"message": "refused"}}))
+                got, _ = p.call("POST", "/v1/messages", pretend.message(text), req_headers)
+                require(got == status, f"expected HTTP {status}")
+        finally:
+            p.stop()
+        folder = p.dir / "auth/logs"
+        main_log = folder / "main.log"
+        failures = list(folder.glob("error-*.log"))
+        successes = list(folder.glob("v1-messages-*.log"))
+        require(main_log.is_file() and len(failures) == 1 and len(successes) == 1,
+                f"missing main, failure or success request log: {[f.name for f in folder.iterdir()]}")
+        leak = log_privacy.leak([main_log, *failures, *successes], markers)
+        if leak: raise SystemExit("FAIL " + leak)
+        for path, statuses in ((main_log, (200, 400)), (failures[0], (400,)), (successes[0], (200,))):
+            lines = path.read_bytes().splitlines()
+            for status in statuses:
+                require(any(f"{status} |".encode() in line and b'POST "/v1/messages"' in line for line in lines),
+                        f"missing HTTP {status} in {path.name}")
+    print("ok    successful and failed requests keep keys, credentials, headers and bodies out of all logs")
 
 
 if __name__ == "__main__": main()
