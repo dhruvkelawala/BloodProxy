@@ -72,6 +72,8 @@ To switch, point clients at the new address and use its key. To roll back, start
 
 ### Bringing a config or `.env` from CLIProxyAPI
 
+First give this proxy an account folder of its own: the `auth-dir` of a config that CLIProxyAPI uses is CLIProxyAPI's folder, and a shared one signs both out (see above).
+
 A config in CLIProxyAPI's older flat layout (before `config-version: 8`) works as-is, and so does a mix of flat and v8 settings (where v8 wins). At startup the proxy keeps a flat file in place, adding `server.server-id` and hashing a plain management secret if the file is writable, while leaving comments and unknown settings alone. A read-only file is left untouched and the proxy still starts. Saving a change from the dashboard rewrites the file in the v8 layout, keeping comments and commenting out unknown settings, with no backup copy. Settings this proxy doesn't use are named in the startup warnings and in `--check`, and an empty or missing `api-keys` list is still refused.
 
 If a `.env` file sits in the working directory where the proxy starts, it is read once at startup (without ever being written) for `MANAGEMENT_PASSWORD`, `MANAGEMENT_STATIC_PATH`, `WRITABLE_PATH`, `writable_path`, `SSL_CERT_FILE` and `HOME`, using the same syntax as Go's `godotenv`. Process environment variables always win over `.env`, even when set to an empty string. Setting `MANAGEMENT_PASSWORD` in either the environment or `.env` also allows remote management, even with `allow-remote: false`. Values from `.env` never appear in logs, errors or the dashboard; a missing `.env` is quiet and an unreadable or malformed one logs a warning without its contents and does not stop startup.
