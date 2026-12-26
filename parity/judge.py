@@ -894,6 +894,15 @@ def in_flight_follows_fallback_provider(p):
 def refused_token_renewal_not_counted_as_failure(p):
     p.world.tokens.clear()
     return [claude(p), codex(p), account_state(p, "name", "success", "failed", "status")]
+@scene(logins=(("claude-a", "claude"), ("codex-a", "codex"), ("google-a", "antigravity")), only=("client",), swap=(("oauth:", "observability:\n  usage:\n    usage-statistics-enabled: true\noauth:"),))
+def token_counts_leave_no_usage(p):
+    take = lambda: len(json.loads(p.call("GET", "/v8/management/observability/usage/queue?count=10", headers=ADMIN)["body"]))
+    claude(p); time.sleep(0.5); first = take()
+    p.call("POST", "/v1/messages/count_tokens", message(model="claude-opus-5-6"), claude_code())
+    p.call("POST", "/v1/messages/count_tokens", message(model="gpt-6.1-sol"), claude_code())
+    p.call("POST", GEN + "countTokens", GEMINI, KEY)
+    time.sleep(0.5)
+    return [{"status": [first, take()]}]
 ADMIN = {"authorization": "Bearer admin-key", "content-type": "application/json"}
 # The page a provider sends the browser back to has no key to show.
 @scene(only=("client",))
