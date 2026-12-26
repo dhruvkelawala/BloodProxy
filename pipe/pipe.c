@@ -213,12 +213,34 @@ static void keep_idle(CURLM *m, char *key, standing from) {
 static _Atomic time_t last_in;
 #define QUIET_SECONDS 3
 
+// Blood 0.0.21's pool runtime raises glibc's mmap threshold to 32 MB and trim threshold to 64 MB, which is as
+// large as a thread's sub-heap so glibc never trims its free end and `malloc_trim` skips it too. Lowering them
+// to 16 MB and 8 MB keeps ordinary traffic (small, 250 KB, and multi-MB chats) inside the heap at zero extra cost,
+// while larger bodies map and unmap directly and immediately trim the 8 MB step left behind on growth.
+#ifdef __GLIBC__
+// Blood has no glibc mallopt binding.
+static void set_heap_thresholds(void) {
+    mallopt(M_MMAP_THRESHOLD, 16 * 1024 * 1024);
+    mallopt(M_TRIM_THRESHOLD, 8 * 1024 * 1024);
+}
+// Runs `set_heap_thresholds` once after `PoolTasks` starts. Blood has no glibc mallopt binding.
+static void tune_heap(void) {
+    static pthread_once_t tuned = PTHREAD_ONCE_INIT;
+    pthread_once(&tuned, set_heap_thresholds);
+}
+#else
+// Blood has no glibc mallopt binding.
+static void tune_heap(void) {}
+#endif
+
 // Gives memory back once nobody has asked for anything for a moment. glibc keeps what each thread has freed, and
-// after 150 long requests at once that was hundreds of megabytes for good. Its settings for giving it back at once
-// cost every long request 40% more processor time.
+// after 150 long requests at once that was hundreds of megabytes for good. Fixed 128 KB thresholds cost every
+// 250 KB request ~40% more processor time; 16 MB / 8 MB set by `tune_heap` avoid that while keeping thread heaps
+// bounded, and `malloc_trim(0)` returns free pages in the middle of heaps once quiet.
 // Blood has no glibc malloc_trim or access to this pool’s last arrival.
 static void give_back(void) {
 #ifdef __GLIBC__
+    tune_heap();
     static time_t done;   // only `bp_tidy`'s one caller comes here
     time_t at = atomic_load(&last_in);
     if (at == done || clock_s() - at < QUIET_SECONDS) return;
@@ -815,9 +837,10 @@ void bp_watch_fd(int32_t fd) { atomic_store(&watch_fd, fd); }
 // more output, say.
 // Signals has no async handler for _exit while all Blood threads are blocked.
 static void on_told(int s) { (void)s; if (++told > 2) _exit(130); bp_wake_watch(); }
-// Counts SIGINT and SIGTERM from now on instead of dying of them.
+// Counts SIGINT and SIGTERM from now on instead of dying of them. Also applies Linux glibc heap thresholds once
+// `PoolTasks` has initialized, before the lobby and workers start.
 // Unlike a thread-local signal mask, sigaction covers existing pool threads.
-void bp_listen_for_stop(void) { struct sigaction a = { .sa_handler = on_told }; sigemptyset(&a.sa_mask); sigaction(SIGINT, &a, NULL); sigaction(SIGTERM, &a, NULL); }
+void bp_listen_for_stop(void) { tune_heap(); struct sigaction a = { .sa_handler = on_told }; sigemptyset(&a.sa_mask); sigaction(SIGINT, &a, NULL); sigaction(SIGTERM, &a, NULL); }
 // How long the machine has slept since it started: a clock that goes on meanwhile, less one that doesn't.
 // Clock has no pair of suspend-inclusive and suspend-exclusive monotonic clocks.
 int64_t bp_slept_ms(void) {
@@ -839,6 +862,7 @@ uint32_t bp_told_to_stop(void) { return (uint32_t)told; }
 // kept for it.
 // Net.accept_nonblocking lacks F_DUPFD_CLOEXEC with a minimum number and SO_KEEPALIVE.
 int32_t bp_accept(int32_t listener) {
+    tune_heap();
     int fd = accept(listener, NULL, NULL), on = 1;
     if (fd < 0) return -1;
     int high = fcntl(fd, F_DUPFD_CLOEXEC, FD_SETSIZE);
