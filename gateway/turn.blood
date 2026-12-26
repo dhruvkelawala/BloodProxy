@@ -165,6 +165,12 @@ pub fn serve_turn(job: Job, offered: Vec<str>, mut out: Out, k: accounts.Keeper,
 /// Writes down how a try went. The client may ask again the moment it has the end of an answer, and must then find the
 /// account resting, or its conversation bound: so this comes before the end is sent.
 priv fn tell_router(job: Job, mut run: router.Run, who: Option<Seat>, r: router.Report, k: accounts.Keeper) -> router.Step needs { Around } {
+    // Search borrows the model's account once. Its endpoint says nothing about the model,
+    // so neither retry the search nor record its result as a generation.
+    if job.kind is .Search {
+        let .Some(f) = r.failure else { return .Done }
+        return .Fail { refusal: router.refusal.Refusal { kind: .Provider, failure: f.clone() } }
+    }
     mind_profile(job, mut run)
     let step = Desk.report(mut run, r, who, !(job.kind is .Count && who is .Some(w) && w.provider == "codex"), gateway.seam.now_ns())
     if who is .Some(w) { settle_file(k, w.id) }
@@ -520,9 +526,9 @@ priv fn attempt(job: Job, send: router.Send, seat: Seat, mut run: router.Run, mu
     }
     out.trace = "${local_stamp(gateway.seam.now_ns(), true)}-${seat.index}-${job.id}"
     if job.kind is .Count && seat.provider == "codex" { return count_here(job, send, mut out) }
-    let made = make(job, send, seat, token, if plan.has_payload { .Some(Desk.settings().requests.payload) } else { .None }) catch { e => return failed(e) }
-    if plan.has_payload && seat.provider != "claude" { made.body = apply_rules(Desk.settings().requests.payload, made.body, seat.provider, job, send.model) }
-    let mine = if job.kind is .Search { search_made(job, send, seat, token) } else { move made }
+    if job.kind is .Search { return carry(job, send, mut run, k, seat, search_made(job, send, seat, token), mut out, plan, mut note) }
+    let mine = make(job, send, seat, token, if plan.has_payload { .Some(Desk.settings().requests.payload) } else { .None }) catch { e => return failed(e) }
+    if plan.has_payload && seat.provider != "claude" { mine.body = apply_rules(Desk.settings().requests.payload, mine.body, seat.provider, job, send.model) }
     let t: u64 = 0
     loop {
         t += 1
@@ -566,6 +572,7 @@ priv fn carry(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keep
     let headers = up.headers()
     if status < 200 || status > 299 {
         let body = match read_all(up, job, mut out, plan, mut told) { .All(b) => b.clone(), .Gone => { out.cut(); return left() }, .Cut { code: QUIET, .. } => return failed(went_quiet(false)), .Cut { had, .. } => had.clone() }
+        if job.kind is .Search { return failed(router.failure.Failure { status, text: upstream.without_secrets(upstream.text_of(body)) }) }
         made.recalled.refused(status, upstream.text_of(body))
         return failed(read_refusal(seat.provider, status, headers, body, gateway.seam.now_ns()))
     }

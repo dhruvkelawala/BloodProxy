@@ -344,6 +344,14 @@ def far_off_codex_reset(p):
     account = json.loads(page["body"])["files"][0]
     dates = [account["next_retry_after"], *(c["retry_at"] for c in account["cooldowns"])]
     return [{"status": [status, page["status"], [date[:10] for date in dates]]}]
+def codex_search_failure_leaves_responses_alone(p):
+    def search(): return p.call("POST", "/v1/alpha/search", {"model": "gpt-6.1-sol", "query": "example"})
+    out = [codex(p), search(), codex(p), search()]
+    saw(out[0]["status"] == 200 and out[1]["status"] == 404, "a missing search endpoint on a working model")
+    searches = sum(s["path"].endswith("/alpha/search") for s in p.world.seen)
+    # A 404 on Responses itself still takes that model out of service.
+    p.world.push(CODEX, ("status", 404, {"error": {"message": "model unavailable"}}))
+    return out + [{"status": searches}, codex(p), codex(p), codex(p, model="gpt-6.2-sol")]
 @scene()
 def claude_trouble(p):
     out = []
