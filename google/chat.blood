@@ -187,6 +187,19 @@ priv struct Call { given: str, id: str, name: str }
 /// then whatever is left over, in order.
 priv fn answers(calls: Vec<Call>, messages: Vec<google.json.J>, start: u64) -> Vec<Option<u64>> {
     let found = Vec.filled(calls.len(), Option<u64>.None)
+    if calls.len() == 1 {
+        // A single call needs no queues. A later exact id beats an
+        // earlier anonymous answer, unless the call itself is anonymous.
+        for i in start..messages.len() {
+            let role = messages[i].str_at("role")
+            if role == "assistant" { break }
+            if role != "tool" { continue }
+            let id = messages[i].str_at("tool_call_id")
+            if calls[0].given == "" || (id.trim() != "" && id == calls[0].given) { found[0] = .Some(i); break }
+            if id.trim() == "" && found[0] is .None { found[0] = .Some(i) }
+        }
+        return found
+    }
     let by_id = google.Positions {}
     let used = Vec.filled(calls.len(), false)
     for k in 0..calls.len() { if calls[k].given != "" { by_id.add(calls[k].given, k) } }
@@ -521,11 +534,14 @@ pub fn keep(answer: google.json.J) -> Vec<Kept> {
 pub fn give_back(mut env: google.json.J, kept: Vec<Kept>) {
     let .Some(r) = env.find("request") else { return }
     let .Some(c) = env.items[r].find("contents") else { return }
+    // The last signature for a cleaned id wins.
+    let by_id: Map<str, u64> = Map.new()
+    for i in 0..kept.len() { by_id.insert(clean_id(kept[i].call), i) }
     for t in 0..env.items[r].items[c].items.len() {
         let .Some(p) = env.items[r].items[c].items[t].find("parts") else { continue }
         for n in 0..env.items[r].items[c].items[t].items[p].items.len() {
             let id = env.items[r].items[c].items[t].items[p].items[n].str_at("functionCall.id")
-            for k in kept { if id != "" && clean_id(k.call) == id { env.items[r].items[c].items[t].items[p].items[n].put("thoughtSignature", google.json.text(k.signature)) } }
+            if id != "" && by_id.lookup(id) is .Some(i) { env.items[r].items[c].items[t].items[p].items[n].put("thoughtSignature", google.json.text(kept[i].signature)) }
         }
     }
 }
