@@ -72,6 +72,8 @@ pub struct Plan {
     pub example_keys: bool = false
     pub debug: bool = false
     pub switch_project: bool = false
+    /// Conversations stay on their account.
+    pub sticky: bool = true
 }
 
 pub struct Usage { pub input: i64 = 0, pub output: i64 = 0, pub cached: i64 = 0, pub reasoning: i64 = 0 }
@@ -166,6 +168,8 @@ pub shareable service Desk {
     fn no_token(id: str, turn: u64, trouble: str, why: router.failure.Failure, now: i64)
     /// Tells the router that this request goes out with a token of these, if the account still has them.
     fn sends(mut run: router.Run, id: str, marks: Marks)
+    /// How many failures to keep on their own, and whether usage is recorded: what the log of a request goes by.
+    fn records() -> (i64, bool)
     /// Every model on offer, from every account that is on.
     fn offered() -> Vec<upstream.Served>
 
@@ -174,7 +178,8 @@ pub shareable service Desk {
     /// The provider's own name for a model that this account offers under its prefix or an alias.
     fn real_name(id: str, model: str) -> str
     /// Starts a request. When it can be sent at once, the seat of the account it goes to comes along.
-    fn begin(move ask: router.Ask, now: i64) -> (router.Run, router.Step, Option<Seat>)
+    /// `sticky` is the plan's.
+    fn begin(move ask: router.Ask, sticky: bool, now: i64) -> (router.Run, router.Step, Option<Seat>)
     /// How a try went on the account that was `who` when it began. It's counted there, but not for a login that has
     /// taken that one's place since. `asked` says that the provider answered, and not this proxy by itself.
     fn report(mut run: router.Run, r: router.Report, who: Option<Seat>, asked: bool, now: i64) -> router.Step
@@ -247,7 +252,7 @@ priv fn plan_of(s: settings.Settings) -> Plan {
         keepalive_s: s.requests.stream_keepalive_seconds, nonstream_keepalive_s: s.requests.nonstream_keepalive_seconds, before_first: s.requests.keepalive_before_first_token,
         passthrough: s.requests.passthrough_headers, compress: s.server.compress_responses, compress_min: s.server.compress_min_bytes.to_u64(),
         max_body: if s.server.max_request_body_bytes > 0 { s.server.max_request_body_bytes.to_u64() } else { 0 }, trusted: s.server.trusted_proxies.clone(), drain_s: s.server.shutdown_timeout_seconds,
-        has_payload: p.defaults.len() + p.default_raw.len() + p.overrides.len() + p.override_raw.len() + p.filters.len() + p.replacements.len() > 0, example_keys: example, debug: s.observability.debug, switch_project: s.routing.switch_project,
+        has_payload: p.defaults.len() + p.default_raw.len() + p.overrides.len() + p.override_raw.len() + p.filters.len() + p.replacements.len() > 0, example_keys: example, debug: s.observability.debug, switch_project: s.routing.switch_project, sticky: s.routing.session_affinity,
     }
 }
 
@@ -328,6 +333,7 @@ priv fn offered_by(b: Book) -> Vec<upstream.Served> {
     out
 }
 
+priv fn real_name_in(b: Book, id: str, model: str) -> str { match b.router.accounts.find_index({ a => a.id == id }) { .Some(i) => router.upstream(b.router.accounts[i], model).upstream, .None => model.clone() } }
 priv fn live_of(b: Book, id: str) -> dashboard.Live {
     match b.router.accounts.find_index({ a => a.id == id }) { .Some(i) => gateway.seam.live(b.router.accounts[i], b.tallies.lookup(id) ?? Tally {}), .None => dashboard.Live {} }
 }
@@ -430,36 +436,44 @@ priv fn take_notes(mut r: Rest) -> (bool, bool) { let out = (r.accounts_changed,
 
 priv fn new_site(file: Vec<u8>, s: settings.Settings, ca: str) -> Site { let plan = plan_of(s); plan.ca = ca.clone(); Site { plan, settings: s.clone(), access: s.access(), file: file.clone() } }
 
-priv fn shared_site(file: Vec<u8>, s: settings.Settings, ca: str) -> std.sync.Shared<std.sync.Mutex<Site>> { std.sync.Shared.new_mutex<Site>(new_site(file, s, ca)) }
+/// The config in force. The lock guards which one that is, and nobody holds it while reading: each request asks some five
+/// things of a config that changes once a day, and a new one takes the old one's place as a whole.
+priv fn shared_site(file: Vec<u8>, s: settings.Settings, ca: str) -> std.sync.Shared<std.sync.Mutex<std.sync.Shared<Site>>> { std.sync.Shared.new_mutex<std.sync.Shared<Site>>(std.sync.Shared.new<Site>(new_site(file, s, ca))) }
+priv fn observability_of(site: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Site>>>) -> settings.Observability { let c = in_force_now(site); defer std.sync.Shared.release(move c); c.with({ s => s.settings.observability.clone() }) }
+priv fn close_site(move site: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Site>>>) { std.sync.Shared.release_mutex_with<std.sync.Shared<Site>>(move site, { move last: std.sync.Shared<Site> => std.sync.Shared.release(move last) }) }
+priv fn in_force_now(site: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Site>>>) -> std.sync.Shared<Site> { site.with_mutex({ mut s => s.share() }) }
 priv fn shared_book(s: settings.Settings) -> std.sync.Shared<std.sync.Mutex<Book>> { std.sync.Shared.new_mutex<Book>(Book { router: new_router(s), seats: [], tallies: Map.new(), affinity: affinity_of(s) }) }
 priv fn shared_rest() -> std.sync.Shared<std.sync.Mutex<Rest>> { std.sync.Shared.new_mutex<Rest>(Rest {}) }
 
 priv fn shared_memory() -> std.sync.Shared<std.sync.Mutex<upstream.Memory>> { std.sync.Shared.new_mutex<upstream.Memory>(upstream.Memory.new(upstream.Limits {})) }
 
 pub layer Desk.Live(file: Vec<u8>, first: settings.Settings, ca: str): Desk {
-    let site: std.sync.Shared<std.sync.Mutex<Site>> = shared_site(file, first, ca)
+    let site: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Site>>> = shared_site(file, first, ca)
+    defer close_site(move site)
     let book: std.sync.Shared<std.sync.Mutex<Book>> = shared_book(first)
     let rest: std.sync.Shared<std.sync.Mutex<Rest>> = shared_rest()
     let memory: std.sync.Shared<std.sync.Mutex<upstream.Memory>> = shared_memory()
 
-    fn plan() -> Plan { site.with_mutex({ mut s => s.plan.clone() }) }
-    fn settings() -> settings.Settings { site.with_mutex({ mut s => s.settings.clone() }) }
+    fn plan() -> Plan { let c = in_force_now(site); defer std.sync.Shared.release(move c); c.with({ s => s.plan.clone() }) }
+    fn settings() -> settings.Settings { let c = in_force_now(site); defer std.sync.Shared.release(move c); c.with({ s => s.settings.clone() }) }
     fn first_settings() -> settings.Settings { first.clone() }
-    fn admit(c: settings.Credentials) -> Result<Option<settings.Client>, settings.Denied> { site.with_mutex({ mut s => try s.access.authenticate(c) }) }
-    fn stale(b: settings.Binding) -> bool { site.with_mutex({ mut s => changed_since(s.settings, b) }) }
+    fn records() -> (i64, bool) { let c = in_force_now(site); defer std.sync.Shared.release(move c); c.with({ s => (s.settings.observability.error_logs_max_files, s.settings.observability.usage_statistics) }) }
+    fn admit(c: settings.Credentials) -> Result<Option<settings.Client>, settings.Denied> { let now = in_force_now(site); defer std.sync.Shared.release(move now); now.with({ s => try s.access.authenticate(c) }) }
+    fn stale(b: settings.Binding) -> bool { let c = in_force_now(site); defer std.sync.Shared.release(move c); c.with({ s => changed_since(s.settings, b) }) }
     fn use_settings(file: Vec<u8>, s: settings.Settings, now: i64) {
         // One lock inside the other, so that two configs at once can't leave half of each in force.
         site.with_mutex({ mut x =>
             let next = new_site(file, s, ca)
-            next.turn = x.turn + 1
+            let (turn, id, shown): (u64, str, str) = x.with({ old => (old.turn, old.settings.server.id.clone(), old.plan.server_id.clone()) })
+            next.turn = turn + 1
             // A file that couldn't be given an id keeps the one this run made up.
-            if next.settings.server.id == "" { next.settings.server.id = x.settings.server.id.clone(); next.plan.server_id = x.plan.server_id.clone() }
-            x = next
+            if next.settings.server.id == "" { next.settings.server.id = id; next.plan.server_id = shown }
+            std.sync.Shared.release(move std.mem.replace(mut x, std.sync.Shared.new<Site>(next)))
             book.with_mutex({ mut b => use_config(mut b, s, now) })
         })
     }
-    fn in_force(file: Vec<u8>) -> bool { site.with_mutex({ mut s => s.file == file }) }
-    fn config_turn() -> u64 { site.with_mutex({ mut s => s.turn }) }
+    fn in_force(file: Vec<u8>) -> bool { let c = in_force_now(site); defer std.sync.Shared.release(move c); c.with({ s => s.file == file }) }
+    fn config_turn() -> u64 { let c = in_force_now(site); defer std.sync.Shared.release(move c); c.with({ s => s.turn }) }
 
     fn seat(id: str) -> Option<Seat> { book.with_mutex({ mut b => match b.at(id) { .Some(i) => Option<Seat>.Some(b.seats[i].clone()), .None => Option<Seat>.None } }) }
     fn seats() -> Vec<Seat> { book.with_mutex({ mut b => b.seats.clone() }) }
@@ -473,10 +487,10 @@ pub layer Desk.Live(file: Vec<u8>, first: settings.Settings, ca: str): Desk {
     fn offered() -> Vec<upstream.Served> { book.with_mutex({ mut b => offered_by(b) }) }
 
     fn providers(model: str) -> Vec<str> { book.with_mutex({ mut b => b.router.providers(model) }) }
-    fn real_name(id: str, model: str) -> str { book.with_mutex({ mut b => match b.router.accounts.find_index({ a => a.id == id }) { .Some(i) => router.upstream(b.router.accounts[i], model).upstream, .None => model.clone() } }) }
-    fn begin(move ask: router.Ask, now: i64) -> (router.Run, router.Step, Option<Seat>) {
+    fn real_name(id: str, model: str) -> str { book.with_mutex({ mut b => real_name_in(b, id, model) }) }
+    fn begin(move ask: router.Ask, sticky: bool, now: i64) -> (router.Run, router.Step, Option<Seat>) {
         // The request is read while others are served, and only then does it take the book.
-        let run = router.read(move ask, site.with_mutex({ mut s => s.settings.routing.session_affinity }))
+        let run = router.read(move ask, sticky)
         let who: Option<Seat> = .None
         let step = book.with_mutex({ mut b => start_in(mut b, mut run, mut who, now) })
         (run, step, who)
@@ -511,13 +525,13 @@ pub layer Desk.Live(file: Vec<u8>, first: settings.Settings, ca: str): Desk {
     fn enter(id: str, provider: str, now_ms: i64) { rest.with_mutex({ mut r => r.flying.push(Flying { id: id.clone(), provider: provider.clone(), since_ms: now_ms }) }) }
     fn leave(id: str) { rest.with_mutex({ mut r => r.flying.retain({ f => f.id != id }) }) }
     fn in_flight() -> dashboard.InFlight { rest.with_mutex({ mut r => flying(r) }) }
-    fn put_usage(record: str, now_s: i64) { let o = site.with_mutex({ mut s => s.settings.observability.clone() }); rest.with_mutex({ mut r => put_use(mut r, record, o, now_s) }) }
-    fn take_usage(most: i64, now_s: i64) -> Vec<str> { let o = site.with_mutex({ mut s => s.settings.observability.clone() }); rest.with_mutex({ mut r => take_use(mut r, most, o, now_s) }) }
+    fn put_usage(record: str, now_s: i64) { let o = observability_of(site); rest.with_mutex({ mut r => put_use(mut r, record, o, now_s) }) }
+    fn take_usage(most: i64, now_s: i64) -> Vec<str> { let o = observability_of(site); rest.with_mutex({ mut r => take_use(mut r, most, o, now_s) }) }
 
     fn catalog(id: str) -> Option<google.Catalog> { rest.with_mutex({ mut r => catalog_in(r, id) }) }
     fn set_catalog(id: str, c: Option<google.Catalog>, now_ms: i64) { rest.with_mutex({ mut r => put_catalog(mut r, id, c, now_ms) }) }
     fn catalog_due(id: str, now_ms: i64) -> bool { rest.with_mutex({ mut r => due_catalog(r, id, now_ms) }) }
-    fn remember(id: str, signatures: Vec<str>, calls: Vec<(str, str)>) { rest.with_mutex({ mut r => remember_in(mut r, id, signatures, calls) }) }
+    fn remember(id: str, signatures: Vec<str>, calls: Vec<(str, str)>) { if signatures.is_empty() && calls.is_empty() { return }; rest.with_mutex({ mut r => remember_in(mut r, id, signatures, calls) }) }
     fn foreign(id: str, signatures: Vec<str>) -> Vec<str> { rest.with_mutex({ mut r => foreign_in(r, id, signatures) }) }
     fn signature_of(call: str) -> Option<str> { rest.with_mutex({ mut r => r.calls.get(call) }) }
 
