@@ -293,10 +293,10 @@ pub struct Saved {
 
 /// Saves a finished sign-in. It replaces the file of the same account and keeps the owner's settings from
 /// it, including being turned off. A file that isn't a usable account is left alone, and the sign-in goes
-/// under another name beside it. `targeted` says that the owner named the file, which is how an old Antigravity one that
-/// doesn't say whose it is can be signed in to again.
-pub fn Folder.save_login(f: Folder, fresh: Account, targeted: bool = false) -> Saved needs { std.sys.Fs, Wire } fails { LoginError } {
-    f.put_login(fresh, .None, targeted)? ?? fail .Disk("somebody else has signed in")
+/// under another name beside it. `seen` is for one whose file the owner named: the `login_key` of what that file held then.
+/// It's how an old Antigravity file that doesn't say whose it is can be signed in to again.
+pub fn Folder.save_login(f: Folder, fresh: Account, seen: str = "") -> Saved needs { std.sys.Fs, Wire } fails { LoginError } {
+    f.put_login(fresh, .None, seen)? ?? fail .Disk("somebody else has signed in")
 }
 
 /// What tells one sign-in in a file from another.
@@ -342,8 +342,8 @@ pub fn Folder.logins(f: Folder, p: Provider) -> Before needs { std.sys.Fs } {
 
 /// The same for a sign-in that had to wait since the folder held the sign-ins in `before`. `.None` when somebody has
 /// signed in to the account since: theirs is the newer one, and stays.
-pub fn Folder.put_login(f: Folder, fresh: Account, before: Option<Before>, targeted: bool = false) -> Option<Saved> needs { std.sys.Fs, Wire } fails { LoginError } {
-    match f.place_login(fresh, before, true, targeted)? { .Saved(s) => .Some(s.clone()), _ => .None }
+pub fn Folder.put_login(f: Folder, fresh: Account, before: Option<Before>, seen: str = "") -> Option<Saved> needs { std.sys.Fs, Wire } fails { LoginError } {
+    match f.place_login(fresh, before, true, seen)? { .Saved(s) => .Some(s.clone()), _ => .None }
 }
 
 enum Placed {
@@ -354,17 +354,16 @@ enum Placed {
     Busy,
 }
 /// The same, and without `waits` it doesn't wait for an account that somebody has.
-fn Folder.place_login(f: Folder, fresh: Account, before: Option<Before>, waits: bool, targeted: bool = false) -> Placed needs { std.sys.Fs, Wire } fails { LoginError } {
+fn Folder.place_login(f: Folder, fresh: Account, before: Option<Before>, waits: bool, seen: str = "") -> Placed needs { std.sys.Fs, Wire } fails { LoginError } {
     make_private_dir(f.dir) catch { std.sys.IoError { .. } => fail .Disk("the auth folder can't be made") }
     let found = f.scan() catch { std.sys.IoError { .. } => fail .Disk("the auth folder can't be read") }
     let a = fresh.clone()
     let blocked: Option<BadFile> = .None
     let old: Option<Account> = .None
     if a.provider is .Antigravity {
-        if targeted {
+        if seen != "" {
             if found.accounts.find_index({ x => std.text.eq_ignore_ascii_case(x.id, a.id) }) is .Some(i) {
-                let known = match before { .Some(b) => b.sure, .None => true }
-                if !is_meant(found.accounts[i], a, known) { fail .WrongTarget("the file belongs to another account") }
+                if !is_meant(found.accounts[i], a, seen) { fail .WrongTarget("the file belongs to another account") }
                 old = .Some(found.accounts[i].clone())
                 a.id = found.accounts[i].id.clone()
             } else if found.bad.any({ b => std.text.eq_ignore_ascii_case(b.id, a.id) }) { fail .WrongTarget("the file isn't a usable account") }
@@ -403,14 +402,14 @@ fn Folder.place_login(f: Folder, fresh: Account, before: Option<Before>, waits: 
     .Saved(Saved { account: a, in_the_way: blocked, leftover })
 }
 
-/// Whether the Antigravity file that the owner named can be this sign-in's. Since they named it, the accounts may have moved
-/// to a folder that has somebody else's under that name. A file that says nothing of its owner is only taken when it's
-/// `known` to be the one they saw.
-priv fn is_meant(there: Account, a: Account, known: bool) -> bool {
+/// Whether the Antigravity file that the owner named can be this sign-in's. Since they named it, somebody else's may have
+/// come under that name, or the accounts have moved to a folder that has one. A file that says nothing of its owner is only
+/// taken when it still holds the login that they saw: Google's refresh token stays the same for as long as a login lasts.
+priv fn is_meant(there: Account, a: Account, seen: str) -> bool {
     let (its, email) = (field(there.doc, BINDING), google.clean_email(field(there.doc, "email")))
     if !(there.provider is .Antigravity) { return false }
     if its != "" { return its == field(a.doc, BINDING) }
-    if email == "" { known } else { std.text.eq_ignore_ascii_case(email, google.clean_email(field(a.doc, "email"))) }
+    if email == "" { login_key(there) == seen } else { std.text.eq_ignore_ascii_case(email, google.clean_email(field(a.doc, "email"))) }
 }
 
 /// Writes the sign-in over the file as it is now, provided that's still the account it was a moment ago.
@@ -432,7 +431,7 @@ priv fn merge_login(there: Option<str>, a: Account, old: Option<Account>, predec
         .Some(text) => {
             let .Some(now) = parse_doc(text) else { return .Err("the account file was damaged meanwhile") }
             if Provider.from_text(field(now, "type")) != .Some(a.provider) { return .Err("the file was given to another provider meanwhile") }
-            if old is .Some(o) { if field(now, BINDING) != field(o.doc, BINDING) { return .Err("the account file changed meanwhile") } } else if a.provider is .Antigravity { return .Err("the account file appeared meanwhile") }
+            if old is .Some(o) { if !is_unchanged(o.doc, now, a.provider) { return .Err("the account file changed meanwhile") } } else if a.provider is .Antigravity { return .Err("the account file appeared meanwhile") }
             canonical_keys(mut now)
             keep_settings(mut doc, now, a.provider)
         },
@@ -441,6 +440,12 @@ priv fn merge_login(there: Option<str>, a: Account, old: Option<Account>, predec
     if a.provider is .Antigravity && field(doc, "paid_tier") == "" { drop_key(mut doc, "paid_tier") }
     if !has_key(doc, "disabled") { put(mut doc, "disabled", flag_value(false)) }
     .Ok(doc)
+}
+
+/// Whether a file still holds the login that it held when it was found to be this account's. An Antigravity file without
+/// Google's mark can be told from another one only by its token.
+priv fn is_unchanged(was: std.json.Value, now: std.json.Value, p: Provider) -> bool {
+    field(now, BINDING) == field(was, BINDING) && (!(p is .Antigravity) || field(now, BINDING) != "" || mark_of(now, p) == mark_of(was, p))
 }
 
 /// An earlier file of the same Claude account, named before its organization or account was known.
