@@ -57,7 +57,8 @@ pub fn new_id() -> str needs { std.sys.Random } { let u = std.Uuid.v4() catch { 
 
 /// How one try ended. `left` is a client that has gone, or a proxy that is closing: nothing more to do.
 /// `last` is a failure after which the same account isn't asked again, however passing it looks.
-struct Tried { report: router.Report = router.Report {}, left: bool = false, last: bool = false }
+/// `step` is what the router said, if it has been told already.
+struct Tried { report: router.Report = router.Report {}, left: bool = false, last: bool = false, step: Option<router.Step> = .None }
 priv fn failed(f: router.failure.Failure, begun: bool = false) -> Tried { Tried { report: router.Report { failure: .Some(f.clone()), begun } } }
 priv fn left() -> Tried { Tried { left: true } }
 
@@ -136,10 +137,7 @@ pub fn serve_turn(job: Job, offered: Vec<str>, mut out: Out, k: accounts.Keeper,
                 let who = if first is .Some(_) { std.mem.take(mut first) } else { Desk.lean_seat(send.account) }
                 let t = match who { .Some(s) => attempt(job, send, s, mut run, mut out, plan, k, mut note, mut sent), .None => failed(router.failure.Failure { text: "the account was removed", sent: false }) }
                 if t.left { note.why = who_left(); return }
-                let now = gateway.seam.now_ns()
-                mind_profile(job, mut run)
-                step = Desk.report(mut run, t.report, who, !(job.kind is .Count && send.provider == "codex"), now)
-                settle_file(k, send.account)
+                step = match t.step { .Some(s) => s.clone(), .None => tell_router(job, mut run, who, t.report, k) }
                 if t.report.failure is .Some(f) {
                     Log.say("debug", job.id, "try on ${send.account} failed: status ${f.status}")
                     // The client has part of this answer and its ending already.
@@ -162,6 +160,15 @@ pub fn serve_turn(job: Job, offered: Vec<str>, mut out: Out, k: accounts.Keeper,
             .Fail { refusal } => return write_refusal(job, mut out, plan, refusal, mut note),
         }
     }
+}
+
+/// Writes down how a try went. The client may ask again the moment it has the end of an answer, and must then find the
+/// account resting, or its conversation bound: so this comes before the end is sent.
+priv fn tell_router(job: Job, mut run: router.Run, who: Option<Seat>, r: router.Report, k: accounts.Keeper) -> router.Step needs { Around } {
+    mind_profile(job, mut run)
+    let step = Desk.report(mut run, r, who, !(job.kind is .Count && who is .Some(w) && w.provider == "codex"), gateway.seam.now_ns())
+    if who is .Some(w) { settle_file(k, w.id) }
+    step
 }
 
 /// Tells the request whether the client's profile has changed since it was let in, which ends it before it goes
@@ -519,7 +526,7 @@ priv fn attempt(job: Job, send: router.Send, seat: Seat, mut run: router.Run, mu
     let t: u64 = 0
     loop {
         t += 1
-        let r = carry(job, send, k, seat, mine, mut out, plan, mut note)
+        let r = carry(job, send, mut run, k, seat, mine, mut out, plan, mut note)
         if r.left || r.last || r.report.begun || seat.provider != "antigravity" || t >= google.errors.MOST_TRIES { return r }
         // Google often fails for a moment. The same account may ask again.
         let again = match r.report.failure { .Some(f) => hiccup(f), .None => Option<i64>.None }
@@ -543,7 +550,7 @@ priv fn count_here(job: Job, send: router.Send, mut out: Out) -> Tried needs { A
 }
 
 /// Sends a request that is made and brings its answer to the client.
-priv fn carry(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made: Made, mut out: Out, plan: Plan, mut note: Note) -> Tried needs { Around } {
+priv fn carry(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, seat: Seat, made: Made, mut out: Out, plan: Plan, mut note: Note) -> Tried needs { Around } {
     let told = std.sys.Clock.now()
     // The body is sent from where it lies. `made` is only lent to this function, so nobody can change or take its
     // body before `up` is closed, which is at every way out of here.
@@ -563,7 +570,7 @@ priv fn carry(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made:
         return failed(read_refusal(seat.provider, status, headers, body, gateway.seam.now_ns()))
     }
     note.first_ns = gateway.seam.now_ns()
-    if job.stream { return stream(job, send, k, seat, made, up, headers, mut out, plan, mut note, mut told) }
+    if job.stream { return stream(job, send, mut run, k, seat, made, up, headers, mut out, plan, mut note, mut told) }
     let body: Vec<u8> = []
     match read_all(up, job, mut out, plan, mut told) {
         .All(b) => body = b.clone(),
@@ -577,11 +584,11 @@ priv fn carry(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made:
             if !ended { return failed(router.failure.Failure { text: wire_words(code, true, up.error()), headers: gateway.seam.to_router(headers), inside: true }) }
         },
     }
-    whole(job, send, k, seat, made, headers, body, mut out, plan, mut note, mut told)
+    whole(job, send, mut run, k, seat, made, headers, body, mut out, plan, mut note, mut told)
 }
 
 /// Turns a whole answer into the client's.
-priv fn whole(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made: Made, headers: Vec<(str, str)>, given: Vec<u8>, mut out: Out, plan: Plan, mut note: Note, mut told: u64) -> Tried needs { Around } {
+priv fn whole(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, seat: Seat, made: Made, headers: Vec<(str, str)>, given: Vec<u8>, mut out: Out, plan: Plan, mut note: Note, mut told: u64) -> Tried needs { Around } {
     let now = gateway.seam.now_ns()
     let s = gateway.seam.seconds(now)
     let body = given.clone()
@@ -634,10 +641,11 @@ priv fn whole(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made:
     if job.legacy { done = std.bytes.of_str(to_completion(upstream.text_of(done))) }
     let h: Vec<(str, str)> = [("Content-Type", "application/json")]
     for x in passed(plan, headers) { if !std.text.eq_ignore_ascii_case(x.0, "content-type") { h.push((x.0.clone(), x.1.clone())) } }
-    settle_file(k, seat.id)
+    let t = Tried { report: router.Report { ran_as: ran } }
+    t.step = .Some(tell_router(job, mut run, .Some(seat.lean()), t.report, k))
     out.whole(200, h, done)
     if out.gone { return left() }
-    Tried { report: router.Report { ran_as: ran } }
+    t
 }
 
 /// What was wrong with an answer that came with status 200. An error Google put inside it is read like any
@@ -964,7 +972,7 @@ priv fn feed_end(mut flow: Flow, job: Job, headers: Vec<(str, str)>, shown: str,
 }
 
 /// Streams an answer to the client.
-fn stream(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made: Made, up: pipe.Upstream, headers: Vec<(str, str)>, mut out: Out, plan: Plan, mut note: Note, mut told: u64) -> Tried needs { Around } {
+fn stream(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, seat: Seat, made: Made, up: pipe.Upstream, headers: Vec<(str, str)>, mut out: Out, plan: Plan, mut note: Note, mut told: u64) -> Tried needs { Around } {
     let flow = if made.lane is .Google {
         Flow.of_google(if seat.provider == "gemini" { google.response.Relay.with_key(job.alt) } else { google.response.Relay.new(if job.kind is .Chat { .OpenAi } else { .Gemini }, made.names, job.alt, job.id) }, job.kind is .Chat)
     } else if made.lane is .Claude { Flow.of_claude(job.thread.is_some()) }
@@ -1030,13 +1038,22 @@ fn stream(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made: Mad
     if how is .Broke(QUIET) && google_failure is .Some(_) { google_failure = .Some(went_quiet(flow.started())) }
     if google_failure is .Some(f) { if flow.started() { text.push_str(if job.kind is .Chat { "data: ${upstream.openai_error(f.status.to_u16(), f.text)}\n\n" } else { google.api.error_frame(f.status.to_u16(), f.text, job.alt) }) } }
     let begun = flow.started()
+    let t = outcome(job, seat, made, headers, flow, how, broke, google_failure, legs, now)
     if begun {
         last.push_bytes(text)
-        settle_file(k, seat.id)
+        t.step = .Some(tell_router(job, mut run, .Some(seat.lean()), t.report, k))
         give_last(job, headers, send.shown, last, mut out, plan)
     } else if last.len() > 0 { if !give(job, headers, send.shown, last, mut out, plan) { return left() } }
     if over && !(flow.lane is .Google) { finish_reading(up) }
     if begun && out.gone { return left() }
+    // An answer that said nothing at all, and nothing went wrong: Google may send none.
+    if !begun && t.report.failure is .None { let _ = out.open(200, stream_headers(job, passed(plan, headers)), [], true) }
+    t
+}
+
+/// What a streamed answer that is over says about its account, and what is remembered of it for the next request.
+priv fn outcome(job: Job, seat: Seat, made: Made, headers: Vec<(str, str)>, flow: Flow, how: Ending, broke: Option<str>, google_failure: Option<router.failure.Failure>, legs: u64, now: i64) -> Tried needs { Desk, std.sys.Random } {
+    let begun = flow.started()
     Desk.remember(seat.id, flow.signatures(), flow.kept())
     if flow.continuation() != "" && job.kind is .Gemini { Desk.own_continuation(job.scope, flow.continuation(), seat.id, now) }
     // Go asks for a later part again itself, and never for the ones the client may have seen.
@@ -1049,8 +1066,7 @@ fn stream(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made: Mad
         return failed(r, begun)
     }
     if flow.message_id() != "" && job.thread.is_some() { Desk.own_thread(job.scope, flow.message_id(), seat.id, now) }
-    // An answer that said nothing at all, and nothing went wrong: Google may send none.
-    if !begun { if broke is .Some(w) { return failed(router.failure.Failure { text: w.clone(), headers: gateway.seam.to_router(headers), inside: true }) }; let _ = out.open(200, stream_headers(job, passed(plan, headers)), [], true) }
+    if !begun { if broke is .Some(w) { return failed(router.failure.Failure { text: w.clone(), headers: gateway.seam.to_router(headers), inside: true }) } }
     Tried { report: router.Report { ran_as: made.ran_as.clone() } }
 }
 
