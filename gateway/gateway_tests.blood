@@ -626,3 +626,39 @@ test "a prefix doesn't make a Codex image model a text model" {
     }
     assert hidden > 0
 }
+
+test "a malformed Gemini tool call doesn't cool the model down, and retries when a round is left" {
+    provide { std.sys.Random.Live } {
+        let now = 1_790_000_000_000_000_000
+        let malformed = std.bytes.of_str("{\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[]},\"finishReason\":\"MALFORMED_FUNCTION_CALL\"}]}}")
+        let .Err(b) = (try google.response.answer(malformed, .Gemini, google.names.Names {}, "s", false)) else { assert false; return }
+        assert b.passing
+        let f = gateway.broken_google("antigravity", b, [], true, now)
+        assert f.status == 502 && f.code == router.fault.TRANSPORT
+        // With rounds: 0, the request fails with 502 and the very next request still gets the same account.
+        let r0 = router.new(router.Config { rounds: 0, longest_wait: 0 }, .RoundRobin, 3_600_000_000_000, "any", [], true)
+        r0.put(router.account.Account { id: "g.json", provider: "antigravity", offers: ["gemini-4-neon"] }, now)
+        let req = router.session.Request { body: std.bytes.of_str("{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}"), format: "gemini" }
+        let (run0, step0) = r0.begin(router.Ask { request: req.clone(), model: "gemini-4-neon", providers: ["antigravity"] }, now)
+        assert step0 is .Send { .. }
+        let end0 = r0.report(mut run0, router.Report { failure: .Some(f.clone()) }, now)
+        assert end0 is .Fail { refusal } && refusal.reply("gemini", 0, now).status == 502
+        assert !r0.accounts[0].unavailable && r0.accounts[0].status is .Active
+        let (_, again0) = r0.begin(router.Ask { request: req.clone(), model: "gemini-4-neon", providers: ["antigravity"] }, now)
+        assert again0 is .Send { send } && send.account == "g.json"
+        // With rounds: 1, the router retries the same account right away.
+        let r1 = router.new(router.Config { rounds: 1, longest_wait: 2_000_000_000 }, .RoundRobin, 3_600_000_000_000, "any", [], true)
+        r1.put(router.account.Account { id: "g.json", provider: "antigravity", offers: ["gemini-4-neon"] }, now)
+        let (run1, step1) = r1.begin(router.Ask { request: req.clone(), model: "gemini-4-neon", providers: ["antigravity"] }, now)
+        assert step1 is .Send { .. }
+        let retry1 = r1.report(mut run1, router.Report { failure: .Some(f) }, now)
+        assert retry1 is .Send { send } && send.account == "g.json"
+        // Same for a Gemini API key.
+        let key_mal = std.bytes.of_str("{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[]},\"finishReason\":\"MALFORMED_FUNCTION_CALL\"}]}")
+        let .Err(kb) = (try google.response.answer_with_key(key_mal)) else { assert false; return }
+        assert kb.passing && gateway.broken_google("gemini", kb, [], true, now).code == router.fault.TRANSPORT
+        // An empty whole body still cools down, as Go does.
+        let .Err(eb) = (try google.response.answer([], .Gemini, google.names.Names {}, "s", false)) else { assert false; return }
+        assert !eb.passing && gateway.broken_google("antigravity", eb, [], true, now).code == ""
+    }
+}

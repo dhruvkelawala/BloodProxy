@@ -1227,6 +1227,22 @@ def gemini_stream_as_json(p): return [p.call("POST", GEN + "streamGenerateConten
 @scene(logins=(("google-a", "antigravity"),))
 def gemini_wrapped_count_tokens(p):
     return [p.call("POST", GEN + "countTokens", {"generateContentRequest": {"model": "models/gemini-4-neon", **GEMINI}}, KEY)]
+@scene(logins=(("google-a", "antigravity"),), only=("client",), swap=(("request-retry: 1", "request-retry: 0"), ("max-retry-interval: 2", "max-retry-interval: 0")))
+def gemini_malformed_call_no_cooldown(p):
+    bad = {"response": {"candidates": [{"content": {"role": "model", "parts": []}, "finishReason": "MALFORMED_FUNCTION_CALL"}]}}
+    p.world.push_google(("status", 200, bad))
+    r1, r2 = p.call("POST", GEN + "generateContent", GEMINI, KEY), p.call("POST", GEN + "generateContent", GEMINI, KEY)
+    p.world.push_google(("raw", f"data: {json.dumps(bad)}\n\n".encode(), "text/event-stream"))
+    s1, s2 = p.call("POST", GEN + "streamGenerateContent?alt=sse", GEMINI, KEY), p.call("POST", GEN + "streamGenerateContent?alt=sse", GEMINI, KEY)
+    return [r1, r2, s1, s2]
+@scene(logins=(("google-a", "antigravity"),), only=("client",))
+def gemini_malformed_call_retries(p):
+    bad = {"response": {"candidates": [{"content": {"role": "model", "parts": []}, "finishReason": "MALFORMED_FUNCTION_CALL"}]}}
+    p.world.push_google(("status", 200, bad))
+    r1 = p.call("POST", GEN + "generateContent", GEMINI, KEY)
+    p.world.push_google(("raw", f"data: {json.dumps(bad)}\n\n".encode(), "text/event-stream"))
+    s1 = p.call("POST", GEN + "streamGenerateContent?alt=sse", GEMINI, KEY)
+    return [r1, s1]
 @scene(logins=(("codex-a", "codex"),), only=("client",), swap=(("oauth:", "observability:\n  usage:\n    usage-statistics-enabled: true\noauth:\n  model-alias:\n    codex:\n      - {name: gpt-6.1-sol, alias: my-codex, fork: true}"),))
 def usage_by_the_providers_name(p):
     codex(p, model="my-codex"); codex(p)
