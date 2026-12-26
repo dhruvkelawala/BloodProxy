@@ -119,6 +119,31 @@ def failover():
         assert any(m["slug"] == GPT and m["display_name"] == "Tomorrow" for m in menu())
 
 
+def at_once():
+    """A start knows the last lists before its first request, though nobody answers for the new ones."""
+    def setup(w):
+        w.catalogs[address(PRIMARY, GENERAL)] = json.dumps(MODELS).encode()
+        w.catalogs[address(PRIMARY, CLIENT)] = json.dumps({"models": [TEMPLATE]}).encode()
+    gate = threading.Event()
+    with proxy(logins=BOTH, before=setup) as p:
+        saved = [p.dir / "auth" / f for f in ("blood-models.state", "blood-codex-models.state")]
+        until(lambda: {CLAUDE, GPT} <= ids(p) and all(f.exists() for f in saved))
+        assert all(f.stat().st_mode & 0o777 == 0o600 for f in saved)
+        def again():
+            p.stop(); p.log.close(); p.start()
+        try:
+            p.world.hangs["models.json"] = gate
+            again()
+            assert {CLAUDE, GPT} <= ids(p) and "claude-opus-5-6" not in ids(p)
+            exact(p, CLAUDE)
+            # A list from another address, or one cut short, counts for nothing.
+            for text in ("https://example.com/models.json" + saved[0].read_text(), saved[0].read_text()[:40]):
+                saved[0].write_text(text)
+                again()
+                assert "claude-opus-5-6" in ids(p) and CLAUDE not in ids(p)
+        finally: gate.set()
+
+
 def unavailable():
     gate = threading.Event()
     def slow(w): w.hangs["/main/models.json"] = gate
@@ -176,6 +201,6 @@ def reachable():
 
 
 if __name__ == "__main__":
-    for check in (file_source, failover, unavailable, changed_source, reachable):
+    for check in (file_source, failover, at_once, unavailable, changed_source, reachable):
         check()
         print("ok", check.__name__)

@@ -88,16 +88,51 @@ priv fn definitions_from(data: [u8]) -> Option<upstream.Definitions> {
 
 priv enum Replacement { General(upstream.Definitions), Client(upstream.Templates) }
 
-priv fn replacement(s: Source, config: u64) -> Option<Replacement> needs { Desk, std.sys.Fs, pipe.Bridge, std.sys.Clock } {
+priv fn Source.read(s: Source, data: [u8]) -> Option<Replacement> {
+    if s.kind is .Templates { .Some(.Client(upstream.read_templates(data)?)) } else { .Some(.General(definitions_from(data)?)) }
+}
+
+/// What a list from the internet said last, under the address it was configured with. A start or an update goes by
+/// that until the list has come again, so that a model that was there a moment ago still is.
+priv fn Source.saved_at(s: Source, f: accounts.Folder) -> str { f.path(if s.kind is .Templates { "blood-codex-models.state" } else { "blood-models.state" }) }
+priv fn Source.is_remote(s: Source) -> bool { !s.embedded && !s.location.starts_with("/") }
+
+priv fn Source.keep(s: Source, f: accounts.Folder, data: Vec<u8>) needs { std.sys.Fs } {
+    let all = "${s.location}\n${upstream.text_of(data)}"
+    let path = s.saved_at(f)
+    let old: Option<str> = try std.sys.Fs.read_text(path)
+    if old is .Some(text) && text == all { return }
+    // Without it the next start knows only the lists it was built with, until it has fetched these again.
+    let _ = try accounts.write_private(path, all)
+}
+
+priv fn Source.saved(s: Source, f: accounts.Folder) -> Option<Replacement> needs { std.sys.Fs } {
+    let first = std.bytes.of_str("${s.location}\n")
+    let b = std.sys.Fs.read_regular_bounded(s.saved_at(f), upstream.CATALOG_LIMIT + first.len()) catch { std.sys.IoError { .. } => return .None }
+    let all = std.bytes.Bytes.into_vec(move b)
+    if all.len() < first.len() || all[..first.len()] != first { return .None }
+    s.read(all[first.len()..])
+}
+
+/// The lists as far as they're known without asking anybody. This comes before the first request.
+fn lists_at_start(k: accounts.Keeper, local: bool) needs { Desk, std.sys.Fs, pipe.Bridge, std.sys.Clock } {
+    let config = Desk.config_turn()
+    for kind in [ListKind.General, ListKind.Templates] {
+        let s = source_of(Desk.settings(), kind, local)
+        if s.embedded { continue }
+        let found = if s.is_remote() { s.saved(k.folder) } else { replacement(s, k.folder, config) }
+        if found is .Some(x) { let _ = put_in(k, x, Desk.next_read(), config) }
+    }
+}
+
+priv fn replacement(s: Source, f: accounts.Folder, config: u64) -> Option<Replacement> needs { Desk, std.sys.Fs, pipe.Bridge, std.sys.Clock } {
     if s.embedded {
         if s.kind is .Templates { return .Some(.Client(upstream.embedded_templates())) }
         return .Some(.General(upstream.embedded_definitions(GEMINI_MODELS, ANTIGRAVITY_MODELS)))
     }
     for url in s.addresses() {
         let .Some(data) = read_source(url, s.proxy, config) else { continue }
-        if s.kind is .Templates {
-            if upstream.read_templates(data) is .Some(t) { return .Some(.Client(t)) }
-        } else if definitions_from(data) is .Some(d) { return .Some(.General(d)) }
+        if s.read(data) is .Some(x) { if s.is_remote() { s.keep(f, data) }; return .Some(x) }
     }
     .None
 }
@@ -106,7 +141,10 @@ priv fn replacement(s: Source, config: u64) -> Option<Replacement> needs { Desk,
 /// reads can finish in either order, and an older answer never undoes a newer publication.
 fn refresh_source(k: accounts.Keeper, s: Source, config: u64) -> Option<bool> needs { Desk, std.sys.Fs, pipe.Bridge, std.sys.Clock } {
     let ticket = Desk.next_read()
-    let found = replacement(s, config)?
+    put_in(k, replacement(s, k.folder, config)?, ticket, config)
+}
+
+priv fn put_in(k: accounts.Keeper, found: Replacement, ticket: u64, config: u64) -> Option<bool> needs { Desk, std.sys.Fs, std.sys.Clock } {
     while Desk.config_turn() == config {
         let next = next_registry()
         let changed = false
