@@ -370,6 +370,11 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
     let workers = std.num.max(std.num.min(WORKERS, std.num.min(std.tasks.Tasks.width(), std.tasks.Tasks.carrier_limit()).saturating_sub(24)), 4)
     let bell = pipe.sockets.Bell.open() catch { std.os.Errno { .. } => return complain("cannot wake the lobby") }
     defer bell.close()
+    let bells = Bells.open() catch { std.os.Errno { .. } => return complain("cannot wake background workers") }
+    defer bells.close()
+    Front.install(bells)
+    pipe.Bridge.watch_fd(bells.watch.writer)
+    defer pipe.Bridge.watch_fd(-1)
     let line = Line.open(workers)
     line.bell = bell
     let door = listener.borrow().raw_fd()
@@ -391,7 +396,7 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
             1 => { nurse(k, .Claude, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
             2 => { nurse(k, .Codex, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
             3 => { nurse(k, .Antigravity, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
-            4 | 5 | 6 => { finish_sign_ins(d, k); let _ = ends.signers.fetch_add(1, .SeqCst); let _ = ends.keepers.fetch_add(1, .SeqCst) },
+            4 | 5 | 6 => { finish_sign_ins(d, k, bells.finish[i - 4]); let _ = ends.signers.fetch_add(1, .SeqCst); let _ = ends.keepers.fetch_add(1, .SeqCst) },
             7 => { lobby(door, line); let _ = ends.others.fetch_add(1, .SeqCst) },
             8 => { clerk(d, k); let _ = ends.others.fetch_add(1, .SeqCst) },
             9 => { list_models(k); let _ = ends.others.fetch_add(1, .SeqCst) },
@@ -400,6 +405,7 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
             12 | 13 => { watch_source(k, if i == 13 { .Templates } else { .General }, local_models); let _ = ends.others.fetch_add(1, .SeqCst) },
             14 => { Log.pump(); let _ = ends.others.fetch_add(1, .SeqCst) },
             15 => { Log.pump_reports(); let _ = ends.others.fetch_add(1, .SeqCst) },
+            16 => { maintenance(k, bells); let _ = ends.others.fetch_add(1, .SeqCst) },
             _ => { crew(std.num.min(CREW, workers - (i - PLACES) * CREW), (i - PLACES) * CREW, line, d, k); let _ = ends.crews.fetch_add(1, .SeqCst) },
         }
     }
@@ -407,9 +413,9 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
     0
 }
 /// The places in `serve_all` besides the crews', and how many of them the end does and doesn't wait for.
-const PLACES: u64 = 16
+const PLACES: u64 = 17
 const KEEPERS: u64 = 6
-const OTHERS: u64 = 9
+const OTHERS: u64 = 10
 /// Those of the keepers who finish sign-ins.
 const SIGNERS: u64 = 3
 
@@ -418,59 +424,64 @@ struct Ends { crews: std.sync.Atomic<u64>, keepers: std.sync.Atomic<u64>, signer
 
 /// Sign-ins under way, as far as nobody else has to be asked, and changes to take up.
 priv fn clerk(d: dashboard.Dashboard, k: accounts.Keeper) needs { Around, dashboard.Needs } {
-    while !Front.stopping() { let ms = d.mind(); take_up(k); std.sys.Clock.sleep(std.time.millis(std.num.clamp(ms, 5, 50))) }
+    let b = Front.bells()
+    while !Front.stopping() {
+        let ms = d.mind()
+        take_up(k)
+        b.wait(if ms == 500 { d.cleanup_in() } else { std.num.clamp(ms, 5, 50) }, b.clerk)
+    }
 }
 /// Trades codes for tokens. A code that has come when the end begins isn't taken up any more.
-priv fn finish_sign_ins(d: dashboard.Dashboard, k: accounts.Keeper) needs { Around, dashboard.Needs } {
-    while !Front.stopping() { if d.finish_next(k) { take_up(k) } else { std.sys.Clock.sleep(std.time.millis(50)) } }
+priv fn finish_sign_ins(d: dashboard.Dashboard, k: accounts.Keeper, wake: pipe.sockets.Bell) needs { Around, dashboard.Needs } {
+    let b = Front.bells()
+    while !Front.stopping() { if d.finish_next(k) { take_up(k) } else { b.wait(-1, wake) } }
 }
 /// Keeps the dashboard's page up to date.
 priv fn keep_page(d: dashboard.Dashboard) needs { Around, dashboard.Needs } {
+    let b = Front.bells()
     let next = accounts.steady_ms()
     while !Front.stopping() {
         if accounts.steady_ms() >= next { d.update_panel(); next = accounts.steady_ms() + 3 * accounts.HOUR }
-        std.sys.Clock.sleep(std.time.millis(200))
+        b.wait(std.num.max(0, next - accounts.steady_ms()), b.page)
     }
 }
 /// Keeps Google's model lists fresh.
 priv fn list_models(k: accounts.Keeper) needs { Around } {
+    let b = Front.bells()
     while !Front.stopping() {
         wake_google(k)
         if refresh_catalogs(k, false).answered > 0 { seat_everyone(k) }
-        std.sys.Clock.sleep(std.time.millis(200))
+        b.wait(next_catalog(k), b.google)
     }
 }
 /// Asks once a minute whether spent accounts have usage again.
 priv fn ask_for_news(k: accounts.Keeper) needs { Around } {
+    let b = Front.bells()
     let next = accounts.steady_ms()
     while !Front.stopping() {
         if accounts.steady_ms() >= next {
             next = accounts.steady_ms() + 60_000
             for id in Desk.due_checks(gateway.seam.now_ns()) { if !Front.stopping() { Desk.checked_one(usage_again(id, k), gateway.seam.now_ns()) } }
         }
-        pipe.Bridge.tidy()
-        std.sys.Clock.sleep(std.time.millis(200))
+        b.wait(std.num.max(0, next - accounts.steady_ms()), b.news)
     }
 }
 
 /// Keeps one provider's tokens fresh.
 priv fn nurse(k: accounts.Keeper, p: accounts.Provider, crews: u64, ends: Ends) needs { Around, std.tasks.Tasks } {
-    // Steady times, so that setting the clock back doesn't put everything off.
-    let next = accounts.steady_ms()
+    let b = Front.bells()
+    let wake = b.nurses[match p { .Claude => 0u64, .Codex => 1, .Antigravity => 2 }]
     let warned = false
-    let seen = k.reads()
     while !Front.stopping() {
-        // After a sign-in or an edit something may be due that wasn't a moment ago.
-        if accounts.steady_ms() >= next || k.reads() != seen {
-            seen = k.reads()
-            let wait = k.tend(.Some(p))
-            tell_tokens(k)
-            let homeless = k.only_here(.Some(p), true)
-            if homeless.len() > 0 && !warned { Log.say("error", "", "the disk won't take new tokens. They're kept in memory and saved when it does, so make room and don't stop the proxy: ${std.text.join(homeless, ", ")}") }
-            warned = homeless.len() > 0
-            next = accounts.steady_ms() + std.num.clamp(wait, 250, 5_000)
-        }
-        std.sys.Clock.sleep(std.time.millis(200))
+        let wait = k.tend(.Some(p))
+        // Respect even the tail of a disk retry. An account that's
+        // still due after tending it keeps the old 250 ms minimum.
+        let next = accounts.steady_ms() + if wait <= 0 { 250 } else { std.num.min(wait, 5_000) }
+        tell_tokens(k)
+        let homeless = k.only_here(.Some(p), true)
+        if homeless.len() > 0 && !warned { Log.say("error", "", "the disk won't take new tokens. They're kept in memory and saved when it does, so make room and don't stop the proxy: ${std.text.join(homeless, ", ")}") }
+        warned = homeless.len() > 0
+        b.wait(std.num.max(0, next - accounts.steady_ms()), wake)
     }
     // A token that only this process has dies with it, so the disk gets a few more chances. A request that is
     // still open may bring another one, and so may a sign-in.
@@ -582,12 +593,13 @@ pub fn ThreadFile.follow(mut f: ThreadFile) needs { Desk, std.sys.Fs, std.sys.Cl
 
 /// What's known of GPT's reasoning and Google's signatures, beside the accounts.
 const REPLAY_FILE: str = "blood-replay.state"
+const THREAD_FILE: str = "blood-threads.state"
 
 /// Puts everybody in the account folder to work, with what the last run there left in it: Google's model lists, limits
 /// and threads. Answers the files that the last two go in.
 priv fn take_seats(k: accounts.Keeper) -> (Cooldowns, ThreadFile) needs { Around } {
     let f = k.folder()
-    let (limits, notes) = (Cooldowns { path: f.path("blood-cooldowns.state") }, ThreadFile { path: f.path("blood-threads.state") })
+    let (limits, notes) = (Cooldowns { path: f.path("blood-cooldowns.state") }, ThreadFile { path: f.path(THREAD_FILE) })
     for a in k.all() { if a.provider is .Antigravity { if saved_catalog(a) is .Some(c) { Desk.set_catalog(a.id, .Some(c), 0) } } }
     seat_everyone(k)
     if Desk.settings().routing.save_cooldown_status { let old: Option<str> = try std.sys.Fs.read_text(limits.path); if old is .Some(text) { if !Desk.restore(text, gateway.seam.now_ns()) { Log.say("warn", "", "the saved cooldowns couldn't be read") } } }
@@ -625,6 +637,11 @@ pub fn parting(past: i64, done: bool, at_stake: bool) -> Parting {
 
 /// Follows the config and the account folder, and hears the signals until the very end.
 priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, first_limits: Cooldowns, first_notes: ThreadFile, start: Journal, crews: u64, ends: Ends, bell: pipe.sockets.Bell, life: i32) needs { Around, std.sys.ProcSys, Keeping } {
+    let b = Front.bells()
+    let files = FileEvents {}
+    files.follow(r.path, k.folder())
+    defer files.close()
+    let changed = false
     let told: u32 = 0
     let config = Follower {}
     let folder = look_at(k.folder().dir)
@@ -670,14 +687,15 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, first_limits
             }
         } else if Front.stopping() && end == 0 { end = now }
         // Until the last answer here is over, whoever serves now has to know at once what it teaches.
-        let _ = journal.follow()
+        let caught_up = journal.follow()
         if !Front.stopping() && !Front.leaving() { journal.prune(mut sweep, gateway.seam.seconds(gateway.seam.now_ns())) }
         notes.follow()
-        if Front.leaving() { notes.save() }
+        if Front.leaving() || life >= 0 { notes.save() }
         if Front.stopping() {
+            b.stop.ring()
             if now >= end { Front.end_all() }
             let how = parting(now - end, ends.crews.load(.SeqCst) == crews && ends.keepers.load(.SeqCst) == KEEPERS, k.at_stake() || d.at_stake() || (ends.keepers.load(.SeqCst) < KEEPERS && k.only_here().len() > 0))
-            if how is .Stay { std.sys.Clock.sleep(std.time.millis(20)); continue }
+            if how is .Stay { let _ = pipe.sockets.wait_readable(b.watch.reader, 20); drain_bell(b.watch.reader); continue }
             // Every answer is over, and what the last ones taught counts too.
             if !Front.leaving() { limits.save() }
             notes.save()
@@ -689,23 +707,28 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, first_limits
             for _n in 0..15u64 { if ends.others.load(.SeqCst) == OTHERS && how is .Leave && ends.crews.load(.SeqCst) == crews && ends.keepers.load(.SeqCst) == KEEPERS { return }; std.sys.Clock.sleep(std.time.millis(20)) }
             pipe.sockets.quit(0)
         }
-        if now - looked >= 500 {
-            looked = now
-            if config.look(r.path) is .Some(file) { if follow_config(file) { config.refused = [] } }
+        if changed || now - looked >= 500 {
+            if now - looked >= 500 { looked = now }
+            if config.look(r.path) is .Some(file) { if follow_config(file) { config.refused = []; b.clerk.ring() } }
             // One that finishes its last answers leaves the new folder to whoever serves now.
             if !Front.leaving() {
                 // What was learned until now belongs to the folder it was learned in.
                 let (wanted, old) = (folder_of(Desk.settings(), r.home), k.folder())
-                if wanted is .Ok(dir) { if dir != old.dir { limits.save(); notes.save(); let _ = journal.follow() } }
+                if wanted is .Ok(dir) { if dir != old.dir { limits.save(); notes.save(); if !journal.follow() { caught_up = false } } }
                 // As it looks before anybody reads it, so that whatever happens to it from then on is seen as a change.
                 let fresh = if wanted is .Ok(dir) && dir != old.dir { look_at(dir) } else { folder }
                 if follow_folder(k, wanted, mut refused, mut next) {
+                    // Watch before restoring state. The scan below compares
+                    // with fresh, taken before the move, covering the gap.
+                    files.follow(r.path, k.folder())
                     // One by the same name keeps its limits, as in Go.
                     let (l, n) = take_seats(k)
                     limits = l
                     notes = n
                     carry_lists(old, k.folder())
                     journal = journal.moved(k.folder().path(REPLAY_FILE), Desk.replay_all())
+                    // The new journal may have found its lock busy.
+                    caught_up = false
                     sweep = Sweep.new()
                     Log.say("info", "", "the accounts are now those in ${k.folder().dir}: ${k.all().len()}")
                     folder = fresh
@@ -713,6 +736,9 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, first_limits
                     bad = []
                 }
             }
+            // A vanished directory lost its watch. Reopen before
+            // checking the stamps when it comes back.
+            if away { files.follow(r.path, k.folder()) }
             let there = look_at(k.folder().dir)
             let news = there != folder || away || k.is_behind()
             if news || (now - read >= 5_000 && k.is_blind()) {
@@ -727,7 +753,13 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, first_limits
             if !Front.leaving() { limits.save() }
             notes.save()
         }
-        std.sys.Clock.sleep(std.time.millis(50))
+        // The outgoing process still writes within 50 ms. Two 200 ms
+        // passes also cover a missed event in either serving process.
+        let leaving = Front.leaving()
+        let most = if !caught_up || leaving { 50i64 } else if life >= 0 { 200 } else { 500 }
+        let ms = std.num.clamp(looked + 500 - accounts.steady_ms(), 0, most)
+        changed = files.wait(b.watch, if leaving { -1 } else { life }, ms.to_i32())
+        if changed { files.follow(r.path, k.folder()) }
     }
 }
 
