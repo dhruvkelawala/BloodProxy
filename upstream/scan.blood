@@ -1,0 +1,108 @@
+/// Where a JSON string or value ends, 64 bytes at a time. A request can be hundreds of kilobytes and is
+/// looked through many times, and looking at one byte after another took most of the proxy's time.
+namespace upstream
+
+const BLOCK: u64 = 64
+/// Shorter strings than this, such as most keys, are quicker to read byte by byte.
+const SHORT: u64 = 16
+const ODD_BITS: u64 = 0xAAAA_AAAA_AAAA_AAAA
+
+/// Which bytes of a block come after a backslash that isn't itself escaped, and whether the first byte of
+/// the next one does.
+@inline(always)
+@overflow(wrap)
+priv fn escaped_in(slashes: u64, carried: u64) -> (u64, u64) {
+    if slashes == 0 { return (carried, 0) }
+    let starts = slashes & ~carried
+    let ends = (((starts << 1) | ODD_BITS) - starts) ^ ODD_BITS
+    (ends ^ (slashes | carried), (ends & slashes) >> 63)
+}
+
+/// The index after the closing quote of the string whose contents start at `from`.
+fn string_end(s: [u8], from: u64) -> u64 {
+    let i = from
+    let near = if s.len() - std.num.min(from, s.len()) > SHORT { from + SHORT } else { s.len() }
+    while i < near {
+        let c = s[i]
+        if c == '"' { return i + 1 }
+        i += if c == '\\' { 2 } else { 1 }
+    }
+    let carried: u64 = 0
+    while i + BLOCK <= s.len() {
+        let v = std.simd.u8x64.load_slice(s, i)
+        let (escaped, next) = escaped_in((v == std.simd.u8x64.splat('\\')).bitmask(), carried)
+        let ends = (v == std.simd.u8x64.splat('"')).bitmask() & ~escaped
+        if ends != 0 { return i + ends.trailing_zeros() + 1 }
+        carried = next
+        i += BLOCK
+    }
+    i += carried
+    while i < s.len() {
+        let c = s[i]
+        if c == '"' { return i + 1 }
+        i += if c == '\\' { 2 } else { 1 }
+    }
+    NOWHERE
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn low_bit(x: u64) -> u64 { x & (0 - x) }
+
+/// The index after the object or array that starts at `at`.
+fn container_end(s: [u8], at: u64) -> u64 {
+    let i = at
+    let depth: u64 = 0
+    let carried: u64 = 0
+    // All ones while the block before ended inside a string.
+    let inside: u64 = 0
+    while i + BLOCK <= s.len() {
+        let v = std.simd.u8x64.load_slice(s, i)
+        let slashes = (v == std.simd.u8x64.splat('\\')).bitmask()
+        let (escaped, next) = escaped_in(slashes, carried)
+        let quoted = ((v == std.simd.u8x64.splat('"')).bitmask() & ~escaped).prefix_xor() ^ inside
+        // A backslash outside a string means nothing, but was counted as if it did.
+        if slashes & ~quoted != 0 { return plain_end(s, at, 0) }
+        // `[` and `{`, and `]` and `}`, are one bit apart.
+        let folded = v | std.simd.u8x64.splat(32)
+        let opens = (folded == std.simd.u8x64.splat('{')).bitmask() & ~quoted
+        let shuts = (folded == std.simd.u8x64.splat('}')).bitmask() & ~quoted
+        if shuts.popcount() >= depth {
+            let marks = opens | shuts
+            while marks != 0 {
+                let bit = low_bit(marks)
+                if opens & bit != 0 { depth += 1 } else { depth -= 1; if depth == 0 { return i + bit.trailing_zeros() + 1 } }
+                marks = marks ^ bit
+            }
+        } else { depth = depth + opens.popcount() - shuts.popcount() }
+        carried = next
+        inside = if quoted >> 63 == 1 { std.u64.MAX } else { 0 }
+        i += BLOCK
+    }
+    if inside != 0 {
+        i = string_end(s, i + carried)
+        if i == NOWHERE { return NOWHERE }
+    }
+    plain_end(s, i, depth)
+}
+
+/// The same byte by byte, from `from` on, where `depth` containers are open.
+priv fn plain_end(s: [u8], from: u64, depth_there: u64) -> u64 {
+    let i = from
+    let depth = depth_there
+    while i < s.len() {
+        let b = s[i]
+        if b == '"' {
+            i = string_end(s, i + 1)
+            if i == NOWHERE { return NOWHERE }
+            continue
+        }
+        if b == '{' || b == '[' { depth += 1 }
+        if b == '}' || b == ']' {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        i += 1
+    }
+    NOWHERE
+}
