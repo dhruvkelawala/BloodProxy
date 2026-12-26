@@ -376,24 +376,34 @@ pub fn lobby(listener: i32, out: Line) needs { Desk, Front, pipe.Bridge, std.os.
         if door < 0 && guests.len() == 0 && out.out.load(.SeqCst) == 0 { Front.stop(std.sys.Clock.now()); Front.bells().watch.ring(); break }
         fds.clear()
         fds.push(pipe.sockets.watch(door))
-        for g in guests { fds.push(pipe.sockets.watch(g.fd)) }
-        fds.push(pipe.sockets.watch(out.bell.reader))
-        // Requests that came along with the last one are waiting already.
-        let waiting = guests.any({ g => g.rx.len() > 0 && g.phase is .Idle })
         // Only partial requests, parting guests and a retiring proxy
-        // have deadlines. Workers and the watcher ring the last fd.
-        let timed = door < 0 || guests.any({ g => !(g.phase is .Idle) })
-        pipe.sockets.wait(mut fds.items.slice_mut(0, fds.len()), if waiting { 0 } else if timed { 250 } else { -1 })
+        // have deadlines. A pipelined request is ready already.
+        let ms = if door < 0 { 250i32 } else { -1 }
+        for g in guests {
+            fds.push(pipe.sockets.watch(g.fd))
+            if g.phase is .Idle { if g.rx.len() > 0 { ms = 0 } }
+            else if ms < 0 { ms = 250 }
+        }
+        fds.push(pipe.sockets.watch(out.bell.reader))
+        pipe.sockets.wait(mut fds.items.slice_mut(0, fds.len()), ms)
         let now = accounts.steady_ms()
         if now - planned > 500 { plan = Desk.plan(); planned = now }
-        let all = std.mem.replace(mut guests, [])
-        let i: u64 = 0
-        for g in move all {
-            i += 1
-            let one = move g
-            // Nobody is hung up on who may be about to ask. An answer from here is the last on its connection.
-            if door < 0 && one.phase is .Idle && one.rx.len() == 0 && fds[i].revents == 0 && now - one.since > LAST_WORD_MS { pipe.sockets.hang_up(one.fd); continue }
-            if attend(mut one, fds[i].revents != 0, mut buf, plan.max_body, now, out) { guests.push(move one) }
+        // A worker bell often wakes a full lobby just to return one
+        // socket. Leave quiet clients in place, keeping poll's order
+        // until every ready descriptor has been handled.
+        let gone = false
+        for i in 0..guests.len() {
+            let ready = fds[i + 1].revents != 0
+            if !ready && guests[i].phase is .Idle && guests[i].rx.len() == 0 {
+                if door >= 0 || now - guests[i].since <= LAST_WORD_MS { continue }
+                pipe.sockets.hang_up(guests[i].fd)
+            } else if attend(mut guests[i], ready, mut buf, plan.max_body, now, out) { continue }
+            guests[i].fd = -1
+            gone = true
+        }
+        if gone {
+            guests.retain({ g => g.fd >= 0 })
+            if guests.len() == 0 { guests = [] }
         }
         if fds[0].revents != 0 {
             for _n in 0..256u64 {
