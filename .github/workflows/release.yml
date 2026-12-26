@@ -1,0 +1,72 @@
+name: Release
+
+# A tag such as v0.1.0-beta.1 builds the downloads and puts them in a draft, which nobody sees until the owner publishes
+# it. Started by hand it only builds and tries them.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - { name: macos-arm64, runner: macos-15 }
+          - { name: linux-x86_64, runner: ubuntu-24.04 }
+          - { name: linux-arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install clang and libcurl
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang libcurl4-openssl-dev openssl python3
+      - name: Install Blood
+        run: ci/install-tools.sh "$RUNNER_TEMP/tools"
+      - name: Build
+        run: blood pkg fetch && mkdir -p build && blood build gateway.main -o build/blood-cliproxy
+      - name: Try it
+        run: build/blood-cliproxy --version && python3 tools/local_setup.py
+      - name: Pack
+        env:
+          NAME: blood-proxy-${{ matrix.name }}
+        run: |
+          mkdir -p "dist/$NAME"
+          cp build/blood-cliproxy local.example.yaml LICENSE THIRD-PARTY-NOTICES.md "dist/$NAME/"
+          cp -R licenses "dist/$NAME/"
+          tar -czf "dist/$NAME.tar.gz" -C dist "$NAME"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: blood-proxy-${{ matrix.name }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  draft:
+    name: Draft release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Put the downloads in a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum -- *.tar.gz > SHA256SUMS
+          gh release create "$TAG" --draft --prerelease --verify-tag --title "$TAG" --notes "" -- *.tar.gz SHA256SUMS
