@@ -82,6 +82,22 @@ def slow_reader():
         got = ask(p, "x" * 220_000)
         owner.check("a long request that is taken slowly gets there", fine(got) and got[2] > 8 and v.connections == 1, (got, v.connections))
     with_proxy(f, slow=True)
+def not_looked_at():
+    def f(p, v):
+        got = [ask(p), ask(p)]; asked = [a["act"] for a in v.asked]
+        owner.check("a request that the provider says it never looked at is sent again at once", all(map(fine, got)) and asked == ["refuse", None, "goaway", None], (got, asked))
+    with_proxy(f, "refuse", None, "goaway")
+def refused_for_good():
+    def f(p, v):
+        got = ask(p)
+        owner.check("but once, not for ever", got[0] == 500 and len(v.asked) == 2, (got, len(v.asked)))
+    with_proxy(f, *["refuse"] * 9)
+def looked_at():
+    for how in ("closed", "was reset"):
+        def f(p, v):
+            got = [ask(p), ask(p)]
+            owner.check(f"one that was taken before the connection {how} isn't", fine(got[0]) and got[1][0] == 500 and len(v.asked) == 2, (got, len(v.asked)))
+        with_proxy(f, None, "close" if how == "closed" else "reset")
 def moved(what, line):
     def g():
         says = CERTS / f"says-{line.replace(' ', '-')}"; says.write_text("0 1")
@@ -96,7 +112,7 @@ def moved(what, line):
 with tempfile.TemporaryDirectory(prefix="dead-") as d:
     CERTS = pathlib.Path(d)
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", CERTS / "k.pem", "-out", CERTS / "c.pem", "-days", "2", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"], check=True, capture_output=True)
-    checks = [a_healthy_one_is_kept, taken_and_silent, long_thought, slow_reader]
+    checks = [a_healthy_one_is_kept, taken_and_silent, long_thought, slow_reader, not_looked_at, refused_for_good, looked_at]
     if sys.platform == "linux":   # macOS has no way to do this to a program from outside
         subprocess.run([os.environ.get("BLOOD_CC", "clang"), "-shared", "-fPIC", "-O1", "-Wall", "-Werror", "-o", CERTS / "dead.so", HERE / "dead.c"], check=True)
         checks += [moved("a sleep", "5000 1"), moved("a change of address", "0 2")]

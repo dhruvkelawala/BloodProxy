@@ -120,6 +120,9 @@ typedef struct {
     standing from;      // how the machine stood when the request was made
     int fd;             // the connection's socket, once the request is on it and was waited for; -1 before
     size_t body_n, out; // how long the body is, and how much of it libcurl has sent
+    unsigned stream;    // the request's number on an HTTP/2 connection, as libcurl tells it
+    bool unseen;        // the provider said that it never looked at the request
+    bool again;         // and so it was sent a second time
     bool dead;          // the connection has been given up
 } upstream;
 
@@ -239,22 +242,40 @@ static void drop_idle(bool all) {
 // Closes connections nobody has used for a while, and gives memory back. Call it now and then, from one thread.
 void bp_tidy(void) { give_back(); drop_idle(false); }
 
-// Only the libcurl debug callback sees outgoing header and data notifications.
+// Whether libcurl's line begins with `words`, and the number behind them. It doesn't end in a zero.
+static bool tells(const char *p, size_t n, const char *words, unsigned *number) {
+    size_t k = strlen(words); unsigned v = 0;
+    if (n < k || memcmp(p, words, k)) return false;
+    for (; k < n && p[k] >= '0' && p[k] <= '9'; k++) v = v * 10 + (unsigned)(p[k] - '0');
+    if (number) *number = v;
+    return true;
+}
+
+// Only the libcurl debug callback sees outgoing header and data notifications, and what libcurl says of a stream.
 static int on_debug(CURL *e, curl_infotype kind, char *p, size_t n, void *arg) {
-    (void)e; (void)p;
+    (void)e;
     upstream *u = arg;
+    unsigned last;
+    if (kind == CURLINFO_TEXT) {
+        // libcurl tells these things in no other way. Should it change its words, a request is only sent again less often.
+        if (!u->stream && tells(p, n, "[HTTP/2] [", &u->stream)) return 0;
+        if (tells(p, n, "received GOAWAY,", NULL)) {
+            for (size_t i = 0; i < n; i++) if (tells(p + i, n - i, "last_stream=", &last)) u->unseen = u->stream > last;
+        } else if (tells(p, n, "REFUSED_STREAM, retrying", NULL)) u->unseen = true;
+    }
     if (u->aimed && (kind == CURLINFO_HEADER_OUT || kind == CURLINFO_DATA_OUT)) { u->wrote = true; if (kind == CURLINFO_DATA_OUT) u->out += n; }
     return 0;
 }
 
-// libcurl sends a request again by itself when a kept connection turns out dead. A provider may have
-// begun the first one, so once any of it has left there is no second.
+// libcurl sends a request again by itself when a kept connection turns out dead. A provider may have begun the first
+// one, so once any of it has left there is no second, unless the provider said that it never looked at the first.
 // The libcurl prerequisite callback must veto a retry before any bytes go out.
 static int on_ready(void *arg, char *ip, char *local, int port, int local_port) {
     (void)ip; (void)local; (void)port; (void)local_port;
     upstream *u = arg;
-    if (u->wrote) return CURL_PREREQFUNC_ABORT;
-    u->aimed = true;
+    if (u->wrote && (!u->unseen || u->again)) return CURL_PREREQFUNC_ABORT;
+    if (u->wrote) u->again = true;
+    u->aimed = true; u->wrote = u->unseen = false; u->out = 0; u->stream = 0; u->fd = -1;
     return CURL_PREREQFUNC_OK;
 }
 
