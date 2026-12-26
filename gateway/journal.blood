@@ -65,9 +65,10 @@ fn read_frame(fd: std.os.Fd, path: str, at: u64, end: u64) -> Option<(u64, Chang
     if n > end - at { return .None }
     let data = std.sys.Fs.read_exact_at(fd, at + FRAME, n - FRAME)?
     if !std.bytes.eq(head.view_of()[8..FRAME], checksum(path, data)) { return .None }
-    let text = std.text.from_utf8(data) catch { std.Malformed { .. } => return .None }
-    let c = std.json.decode<Change>(text) catch { std.json.Bad { .. } => return .None }
-    .Some((n, c))
+    // Whole, but not in a form that this version writes: a newer one that serves beside it may have.
+    let strange = Change { kind: "", slot: "", at: 0, items: [] }
+    let text = std.text.from_utf8(data) catch { std.Malformed { .. } => return .Some((n, strange)) }
+    .Some((n, std.json.decode<Change>(text) catch { std.json.Bad { .. } => strange }))
 }
 
 /// Stop at the first damaged record. An I/O error must propagate: it says
@@ -76,11 +77,8 @@ priv fn read_changes(fd: std.os.Fd, path: str, from: u64, size: u64, now: i64) -
     let at = from
     while at < size {
         let .Some((n, c)) = read_frame(fd, path, at, size)? else { break }
-        // A clock moved backwards doesn't make the rest of the file corrupt.
-        if c.at <= now {
-            if !c.valid(now) { break }
-            Desk.learn(c)
-        }
+        // One from a clock that was ahead, or of a kind only a newer version knows, is whole all the same.
+        if c.valid(now) { Desk.learn(c) }
         at += n
     }
     at
