@@ -84,7 +84,7 @@ priv fn small_model(seat: Seat) -> str {
 /// What was wrong with the whole answer to a test request, if anything. Providers put errors inside answers
 /// with status 200 too.
 fn flaw_in(provider: str, headers: Vec<(str, str)>, body: Vec<u8>, now: i64) -> Option<router.failure.Failure> needs { std.sys.Random } {
-    let unfinished = router.failure.Failure { status: 502, text: "the provider's answer broke off", inside: true }
+    let unfinished = router.failure.Failure { status: 502, text: "upstream stream closed before message_stop", inside: true }
     match provider {
         "claude" => { let kind = upstream.json(body).get("type").text(); if kind == "message" { .None } else if kind == "error" { .Some(read_refusal(provider, 502, headers, body, now)) } else { .Some(unfinished) } },
         "codex" => match try upstream.codex_whole(body, gateway.seam.seconds(now)) { .Ok(_) => .None, .Err(f) => .Some(gateway.seam.from_stream(provider, f, headers, false, now)) },
@@ -95,6 +95,39 @@ fn flaw_in(provider: str, headers: Vec<(str, str)>, body: Vec<u8>, now: i64) -> 
     }
 }
 
+priv enum SentTest {
+    HeadFailed(i32, str),
+    BodyFailed(u32, Vec<(str, str)>, i32, str),
+    Whole(u32, Vec<(str, str)>, Vec<u8>),
+}
+
+priv fn send_test(url: str, headers: Vec<(str, str)>, body: Vec<u8>, proxy: str, timeout_ms: i64) -> SentTest needs { Desk, pipe.Bridge, std.sys.Clock } {
+    let .Some(up) = pipe.Upstream.ask("POST", url, headers, body, way_for(proxy)) else { return .HeadFailed(0, "the provider couldn't be reached") }
+    defer pipe.Upstream.close(move up)
+    let end = accounts.steady_ms() + timeout_ms
+    let status: u32 = 0
+    while status == 0 {
+        match up.head(-1, 250) {
+            .Status(s) => status = s,
+            .Waiting => if accounts.steady_ms() > end { return .HeadFailed(28, "") },
+            .ClientGone => return .HeadFailed(52, ""),
+            .Failed(code) => return .HeadFailed(code, up.error()),
+        }
+    }
+    let heads = up.headers()
+    let buf: [u8; 65_536] = [0; 65_536]
+    let all = std.bytes.Bytes.new()
+    loop {
+        match up.pull(-1, 250, mut buf) {
+            .Bytes(n) => { all.push_bytes(buf[0..n]); if all.len() > 268_435_456 { return .BodyFailed(status, heads, 18, "") } },
+            .Waiting => if accounts.steady_ms() > end { return .BodyFailed(status, heads, 28, "") },
+            .End => return .Whole(status, heads, std.bytes.Bytes.into_vec(move all)),
+            .ClientGone => return .BodyFailed(status, heads, 18, ""),
+            .Failed(code) => return .BodyFailed(status, heads, code, up.error()),
+        }
+    }
+}
+
 const REPLACED: dashboard.Unverified = dashboard.Unverified { status: 409, message: "another login took this account's place while it was tested; it was not marked verified" }
 /// Whether the account's file still has the login that this seat was made from.
 priv fn same_login(k: accounts.Keeper, seat: Seat) -> bool { seat.key != "" || (match k.get(seat.id) { .Some(a) => a.provider.label() == seat.provider && owner_of(a) == seat.owner, .None => false }) }
@@ -102,6 +135,7 @@ priv fn same_login(k: accounts.Keeper, seat: Seat) -> bool { seat.key != "" || (
 /// One small request through one account, whatever the router thinks of it. What came of it counts for the
 /// account like any other answer.
 priv fn try_out(k: accounts.Keeper, id: str, asked: str) needs { Desk, pipe.Bridge, accounts.Wire, accounts.Power, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { dashboard.Unverified } {
+    if k.get(id) is .Some(a) { if a.is_disabled() { fail dashboard.Unverified { status: 409, message: "auth_disabled: credential is disabled" } } }
     take_up(k)
     let .Some(seat) = Desk.seat(id) else { fail dashboard.Unverified { status: 404, message: "no such account" } }
     let model = if asked.trim() == "" { small_model(seat) } else { asked.trim().clone() }
@@ -121,17 +155,30 @@ priv fn try_out(k: accounts.Keeper, id: str, asked: str) needs { Desk, pipe.Brid
         if seat.key == "" { token = k.token(id, main) catch { accounts.Fault { status, message, .. } => fail dashboard.Unverified { status: if status == 0 { 502 } else { status }, message } }; if !same_login(k, seat) { fail REPLACED } }
         let made = make(job, router.Send { account: id.clone(), provider: seat.provider.clone(), model: model.clone() }, seat, token) catch { f => fail dashboard.Unverified { status: f.status, message: f.text.clone() } }
         let seq = Desk.begin_test()
-        let .Some(r) = fetch("POST", made.url, for_wire(made.headers, seat.headers), made.body, seat.proxy, 60_000) else { fail dashboard.Unverified { status: 502, message: "the provider couldn't be reached" } }
+        let got = send_test(made.url, for_wire(made.headers, seat.headers), made.body, seat.proxy, 60_000)
         // A token that ran out early is no reason to call the account broken.
-        if r.status == 401 && seat.key == "" && !renewed { renewed = true; if (try k.refresh(id, token, false, false, main)) is .Ok(_) { continue } }
+        let status: u32 = match got { .Whole(s, _, _) => s, .BodyFailed(s, _, _, _) => s, .HeadFailed(_, _) => 0 }
+        if status == 401 && seat.key == "" && !renewed {
+            if !same_login(k, seat) { fail REPLACED }
+            renewed = true
+            let before_refresh = match k.get(id) { .Some(a) => a.standing.last_refreshed, .None => accounts.NEVER }
+            if (try k.refresh(id, token, false, false, main)) is .Ok(fresh) {
+                if fresh.standing.last_refreshed > before_refresh { seat.owner = owner_of(fresh); seat_everyone(k) }
+                continue
+            }
+        }
         if !same_login(k, seat) { fail REPLACED }
         let now = gateway.seam.now_ns()
-        let flaw = if r.status < 200 || r.status > 299 { Option<router.failure.Failure>.Some(read_refusal(seat.provider, r.status, r.headers, r.body, now)) } else { flaw_in(seat.provider, r.headers, r.body, now) }
+        let flaw: Option<router.failure.Failure> = match got {
+            .HeadFailed(code, said) => .Some(router.failure.Failure { status: 502, text: if code == 0 { said.clone() } else { "Post \"[redacted-url]\": ${wire_words(code, false, upstream.without_secrets(said))}" } }),
+            .BodyFailed(s, heads, code, said) => if s < 200 || s > 299 { .Some(read_refusal(seat.provider, s, heads, [], now)) } else { .Some(router.failure.Failure { status: 502, text: wire_words(code, true, upstream.without_secrets(said)), headers: gateway.seam.to_router(heads), inside: true }) },
+            .Whole(s, heads, raw) => if s < 200 || s > 299 { .Some(read_refusal(seat.provider, s, heads, raw, now)) } else { flaw_in(seat.provider, heads, raw, now) },
+        }
         let .Some(passed) = Desk.tested(seat, model, seq, flaw, now) else { fail REPLACED }
         settle_file(k, id)
         if passed { return }
         let .Some(f) = flaw else { fail dashboard.Unverified { status: 409, message: "upstream completed the verification request, but the credential is still cooling down or disabled; it was not marked verified" } }
-        fail dashboard.Unverified { status: if f.status == 0 { 502 } else { f.status }, message: upstream.safe_error(f.status.to_u16(), f.text) }
+        fail dashboard.Unverified { status: if f.status == 0 { 502 } else { f.status }, message: f.text.clone() }
     }
 }
 

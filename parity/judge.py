@@ -1080,7 +1080,7 @@ def trades_codes(w):
         code = body.get("code", "")
         with w.lock: a, r = w.mint(code)
         uid = f"{abs(hash_of(code)):032x}"; u = f"{uid[:8]}-{uid[8:12]}-4{uid[13:16]}-8{uid[17:20]}-{uid[20:32]}"
-        out = {"access_token": a, "refresh_token": r, "expires_in": 28800, "token_type": "Bearer", "scope": "user:inference user:profile" if host != GOOGLE_LOGIN else "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email"}
+        out = {"access_token": a, "refresh_token": r, "expires_in": 10 * 86_400 if host == CODEX_LOGIN else 28800, "token_type": "Bearer", "scope": "user:inference user:profile" if host != GOOGLE_LOGIN else "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email"}
         if host == CLAUDE_LOGIN: out |= {"account": {"uuid": u, "email_address": code + "@example.com"}, "organization": {"uuid": u, "name": "org"}}
         if host == CODEX_LOGIN: out["id_token"] = w.jwt(code)
         w.reply(h, 200, json.dumps(out).encode())
@@ -1127,6 +1127,28 @@ def signing_in_over_a_proxy(p):
         rr = p.call("POST", "/v8/management/credentials/refresh", {"name": f.name}, ADMIN)
         out.append({"status": [rr["status"], json.loads(rr["body"]).get("ok")]})
     out.append({"status": [sorted({t for t in p.world.used if t and p.world.used.count(t) > 1 and "google" not in t}), secret in (p.dir / "log").read_text(errors="replace")]})
+    return out
+# Testing or bulk-refreshing an account that is turned off sends no request and matches Go's refusal.
+@scene(logins=(("claude-a", "claude"), ("codex-a", "codex"), ("google-a", "antigravity")), lasts=10 * 86_400, docs={"google-a": {"disabled": True}}, before=trades_codes)
+def testing_an_account_that_is_off(p):
+    out = [
+        p.call("PATCH", "/v8/management/credentials/status", {"name": "claude-a.json", "disabled": True}, ADMIN),
+        p.call("PATCH", "/v8/management/credentials/fields", {"name": "codex-a.json", "disabled": True}, ADMIN),
+    ]
+    for name in ("claude-a.json", "codex-a.json", "google-a.json"):
+        r = p.call("POST", "/v8/management/credentials/verify", {"name": name}, ADMIN)
+        d = json.loads(r["body"])
+        c = d.get("credential") or {}
+        out.append({"status": [r["status"], d.get("status"), d.get("verified"), d.get("error"), c.get("disabled"), c.get("status"), c.get("status_message"), c.get("success"), c.get("failed"), c.get("inference_verified"), c.get("unavailable")]})
+    out.append(p.call("POST", "/v8/management/credentials/refresh", {"all": True}, ADMIN))
+    # Re-signing in to a disabled account with verify=true also refuses verification without sending a work request.
+    r = p.call("POST", "/v8/management/oauth/auth-url", {"provider": "codex", "name": "codex-a.json", "verify": True}, ADMIN)
+    st = json.loads(r["body"])["state"]
+    p.call("POST", "/v8/management/oauth/callback", {"provider": "codex", "state": st, "code": "codex-a"}, ADMIN)
+    within(15, lambda: json.loads(p.call("GET", f"/v8/management/oauth/status?state={st}", headers=ADMIN)["body"]).get("status") != "wait")
+    sr = p.call("GET", f"/v8/management/oauth/status?state={st}", headers=ADMIN)
+    sd = json.loads(sr["body"])
+    out.append({"status": [sr["status"], sd.get("status"), sd.get("verification_error"), sd.get("inference_verified")]})
     return out
 @scene()
 def stops_cleanly(p):
