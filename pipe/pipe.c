@@ -8,6 +8,8 @@
 #include <errno.h>
 #include <poll.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
@@ -93,6 +95,10 @@ static void pick_curl(void) {
 static void pick_curl(void) {}
 #endif
 
+// Where the machine stands: how long it has slept since it started, and which addresses it has. A connection made
+// before either changed is most likely dead, and nobody says so.
+typedef struct { int64_t slept_ms; uint64_t home; } standing;
+
 typedef struct {
     CURLM *multi;
     CURL *easy;
@@ -109,6 +115,7 @@ typedef struct {
     bool aimed;         // a connection was ready for the request; before that only a proxy is talked to
     bool wrote;         // part of the request has left (only known when `key` is set)
     bool chatty;        // the client sent more before its answer, so its socket can't be waited on
+    standing from;      // how the machine stood when the request was made
 } upstream;
 
 // ---- idle connections, HTTP/2 only (see `may_serve_again`). A multi handle keeps the connection of the request it last ran, and only one
@@ -117,19 +124,59 @@ typedef struct {
 // more requests than that began with a TLS handshake for the rest, which costs more than a small request does.
 #define IDLE_MAX 512
 #define IDLE_SECONDS 90
-typedef struct { CURLM *multi; char *key; time_t since; } idle;
+typedef struct { CURLM *multi; char *key; time_t since; standing from; } idle;
 static idle idles[IDLE_MAX];
 static size_t idle_n;
 static pthread_mutex_t idle_lock = PTHREAD_MUTEX_INITIALIZER;
 
-// The native CURLM cache and malloc_trim timer need the same CLOCK_MONOTONIC time_t.
-static time_t clock_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec; }
+// libcurl's own idle times and malloc_trim's timer are kept here, so the clock is read here too. It goes on while the machine sleeps, as a provider's patience does. On a Mac the monotonic clock is that clock.
+#ifdef __linux__
+#define ALWAYS CLOCK_BOOTTIME
+#define AWAKE CLOCK_MONOTONIC
+#else
+#define ALWAYS CLOCK_MONOTONIC
+#define AWAKE CLOCK_UPTIME_RAW
+#endif
+static int64_t clock_ms(clockid_t which) { struct timespec t = {0}; clock_gettime(which, &t); return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+static time_t clock_s(void) { return (time_t)(clock_ms(ALWAYS) / 1000); }
 
-// Only the native pool owns the reusable CURLM handles and their mutex.
-static CURLM *take_idle(const char *key) {
+// All the machine's addresses in one number, whatever their order. Those that never lead to a provider don't count:
+// containers come and go with a link-local one each.
+static void read_home(_Atomic uint64_t *home) {
+    struct ifaddrs *all = NULL; uint64_t sum = 0;
+    if (getifaddrs(&all)) return;
+    for (struct ifaddrs *i = all; i; i = i->ifa_next) {
+        const uint8_t *p; size_t n;
+        if (!i->ifa_addr || (i->ifa_flags & IFF_LOOPBACK)) continue;
+        if (i->ifa_addr->sa_family == AF_INET) { p = (const uint8_t *)&((struct sockaddr_in *)(void *)i->ifa_addr)->sin_addr; n = 4; if (p[0] == 169 && p[1] == 254) continue; }
+        else if (i->ifa_addr->sa_family == AF_INET6) { p = ((struct sockaddr_in6 *)(void *)i->ifa_addr)->sin6_addr.s6_addr; n = 16; if (p[0] == 0xfe && (p[1] & 0xc0) == 0x80) continue; }
+        else continue;
+        uint64_t one = 14695981039346656037u;
+        while (n--) one = (one ^ *p++) * 1099511628211u;
+        sum += one;
+    }
+    freeifaddrs(all);
+    atomic_store(home, sum);
+}
+
+// How the machine stands now. Its addresses are read at most once a second, by one of those who ask.
+static standing stand(void) {
+    static _Atomic int64_t read_at = -1;
+    static _Atomic uint64_t home;
+    int64_t up = clock_ms(AWAKE), all = clock_ms(ALWAYS), last = atomic_load(&read_at);
+    if ((last < 0 || all - last >= 1000) && atomic_compare_exchange_strong(&read_at, &last, all)) read_home(&home);
+    return (standing){ all - up, atomic_load(&home) };
+}
+// The two clocks are never read at once, so a little more sleep than before is none.
+static bool moved(standing a, standing b) { return a.home != b.home || a.slept_ms - b.slept_ms > 1000 || b.slept_ms - a.slept_ms > 1000; }
+static bool stale(const idle *i, time_t at, standing now) { return at - i->since > IDLE_SECONDS || moved(i->from, now); }
+
+// Only this pool owns the reusable CURLM handles and their mutex. A kept connection, one of those used last, if there is no reason to think that it's dead. `bp_tidy` closes the others.
+static CURLM *take_idle(const char *key, standing now) {
     CURLM *m = NULL;
+    time_t at = clock_s();
     pthread_mutex_lock(&idle_lock);
-    for (size_t i = idle_n; i-- > 0;) if (!strcmp(idles[i].key, key)) {
+    for (size_t i = idle_n; i-- > 0;) if (!strcmp(idles[i].key, key) && !stale(&idles[i], at, now)) {
         m = idles[i].multi; free(idles[i].key); idles[i] = idles[--idle_n];
         break;
     }
@@ -139,7 +186,7 @@ static CURLM *take_idle(const char *key) {
 
 // Takes `key` over.
 // Eviction calls curl_multi_cleanup on native handles outside the pool mutex.
-static void keep_idle(CURLM *m, char *key) {
+static void keep_idle(CURLM *m, char *key, standing from) {
     CURLM *old = NULL; char *old_key = NULL;
     pthread_mutex_lock(&idle_lock);
     if (idle_n == IDLE_MAX) {
@@ -147,7 +194,7 @@ static void keep_idle(CURLM *m, char *key) {
         for (size_t i = 1; i < idle_n; i++) if (idles[i].since < idles[first].since) first = i;
         old = idles[first].multi; old_key = idles[first].key; idles[first] = idles[--idle_n];
     }
-    idles[idle_n++] = (idle){ m, key, clock_s() };
+    idles[idle_n++] = (idle){ m, key, clock_s(), from };
     pthread_mutex_unlock(&idle_lock);
     if (old) curl_multi_cleanup(old);
     free(old_key);
@@ -176,9 +223,10 @@ static void give_back(void) {
 void bp_tidy(void) {
     give_back();
     for (;;) {
-        CURLM *m = NULL; char *key = NULL; time_t now = clock_s();
+        CURLM *m = NULL; char *key = NULL; time_t at = clock_s();
         pthread_mutex_lock(&idle_lock);
-        for (size_t i = 0; i < idle_n; i++) if (now - idles[i].since > IDLE_SECONDS) { m = idles[i].multi; key = idles[i].key; idles[i] = idles[--idle_n]; break; }
+        standing now = idle_n ? stand() : (standing){0};
+        for (size_t i = 0; i < idle_n; i++) if (stale(&idles[i], at, now)) { m = idles[i].multi; key = idles[i].key; idles[i] = idles[--idle_n]; break; }
         pthread_mutex_unlock(&idle_lock);
         if (!m) return;
         curl_multi_cleanup(m); free(key);
@@ -206,7 +254,8 @@ static int on_ready(void *arg, char *ip, char *local, int port, int local_port) 
 
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 // The dynamically selected curl_global_init must run under the native pthread_once.
-static void init_curl(void) { pick_curl(); curl_global_init(CURL_GLOBAL_DEFAULT); }
+// The addresses are read here for the first time, so that the first requests, all at once, don't find none.
+static void init_curl(void) { pick_curl(); curl_global_init(CURL_GLOBAL_DEFAULT); stand(); }
 
 // libcurl keeps these NUL-terminated buffers past the Blood borrow.
 static char *copy(const uint8_t *p, size_t n) {
@@ -289,7 +338,7 @@ void bp_close(uint64_t h) {
     if (u->key && !(u->easy && may_serve_again(u))) { free(u->key); u->key = NULL; }
     if (u->multi && u->easy) curl_multi_remove_handle(u->multi, u->easy);
     if (u->easy) curl_easy_cleanup(u->easy);
-    if (u->multi && u->key) { keep_idle(u->multi, u->key); u->multi = NULL; u->key = NULL; }
+    if (u->multi && u->key) { keep_idle(u->multi, u->key, u->from); u->multi = NULL; u->key = NULL; }
     if (u->multi) curl_multi_cleanup(u->multi);
     free(u->key);
     curl_slist_free_all(u->headers);
@@ -363,6 +412,7 @@ static uint64_t ask(const uint8_t *line, size_t line_n, const uint8_t *headers, 
     upstream *u = calloc(1, sizeof *u);
     bool ok = u && lines && proxy;
     if (ok) {
+        u->from = stand();
         u->url = copy((const uint8_t *)url, strlen(url));
         if (!lent) u->body = copy(body, body_n);
         // Scheme and authority: what comes before the path.
@@ -372,7 +422,7 @@ static uint64_t ask(const uint8_t *line, size_t line_n, const uint8_t *headers, 
         u->key = malloc(room);
         if (u->key) snprintf(u->key, room, "%.*s\n%s\n%s", (int)place, url, ca, proxy);
         u->easy = curl_easy_init();
-        if (u->key) { u->multi = take_idle(u->key); if (!u->multi) u->multi = curl_multi_init(); }
+        if (u->key) { u->multi = take_idle(u->key, u->from); if (!u->multi) u->multi = curl_multi_init(); }
         ok = u->url && (lent || u->body) && u->key && u->easy && u->multi;
     }
     if (ok) while ((one = strsep(&more_lines, "\n"))) if (*one) {
