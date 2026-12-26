@@ -63,7 +63,7 @@ pub fn from_stream(provider: str, f: upstream.Failure, headers: Vec<(str, str)>,
     let status = f.status.to_u32()
     let r = if provider == "codex" { router.failure.codex(status, to_router(headers), f.text, now) } else { router.failure.plain(status, [], f.text, now) }
     if provider != "codex" { r.headers = to_router(headers) }
-    if f.retry_at is .Some(at) { let t = ns_of_seconds(at); if t > now { r.retry_after = .Some(t - now) } }
+    if f.retry_at is .Some(at) { if router.failure.until_seconds(at, now) is .Some(d) { r.retry_after = .Some(d) } }
     if f.blame is .Request { r.request = true }
     if f.blame is .Account && status == 429 { r.whole = true }
     r.cut_short = f.status == 408 || f.text.contains("closed before message_stop") || f.text.contains("closed before a terminal event")
@@ -115,8 +115,10 @@ pub fn profile(b: settings.Binding, stale: bool) -> Option<router.profile.Profil
 priv fn trouble(f: Option<router.fault.Fault>) -> Option<dashboard.Trouble> {
     match f { .Some(x) => .Some(dashboard.Trouble { code: x.code.clone(), message: x.message.clone(), status: x.status }), .None => .None }
 }
-priv fn quota(q: router.account.Quota, seen: i64) -> dashboard.Quota {
-    let out = dashboard.Quota { exceeded: q.exceeded, reason: q.reason.clone(), recover_at: ms_of_ns(q.recover), backoff: q.level.to_i64() }
+priv fn retry_ms(ns: i64, far: i64) -> i64 { if ns == END { std.num.max(ms_of_ns(ns), far) } else { ms_of_ns(ns) } }
+
+priv fn quota(q: router.account.Quota, seen: i64, far: i64) -> dashboard.Quota {
+    let out = dashboard.Quota { exceeded: q.exceeded, reason: q.reason.clone(), recover_at: retry_ms(q.recover, far), backoff: q.level.to_i64() }
     for s in q.signals { out.signals.push((s.name.clone(), s.value.clone())) }
     if q.signals.len() > 0 { out.observed_at = ms_of_ns(seen) }
     out
@@ -126,12 +128,12 @@ priv fn quota(q: router.account.Quota, seen: i64) -> dashboard.Quota {
 pub fn live(a: router.account.Account, t: gateway.Tally) -> dashboard.Live {
     let out = dashboard.Live {
         success: t.success, failed: t.failed, recent: t.recent.clone(), verified_at: t.verified_at,
-        failing: a.status is .Failing, unavailable: a.unavailable, message: a.note.clone(), next_retry: ms_of_ns(a.retry), error: trouble(a.last), quota: quota(a.quota, a.updated),
+        failing: a.status is .Failing, unavailable: a.unavailable, message: a.note.clone(), next_retry: retry_ms(a.retry, a.far_retry_ms), error: trouble(a.last), quota: quota(a.quota, a.updated, a.far_retry_ms),
     }
     for m in a.models {
         out.models.push(dashboard.ModelLive {
             model: m.name.clone(), failing: m.status is .Failing, disabled: m.status is .Disabled, unavailable: m.unavailable, message: m.note.clone(),
-            next_retry: ms_of_ns(m.retry), error: trouble(m.last), quota: quota(m.quota, m.updated),
+            next_retry: retry_ms(m.retry, m.far_retry_ms), error: trouble(m.last), quota: quota(m.quota, m.updated, m.far_retry_ms),
         })
     }
     out

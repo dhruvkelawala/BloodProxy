@@ -336,6 +336,14 @@ def claude_unified_limit(p):
     p.world.push(CLAUDE, limit(7200, **{"anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-reset": reset, "anthropic-ratelimit-unified-representative-claim": "five_hour"})); return [claude(p), claude(p, model="claude-haiku-5-5")]
 @scene()
 def codex_usage_limit(p): p.world.push(CODEX, ("status", 429, {"error": {"type": "usage_limit_reached", "message": "The usage limit has been reached", "resets_in_seconds": 3600}})); return [codex(p), codex(p)]
+@scene(logins=(("codex-a", "codex"),))
+def far_off_codex_reset(p):
+    p.world.push(CODEX, ("status", 429, {"error": {"type": "usage_limit_reached", "resets_at": 1798303596000}}))
+    status = codex(p)["status"]
+    page = p.call("GET", "/v8/management/credentials", headers=ADMIN)
+    account = json.loads(page["body"])["files"][0]
+    dates = [account["next_retry_after"], *(c["retry_at"] for c in account["cooldowns"])]
+    return [{"status": [status, page["status"], [date[:10] for date in dates]]}]
 @scene()
 def claude_trouble(p):
     out = []
