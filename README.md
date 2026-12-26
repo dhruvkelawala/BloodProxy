@@ -178,6 +178,7 @@ A conversation may move to another account at an update, as it may at any restar
 - **A Claude answer that breaks off inside an event** ends with the error alone. Go passes the half event on first.
 - **Usage records hold no keys.** Go writes the client's whole key into each, and a provider's API key too. Here both are left out, as are the provider's response headers.
 - **A packed request** may unpack to 128 MB unless `server.max-request-body-bytes` says otherwise.
+- **A summary that Claude cuts short.** When Codex compacts a conversation on a Claude model and Claude stops at its limit, Go hands on the half summary, and the rest of the conversation is lost. Here Codex gets an error and keeps the conversation.
 - **Request logs.** With `observability.logs.request-log` on, Go writes full request and response bodies and headers. This proxy keeps only a redacted summary per request, never a body, header, key or token.
 
 ## How it fits together
