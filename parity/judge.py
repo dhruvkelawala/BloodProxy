@@ -387,8 +387,12 @@ def two_codex_limits_at_once_and_a_third_model(p):
     codex(p, model="gpt-6.3-astra")
     end = int(time.time()) + 3600
     for _ in range(2): p.world.push(CODEX, ("status", 429, {"error": {"type": "usage_limit_reached", "message": "spent", "resets_at": end}}, {"x-codex-primary-used-percent": "100", "x-codex-plan-type": "pro"}))
-    p.world.hangs["responses"] = 0.6
-    with cf.ThreadPoolExecutor(2) as pool: got = sorted(r["status"] for r in pool.map(lambda m: codex(p, model=m), ("gpt-6.1-sol", "gpt-6-luna")))
+    held = p.world.hangs["responses"] = threading.Event()
+    with cf.ThreadPoolExecutor(2) as pool:
+        both = []
+        for n, m in enumerate(("gpt-6.1-sol", "gpt-6-luna"), 2):   # one after the other, and neither has its answer yet
+            both.append(pool.submit(codex, p, model=m)); within(20, lambda: len(p.world.work()) == n)
+        held.set(); got = [r.result()["status"] for r in both]
     saw(got == [429, 429], "two refusals at once")
     account = json.loads(p.call("GET", "/v8/management/credentials", headers=ADMIN)["body"])["files"][0]
     return [{"status": sorted([m, sorted(q.get("signals") or {})] for m, q in account["model_quotas"].items())}]
@@ -872,6 +876,12 @@ def far_off_log_cursor(p):
     logs = p.dir / "auth/logs"
     logs.mkdir(exist_ok=True)
     main = logs / "main.log"
+    # Both still write of their start: what came of the model lists, for one. On a busy machine that takes a while.
+    seen, since = None, time.time()
+    while time.time() - since < 1.5:
+        now = main.stat().st_size if main.exists() else 0
+        if now != seen: seen, since = now, time.time()
+        time.sleep(0.05)
     main.unlink(missing_ok=True)
     (logs / "main.log.1").write_text("older\n")
     out = []
