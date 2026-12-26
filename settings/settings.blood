@@ -1,7 +1,7 @@
 /// CLIProxyAPI's config file, client keys and client profiles.
 ///
-/// `Settings.parse` reads the owner's v8 YAML file as Go does. `edit` changes one path of the file and
-/// keeps its comments. `Access` decides who may call the proxy, and `Gate` who may manage it.
+/// `Settings.parse` reads the owner's YAML file (v8 or flat) as Go does. `edit` changes one path of
+/// the file and keeps its comments. `Access` decides who may call the proxy, and `Gate` who may manage it.
 ///
 /// Nothing here reads files, clocks or random numbers; callers pass those in.
 namespace settings
@@ -256,20 +256,18 @@ pub struct Settings {
     unknown: Vec<str>
 }
 
-/// Reads a v8 config file.
-///
-/// A file in the flat layout from before v8 is refused. A v8 file may still hold a few flat settings;
-/// where both are present the v8 one counts.
+/// Reads a config file in either Go's v8 layout or the older flat layout. Where both name a setting,
+/// the v8 one wins.
 pub fn Settings.parse(file: [u8]) -> Settings fails { Refused } {
-    let s = read_stream(file)?
-    if s.docs.len() > 0 { refuse_flat(mut s)? }
     let l = load(file)?
     let raw = raw_rules(l.config)
     clean(mut l.config)
     raw -= raw_rules(l.config)
-    let root = root_of(l.stream)
-    let unknown = unknown_sections(mut l.stream, root)?
-    let ignored = ignored_sections(mut l.stream.tree, root)
+    let copy = Stream { tree: l.stream.tree.clone(), docs: [l.stream.docs[0]] }
+    let unknown: Vec<str> = []
+    for a in migrate_tree(mut copy)? { unknown.push(a.section.clone()) }
+    let ignored = ignored_sections(mut copy.tree, root_of(copy))
+    add_ignored_key_fields(l.config, mut ignored)
     if raw > 0 { ignored.push("$raw rule(s) of requests.payload.default-raw or override-raw, whose value isn't JSON") }
     named(l, ignored, unknown)
 }
@@ -287,33 +285,22 @@ pub fn Settings.gate_rules(s: Settings, env_password: str) -> GateRules {
     GateRules { allow_remote: s.management.allow_remote, secret: s.management.secret.value.clone(), env_secret: trimmed(env_password) }
 }
 
-priv fn refuse_flat(mut s: Stream) fails { Refused } {
-    let root = root_of(s)
-    if s.tree.kind(root) != .Mapping || is_v8(mut s.tree, root) { return }
-    let view_root = expand(mut s.tree, root)
-    let found: str = ""
-    for m in V8_PATHS { if found == "" && m.old != m.current && legacy_at(s.tree, view_root, m.old) != settings.yml.NONE { found = m.old.clone() } }
-    for f in KEY_FAMILIES { if found == "" && has_path(s.tree, view_root, f.old) { found = f.old.clone() } }
-    if found != "" {
-        fail Refused { message: "this config uses the flat layout from before v8 (it sets `$found` at the top); save it once through CLIProxyAPI's /v8/management, or move its settings by hand and add `config-version: 8`" }
-    }
-}
-
-priv fn unknown_sections(mut s: Stream, root: u32) -> Vec<str> fails { Refused } {
-    // Moving everything to v8 first leaves only what no layout knows.
-    let copy = Stream { tree: s.tree.clone(), docs: [s.docs[0]] }
-    let _ = root
-    let out: Vec<str> = []
-    for a in migrate_tree(mut copy)? { out.push(a.section.clone()) }
-    out
-}
-
-priv const IGNORED: [str; 21] = [
+priv const IGNORED: [str; 24] = [
     "server.kv-store.", "credentials.", "multimedia.", "client.", "plugins.", "upstream.xai.", "upstream.meta.",
     "upstream.claude.cloak.", "upstream.claude.disable-claude-cloak-mode.",
     "upstream.claude.header-defaults.", "upstream.claude.session-date-pin-days.", "upstream.claude.server-side-fallback.",
-    "upstream.codex.disable-codex-cloaking.", "oauth.providers.", "models.devin-catalog.", "management.base-url.",
+    "upstream.codex.disable-codex-cloaking.", "upstream.codex.websocket-compression.",
+    "upstream.codex.upstream-request-compression-min-bytes.", "upstream.codex.stream-bootstrap-timeout.",
+    "oauth.providers.", "models.devin-catalog.", "management.base-url.",
     "api-keys.xai.", "api-keys.meta.", "api-keys.vertex.", "api-keys.interactions.", "api-keys.openai-compatibility.",
+]
+
+priv const USED_OAUTH_PROVIDERS: [str; 5] = [
+    "oauth.providers.aistudio.ws-auth",
+    "oauth.providers.antigravity.refresh-mode",
+    "oauth.providers.antigravity.refresh-lead",
+    "oauth.providers.antigravity.skip-refresh-on-tos-violation",
+    "oauth.providers.claude.oauth-include-create-api-key",
 ]
 
 priv fn ignored_sections(mut t: settings.yml.Tree, root: u32) -> Vec<str> {
@@ -322,12 +309,28 @@ priv fn ignored_sections(mut t: settings.yml.Tree, root: u32) -> Vec<str> {
     let all: Vec<str> = []
     for m in V8_PATHS { all.push(m.current.clone()) }
     for f in KEY_FAMILIES { all.push("api-keys.${f.current}") }
-    for name in ["models.devin-catalog", "plugins.dir", "plugins.store-sources", "plugins.store-auth", "plugins.configs", "client.codex", "client.claude"] { all.push(name.clone()) }
+    for name in ["models.devin-catalog", "plugins.dir", "plugins.store-sources", "plugins.store-auth", "plugins.auth-revision", "plugins.configs", "client.codex", "client.claude"] { all.push(name.clone()) }
     for path in all {
+        let used = false
+        for u in USED_OAUTH_PROVIDERS { if path == u { used = true; break } }
+        if used { continue }
         let dotted = "$path."
         for p in IGNORED { if dotted.starts_with(p) { if has_path(t, seen, path) { out.push(path.clone()) }; break } }
     }
     out
+}
+
+priv fn add_ignored_key_fields(c: Val, mut out: Vec<str>) {
+    let claude_cloak = false
+    for k in list_at(c, "claude-api-key") {
+        if look(k, "cloak") is .Struct { .. } || text_at(k, "fingerprint-profile") != "" || bool_at(k, "experimental-cch-signing") { claude_cloak = true }
+    }
+    if claude_cloak { out.push("cloak, fingerprint-profile and experimental-cch-signing of Claude API keys") }
+    let codex_cloak = false
+    for k in list_at(c, "codex-api-key") {
+        if look(k, "disable-codex-cloaking") is .Bool { .. } { codex_cloak = true }
+    }
+    if codex_cloak { out.push("disable-codex-cloaking of Codex API keys") }
 }
 
 priv fn secret_at(v: Val, path: str) -> Secret { Secret { value: text_at(v, path) } }

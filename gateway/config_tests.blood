@@ -667,3 +667,26 @@ test "a new account folder that can't be used is named once, and taken up as soo
     s.oauth.auth_dir = "~/x"
     assert gateway.folder_of(s, "") is .Err(_)
 }
+
+test "a flat config starts, settles in place, warns on unused settings, and still requires client keys" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("flat")?
+        defer std.r#test.TempDir.close(move d)?
+        let path = "${d.path()}/config.yaml"
+        let flat: str = "# mine\nhost: 127.0.0.1\nport: 4000\nauth-dir: ${d.path()}/auth\napi-keys: [k]\nremote-management: {secret-key: hunter2}\ncommercial-mode: true\nquota-exceeded: {switch-preview-model: true}\ngemini-api-key: [{api-key: g, allow-vertex-signatures: true, connection-pool: {enabled: true}}]\nmystery: 1\n"
+        lay(path, std.bytes.of_str(flat), 384)?
+        let .Ok(first) = gateway.load(path) else { assert false; return }
+        let .Ok(r) = gateway.settle_config(first) else { assert false; return }
+        let text = std.sys.Fs.read_text(path)?
+        assert !text.contains("config-version:") && text.contains("# mine") && text.contains("mystery: 1") && text.contains(r.settings.server.id)
+        assert settings.is_bcrypt(r.settings.management.secret.value) && r.settings.api_keys.len() == 1
+        let warns = gateway.warnings(r.settings)
+        for want in ["server.commercial-mode", "quota-exceeded.switch-preview-model", "allow-vertex-signatures of Gemini API keys", "connection-pool of API keys", "mystery"] {
+            assert warns.any({ w => w.contains(want) })
+        }
+        // Empty, missing or blank api-keys in flat form are still refused.
+        for bad in ["port: 4000\n", "port: 4000\napi-keys: []\n", "port: 4000\napi-keys: ['  ']\n"] {
+            assert gateway.read_config(std.bytes.of_str(bad)) is .Err(_)
+        }
+    }
+}

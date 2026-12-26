@@ -133,11 +133,192 @@ test "an empty v8 file has Go's defaults" {
     assert s.server.compress_responses && s.server.compress_min_bytes == 1024
 }
 
-test "a flat file is refused by name and a mixed one is read" {
-    assert refusal("port: 8317\n").contains("sets `port`")
-    assert refusal("claude-api-key: [{api-key: a}]\n").contains("flat layout")
-    let s = parse("config-version: 8\nport: 1\nserver: {port: 2}\nrequest-retry: 7\n")?
-    assert s.server.port == 2 && s.routing.request_retry == 7
+test "a flat file is read with all its settings, and in a mixed file v8 wins" {
+    let flat: str = """
+        # Flat Go config
+        host: "127.0.0.1"
+        port: 18317
+        trusted-proxies: ["127.0.0.1", "10.0.0.0/8"]
+        tls: {enable: true, cert: c.pem, key: k.pem}
+        discovery: {enabled: true}
+        max-request-body-bytes: 4096
+        shutdown-timeout: 15
+        commercial-mode: true
+        response-compression: {enabled: false, min-bytes: 2048}
+        github-token: gh-tok
+        models: {catalog: "https://models.example/catalog.json", codex-catalog: "/tmp/codex.json"}
+        api-keys:
+          - "synthetic-a"
+          - synthetic-b
+        client-profiles:
+          - profile_ref: 6ea741d4-c122-4c46-924b-c93f15a99f39
+            label: app
+            revision: 3
+            policies:
+              claude: {mode: only, account_ref: bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb}
+              codex: {mode: automatic}
+        routing:
+          strategy: ff
+          session-affinity: true
+          session-affinity-ttl: "2h"
+          session-affinity-rebind-on: quota
+          session-affinity-rebind-on-models: [claude-fable-5-2]
+        force-model-prefix: true
+        disable-cooling: true
+        save-cooldown-status: true
+        transient-error-cooldown-seconds: 12
+        cooldown-status-code: 529
+        request-retry: 3
+        max-retry-credentials: 2
+        max-retry-interval: 30
+        quota-exceeded: {switch-project: true, switch-preview-model: true}
+        plugins: {enabled: true}
+        debug: true
+        logging-to-file: true
+        logs-max-total-size-mb: -4
+        request-log: true
+        error-logs-max-files: 5
+        pprof: {enable: true, addr: "127.0.0.1:9999"}
+        usage-statistics-enabled: true
+        redis-usage-queue-retention-seconds: 9000
+        proxy-url: "http://127.0.0.1:8080"
+        tls-handshake-timeout-seconds: 7
+        passthrough-headers: true
+        nonstream-keepalive-interval: 9
+        streaming: {keepalive-seconds: 15, bootstrap-retries: 2, send-keepalive-before-ft: true}
+        payload:
+          default-raw:
+            - models: [{name: "gpt-*", protocol: codex}]
+              params: {"a.b": "{\\"x\\": 1}"}
+        remote-management: {allow-remote: true, secret-key: made-up-password, disable-control-panel: true, disable-auto-update-panel: true, panel-github-repository: "https://example.com/panel"}
+        auth-dir: "~/.test-proxy"
+        auth-auto-refresh-workers: 4
+        oauth-model-alias:
+          Claude: [{name: claude-opus-5-6, alias: opus}, {name: same, alias: same}]
+        oauth-excluded-models: {codex: [GPT-4, gpt-4]}
+        oauth-settings: {claude: [{name: claude-opus-5-6, max-context-length: 100000}]}
+        oauth-request-scoped-errors: {claude: [{status: 400, match: ["oops"], action: fail}]}
+        antigravity: {refresh-mode: lazy, refresh-lead: 5m, skip-refresh-on-tos-violation: true}
+        claude: {oauth-include-create-api-key: false, model-level-cooling: true, tool-search: true, upstream-request-compression: true}
+        claude-code: {disable-cloaking-model-list: true}
+        codex: {model-level-cooling: true, websocket-compression: false, upstream-request-compression: true, upstream-request-compression-min-bytes: 2048, stream-bootstrap-buffering: true, stream-bootstrap-timeout: 20, orphan-delegation-compatibility: true, response-steering: true}
+        ws-auth: true
+        claude-api-key:
+          - {api-key: synthetic-up-1, base-url: "https://api.example", priority: 5, weight: 2, rebuild-mid-system-message: true, native-tool-search: true}
+        codex-api-key:
+          - {api-key: synthetic-up-2, base-url: "https://codex.example", websockets: true, http-to-websockets: true, alpha-search: true, disable-image-generation: true}
+        gemini-api-key:
+          - {api-key: synthetic-up-3, allow-vertex-signatures: true}
+        """
+    let s = parse(flat)?
+    assert s.server.host == "127.0.0.1" && s.server.port == 18317 && s.server.trusted_proxies.len() == 2
+    assert s.server.tls.enable && s.server.tls.cert == "c.pem" && s.server.discovery.enabled
+    assert s.server.max_request_body_bytes == 4096 && s.server.shutdown_timeout_seconds == 15 && s.server.commercial_mode
+    assert !s.server.compress_responses && s.server.compress_min_bytes == 2048 && s.server.github_token.value == "gh-tok"
+    assert s.model_catalog == "https://models.example/catalog.json" && s.codex_catalog == "/tmp/codex.json"
+    assert s.api_keys.len() == 2 && s.api_keys[1].value == "synthetic-b" && s.profiles.len() == 1 && s.websocket_auth
+    assert s.routing.strategy == .FillFirst && s.routing.session_affinity && s.routing.session_ttl_ns == 7200 * SECOND
+    assert s.routing.rebind_on == .Quota && s.routing.force_model_prefix && s.routing.disable_cooling && s.routing.save_cooldown_status
+    assert s.routing.transient_cooldown_seconds == 12 && s.routing.cooldown_status == 529
+    assert s.routing.request_retry == 3 && s.routing.max_retry_credentials == 2 && s.routing.max_retry_interval_seconds == 30
+    assert s.routing.switch_project && s.routing.switch_preview_model && s.plugins_enabled
+    assert s.observability.debug && s.observability.log_to_file && s.observability.logs_max_total_mb == 0 && s.observability.request_log
+    assert s.observability.error_logs_max_files == 5 && s.observability.pprof && s.observability.pprof_addr == "127.0.0.1:9999"
+    assert s.observability.usage_statistics && s.observability.usage_queue_seconds == 3600
+    assert s.requests.proxy_url.value == "http://127.0.0.1:8080" && s.requests.tls_handshake_timeout_seconds == 7 && s.requests.passthrough_headers
+    assert s.requests.nonstream_keepalive_seconds == 9 && s.requests.stream_keepalive_seconds == 15 && s.requests.stream_bootstrap_retries == 2 && s.requests.keepalive_before_first_token
+    assert s.requests.payload.default_raw.len() == 1
+    assert s.management.allow_remote && s.management.secret.value == "made-up-password" && s.management.disable_control_panel && s.management.disable_auto_update_panel && s.management.panel_repository == "https://example.com/panel"
+    assert s.oauth.auth_dir == "~/.test-proxy" && s.oauth.refresh_workers == 4
+    assert (s.oauth.model_alias.lookup("claude") ?? []).len() == 1 && (s.oauth.excluded_models.lookup("codex") ?? []) == ["gpt-4"]
+    assert (s.oauth.model_limits.lookup("claude") ?? []).len() == 1 && (s.oauth.error_rules.lookup("claude") ?? []).len() == 1
+    assert s.oauth.antigravity.lazy && s.oauth.antigravity.lead_ns == 300 * SECOND && s.oauth.antigravity.skip_tos
+    assert !s.claude.login_console && s.claude.model_level_cooling && s.claude.tool_search && s.claude.compress_requests && s.claude.plain_model_ids
+    assert s.codex.model_level_cooling && !s.codex.websocket_compression && s.codex.compress_requests && s.codex.compress_min_bytes == 2048
+    assert s.codex.stream_bootstrap_buffering && s.codex.stream_bootstrap_timeout_ns == 20 * SECOND && s.codex.orphan_delegation_compatibility && s.codex.response_steering
+    assert s.claude_keys.len() == 1 && s.claude_keys[0].rebuild_mid_system_message && s.claude_keys[0].native_tool_search
+    assert s.codex_keys.len() == 1 && s.codex_keys[0].websockets && s.codex_keys[0].http_to_websockets && s.codex_keys[0].alpha_search && s.codex_keys[0].disable_images == .Some(1)
+    assert s.gemini_keys.len() == 1 && s.gemini_keys[0].allow_vertex_signatures
+    // In a mixed file v8 wins, with or without config-version: 8; other config-version numbers are refused.
+    for head in ["", "config-version: 8\n"] {
+        let m = parse("${head}port: 1\nserver: {port: 2}\nrequest-retry: 7\n")?
+        assert m.server.port == 2 && m.routing.request_retry == 7
+    }
+    assert refusal("config-version: 7\nport: 1\n").contains("config-version")
+    assert refusal("config-version: 0\nport: 1\n").contains("config-version")
+}
+
+test "flat unused and unknown settings are listed, while used oauth provider settings are not" {
+    let flat: str = """
+        port: 18317
+        api-keys: [k]
+        ws-auth: true
+        antigravity: {refresh-mode: lazy, refresh-lead: 5m, skip-refresh-on-tos-violation: true, sensitive-words: [a]}
+        claude: {oauth-include-create-api-key: false, cloak: {entrypoint: cli}, session-date-pin-days: 3, server-side-fallback: true}
+        claude-header-defaults: {user-agent: x}
+        disable-claude-cloak-mode: true
+        codex: {disable-codex-cloaking: true, websocket-compression: false, upstream-request-compression-min-bytes: 512, stream-bootstrap-timeout: 10s, live-media-relay: {enabled: false}, signin-with-chatgpt-identifier: id}
+        codex-header-defaults: {user-agent: x}
+        codex-video: true
+        disable-image-generation: true
+        kv-store: {disabled: true}
+        credential-concurrency: {max-limit: 2}
+        credential-in-flight: {max-details: 5}
+        remote-management: {base-url: "https://example.com"}
+        xai: {inject-x-search: true}
+        meta: {connection-pool: {enabled: true}}
+        quota-exceeded: {antigravity-credits: true}
+        antigravity-signature-cache-enabled: true
+        antigravity-signature-bypass-strict: true
+        devin: {model-level-cooling: true}
+        google-ultra: {client-id: x}
+        xai-api-key: [{api-key: a}]
+        meta-api-key: [{api-key: a}]
+        vertex-api-key: [{api-key: a}]
+        interactions-api-key: [{api-key: a}]
+        openai-compatibility: [{name: o, base-url: "https://example.com", api-key-entries: [{api-key: a}]}]
+        models: {devin-catalog: /tmp/d.json}
+        plugins: {dir: /tmp/p, auth-revision: 1}
+        client: {codex: {enable-apply-patch: true}, claude: {show-codex-commentary: true}}
+        mystery: 1
+        """
+    let s = parse(flat)?
+    assert s.unknown == ["mystery"]
+    for used in ["oauth.providers.aistudio.ws-auth", "oauth.providers.antigravity.refresh-mode", "oauth.providers.antigravity.refresh-lead", "oauth.providers.antigravity.skip-refresh-on-tos-violation", "oauth.providers.claude.oauth-include-create-api-key"] {
+        assert !s.ignored.contains(used)
+    }
+    for want in [
+        "multimedia.codex-video", "multimedia.disable-image-generation", "server.kv-store.disabled",
+        "credentials.concurrency.max-limit", "credentials.in-flight.max-details", "management.base-url",
+        "upstream.xai.inject-x-search", "upstream.meta.connection-pool.enabled",
+        "upstream.claude.cloak.entrypoint", "upstream.claude.session-date-pin-days", "upstream.claude.server-side-fallback",
+        "upstream.claude.header-defaults.user-agent", "upstream.claude.disable-claude-cloak-mode",
+        "upstream.codex.disable-codex-cloaking", "upstream.codex.websocket-compression",
+        "upstream.codex.upstream-request-compression-min-bytes", "upstream.codex.stream-bootstrap-timeout",
+        "oauth.providers.codex.live-media-relay.enabled", "oauth.providers.codex.signin-with-chatgpt-identifier",
+        "oauth.providers.codex.header-defaults.user-agent", "oauth.providers.antigravity.antigravity-credits",
+        "oauth.providers.antigravity.signature-cache-enabled", "oauth.providers.antigravity.signature-bypass-strict",
+        "oauth.providers.antigravity.sensitive-words", "oauth.providers.devin.model-level-cooling",
+        "oauth.providers.google-ultra.client-id", "api-keys.xai", "api-keys.meta", "api-keys.vertex",
+        "api-keys.interactions", "api-keys.openai-compatibility", "models.devin-catalog",
+        "plugins.dir", "plugins.auth-revision", "client.codex", "client.claude",
+    ] { assert s.ignored.contains(want) }
+}
+
+test "startup leaves a flat file flat with id and bcrypt secret, and an edit migrates it to v8" {
+    let salt: [u8; 16] = [4; 16]
+    let flat: str = "# top\nhost: 127.0.0.1\nport: 4000\napi-keys: [k]\nremote-management: {secret-key: made-up} # side\nmystery: 42\n"
+    let p = prepare(std.bytes.of_str(flat), ID, salt)?
+    let text = std.text.from_utf8_lossy(p.text)
+    assert !text.contains("config-version:") && !text.contains("made-up")
+    assert text.contains("# top") && text.contains("# side") && text.contains("mystery: 42") && text.contains("server-id: $ID")
+    let s = parse(text)?
+    assert s.server.id == ID && s.server.port == 4000 && bcrypt_matches(s.management.secret.value, std.bytes.of_str("made-up"))
+    assert prepare(p.text, "unused", salt)?.text == p.text
+    let e = edit(p.text, ["routing", "retry", "request-retry"], .Replace { json: "5" }, ID)?
+    let migrated = std.text.from_utf8_lossy(e.text)
+    assert migrated.contains("config-version: 8") && migrated.contains("# top") && migrated.contains("# mystery: 42") && migrated.contains("request-retry: 5")
+    assert e.archived.len() == 1 && e.archived[0].section == "mystery"
 }
 
 test "refusals say where and never what" {
