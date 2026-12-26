@@ -61,9 +61,9 @@ test "a packed answer can be unpacked piece by piece, the first one too" {
 const ANSWER: str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"m\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
 
 /// Streams `ANSWER` to a client. The provider keeps back the last ten bytes it promised until the client has its end.
-/// Answers whether the client got the end with the last event, and whether all was as it should be: the client didn't wait
-/// for the provider to close, and the provider's connection was read to its end.
-priv fn stream_once() -> (bool, bool) needs { gateway.Around, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+/// Answers how many writes the answer took, and whether all was as it should be: the client had the end without waiting for
+/// the provider to close, and the provider's connection was read to its end.
+priv fn stream_once() -> (u64, bool) needs { gateway.Around, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
     let k = accounts.Keeper.open("/auth", accounts.Policy {})?
     defer accounts.Keeper.close(move k)
     let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
@@ -76,7 +76,7 @@ priv fn stream_once() -> (bool, bool) needs { gateway.Around, std.sys.Net, std.t
     let me = client.borrow().raw_fd()
     let fd = -1i32
     while fd < 0 { fd = pipe.Bridge.accept(listener) }
-    let (with_end, to_its_end) = (std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0))
+    let (writes, to_its_end) = (std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0))
     let provider = std.sync.Atomic.new<i32>(-1)
     let (asked_at, had_at) = (std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0))
     std.tasks.for_n_unordered(2, 2) { i =>
@@ -87,7 +87,8 @@ priv fn stream_once() -> (bool, bool) needs { gateway.Around, std.sys.Net, std.t
                 let n = pipe.Bridge.take(me, mut buf)
                 if n <= 0 { break }
                 got.push(std.text.from_utf8_lossy(buf[0..n.to_u64()]))
-                if got.contains("message_stop\"}") { if got.ends_with("\r\n0\r\n\r\n") { with_end.store(1, .SeqCst) }; had_at.store(std.sys.Clock.now(), .SeqCst); let _ = pipe.Bridge.put(provider.load(.SeqCst), "0123456789", 1_000); break }
+                // The network may cut anywhere, so the client reads until it has all of the end.
+                if got.contains("message_stop\"}") && got.ends_with("\r\n0\r\n\r\n") { had_at.store(std.sys.Clock.now(), .SeqCst); let _ = pipe.Bridge.put(provider.load(.SeqCst), "0123456789", 1_000); break }
             }
         } else {
             let job = gateway.Job { id: "", kind: .Messages, model: "m", stream: true, body: [], headers: [] }
@@ -103,6 +104,7 @@ priv fn stream_once() -> (bool, bool) needs { gateway.Around, std.sys.Net, std.t
                 let told = std.sys.Clock.now()
                 if gateway.await_head(up, job, mut out, gateway.Plan {}, mut told) is .Status(200) {
                     let t = gateway.stream(job, router.Send { account: "a", provider: "claude", model: "m" }, k, gateway.Seat { id: "a", provider: "claude", index: "" }, made, up, [], mut out, gateway.Plan {}, mut note, mut told)
+                    writes.store(out.writes, .SeqCst)
                     let buf: [u8; 64] = [0; 64]
                     if t.report.failure is .None && !t.left && up.pull(-1, 0, mut buf) is .End { to_its_end.store(1, .SeqCst) }
                 }
@@ -115,8 +117,9 @@ priv fn stream_once() -> (bool, bool) needs { gateway.Around, std.sys.Net, std.t
     }
     pipe.Bridge.hang_up(fd)
     // Reading on for the provider's end takes a tenth of a second when it doesn't come.
-    let soon = had_at.load(.SeqCst).saturating_sub(asked_at.load(.SeqCst)) < 80_000_000
-    (with_end.load(.SeqCst) == 1, soon && to_its_end.load(.SeqCst) == 1)
+    let had = had_at.load(.SeqCst)
+    let soon = had != 0 && had.saturating_sub(asked_at.load(.SeqCst)) < 80_000_000
+    (writes.load(.SeqCst), soon && to_its_end.load(.SeqCst) == 1)
 }
 
 test "a client has the end of its answer with the last event, before the provider has closed" {
@@ -127,9 +130,8 @@ test "a client has the end of its answer with the last event, before the provide
         // The provider gets a tenth of a second to close. A machine that is too busy for that has a few more tries.
         let read = false
         for _try in 0..5u64 {
-            let (with_end, fine) = stream_once()?
-            assert with_end
-            if fine { read = true; break }
+            let (writes, fine) = stream_once()?
+            if fine && writes == 1 { read = true; break }
         }
         assert read
     }
