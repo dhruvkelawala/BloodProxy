@@ -113,6 +113,9 @@ def failover():
         assert sorted(hits(p)) == sorted(address(src, file) for src in (PRIMARY, MIRROR) for file in (GENERAL, CLIENT))
         exact(p, CLAUDE)
         assert j.codex(p, model=GPT)["status"] == 200
+        # Neither list says how old its models are, and the image models are on offer too.
+        assert any(i.startswith("gpt-image-") for i in ids(p))
+        assert j.codex(p, model="auto")["status"] == 200 and json.loads(p.world.work()[-1]["raw"])["model"] in (CLAUDE, GPT)
         p.world.catalogs.clear()
         refresh(p, False)
         assert {CLAUDE, GPT} <= ids(p)

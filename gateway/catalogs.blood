@@ -97,13 +97,21 @@ priv fn Source.read(s: Source, data: [u8]) -> Option<Replacement> {
 priv fn Source.saved_at(s: Source, f: accounts.Folder) -> str { f.path(if s.kind is .Templates { "blood-codex-models.state" } else { "blood-models.state" }) }
 priv fn Source.is_remote(s: Source) -> bool { !s.embedded && !s.location.starts_with("/") }
 
-priv fn Source.keep(s: Source, f: accounts.Folder, data: Vec<u8>) needs { std.sys.Fs } {
+/// Several may ask for the same list at once, so only the one whose list is in force writes it down.
+fn Source.keep(s: Source, f: accounts.Folder, data: Vec<u8>, ticket: u64) needs { Desk, std.sys.Fs, std.sys.Clock } {
     let all = "${s.location}\n${upstream.text_of(data)}"
     let path = s.saved_at(f)
-    let old: Option<str> = try std.sys.Fs.read_text(path)
-    if old is .Some(text) && text == all { return }
     // Without it the next start knows only the lists it was built with, until it has fetched these again.
-    let _ = try accounts.write_private(path, all)
+    let _ = try accounts.with_file_lock(path) {
+        let old: Option<str> = try std.sys.Fs.read_text(path)
+        if s.in_force() == ticket && !(old is .Some(text) && text == all) { let _ = try accounts.write_private(path, all) }
+    }
+}
+/// The ticket of the list that is in force.
+priv fn Source.in_force(s: Source) -> u64 needs { Desk } {
+    let current = Desk.registry()
+    defer std.sync.Shared.release(move current)
+    current.with({ r => if s.kind is .Templates { r.templates_read } else { r.general_read } })
 }
 
 priv fn Source.saved(s: Source, f: accounts.Folder) -> Option<Replacement> needs { std.sys.Fs } {
@@ -120,19 +128,20 @@ fn lists_at_start(k: accounts.Keeper, local: bool) needs { Desk, std.sys.Fs, pip
     for kind in [ListKind.General, ListKind.Templates] {
         let s = source_of(Desk.settings(), kind, local)
         if s.embedded { continue }
-        let found = if s.is_remote() { s.saved(k.folder) } else { replacement(s, k.folder, config) }
+        let found: Option<Replacement> = if s.is_remote() { s.saved(k.folder) } else if replacement(s, config) is .Some((x, _)) { .Some(x) } else { .None }
         if found is .Some(x) { let _ = put_in(k, x, Desk.next_read(), config) }
     }
 }
 
-priv fn replacement(s: Source, f: accounts.Folder, config: u64) -> Option<Replacement> needs { Desk, std.sys.Fs, pipe.Bridge, std.sys.Clock } {
+/// The list as it is now, and the bytes it was read from.
+priv fn replacement(s: Source, config: u64) -> Option<(Replacement, Vec<u8>)> needs { Desk, std.sys.Fs, pipe.Bridge, std.sys.Clock } {
     if s.embedded {
-        if s.kind is .Templates { return .Some(.Client(upstream.embedded_templates())) }
-        return .Some(.General(upstream.embedded_definitions(GEMINI_MODELS, ANTIGRAVITY_MODELS)))
+        if s.kind is .Templates { return .Some((.Client(upstream.embedded_templates()), [])) }
+        return .Some((.General(upstream.embedded_definitions(GEMINI_MODELS, ANTIGRAVITY_MODELS)), []))
     }
     for url in s.addresses() {
         let .Some(data) = read_source(url, s.proxy, config) else { continue }
-        if s.read(data) is .Some(x) { if s.is_remote() { s.keep(f, data) }; return .Some(x) }
+        if s.read(data) is .Some(x) { return .Some((x, data)) }
     }
     .None
 }
@@ -141,7 +150,10 @@ priv fn replacement(s: Source, f: accounts.Folder, config: u64) -> Option<Replac
 /// reads can finish in either order, and an older answer never undoes a newer publication.
 fn refresh_source(k: accounts.Keeper, s: Source, config: u64) -> Option<bool> needs { Desk, std.sys.Fs, pipe.Bridge, std.sys.Clock } {
     let ticket = Desk.next_read()
-    put_in(k, replacement(s, k.folder, config)?, ticket, config)
+    let (found, data) = replacement(s, config)?
+    let changed = put_in(k, found, ticket, config)?
+    if s.is_remote() { s.keep(k.folder, data, ticket) }
+    .Some(changed)
 }
 
 priv fn put_in(k: accounts.Keeper, found: Replacement, ticket: u64, config: u64) -> Option<bool> needs { Desk, std.sys.Fs, std.sys.Clock } {
