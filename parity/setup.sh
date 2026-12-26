@@ -21,4 +21,5 @@ cat >"$go/nonet.sb" <<SB
   (subpath "$HOME/.ssh") (subpath "$HOME/Library/Keychains"))
 SB
 (cd "$go/src" && go build -trimpath -o ../go-proxy ./cmd/server)
+python3 -c "import cryptography" 2>/dev/null || echo "The judge opens Go's sealed summaries with Python's cryptography package, which isn't installed: python3 -m pip install cryptography" >&2
 echo "ready: $go"
