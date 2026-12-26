@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The keeper: updates, crashes and bad versions, with answers under way. Nobody may be cut off or refused."""
-import contextlib, fcntl, http.client, json, os, re, shutil, signal, socket, subprocess, sys, threading, time
+import base64, contextlib, fcntl, http.client, json, os, re, shutil, signal, socket, subprocess, sys, threading, time
 
 import owner, pretend
 
@@ -328,7 +328,74 @@ def stop(k):
     check("told to stop, it ends with everything it started", k.proc.wait(20) == 0 and not k.workers(), (k.proc.returncode, k.workers()))
 
 
+class Codex(pretend.Claude):
+    def answer(self, handler, host, raw):
+        pretend.world.World.answer(self, handler, pretend.world.CODEX, raw)
+
+
+def reasoning():
+    """An old worker learns a turn after its successor has served another.
+    Both must reach the successor and the worker after that."""
+    with pretend.gateway(provider=Codex) as (p, net, headers, _):
+        auth = p.dir / "auth"
+        doc = net.login(auth, "codex-test", "codex")
+        doc.update(base_url=net.url, proxy_url="direct")
+        (auth / "codex-test.json").write_text(json.dumps(doc))
+        k = Kept(p, net, headers)
+        model = "gpt-6.1-sol"
+        seals = [base64.urlsafe_b64encode(b"\x80" + bytes(8) + os.urandom(64)).decode().rstrip("=") for _ in range(2)]
+
+        def ask(session, first):
+            body = dict(pretend.message("begin", True), model=model)
+            if not first:
+                body["messages"].extend([{"role": "assistant", "content": "hello there"}, {"role": "user", "content": "next"}])
+            status, reply = p.call("POST", "/v1/messages", body, dict(headers, **{"X-Claude-Code-Session-Id": str(session)}))
+            return status == 200 and b"message_stop" in reply
+
+        def remembered(session):
+            if not ask(session, False): return False
+            items = json.loads(net.work()[-1]["raw"])["input"]
+            return [i["encrypted_content"] for i in items if i.get("type") == "reasoning"] == seals[session:session+1]
+
+        gate = threading.Event()
+        try:
+            assert owner.until(lambda: p.call("GET", "/healthz")[0] == 200, 10)
+            for seal in seals:
+                events = pretend.world.codex_events(model)
+                events[-1][1]["response"]["output"].insert(0, {"type": "reasoning", "encrypted_content": seal, "summary": []})
+                net.push(pretend.world.CODEX, ("events", events))
+            net.hangs["/responses"] = gate
+            results = []
+            job = threading.Thread(target=lambda: results.append(ask(0, True)))
+            job.start()
+            assert owner.until(lambda: len(net.work()) > 0, 5)
+            assert k.update(NEW)
+            del net.hangs["/responses"]
+            state = auth / "blood-replay.state"
+            with open(str(state) + ".lock", "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                results.append(ask(1, True))
+                gate.set()
+                job.join(10)
+                check("both answers finish even while the replay file is locked", results == [True, True] and not state.exists())
+            check("the serving worker knows both answers and keeps sessions apart",
+                  owner.until(lambda: len(k.workers()) == 1 and remembered(0) and remembered(1), 5) and remembered(2))
+            stop(k)
+            k.start()
+            assert owner.until(lambda: p.call("GET", "/healthz")[0] == 200, 10)
+            check("the next start knows both answers too", remembered(0) and remembered(1) and remembered(2))
+            check("only the owner can read the file and no seal is logged",
+                  state.exists() and state.stat().st_mode & 0o777 == 0o600 and all(s not in k.said() for s in seals))
+            stop(k)
+        finally:
+            gate.set()
+            if k.proc.poll() is None:
+                k.proc.terminate()
+                k.proc.wait(20)
+
+
 def main():
+    reasoning()
     with pretend.gateway(provider=Slow) as (p, net, headers, _):
         k = Kept(p, net, headers)
         try:
