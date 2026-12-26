@@ -11,30 +11,232 @@ pub shareable service Log {
     /// Writes down a failed request on its own, for the dashboard. When `most` is positive only the newest `most`
     /// are kept; `0` disables count-based deletion.
     fn failure(name: str, text: str, most: i64)
+    /// Drains queued log lines until `finish` is called and the queue is empty. No-op in `Log.Live`.
+    fn pump()
+    /// Drains queued request summaries until `finish` is called and the queue is empty. No-op in `Log.Live`.
+    fn pump_reports()
+    /// Tells background writers that no more entries will arrive, so they exit once drained.
+    fn finish()
+    /// Whether every queued line and request summary has been written.
+    fn drained() -> bool
 }
 
 priv struct Book_ { to_file: bool = false, folder: str = "", most: i64 = 0, debug: bool = false }
 priv fn shared_log() -> std.sync.Shared<std.sync.Mutex<Book_>> { std.sync.Shared.new_mutex<Book_>(Book_ {}) }
 const TURN_AT: u64 = 10_485_760
 
+/// One queued log line, plus how many lines were dropped just before it while the queue was full.
+pub struct SpoolItem { pub line: str, pub to_file: bool, pub dropped_before: u64 = 0 }
+
+/// Next piece of work for the log writer.
+pub enum NextLine { Entry(SpoolItem), Dropped(u64), Tidy, Empty }
+
+/// Bounded FIFO queue of formatted log lines. Enforces fixed byte and line upper bounds so callers never
+/// wait on slow or blocked output and memory stays bounded; dropped counts are reported in order.
+pub struct Spool {
+    items: Vec<SpoolItem> = []
+    head: u64 = 0
+    pub bytes: u64 = 0
+    pub dropped: u64 = 0
+    pub cap_bytes: u64 = 131_072
+    pub cap_lines: u64 = 1024
+}
+
+pub fn Spool.live(s: Spool) -> u64 { s.items.len() - s.head }
+pub fn Spool.is_empty(s: Spool) -> bool { s.head == s.items.len() && s.dropped == 0 }
+
+pub fn Spool.push(mut s: Spool, line: str, to_file: bool) -> bool {
+    if s.live() >= s.cap_lines || s.bytes + line.len() > s.cap_bytes {
+        s.dropped = s.dropped.saturating_add(1)
+        return false
+    }
+    let dropped_before = s.dropped
+    s.dropped = 0
+    s.bytes += line.len()
+    s.items.push(SpoolItem { line: line.clone(), to_file, dropped_before })
+    true
+}
+
+pub fn Spool.take(mut s: Spool) -> NextLine {
+    if s.head < s.items.len() {
+        let item = s.items[s.head].clone()
+        s.head += 1
+        s.bytes = s.bytes.saturating_sub(item.line.len())
+        if s.head == s.items.len() { s.items.clear(); s.head = 0 }
+        else if s.head >= 256 && s.head * 2 >= s.items.len() { s.items = s.items.slice(s.head, s.items.len()); s.head = 0 }
+        return .Entry(item)
+    }
+    if s.dropped > 0 {
+        let n = s.dropped
+        s.dropped = 0
+        return .Dropped(n)
+    }
+    .Empty
+}
+
+/// One queued individual request or error summary file.
+pub struct ReportItem { pub name: str, pub text: str, pub most: i64 }
+
+/// Bounded FIFO queue for individual request/error summary files, independent of stdout.
+pub struct ReportSpool {
+    items: Vec<ReportItem> = []
+    head: u64 = 0
+    bytes: u64 = 0
+    pub cap_bytes: u64 = 262_144
+    pub cap_items: u64 = 512
+}
+
+pub fn ReportSpool.live(r: ReportSpool) -> u64 { r.items.len() - r.head }
+pub fn ReportSpool.is_empty(r: ReportSpool) -> bool { r.head == r.items.len() }
+
+pub fn ReportSpool.push(mut r: ReportSpool, name: str, text: str, most: i64) -> bool {
+    let size = name.len() + text.len()
+    if r.live() >= r.cap_items || r.bytes + size > r.cap_bytes { return false }
+    r.bytes += size
+    r.items.push(ReportItem { name: name.clone(), text: text.clone(), most })
+    true
+}
+
+pub fn ReportSpool.take(mut r: ReportSpool) -> Option<ReportItem> {
+    if r.head >= r.items.len() { return .None }
+    let item = r.items[r.head].clone()
+    r.head += 1
+    r.bytes = r.bytes.saturating_sub(item.name.len() + item.text.len())
+    if r.head == r.items.len() { r.items.clear(); r.head = 0 }
+    else if r.head >= 128 && r.head * 2 >= r.items.len() { r.items = r.items.slice(r.head, r.items.len()); r.head = 0 }
+    .Some(item)
+}
+
+priv struct LineQueue_ { book: Book_ = Book_ {}, spool: Spool = Spool {}, needs_tidy: bool = false, closed: bool = false, in_flight: bool = false }
+priv struct ReportQueue_ { folder: str = "", spool: ReportSpool = ReportSpool {}, closed: bool = false, in_flight: bool = false }
+priv fn shared_line_queue() -> std.sync.Shared<std.sync.Mutex<LineQueue_>> { std.sync.Shared.new_mutex<LineQueue_>(LineQueue_ {}) }
+priv fn shared_report_queue() -> std.sync.Shared<std.sync.Mutex<ReportQueue_>> { std.sync.Shared.new_mutex<ReportQueue_>(ReportQueue_ {}) }
+priv fn wake_channel() -> std.sync.Channel<u8> { std.sync.Channel.new<u8>(1) }
+priv fn release_wakes(move a: std.sync.Channel<u8>, move b: std.sync.Channel<u8>) { std.sync.Channel.release(move a); std.sync.Channel.release(move b) }
+
+/// Direct synchronous log layer for single-threaded callers and tests.
 pub layer Log.Live: Log needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let book: std.sync.Shared<std.sync.Mutex<Book_>> = shared_log()
     fn say(level: str, id: str, text: str) { book.with_mutex({ mut b => write_line(b, level, id, text) }) }
     fn configure(to_file: bool, folder: str, most_mb: i64, debug: bool) { book.with_mutex({ mut b => { b.to_file = to_file; b.folder = folder.clone(); b.most = most_mb; b.debug = debug; tidy(b) } }) }
     fn adjust(to_file: bool, most_mb: i64, debug: bool) { book.with_mutex({ mut b => { b.to_file = to_file; b.most = most_mb; b.debug = debug; tidy(b) } }) }
     fn failure(name: str, text: str, most: i64) { book.with_mutex({ mut b => write_failure(b, name, text, most) }) }
+    fn pump() {}
+    fn pump_reports() {}
+    fn finish() {}
+    fn drained() -> bool { true }
+}
+
+/// Non-blocking bounded log layer for the running proxy: callers never perform I/O or wait on a blocked output.
+pub layer Log.Queued: Log needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let wake_lines: std.sync.Channel<u8> = wake_channel()
+    let wake_reports: std.sync.Channel<u8> = wake_channel()
+    defer release_wakes(move wake_lines, move wake_reports)
+    let lines: std.sync.Shared<std.sync.Mutex<LineQueue_>> = shared_line_queue()
+    let reports: std.sync.Shared<std.sync.Mutex<ReportQueue_>> = shared_report_queue()
+    let debug_on: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn say(level: str, id: str, text: str) {
+        if level == "debug" && debug_on.load(.Relaxed) == 0 { return }
+        let line = format_line(level, id, text)
+        lines.with_mutex({ mut q => let _ = q.spool.push(line, q.book.to_file) })
+        let _ = std.sync.Channel.try_send(wake_lines, 1u8)
+    }
+    fn configure(to_file: bool, folder: str, most_mb: i64, debug: bool) {
+        debug_on.store(if debug { 1 } else { 0 }, .Relaxed)
+        lines.with_mutex({ mut q => { q.book.to_file = to_file; q.book.folder = folder.clone(); q.book.most = most_mb; q.book.debug = debug; q.needs_tidy = true } })
+        reports.with_mutex({ mut r => r.folder = folder.clone() })
+        let _ = std.sync.Channel.try_send(wake_lines, 1u8)
+    }
+    fn adjust(to_file: bool, most_mb: i64, debug: bool) {
+        debug_on.store(if debug { 1 } else { 0 }, .Relaxed)
+        lines.with_mutex({ mut q => { q.book.to_file = to_file; q.book.most = most_mb; q.book.debug = debug; q.needs_tidy = true } })
+        let _ = std.sync.Channel.try_send(wake_lines, 1u8)
+    }
+    fn failure(name: str, text: str, most: i64) {
+        if most < 0 { return }
+        reports.with_mutex({ mut r => let _ = r.spool.push(name, text, most) })
+        let _ = std.sync.Channel.try_send(wake_reports, 1u8)
+    }
+    fn pump() {
+        loop {
+            let (action, book, done): (NextLine, Book_, bool) = lines.with_mutex({ mut q =>
+                let b = q.book.clone()
+                if q.needs_tidy {
+                    q.needs_tidy = false
+                    q.in_flight = true
+                    (.Tidy, b, false)
+                } else {
+                    let next = q.spool.take()
+                    if next is .Empty { q.in_flight = false; (next, b, q.closed) }
+                    else { q.in_flight = true; (next, b, false) }
+                }
+            })
+            match action {
+                .Tidy => tidy(book),
+                .Entry(item) => {
+                    if item.dropped_before > 0 { emit_line(book, item.to_file, drop_notice(item.dropped_before)) }
+                    emit_line(book, item.to_file, item.line)
+                },
+                .Dropped(n) => emit_line(book, book.to_file, drop_notice(n)),
+                .Empty => {
+                    if done { return }
+                    let _ = std.sync.Channel.recv(wake_lines) catch { std.sync.ChannelClosed { .. } => 0u8 }
+                },
+            }
+        }
+    }
+    fn pump_reports() {
+        loop {
+            let (next, folder, done): (Option<ReportItem>, str, bool) = reports.with_mutex({ mut r =>
+                match r.spool.take() {
+                    .Some(item) => { r.in_flight = true; (.Some(item), r.folder.clone(), false) },
+                    .None => { r.in_flight = false; (.None, r.folder.clone(), r.closed) },
+                }
+            })
+            match next {
+                .Some(item) => write_failure(Book_ { folder }, item.name, item.text, item.most),
+                .None => {
+                    if done { return }
+                    let _ = std.sync.Channel.recv(wake_reports) catch { std.sync.ChannelClosed { .. } => 0u8 }
+                },
+            }
+        }
+    }
+    fn finish() {
+        lines.with_mutex({ mut q => q.closed = true })
+        reports.with_mutex({ mut r => r.closed = true })
+        std.sync.Channel.close(wake_lines)
+        std.sync.Channel.close(wake_reports)
+    }
+    fn drained() -> bool {
+        let a = lines.with_mutex({ mut q => q.spool.is_empty() && !q.needs_tidy && !q.in_flight })
+        let b = reports.with_mutex({ mut r => r.spool.is_empty() && !r.in_flight })
+        a && b
+    }
 }
 
 /// The part of a request's id that is shown: its end, as in Go, by which the dashboard finds its file.
 pub fn short_id(id: str) -> str { if id == "" { "--------" } else { dashboard.short_id(id) } }
 
-priv fn write_line(b: Book_, level: str, id: str, text: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
-    if level == "debug" && !b.debug { return }
+priv fn format_line(level: str, id: str, text: str) -> str needs { std.sys.Clock } {
     let pad: str = if level.len() < 5 { " " } else { "" }
     let one = text.replace("\n", " ").replace("\r", " ")
-    let line = "[${local_stamp(gateway.seam.now_ns(), false)}] [${short_id(id)}] [$level$pad] $one\n"
-    if !b.to_file { let _ = try std.sys.Stdio.write_out(line); return }
+    "[${local_stamp(gateway.seam.now_ns(), false)}] [${short_id(id)}] [$level$pad] $one\n"
+}
+
+priv fn drop_notice(n: u64) -> str needs { std.sys.Clock } {
+    format_line("warn", "", "dropped $n log line(s) while output could not keep up")
+}
+
+priv fn emit_line(b: Book_, to_file: bool, line: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if !to_file { let _ = try std.sys.Stdio.write_out(line); return }
     if !append(b, line) { let _ = try std.sys.Stdio.write_out(line) }
+}
+
+priv fn write_line(b: Book_, level: str, id: str, text: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if level == "debug" && !b.debug { return }
+    emit_line(b, b.to_file, format_line(level, id, text))
 }
 
 priv fn append(b: Book_, line: str) -> bool needs { std.sys.Fs, std.sys.Clock } {

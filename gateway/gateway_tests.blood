@@ -298,6 +298,65 @@ test "a zero error file limit still writes failure reports and deletes none by c
     }
 }
 
+test "the log spool stays bounded, keeps lines whole and in order, and counts drops" {
+    let s = gateway.Spool { cap_bytes: 30, cap_lines: 3 }
+    assert s.push("line-1\n", false) && s.push("line-2\n", false) && s.push("line-3\n", false)
+    assert s.live() == 3 && s.bytes == 21
+    // Line cap drops overflow without growing memory.
+    assert !s.push("drop-a\n", false) && !s.push("drop-b\n", false)
+    assert s.live() == 3 && s.bytes == 21 && s.dropped == 2
+    // Pop one line, then push a new line: the new line carries the exact drop count before it.
+    match s.take() { .Entry(e) => assert e.line == "line-1\n" && e.dropped_before == 0, _ => assert false }
+    assert s.push("line-4\n", false)
+    assert s.dropped == 0
+    // Drain in exact order: line-2, line-3, then line-4 carrying dropped_before == 2.
+    match s.take() { .Entry(e) => assert e.line == "line-2\n" && e.dropped_before == 0, _ => assert false }
+    match s.take() { .Entry(e) => assert e.line == "line-3\n" && e.dropped_before == 0, _ => assert false }
+    match s.take() { .Entry(e) => assert e.line == "line-4\n" && e.dropped_before == 2, _ => assert false }
+    assert s.take() is .Empty && s.is_empty()
+    // Byte cap also drops overflow and emits trailing drops even if no later line arrives.
+    assert s.push("01234567890123456789\n", false)   // 21 bytes
+    assert !s.push("0123456789\n", false)            // 21 + 11 > 30
+    assert !s.push("0123456789\n", false)
+    assert s.bytes <= 30 && s.dropped == 2
+    match s.take() { .Entry(e) => assert e.line == "01234567890123456789\n" && e.dropped_before == 0, _ => assert false }
+    match s.take() { .Dropped(n) => assert n == 2, _ => assert false }
+    assert s.take() is .Empty && s.is_empty()
+    // ReportSpool also stays bounded and preserves FIFO order.
+    let r = gateway.ReportSpool { cap_bytes: 50, cap_items: 2 }
+    assert r.push("a.log", "one", 0) && r.push("b.log", "two", 3)
+    assert !r.push("c.log", "three", 0)
+    assert r.live() == 2
+    match r.take() { .Some(x) => assert x.name == "a.log" && x.text == "one" && x.most == 0, .None => assert false }
+    match r.take() { .Some(x) => assert x.name == "b.log" && x.text == "two" && x.most == 3, .None => assert false }
+    assert r.take() is .None && r.is_empty()
+}
+
+test "the queued log layer drains lines and reports without blocking callers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("qlog")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        provide { gateway.Log.Queued } {
+            gateway.Log.configure(true, dir, 0, false)
+            gateway.Log.say("info", "", "first queued line")
+            gateway.Log.say("debug", "", "hidden while debug off")
+            gateway.Log.say("warn", "", "second queued line")
+            gateway.Log.failure(gateway.request_name("/v1/messages", "abcdef0123456", 1_700_000_000_000_000_000), "summary ok\n", 0)
+            gateway.Log.finish()
+            std.tasks.for_n_unordered(2, 2) { i => if i == 0 { gateway.Log.pump() } else { gateway.Log.pump_reports() } }
+            assert gateway.Log.drained()
+            let text = std.sys.Fs.read_text("$dir/main.log")?
+            let a = text.find("first queued line") catch { NotFound { .. } => 999999u64 }
+            let b = text.find("second queued line") catch { NotFound { .. } => 0u64 }
+            assert a < b && !text.contains("hidden while debug off")
+            let found = false
+            for e in std.sys.Fs.list(dir)? { if gateway.is_request_log(e.name) { found = true } }
+            assert found
+        }
+    }
+}
+
 priv fn head_of(text: str) -> Option<Vec<(str, str)>> {
     let scan: u64 = 0
     match http.next_head(std.bytes.of_str(text), mut scan) { .Whole { head, .. } => gateway.header_lines(std.bytes.of_str(text), head), _ => .None }

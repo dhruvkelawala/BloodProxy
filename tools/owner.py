@@ -237,19 +237,94 @@ def odd_account_files():
 
 
 def nobody_reads_the_log():
-    """On a terminal that takes no more output the first two signals may go unheard. The third ends it."""
+    """Blocked stdout never stops requests, keeps written lines whole and ordered with drop counts, and honors signals."""
+    # 1. Requests keep answering on a full pipe; once drained, lines are whole, ordered, and report drops.
     with proxy(start=False) as p:
-        r, w = os.pipe(); os.set_blocking(w, False)
+        r, w = os.pipe()
         p.out = open(p.dir / "out", "ab")
         p.proc = subprocess.Popen([BIN, "--local-model", "--config", p.config], cwd=p.dir, env=p.env(), stdout=w, stderr=p.out)
+        os.close(w)
         until(lambda: p.call("GET", "/healthz")[0] == 200)
-        for size in (512, 1):   # to the last byte
-            with contextlib.suppress(BlockingIOError):
-                while True: os.write(w, b" " * size)
-        os.set_blocking(w, True)
-        for _ in range(3): p.proc.send_signal(signal.SIGINT); time.sleep(0.3)
-        check("Control-C three times always ends it", until(lambda: p.proc.poll() is not None, 2), p.proc.poll())
-        os.close(r); os.close(w)
+        sent, timed_out = 0, False
+        c = http.client.HTTPConnection("127.0.0.1", p.port, timeout=2)
+        try:
+            for i in range(2500):
+                c.request("GET", f"/order-{i}")
+                if c.getresponse().read() is not None: sent += 1
+        except (OSError, http.client.HTTPException):
+            timed_out = True
+        finally:
+            c.close()
+        health = p.call("GET", "/healthz")[0]
+        check("requests keep answering when nobody reads stdout", not timed_out and sent == 2500 and health == 200, (timed_out, sent, health))
+        # Drain the pipe while asking one more request and stopping on a single signal.
+        chunks = []
+        def reader():
+            while True:
+                b = os.read(r, 65536)
+                if not b: break
+                chunks.append(b)
+        t = threading.Thread(target=reader, daemon=True); t.start()
+        time.sleep(0.3)
+        p.call("GET", "/order-99999")
+        time.sleep(0.2)
+        p.proc.send_signal(signal.SIGTERM)
+        ended = until(lambda: p.proc.poll() is not None, 3)
+        t.join(3); os.close(r)
+        text = b"".join(chunks).decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        whole = bool(lines) and text.endswith("\n") and all(re.match(r"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] \[[^\]]+\] \[(?:info |warn |error|debug)\] ", l) for l in lines)
+        nums = [int(m[1]) for l in lines if (m := re.search(r'"/order-(\d+)"', l))]
+        drops = [int(m[1]) for l in lines if (m := re.search(r"dropped (\d+) log line", l))]
+        check("lines stay whole and in order, and drops are reported", whole and nums == sorted(nums) and len(nums) == len(set(nums)) and 99999 in nums and sum(drops) > 0, (whole, len(nums), nums[:3], nums[-3:], drops))
+        check("one signal ends it cleanly once drained", ended and p.proc.returncode == 0, (ended, p.proc.returncode))
+
+    # 2. While stdout is still blocked: one signal finishes open answers first, and a second signal ends it at once.
+    release = threading.Event()
+    class Slow(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length") or 0))
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+            ev = b'event: message_start\ndata: {"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"claude-opus-5-6","content":[],"usage":{"input_tokens":1,"output_tokens":1}}}\n\n'
+            done = b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+            try:
+                self.wfile.write(ev); self.wfile.flush()
+                if release.wait(5): self.wfile.write(done); self.wfile.flush()
+            except OSError: self.close_connection = True
+        def log_message(self, *a): pass
+    up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    more = f"api-keys:\n  claude:\n    - {{name: fine, base-url: 'http://127.0.0.1:{up.server_port}', keys: [{{api-key: fine}}]}}\n"
+    try:
+        for twice in (False, True):
+            release.clear()
+            with proxy(start=False, more=more) as p:
+                p.config.write_text(p.config.read_text().replace(f"port: {p.port}", f"port: {p.port}, shutdown-timeout: 60"))
+                r, w = os.pipe(); os.set_blocking(w, False)
+                p.out = open(p.dir / "out", "ab")
+                p.proc = subprocess.Popen([BIN, "--local-model", "--config", p.config], cwd=p.dir, env=p.env(), stdout=w, stderr=p.out)
+                until(lambda: p.call("GET", "/healthz")[0] == 200)
+                for size in (512, 1):
+                    with contextlib.suppress(BlockingIOError):
+                        while True: os.write(w, b" " * size)
+                os.set_blocking(w, True)
+                c = http.client.HTTPConnection("127.0.0.1", p.port, timeout=10)
+                c.request("POST", "/v1/messages", json.dumps({"model": "claude-opus-5-6", "max_tokens": 9, "stream": True, "messages": [{"role": "user", "content": "hi"}]}), {"authorization": "Bearer client-key", "content-type": "application/json"})
+                resp = c.getresponse(); first_chunk = resp.read1(32)
+                p.proc.send_signal(signal.SIGTERM); time.sleep(0.3)
+                still_up = p.proc.poll() is None
+                if not twice:
+                    release.set(); rest = resp.read()
+                    ended = until(lambda: p.proc.poll() is not None, 3)
+                    check("blocked stdout: one signal finishes the open answer then exits", resp.status == 200 and bool(first_chunk) and still_up and b"message_stop" in rest and ended and p.proc.returncode == 0, (resp.status, still_up, b"message_stop" in rest, ended, p.proc.returncode))
+                else:
+                    t0 = time.time(); p.proc.send_signal(signal.SIGTERM)
+                    ended = until(lambda: p.proc.poll() is not None, 2)
+                    check("blocked stdout: a second signal ends it at once", still_up and ended and time.time() - t0 < 0.8 and p.proc.returncode == 130, (still_up, ended, time.time() - t0, p.proc.returncode))
+                c.close(); os.close(r); os.close(w)
+    finally:
+        up.shutdown()
 
 
 def no_keys():

@@ -315,7 +315,7 @@ priv fn run(first: Ready, local_models: bool) -> u8 needs { std.sys.Host, std.ta
     let ca = std.sys.Env.var("SSL_CERT_FILE") ?? ""
     let d = dashboard.Dashboard.open(dashboard.Options { password: password.trim().clone(), server_id: s.server.id.clone() }) catch { std.os.Errno { .. } => return complain("the system has no randomness to give") }
     defer dashboard.Dashboard.close(move d)
-    provide { Desk.Live(r.file, s, ca), Front.Live, Log.Live } {
+    provide { Desk.Live(r.file, s, ca), Front.Live, Log.Queued } {
         Log.configure(s.observability.log_to_file, logs, s.observability.logs_max_total_mb, s.observability.debug)
         provide { Wire.Configured, Power.Mac, Outbound.Curl, Notes.Logged, dashboard.Ports.Live, dashboard.ConfigFile.OnDisk(r.path), dashboard.LogFolder.OnDisk(logs), dashboard.Panel.OnDisk(panel), Traffic.Real, Catalog.Real(local_models) } {
             serve_all(r, d, k, listener, inherited, local_models)
@@ -368,6 +368,8 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
             10 => { ask_for_news(k); let _ = ends.others.fetch_add(1, .SeqCst) },
             11 => { keep_page(d); let _ = ends.others.fetch_add(1, .SeqCst) },
             12 | 13 => { watch_source(k, if i == 13 { .Templates } else { .General }, local_models); let _ = ends.others.fetch_add(1, .SeqCst) },
+            14 => { Log.pump(); let _ = ends.others.fetch_add(1, .SeqCst) },
+            15 => { Log.pump_reports(); let _ = ends.others.fetch_add(1, .SeqCst) },
             _ => { crew(std.num.min(CREW, workers - (i - PLACES) * CREW), (i - PLACES) * CREW, line, d, k); let _ = ends.crews.fetch_add(1, .SeqCst) },
         }
     }
@@ -375,9 +377,9 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
     0
 }
 /// The places in `serve_all` besides the crews', and how many of them the end does and doesn't wait for.
-const PLACES: u64 = 14
+const PLACES: u64 = 16
 const KEEPERS: u64 = 6
-const OTHERS: u64 = 7
+const OTHERS: u64 = 9
 /// Those of the keepers who finish sign-ins.
 const SIGNERS: u64 = 3
 
@@ -553,7 +555,14 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, 
     loop {
         let now_told = pipe.Bridge.told_to_stop()
         let heard = now_told > told
-        if (heard && Front.stopping()) || now_told > told + 1 { limits.save(); notes.save(); Log.say("warn", "", "told twice: stopping now"); pipe.sockets.quit(130) }
+        if (heard && Front.stopping()) || now_told > told + 1 {
+            limits.save()
+            notes.save()
+            Log.say("warn", "", "told twice: stopping now")
+            Log.finish()
+            for _n in 0..2u64 { if Log.drained() { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+            pipe.sockets.quit(130)
+        }
         told = now_told
         if heard {
             let grace = std.num.clamp(Desk.plan().drain_s, 0, 1_000_000_000)
@@ -583,7 +592,8 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, 
             notes.save()
             if how is .GiveUp { Log.say("warn", "", "a sign-in's token never came; leaving without it") }
             Log.say("info", "", "stopped")
-            // Whoever is waiting for a download or a list has nothing to lose, and isn't waited for.
+            Log.finish()
+            // Whoever is waiting for a download, a list or a blocked output has nothing to lose, and isn't waited for.
             for _n in 0..15u64 { if ends.others.load(.SeqCst) == OTHERS && how is .Leave && ends.crews.load(.SeqCst) == crews && ends.keepers.load(.SeqCst) == KEEPERS { return }; std.sys.Clock.sleep(std.time.millis(20)) }
             pipe.sockets.quit(0)
         }
