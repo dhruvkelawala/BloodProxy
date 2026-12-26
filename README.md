@@ -57,7 +57,7 @@ To switch, point clients at the new address and use its key. To roll back, start
 
 ## Start again after a crash
 
-Stop the foreground copy first. Create the supervisor’s folder if needed. Replace `/absolute/proxy` and `/absolute/config.yaml` with full paths. Both user services start at login. After a reboot, sign in and check the listener again. For Linux before login, enable lingering with `loginctl enable-linger "$USER"`.
+Stop the foreground copy first. Create the supervisor’s folder if needed. Replace the paths that begin with `/absolute` with your own. Both user services start at login. After a reboot, sign in and check the listener again. For Linux before login, enable lingering with `loginctl enable-linger "$USER"`.
 
 On macOS save this as `~/Library/LaunchAgents/local.blood-proxy.plist`.
 
@@ -71,6 +71,8 @@ On macOS save this as `~/Library/LaunchAgents/local.blood-proxy.plist`.
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>10</integer>
   <key>Umask</key><integer>63</integer>
+  <key>StandardOutPath</key><string>/absolute/proxy.log</string>
+  <key>StandardErrorPath</key><string>/absolute/proxy.log</string>
 </dict></plist>
 ```
 
@@ -81,7 +83,7 @@ launchctl bootout "gui/$(id -u)" "$job"      # stop until next login
 rm "$job"                                    # remove after stopping
 ```
 
-launchd spaces repeated starts about ten seconds apart. It keeps trying indefinitely, so unload the job while fixing a bad config.
+A proxy that has run for a while is back in about a tenth of a second. launchd leaves ten seconds between two starts, so one that crashes right after starting takes that long. It keeps trying indefinitely, so unload the job while fixing a bad config. Without the two log paths launchd drops what the proxy says, crashes included.
 
 On Linux save this as `~/.config/systemd/user/blood-proxy.service`.
 
