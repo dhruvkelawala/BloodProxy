@@ -28,7 +28,7 @@ fn selection(s: Seat, model: str) -> upstream.Selection needs { Desk } {
 }
 
 fn reseat(k: accounts.Keeper, move next: Registry, config: u64) -> bool needs { Desk, std.sys.Fs, std.sys.Clock } {
-    let (seats, states) = everyone(k.all_seen(), k.folder, Desk.settings(), next.definitions)
+    let (seats, states) = everyone(k.all_seen(), k.folder(), Desk.settings(), next.definitions)
     next.seats = seats
     if !Desk.publish(move next, states, gateway.seam.now_ns(), config) { return false }
     tell_tokens(k)
@@ -122,13 +122,25 @@ priv fn Source.saved(s: Source, f: accounts.Folder) -> Option<Replacement> needs
     s.read(all[first.len()..])
 }
 
+/// Brings the lists along when the accounts move to another folder. The ones in force are the newest there are, and the
+/// next start there would otherwise go by the built-in ones until they have come again.
+fn carry_lists(from: accounts.Folder, to: accounts.Folder) needs { std.sys.Fs } {
+    for kind in [ListKind.General, ListKind.Templates] {
+        let s = Source { kind, location: "" }
+        let b = std.sys.Fs.read_regular_bounded(s.saved_at(from), 2 * upstream.CATALOG_LIMIT) catch { std.sys.IoError { .. } => continue }
+        let text = b.to_str() catch { std.Malformed { .. } => continue }
+        let path = s.saved_at(to)
+        let _ = try accounts.with_file_lock(path) { let _ = try accounts.write_private(path, text) }
+    }
+}
+
 /// The lists as far as they're known without asking anybody. This comes before the first request.
 fn lists_at_start(k: accounts.Keeper, local: bool) needs { Desk, std.sys.Fs, pipe.Bridge, std.sys.Clock } {
     let config = Desk.config_turn()
     for kind in [ListKind.General, ListKind.Templates] {
         let s = source_of(Desk.settings(), kind, local)
         if s.embedded { continue }
-        let found: Option<Replacement> = if s.is_remote() { s.saved(k.folder) } else if replacement(s, config) is .Some((x, _)) { .Some(x) } else { .None }
+        let found: Option<Replacement> = if s.is_remote() { s.saved(k.folder()) } else if replacement(s, config) is .Some((x, _)) { .Some(x) } else { .None }
         if found is .Some(x) { let _ = put_in(k, x, Desk.next_read(), config) }
     }
 }
@@ -152,7 +164,7 @@ fn refresh_source(k: accounts.Keeper, s: Source, config: u64) -> Option<bool> ne
     let ticket = Desk.next_read()
     let (found, data) = replacement(s, config)?
     let changed = put_in(k, found, ticket, config)?
-    if s.is_remote() { s.keep(k.folder, data, ticket) }
+    if s.is_remote() { s.keep(k.folder(), data, ticket) }
     .Some(changed)
 }
 

@@ -52,24 +52,28 @@ priv fn read_args(args: Vec<str>) -> Asked {
     out
 }
 
-/// A path that may begin with the owner's home, or `.None` when nobody says where that is.
-priv fn home_path(p: str) -> Option<str> needs { std.sys.Env } {
+/// A path that may begin with the owner's `home`, or `.None` when nobody says where that is.
+priv fn home_path(p: str, home: str) -> Option<str> {
     let t = p.trim()
     if t != "~" && !t.starts_with("~/") { return .Some(t.clone()) }
-    let home = (std.sys.Env.var("HOME") ?? "").trim().clone()
     if home == "" { .None } else { .Some("$home${t[1..t.len()]}") }
 }
 
+/// The folder the config puts the accounts in.
+pub fn folder_of(s: settings.Settings, home: str) -> Result<str, str> {
+    let given = if s.oauth.auth_dir.trim() == "" { "~/.cli-proxy-api" } else { s.oauth.auth_dir.clone() }
+    match home_path(given, home) { .Some(dir) => .Ok(dir), .None => .Err("the accounts are in $given, and HOME isn't set to say where that is. Set it, or give oauth.auth-dir a full path") }
+}
+
 /// Everything a run needs that comes from files.
-struct Ready { path: str, file: Vec<u8>, settings: settings.Settings, auth_dir: str }
+struct Ready { path: str, file: Vec<u8>, settings: settings.Settings, auth_dir: str, home: str }
 
 /// Reads the config. Only a proxy that `serves` needs a port to serve on and a key to ask for.
 fn load(path: str, serves: bool = true) -> Result<Ready, str> needs { std.sys.Fs, std.sys.Env } {
     let file = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .Err("can't read $path") }
     let s = match if serves { read_config(file) } else { parse_config(file) } { .Ok(s) => s, .Err(why) => return .Err("$path: $why") }
-    let given = if s.oauth.auth_dir.trim() == "" { "~/.cli-proxy-api" } else { s.oauth.auth_dir.clone() }
-    let .Some(dir) = home_path(given) else { return .Err("the accounts are in $given, and HOME isn't set to say where that is. Set it, or give oauth.auth-dir a full path") }
-    .Ok(Ready { path: path.clone(), file, settings: s, auth_dir: dir })
+    let home = (std.sys.Env.var("HOME") ?? "").trim().clone()
+    match folder_of(s, home) { .Ok(dir) => .Ok(Ready { path: path.clone(), file, settings: s, auth_dir: dir, home }), .Err(why) => .Err(why) }
 }
 
 pub fn main() -> u8 {
@@ -328,15 +332,9 @@ priv fn crew(n: u64, from: u64, line: Line, d: dashboard.Dashboard, k: accounts.
 }
 
 priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener: std.os.Fd, inherited: Inherited, local_models: bool) -> u8 needs { Around, std.sys.Stdio, std.sys.ProcSys, Keeping, dashboard.Needs } {
-    for a in k.all() { if a.provider is .Antigravity { if saved_catalog(a) is .Some(c) { Desk.set_catalog(a.id, .Some(c), 0) } } }
-    seat_everyone(k)
     let s = r.settings
-    let state = "${r.auth_dir}/blood-cooldowns.state"
-    if s.routing.save_cooldown_status { let old: Option<str> = try std.sys.Fs.read_text(state); if old is .Some(text) { if !Desk.restore(text, gateway.seam.now_ns()) { Log.say("warn", "", "the saved cooldowns couldn't be read") } } }
-    let threads = "${r.auth_dir}/blood-threads.state"
-    let before: Option<str> = try std.sys.Fs.read_text(threads)
-    if before is .Some(text) { if !Desk.restore_threads(text, gateway.seam.now_ns()) { Log.say("warn", "", "the saved threads couldn't be read; clients have to start theirs over") } }
-    let journal = Journal { path: "${r.auth_dir}/blood-replay.state" }
+    let (limits, notes) = take_seats(k)
+    let journal = Journal { path: k.folder().path(REPLAY_FILE) }
     journal.settle(500)
     // The host may allow fewer threads than asked for.
     let workers = std.num.max(std.num.min(WORKERS, std.num.min(std.tasks.Tasks.width(), std.tasks.Tasks.carrier_limit()).saturating_sub(24)), 4)
@@ -358,7 +356,7 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
     // Whatever may wait for somebody else has a place of its own, so that it keeps nothing but itself waiting.
     std.tasks.for_n_unordered(crews + PLACES, crews + PLACES) { i =>
         match i {
-            0 => watch(r, d, k, state, threads, journal, crews, ends, bell, inherited.life),
+            0 => watch(r, d, k, limits, notes, journal, crews, ends, bell, inherited.life),
             1 => { nurse(k, .Claude, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
             2 => { nurse(k, .Codex, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
             3 => { nurse(k, .Antigravity, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
@@ -477,7 +475,7 @@ pub fn tell_bad(k: accounts.Keeper, mut told: Vec<accounts.BadFile>) needs { Log
 pub fn tell_held_up(k: accounts.Keeper, mut told: Vec<(str, str)>) needs { Log, std.sys.Fs } {
     let now = k.held_up()
     if now.any({ x => !told.contains(x) }) {
-        let why = match k.folder.wont_write() { .Some(w) => ": $w", .None => "" }
+        let why = match k.folder().wont_write() { .Some(w) => ": $w", .None => "" }
         for x in now { if !told.contains(x) { Log.say("error", "", "${x.0} can't get a new token: ${x.1}$why. It's tried again within half a minute") } }
     }
     for x in told { if !now.any({ y => y.0 == x.0 }) && k.get(x.0) is .Some(_) { Log.say("info", "", "${x.0} can get new tokens again") } }
@@ -551,6 +549,37 @@ pub fn ThreadFile.follow(mut f: ThreadFile) needs { Desk, std.sys.Fs, std.sys.Cl
     f.stamp = stamp
 }
 
+/// What's known of GPT's reasoning and Google's signatures, beside the accounts.
+const REPLAY_FILE: str = "blood-replay.state"
+
+/// Puts everybody in the account folder to work, with what the last run there left in it: Google's model lists, limits
+/// and threads. Answers the files that the last two go in.
+priv fn take_seats(k: accounts.Keeper) -> (Cooldowns, ThreadFile) needs { Around } {
+    let f = k.folder()
+    let (limits, notes) = (Cooldowns { path: f.path("blood-cooldowns.state") }, ThreadFile { path: f.path("blood-threads.state") })
+    for a in k.all() { if a.provider is .Antigravity { if saved_catalog(a) is .Some(c) { Desk.set_catalog(a.id, .Some(c), 0) } } }
+    seat_everyone(k)
+    if Desk.settings().routing.save_cooldown_status { let old: Option<str> = try std.sys.Fs.read_text(limits.path); if old is .Some(text) { if !Desk.restore(text, gateway.seam.now_ns()) { Log.say("warn", "", "the saved cooldowns couldn't be read") } } }
+    let before: Option<str> = try std.sys.Fs.read_text(notes.path)
+    if before is .Some(text) { if !Desk.restore_threads(text, gateway.seam.now_ns()) { Log.say("warn", "", "the saved threads couldn't be read; clients have to start theirs over") } }
+    (limits, notes)
+}
+
+/// Follows the config to another account folder, `wanted`. `refused` is the last one that couldn't be used, and `next` when to try
+/// that again. True if the folder, or only its name, is another one now.
+pub fn follow_folder(k: accounts.Keeper, wanted: Result<str, str>, mut refused: str, mut next: i64) -> bool needs { Log, std.sys.Fs, std.sys.Clock } {
+    let here = k.folder().dir
+    let there = match wanted { .Ok(dir) => dir.clone(), .Err(_) => "" }
+    if there == here { refused = ""; return false }
+    let (again, now) = (there == refused && next > 0, accounts.steady_ms())
+    if again && now < next { return false }
+    let why = match wanted { .Err(w) => w.clone(), .Ok(_) => match try k.move_to(there) { .Ok(_) => { refused = ""; next = 0; return true }, .Err(_) => "$there can't be read or made" } }
+    if !again { Log.say("error", "", "the new account folder can't be used, so the accounts in $here stay: $why") }
+    refused = there
+    next = now + 5_000
+    false
+}
+
 @derive(Copy, Eq, Show)
 pub enum Parting { Stay, Leave, GiveUp }
 /// Whether a proxy that was told to stop may go, `past` milliseconds after its grace time, which is negative
@@ -564,21 +593,21 @@ pub fn parting(past: i64, done: bool, at_stake: bool) -> Parting {
 }
 
 /// Follows the config and the account folder, and hears the signals until the very end.
-priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, threads: str, start: Journal, crews: u64, ends: Ends, bell: pipe.sockets.Bell, life: i32) needs { Around, std.sys.ProcSys, Keeping } {
+priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, first_limits: Cooldowns, first_notes: ThreadFile, start: Journal, crews: u64, ends: Ends, bell: pipe.sockets.Bell, life: i32) needs { Around, std.sys.ProcSys, Keeping } {
     let told: u32 = 0
     let config = Follower {}
-    let folder = look_at(r.auth_dir)
+    let folder = look_at(k.folder().dir)
+    let (refused, next) = ("", 0i64)
     let looked = accounts.steady_ms()
     let read = looked
     let away = false
     let bad: Vec<accounts.BadFile> = []
     let held: Vec<(str, str)> = []
     tell_bad(k, mut bad)
-    let limits = Cooldowns { path: state.clone() }
     let journal = start.clone()
     let sweep = Sweep.new()
     // From nothing, and not from what there is by now: a request may have been quicker than this.
-    let notes = ThreadFile { path: threads.clone() }
+    let (limits, notes) = (first_limits.clone(), first_notes.clone())
     let end = 0i64
     loop {
         let now_told = pipe.Bridge.told_to_stop()
@@ -632,7 +661,26 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, 
         if now - looked >= 500 {
             looked = now
             if config.look(r.path) is .Some(file) { if follow_config(file) { config.refused = [] } }
-            let there = look_at(r.auth_dir)
+            // One that finishes its last answers leaves the new folder to whoever serves now.
+            if !Front.leaving() {
+                // What was learned until now belongs to the folder it was learned in.
+                let (wanted, old) = (folder_of(Desk.settings(), r.home), k.folder())
+                if wanted is .Ok(dir) { if dir != old.dir { limits.save(); notes.save(); let _ = journal.follow() } }
+                if follow_folder(k, wanted, mut refused, mut next) {
+                    // One by the same name keeps its limits, as in Go.
+                    let (l, n) = take_seats(k)
+                    limits = l
+                    notes = n
+                    carry_lists(old, k.folder())
+                    journal = journal.moved(k.folder().path(REPLAY_FILE), Desk.replay_all())
+                    sweep = Sweep.new()
+                    Log.say("info", "", "the accounts are now those in ${k.folder().dir}: ${k.all().len()}")
+                    folder = look_at(k.folder().dir)
+                    away = false
+                    bad = []
+                }
+            }
+            let there = look_at(k.folder().dir)
             let news = there != folder || away || k.is_behind()
             if news || (now - read >= 5_000 && k.is_blind()) {
                 folder = there

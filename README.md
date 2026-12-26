@@ -58,13 +58,13 @@ build/blood-cliproxy status --config "$config"
 build/blood-cliproxy --config "$config"
 ```
 
-In another terminal use `lsof -nP -iTCP:18421 -sTCP:LISTEN` on macOS or `ss -ltn 'sport = :18421'` on Linux. Substitute your port. Expect only `127.0.0.1:18421`. Stop if you see a wildcard or another address. Restart after changing the host, port or account folder.
+In another terminal use `lsof -nP -iTCP:18421 -sTCP:LISTEN` on macOS or `ss -ltn 'sport = :18421'` on Linux. Substitute your port. Expect only `127.0.0.1:18421`. Stop if you see a wildcard or another address. Restart after changing the host or port.
 
 If the browser is on another machine, sign in there, copy the address of the page that doesn't load at the end, and paste it where `login` waits.
 
 On a Mac, `brew install curl` halves what a large request costs: Homebrew's libcurl uses the processor's encryption instructions and the Mac's own doesn't. The proxy finds it by itself when it starts, says in its first log line which one it uses, and falls back on the Mac's. After a `brew upgrade` of curl, restart it. `BLOOD_PROXY_CURL=` (empty) forces the Mac's own.
 
-Ctrl-C stops it once open streams have finished, for as long as `server.shutdown-timeout` allows; a second Ctrl-C stops it at once. It picks up changes to the config and the account folder by itself.
+Ctrl-C stops it once open streams have finished, for as long as `server.shutdown-timeout` allows; a second Ctrl-C stops it at once. It picks up changes to the config and the account folder by itself, and so it does when `oauth.auth-dir` names another folder: a token that's being renewed is still saved in the folder it came from, and what's known of open conversations goes along. If the new one can't be read or made, the accounts in the old one stay, and the log says so.
 
 Setting `observability.logs.error-logs-max-files: 0` keeps every failed request's summary without deleting older ones by count, so the log folder grows without a limit unless `observability.logs.logs-max-total-size-mb` is set with file logging on.
 
@@ -171,6 +171,8 @@ A conversation may move to another account at an update, as it may at any restar
 - **The dashboard's lockout.** Go counts requests without a key as wrong ones, so a page opened without a key can lock its owner out for half an hour. Here only wrong keys count, and the right key ends a lockout, which another program with an old key may have caused. Only one new key in two seconds is looked at meanwhile.
 - **What browsers may keep.** Answers of the management API that hold tokens, keys or config say `Cache-Control: no-store`, which most of Go's don't.
 - **The dashboard page.** Go falls back on a page from its project's website, and replaces a page the owner put there. This proxy takes only a page that matches the digest its GitHub release publishes, and never replaces the owner's own.
+- **An account file longer than 4 MiB.** An edit that would make one is refused, like an upload of one, because a file has to have room for its next tokens. Go takes both.
+- **A new `oauth.auth-dir` that can't be read or made** leaves the accounts in the old folder in service. In Go every account is gone.
 - **An upload that is no account** doesn't replace one that is. In Go it does, and that login is gone.
 - **A second Codex sign-in** can't be added from the dashboard, so its button isn't offered. An account file that has one works.
 - **A Claude answer that breaks off inside an event** ends with the error alone. Go passes the half event on first.
@@ -198,7 +200,7 @@ A conversation may move to another account at an update, as it may at any restar
 ```sh
 scripts/check.sh              # everything CI and the push hook run
 parity/setup.sh               # once: builds the Go proxy to compare with (macOS)
-python3 parity/judge.py       # 119 scenes against the Go proxy
+python3 parity/judge.py       # 150 scenes against the Go proxy
 parity/gateway/run.sh         # the judge, then load, fuzzing and a soak; about half an hour
 parity/bench/bench.py         # speed, processor time and memory of both proxies; about two minutes
 parity/bench/score.py BIN go   # what one request costs a build, in processor cycles, next to Go

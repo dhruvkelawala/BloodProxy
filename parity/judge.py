@@ -944,6 +944,25 @@ def an_edit_waits_for_a_renewal_and_others_go_on(p):
         others = pool.submit(lambda: [change("PATCH", "/fields", {"name": "codex-a.json", "note": "theirs"})["status"], change("PATCH", "/status", {"name": "codex-a.json", "disabled": True})["status"], put_login(p, "claude-b", "claude-b", "claude")["status"], change("DELETE", "?name=claude-b.json", None)["status"]])
         out = [within(4, others.done), {"status": others.result()}, {"status": [f.result()["status"] for f in first]}]
     return out + [{"status": [json.loads((p.dir / f"auth/{n}.json").read_text())["note"] for n in ("claude-a", "codex-a")]}]
+# The config names another account folder, and the proxy goes on with the accounts there. One by the same name keeps its limit and its counters.
+def move_folder(p): p.config.write_text(p.config.read_text().replace(f"auth-dir: {p.dir}/auth", f"auth-dir: {p.dir}/next")); time.sleep(3)
+@scene(logins=(("claude-a", "claude"),), only=("client",))
+def the_accounts_are_in_another_folder(p):
+    (p.dir / "next").mkdir(); p.world.login(p.dir / "next", "codex-b", "codex")
+    out = [claude(p)]; move_folder(p); return out + [{"status": claude(p)["status"]}, codex(p), account_state(p, "name", "status", "success", "failed")]
+@scene(logins=(("claude-a", "claude"),), only=("client",), claude_limits=True)
+def another_folder_has_an_account_by_the_same_name(p):
+    (p.dir / "next").mkdir(); p.world.login(p.dir / "next", "claude-a", "claude")
+    p.world.usage = (200, {"five_hour": WINDOW(100), "seven_day": WINDOW(10)}, {})
+    p.world.push(CLAUDE, out_of_usage()); out = [claude(p), claude(p)]; move_folder(p); return out + [claude(p), account_state(p, "name", "status", "success", "failed", "inference_verified")]
+@scene(logins=(("claude-a", "claude"),), only=("client",))
+def another_folder_that_isnt_there_is_made(p): out = [claude(p)]; move_folder(p); return out + [{"status": claude(p)["status"]}, account_state(p, "name"), {"status": (p.dir / "next").is_dir()}]
+@scene(logins=(("claude-a", "claude"),), only=("client",))
+def a_thread_goes_on_in_another_folder(p):
+    (p.dir / "next").mkdir(); (p.dir / "next/claude-a.json").write_bytes((p.dir / "auth/claude-a.json").read_bytes())
+    ask = lambda t: p.call("POST", "/v1/messages", message(stream=False, thread=t), {**claude_code(), "anthropic-beta": claude_code()["anthropic-beta"] + ",message-threads-2026-08-12"})
+    first = ask({"type": "create"}); on = {"type": "continue", "previous_message_id": json.loads(first["body"]).get("id", "")}
+    move_folder(p); return [first, ask(on)]
 # Its file is as long as one may be, and the new tokens make it longer. The account still works, after a restart too.
 def fill_up(w):
     f = w.dir / "auth/codex-a.json"; doc = json.loads(f.read_text()); del doc["last_refresh"]; text = json.dumps({**doc, "padding": ""}, separators=(",", ":"))

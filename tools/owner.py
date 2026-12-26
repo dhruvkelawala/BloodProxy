@@ -259,6 +259,29 @@ def the_account_folder_goes_away():
         check("and one whose file is gone stops", until(lambda: listed(p) == {}), listed(p))
 
 
+def another_account_folder():
+    """`oauth.auth-dir` names another folder while the proxy runs."""
+    with proxy(more="routing: {cooldown: {save-cooldown-status: true}}\n", start=False) as p:
+        old, new, blocked = p.dir / "auth", p.dir / "next", p.dir / "blocked"
+        account_folder(old, "claude-a.json"); account_folder(new, "claude-b.json", "claude-c.json"); blocked.write_text(""); p.start()
+        def move(a, b): text = p.file.read_text(); assert f"'{a}'" in text; p.file.write_text(text.replace(f"'{a}'", f"'{b}'"))
+        until(lambda: (old / "blood-cooldowns.state").exists()); move(old, new)
+        check("the accounts of a new folder take the old ones' place without a restart", until(lambda: listed(p) == {"claude-b.json": "", "claude-c.json": ""}), listed(p))
+        check("nobody is told to restart", "needs a restart" not in p.log() and f"the accounts are now those in {new}: 2" in p.log(), p.log())
+        check("what's kept beside the accounts goes there too", until(lambda: (new / "blood-cooldowns.state").exists()), list(new.iterdir()))
+        (new / "claude-d.json").write_text(json.dumps(ACCOUNT)); (old / "claude-e.json").write_text(json.dumps(ACCOUNT))
+        check("it's the new folder that's watched", until(lambda: "claude-d.json" in listed(p)) and "claude-e.json" not in listed(p), listed(p))
+        upload = p.call("POST", "/v8/management/credentials?name=claude-f.json", ACCOUNT)[0]
+        check("and an upload goes there", upload == 200 and (new / "claude-f.json").exists() and not (old / "claude-f.json").exists(), upload)
+        before = listed(p); move(new, blocked); time.sleep(1.6)
+        check("a folder that can't be one leaves the accounts as they are", listed(p) == before and len(before) == 4, listed(p))
+        check("and the log says so once", p.log().count("the new account folder can't be used") == 1 and str(blocked) in p.log(), p.log())
+        move(blocked, p.dir / "deep/er")
+        check("one that isn't there is made", until(lambda: listed(p) == {} and (p.dir / "deep/er").is_dir()), listed(p))
+        move(p.dir / "deep/er", new); until(lambda: listed(p) == before); p.stop(); p.start()
+        check("and a restart reads the same folder", listed(p) == before, listed(p))
+
+
 def nobody_reads_the_log():
     """Blocked stdout never stops requests, keeps written lines whole and ordered with drop counts, and honors signals."""
     # 1. Requests keep answering on a full pipe; once drained, lines are whole, ordered, and report drops.
@@ -677,7 +700,7 @@ def signing_in_here():
                     if q.poll() is None: q.kill(); q.wait()
 
 
-SCENES = [command_line, which_curl, signing_in_here, example_keys, callers_behind_a_proxy, google_lists, long_bodies, quiet_after_a_rush, wrapped_bodies, redirects, encodings, edited_while_starting, edited_while_saving, many_at_once, read_only, links, saved_and_put_back, unusable, broken_and_edited, put_back_at_once, config_in_chunks, odd_account_files, the_account_folder_goes_away, nobody_reads_the_log, no_keys, saved_with_a_warning, told_twice]
+SCENES = [command_line, which_curl, signing_in_here, example_keys, callers_behind_a_proxy, google_lists, long_bodies, quiet_after_a_rush, wrapped_bodies, redirects, encodings, edited_while_starting, edited_while_saving, many_at_once, read_only, links, saved_and_put_back, unusable, broken_and_edited, put_back_at_once, config_in_chunks, odd_account_files, another_account_folder, the_account_folder_goes_away, nobody_reads_the_log, no_keys, saved_with_a_warning, told_twice]
 
 if __name__ == "__main__":
     wanted = [f for f in SCENES if len(sys.argv) < 2 or f.__name__ in sys.argv[1:]]

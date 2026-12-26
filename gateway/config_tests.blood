@@ -319,6 +319,17 @@ test "a list that came late doesn't take the place of a newer one on the disk" {
     }
 }
 
+test "the lists of models go along to another account folder" {
+    provide { std.sys.MemFs } {
+        for dir in ["/auth", "/next"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text("/auth/blood-models.state", "\n{\"claude\":[]}")?
+        for f in ["blood-models.state", "blood-codex-models.state"] { std.sys.write_text("/next/$f", "older")? }
+        gateway.carry_lists(accounts.Folder.at("/auth"), accounts.Folder.at("/next"))
+        // One that isn't there takes nothing away.
+        assert std.sys.Fs.read_text("/next/blood-models.state")? == "\n{\"claude\":[]}" && std.sys.Fs.read_text("/next/blood-codex-models.state")? == "older"
+    }
+}
+
 test "in-flight tracking updates the active provider without resetting its start time" {
     let of = std.bytes.of_str(PLAIN)
     let s = settings.Settings.parse(of)?
@@ -626,4 +637,33 @@ test "the log says once that the disk keeps an account from a new token, and why
         for _i in 0..2 { gateway.tell_held_up(k, mut told) }
         assert Notebook.all().len() == 2 && Notebook.all()[1] == "info a.json can get new tokens again" && !std.sys.Fs.exists("/auth/.write-test")?
     } }
+}
+
+test "a new account folder that can't be used is named once, and taken up as soon as it can" {
+    provide { std.sys.MemFs, Notebook.New, accounts.keeper_tests.Dial.At(1_798_113_600_000), accounts.keeper_tests.Dialled } { provide { Heard } {
+        std.sys.Fs.make_dir_all("/auth")?
+        std.sys.Fs.make_dir_all("/next/accounts")?
+        std.sys.write_text("/auth/a.json", "{\"type\":\"claude\"}")?
+        std.sys.write_text("/next/accounts/b.json", "{\"type\":\"claude\"}")?
+        std.sys.write_text("/file", "")?
+        let k = accounts.Keeper.open("/auth", accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        let (refused, next) = ("", 0i64)
+        assert !gateway.follow_folder(k, .Ok("/auth"), mut refused, mut next) && Notebook.all().len() == 0
+        for _i in 0..100 { assert !gateway.follow_folder(k, .Ok("/file"), mut refused, mut next); accounts.keeper_tests.Dial.turn(500) }
+        assert Notebook.all().len() == 1 && Notebook.all()[0].starts_with("error the new account folder can't be used, so the accounts in /auth stay: /file") && k.get("a.json").is_some()
+        // It becomes one, and nobody has to touch the config again.
+        std.sys.Fs.remove("/file")?
+        let moved = false
+        for _i in 0..11 { if gateway.follow_folder(k, .Ok("/file"), mut refused, mut next) { moved = true }; accounts.keeper_tests.Dial.turn(500) }
+        assert moved && k.all().len() == 0
+        assert gateway.follow_folder(k, .Ok("/next/accounts"), mut refused, mut next) && k.get("b.json").is_some()
+        assert gateway.follow_folder(k, .Ok("/next/../next/accounts"), mut refused, mut next) && k.get("b.json").is_some() && k.folder().dir == "/next/../next/accounts"
+        assert !gateway.follow_folder(k, .Err("HOME isn't set"), mut refused, mut next) && Notebook.all().len() == 2
+    } }
+    // Where the config puts them.
+    let s = settings.Settings.parse(std.bytes.of_str(PLAIN))?
+    for (given, home, there) in [("", "/me", "/me/.cli-proxy-api"), ("~/x", "/me", "/me/x"), ("/y", "", "/y")] { s.oauth.auth_dir = given.clone(); assert gateway.folder_of(s, home) is .Ok(dir) && dir == there }
+    s.oauth.auth_dir = "~/x"
+    assert gateway.folder_of(s, "") is .Err(_)
 }

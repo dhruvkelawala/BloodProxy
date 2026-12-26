@@ -1,20 +1,76 @@
 /// Which refreshes of this process may be sending the token of a claim. Two files can hold one sign-in, an account
 /// and its backup, say, and then the one that comes second mustn't take the first one's claim for one that somebody
-/// left behind. `twins_model_tests.blood` tries every order.
+/// left behind.
+///
+/// When the owner moves the accounts to another folder, that one may be a copy of the first, with a journal of its own
+/// that knows nothing of what the first one's tokens were used for. So a folder has a number here, its place, and a
+/// token that's been sent from one isn't sent from another. What became of it is carried over instead.
+///
+/// `twins_model_tests.blood` tries every order of both.
 namespace accounts
 
-/// Each by a number of its own, with the claim's key.
 @derive(Eq, Hash)
-pub struct Senders { pub list: Vec<(u64, str)> = [] }
+pub struct Sender { pub me: u64, pub key: str, pub place: u64 }
+/// Each refresh has a number of its own. `sent` are the claims whose tokens may have gone out, and from where, and
+/// `tried` those that have had their last try.
+@derive(Eq, Hash)
+pub struct Senders { pub list: Vec<Sender> = [], pub sent: Vec<(u64, str)> = [], pub tried: Vec<(u64, str)> = [] }
+priv fn elsewhere(all: Vec<(u64, str)>, key: str, place: u64) -> bool { all.any({ x => x.0 != place && x.1 == key }) }
 
-/// `me` goes on to a claim, and is done with any before it.
-pub fn Senders.begin(mut s: Senders, me: u64, key: str) { s.end(me); s.list.push((me, key.clone())) }
-/// `me` has nothing under way any more. If it has an answer that the disk hasn't, that's among the `kept` first.
-pub fn Senders.end(mut s: Senders, me: u64) { s.list.retain({ x => x.0 != me }) }
-/// Makes `me` the sender of a claim's token for the last try, unless somebody else here may be sending it, or has an
-/// answer that the disk hasn't: `kept` are the claims of those.
-pub fn Senders.take(mut s: Senders, me: u64, key: str, kept: Vec<str>) -> bool {
-    if s.list.any({ x => x.0 != me && x.1 == key }) || kept.contains(key) { return false }
-    s.begin(me, key)
+priv fn Senders.begin(mut s: Senders, me: u64, key: str, place: u64) { s.end(me); s.list.push(Sender { me, key: key.clone(), place }) }
+fn Senders.is_out(s: Senders, me: u64, key: str, place: u64) -> bool { s.list.any({ x => x.me != me && x.key == key && x.place != place }) }
+/// `me` goes on to a claim, and is done with any before it. Not while somebody has the same token in another place.
+pub fn Senders.claims(mut s: Senders, me: u64, key: str, place: u64) -> bool {
+    if s.is_out(me, key, place) { return false }
+    s.begin(me, key, place)
     true
 }
+/// `me` is about to send the token, unless that has been done from another place.
+pub fn Senders.marks(mut s: Senders, me: u64, key: str, place: u64) -> bool {
+    if s.is_out(me, key, place) || s.sent_elsewhere(key, place) is .Some(_) { return false }
+    s.begin(me, key, place)
+    s.unsent(key, place)
+    s.sent.push((place, key.clone()))
+    true
+}
+/// The claim whose token is as good as unsent after this step, or its last try as good as not had: it was proved unused,
+/// it's good for more, or it never got its mark. Whoever finds the mark there already leaves it be.
+pub fn Step.leaves_unsent(s: Step, h: Heard) -> Option<str> {
+    match s { .Drop { key } | .Forget { key } | .Unlast { key } => if h is .Done { .Some(key.clone()) } else { .None }, .Mark { key } => if h is .Failed { .Some(key.clone()) } else { .None }, .Last { key } => if h is .Failed | .Overtaken { .Some(key.clone()) } else { .None }, _ => .None }
+}
+/// It didn't go out after all, or was proved unused. If that was the last try, the first one stands.
+pub fn Senders.unsent(mut s: Senders, key: str, place: u64) {
+    let last = s.tried.contains((place, key.clone()))
+    s.tried.retain({ x => x.0 != place || x.1 != key })
+    if !last { s.sent.retain({ x => x.0 != place || x.1 != key }) }
+}
+/// The least that is known of a token here, if it was sent from another place.
+pub fn Senders.sent_elsewhere(s: Senders, key: str, place: u64) -> Option<str> { if elsewhere(s.tried, key, place) { .Some(HAD_LAST.clone()) } else if elsewhere(s.sent, key, place) { .Some(PENDING.clone()) } else { .None } }
+/// `me` has nothing under way any more. If it has an answer that the disk hasn't, that's among the `kept` first.
+pub fn Senders.end(mut s: Senders, me: u64) { s.list.retain({ x => x.me != me }) }
+/// Makes `me` the sender of a claim's token for the last try, unless somebody else here may be sending it, or has an
+/// answer that the disk hasn't: `kept` are the claims of those.
+pub fn Senders.take(mut s: Senders, me: u64, key: str, kept: Vec<str>, place: u64) -> bool {
+    if s.list.any({ x => x.me != me && x.key == key }) || kept.contains(key) { return false }
+    if elsewhere(s.tried, key, place) { return false }
+    s.begin(me, key, place)
+    s.unsent(key, place)
+    s.sent.push((place, key.clone()))
+    s.tried.push((place, key.clone()))
+    true
+}
+
+/// What a claim has to say about a token before it's sent from here, going by the other places: what this process has in
+/// memory, or what their journals say. `.None` when it has been nowhere else.
+pub fn word_from(words: Vec<str>) -> Option<str> {
+    let best: Option<str> = .None
+    for text in words { if says_more(text, best ?? UNSENT) { best = .Some(text.clone()) } }
+    best
+}
+/// Whether a receipt says how it ended.
+fn has_word(text: str) -> bool { let doc = parse_doc(text) ?? empty_doc(); has_key(doc, "value") || has_key(doc, "rejected") }
+/// Whether one receipt goes further than another for the same token: how it ended, that it has had its last try, that it
+/// was sent.
+pub fn says_more(a: str, b: str) -> bool { weight(a) > weight(b) }
+priv fn weight(text: str) -> u32 { if has_word(text) { 3 } else if field_raw(parse_doc(text) ?? empty_doc(), "stage") == LAST { 2 } else if text != UNSENT { 1 } else { 0 } }
+const HAD_LAST: str = "{\"stage\":\"last try\"}"

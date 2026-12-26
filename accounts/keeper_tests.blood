@@ -1321,3 +1321,116 @@ test "a sign-in waits for a refresh of its own account, a later one takes its pl
         assert k.became(accounts.login_key(signed_in("first"))) is .Replaced
     }
 }
+
+/// Once a token has been sent, one folder takes no files any more.
+layer Stuck(dir: str): std.sys.Fs needs { std.sys.Fs, accounts.fakes.Control } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if how is .CreateNew && sent().len() > 0 && path.to_str_lossy().starts_with("$dir/") { fail std.sys.io_of(std.os.ENOSPC, "") }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn rename_os(src: std.path.OsPath, dst: std.path.OsPath) fails { std.sys.IoError } {
+        if sent().len() > 0 && dst.to_str_lossy().starts_with("$dir/") { fail std.sys.io_of(std.os.ENOSPC, "") }
+        std.sys.Fs.rename_os(src, dst)?
+    }
+    fn rename(src: str, dst: str) fails { std.sys.IoError } {
+        if sent().len() > 0 && dst.starts_with("$dir/") { fail std.sys.io_of(std.os.ENOSPC, "") }
+        std.sys.Fs.rename(src, dst)?
+    }
+    ..
+}
+const NEXT: str = "/next"
+priv fn token_in(dir: str, p: accounts.Provider) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$dir/${name(p)}") catch { std.sys.IoError { .. } => return "no file", std.Malformed { .. } => return "" }
+    accounts.field(accounts.parse_doc(text) ?? accounts.empty_doc(), "refresh_token")
+}
+/// Both folders with the same sign-in, as after `cp -r`.
+priv fn copied(p: accounts.Provider) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    setup(p, "r0", GONE)?
+    std.sys.Fs.make_dir_all(NEXT)?
+    std.sys.write_text("$NEXT/${name(p)}", std.sys.Fs.read_text(path(p))?)?
+}
+
+test "another account folder has its own accounts, and nothing of the first one's sticks to them" {
+    provide { std.sys.MemFs, accounts.fakes.Control.Fake(provider("n0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+        setup(.Claude, "r0", GONE)?
+        std.sys.Fs.make_dir_all(NEXT)?
+        std.sys.write_text("$NEXT/${name(.Claude)}", accounts.fakes.file(.Claude, "n0", GONE))?
+        std.sys.write_text("$NEXT/other.json", accounts.fakes.file(.Codex, "x0", SOON))?
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        // The first one's token is refused, and it's put off for a while.
+        assert (try k.refresh(name(.Claude))).is_err() && standing(k).refresh_error is .Some(_)
+        let reads = k.reads()
+        assert k.move_to(NEXT)? && k.folder().dir == NEXT && k.all().len() == 2 && k.reads() > reads && !k.is_behind()
+        assert standing(k).refresh_error is .None && k.token(name(.Claude))? == "access-1"
+        assert token_in(NEXT, .Claude) == "n0+" && token_in(DIR, .Claude) == "r0"
+        // The same folder by another name is no other folder.
+        let before = standing(k)
+        assert !k.move_to("/auth/../next")? && k.folder().dir == "/auth/../next" && standing(k) == before
+        // One that can't be made or read changes nothing.
+        std.sys.write_text("/file", "")?
+        for bad in ["/file", "/file/auth"] { assert (try k.move_to(bad)).is_err() && k.all().len() == 2 && standing(k) == before && k.folder().dir == "/auth/../next" }
+        // One that isn't there is made.
+        assert k.move_to("/new/one")? && k.all().len() == 0 && std.sys.Fs.exists("/new/one")?
+    }
+}
+
+test "a token used in one account folder isn't sent again from a copy of it, there or back" {
+    for p in [accounts.Provider.Claude, accounts.Provider.Codex] {
+        provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(openai(["r0"])), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+            copied(p)?
+            let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            let _ = k.refresh(name(p))?
+            assert k.move_to(NEXT)? && token_in(NEXT, p) == "r0"
+            let _ = k.tend()
+            assert sent() == ["r0"] && token_in(NEXT, p) == "r0+" && k.token(name(p))? == "access-1"
+            // It goes on there, and the first folder catches up when it's back in force.
+            Dial.turn(2 * WEEK)
+            let _ = k.tend()
+            assert sent() == ["r0", "r0+"] && token_in(NEXT, p) == "r0++" && token_in(DIR, p) == "r0+"
+            assert k.move_to(DIR)?
+            let _ = k.tend()
+            assert sent() == ["r0", "r0+"] && token_in(DIR, p) == "r0++"
+        }
+    }
+}
+
+test "what the old folder's disk wouldn't take is saved there once it does, and the new folder has it at once" {
+    for p in [accounts.Provider.Claude, accounts.Provider.Codex] {
+        for how in ["copied", "elsewhere", "moved"] {
+            provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(openai(["r0"])), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+                copied(p)?
+                if how != "copied" { std.sys.Fs.remove("$NEXT/${name(p)}")? }
+                let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+                defer accounts.Keeper.close(move k)
+                provide { Stuck(DIR) } {
+                    assert (try k.refresh(name(p))).is_err() && k.only_here() == [name(p)] && token_in(DIR, p) == "r0"
+                    if how == "moved" { std.sys.Fs.remove_tree(NEXT)?; std.sys.Fs.rename(DIR, NEXT)? }
+                    assert k.move_to(NEXT)?
+                    for _i in 0..5 { Dial.turn(30 * accounts.SECOND); let _ = k.tend() }
+                    assert token_in(NEXT, p) == (if how == "elsewhere" { "no file" } else { "r0+" }) && sent() == ["r0"]
+                    // Nobody has to be told to sign in again for a token that a folder has.
+                    assert (k.only_here().len() == 0) == (how != "elsewhere")
+                }
+                for _i in 0..3 { Dial.turn(30 * accounts.SECOND); let _ = k.tend() }
+                assert token_in(DIR, p) == (if how == "moved" { "no file" } else { "r0+" }) && sent() == ["r0"] && k.only_here().len() == 0
+            }
+        }
+    }
+}
+
+test "a sign-in that waits for the disk goes to the folder that's in force by then" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(accounts.fakes.Provider { sent: ["x"] }), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        provide { Stuck(DIR) } {
+            assert (try k.save_login(signed_in("first"))) is .Err(.Disk(_))
+            assert k.move_to(NEXT)?
+            Dial.turn(accounts.MINUTE)
+            let _ = k.tend()
+            assert token_in(NEXT, .Claude) == "first" && token_in(DIR, .Claude) == "no file" && k.became(accounts.login_key(signed_in("first"))) is .Saved(_)
+        }
+    }
+}

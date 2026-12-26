@@ -389,6 +389,19 @@ def reasoning():
             check("the next start knows both answers too", remembered(0) and remembered(1) and remembered(2))
             check("only the owner can read the file and no seal is logged",
                   state.exists() and state.stat().st_mode & 0o777 == 0o600 and all(s not in k.said() for s in seals))
+            # The accounts move to a folder of their own, and then that folder gets another name. What's kept beside them goes along.
+            (auth / "blood-models.state").write_text('\n{"claude":[]}')
+            for how in ("new", "renamed"):
+                old, new = auth, p.dir / how
+                if how == "new": new.mkdir(mode=0o700); shutil.copy2(old / "codex-test.json", new)
+                else: old.rename(new)
+                p.config.write_text(p.config.read_text().replace(str(old), str(new))); auth = new
+                assert owner.until(lambda: f"the accounts are now those in {new}: 1" in k.said(), 10), k.said()
+                check(f"answers go on in the {how} folder", remembered(0) and remembered(1))
+                stop(k)
+                k.start()
+                assert owner.until(lambda: p.call("GET", "/healthz")[0] == 200, 10)
+                check(f"and the next start in the {how} folder knows them, and the lists", remembered(0) and remembered(1) and remembered(2) and (new / "blood-models.state").exists() and "unusable" not in k.said())
             stop(k)
         finally:
             gate.set()

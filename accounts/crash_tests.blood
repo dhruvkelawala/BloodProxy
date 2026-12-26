@@ -239,3 +239,36 @@ test "a login server that hangs holds up its own accounts and nobody else's" {
         assert good.load(.SeqCst) == 4 && !k.at_stake() && k.get("claude-me.json") is .Some(a) && a.refresh_token() == "c0+"
     }
 }
+
+test "a refresh under way when the accounts move ends in its own folder, and a copy of it waits for the answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Gate.Shut, accounts.fakes.Control.Fake(accounts.fakes.Provider { live: ["c0"] }), Hanging, accounts.Power.Always } {
+        let t = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close(move t)?
+        let (old, new, id) = ("${t.path()}/old", "${t.path()}/new", "claude-me.json")
+        for dir in [old.clone(), new.clone()] { std.sys.Fs.make_dir_all(dir)?; std.sys.write_text("$dir/$id", accounts.fakes.file(.Claude, "c0", "2020-01-01T00:00:00Z"))? }
+        let k = accounts.Keeper.open(old, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        let good = std.sync.Atomic.new(0u64)
+        std.tasks.for_n_unordered(2, 2) { i =>
+            if i == 0 { let _ = k.tend(.Some(.Claude)); return }
+            for _n in 0..5_000u64 { if Gate.asked() { break }; std.sys.Clock.sleep(std.time.millis(2)) }
+            // Nobody waits for the answer: not the move, and not whoever wants the token from the new folder.
+            if (try k.move_to(new)) is .Ok(true) { let _ = good.fetch_add(1, .SeqCst) }
+            if (try k.force(id)) is .Err(f) { if f.retryable && f.message.contains("the account folder from before") { let _ = good.fetch_add(1, .SeqCst) } }
+            if k.at_stake() && accounts.fakes.Control.look().sent.len() == 0 { let _ = good.fetch_add(1, .SeqCst) }
+            Gate.let_go()
+        }
+        assert good.load(.SeqCst) == 3 && !k.at_stake() && accounts.fakes.Control.look().sent == ["c0"]
+        assert (std.sys.Fs.read_text("$old/$id") ?? "").contains("\"c0+\"") && k.get(id) is .Some(a) && a.refresh_token() == "c0"
+        // The new folder's account takes that answer on, and nothing is asked for it.
+        assert k.force(id)?.refresh_token() == "c0+" && accounts.fakes.Control.look().sent == ["c0"] && (std.sys.Fs.read_text("$new/$id") ?? "").contains("\"c0+\"")
+        // Another proxy on the old folder has it for itself now.
+        let _ = k.tend(.Some(.Claude))
+        assert is_free("$old/.claude-refresh/.alive-1") && !is_free("$new/.claude-refresh/.alive-1")
+    }
+}
+priv fn is_free(path: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, accounts.PRIVATE_FILE) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Ok(_)
+}
