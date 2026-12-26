@@ -1,0 +1,171 @@
+/// A Responses request at the chat address. Translate it once so the ordinary chat
+/// paths handle the choice of provider, tool names and both forms of answer.
+namespace upstream
+
+pub fn responses_to_chat(b: Json, model: str, stream: bool) -> Vec<u8> {
+    let d = doc(r#"{"model":"","messages":[],"stream":false}"#)
+    let _ = d.put("model", model)
+    let _ = d.put_bool("stream", stream)
+    let offers = offers_of(b)
+    let _ = d.put_raw("messages", joined(chat_history(b, offers)))
+    if b.get("max_output_tokens").exists() { let _ = d.put_raw("max_tokens", b.get("max_output_tokens").raw) }
+    let effort = low(b.get("reasoning.effort").text())
+    if effort != "" { let _ = d.put("reasoning_effort", effort) }
+    let format = b.get("text.format")
+    let kind = format.get("type").text()
+    if one_of(kind, ["text", "json_object", "json_schema"]) {
+        let _ = d.put("response_format.type", kind)
+        if kind == "json_schema" {
+            let _ = d.put_raw("response_format.json_schema", "{}")
+            for k in ["name", "description", "strict", "schema"] {
+                if format.get(k).exists() { let _ = d.put_raw("response_format.json_schema.$k", format.get(k).raw) }
+            }
+        }
+    }
+    chat_offers(mut d, b, offers)
+    std.bytes.Bytes.into_vec(d.take())
+}
+
+priv fn chat_name(item: Json, offers: Offers) -> str {
+    let n = offer_name(item)
+    let space = trim(item.get("namespace").text())
+    if space != "" { return spaced_name(space, n) }
+    if only_child(offers, n) is .Some(i) { return offers.all[i].name.clone() }
+    n
+}
+
+priv fn chat_offers(mut d: Doc, b: Json, offers: Offers) {
+    let tools: Vec<str> = []
+    for i in 0..offers.all.len() {
+        let o = offers.all[i]
+        if !call_tool(o.kind) || offers.won.lookup(o.name) != .Some(i) { continue }
+        let t = json(o.raw)
+        let f = doc(r#"{"type":"function","function":{"name":"","description":"","parameters":{}}}"#)
+        let _ = f.put("function.name", o.name)
+        if o.kind == "custom" {
+            if offer_for_claude(o, o.name) is .Some(definition) {
+                let _ = f.put("function.description", json(definition).get("description").text())
+                let _ = f.put_raw("function.parameters", json(definition).get("input_schema").raw)
+            }
+        } else {
+            let _ = f.put("function.description", about(t))
+            for k in ["parameters", "parametersJsonSchema", "input_schema", "function.parameters", "function.parametersJsonSchema"] {
+                if t.get(k).exists() { let _ = f.put_raw("function.parameters", t.get(k).raw); break }
+            }
+        }
+        tools.push(f.str())
+    }
+    if tools.len() == 0 { return }
+    let _ = d.put_raw("tools", joined(tools))
+    if b.get("parallel_tool_calls").exists() { let _ = d.put_bool("parallel_tool_calls", b.get("parallel_tool_calls").bool()) }
+    let choice = b.get("tool_choice")
+    if call_tool(choice.get("type").text()) && chat_name(choice, offers) != "" {
+        let _ = d.put("tool_choice.type", "function")
+        let _ = d.put("tool_choice.function.name", chat_name(choice, offers))
+    } else if choice.exists() { let _ = d.put_raw("tool_choice", choice.raw) }
+}
+
+priv fn chat_content(content: Json) -> str {
+    if content.is_text() { return text_of(content.raw) }
+    let parts: Vec<str> = []
+    if !content.is_array() { return "[]" }
+    for p in content.items() {
+        let d = doc("{}")
+        match p.get("type").text() {
+            "" | "input_text" | "output_text" => { let _ = d.put("type", "text"); let _ = d.put("text", p.get("text").text()) },
+            "input_image" => {
+                let _ = d.put("type", "image_url")
+                let _ = d.put("image_url.url", p.get("image_url").text())
+                let detail = low(p.get("detail").text())
+                if one_of(detail, ["auto", "low", "high", "original"]) { let _ = d.put("image_url.detail", if detail == "original" { "high" } else { detail }) }
+            },
+            "input_file" => {
+                if p.get("file_id").text() == "" && p.get("file_data").text() == "" { continue }
+                let _ = d.put("type", "file")
+                for k in ["file_id", "file_data", "filename"] { if p.get(k).text() != "" { let _ = d.put("file.$k", p.get(k).text()) } }
+            },
+            "input_audio" => {
+                let _ = d.put("type", "input_audio")
+                for k in ["data", "format"] {
+                    let v = p.get("input_audio.$k").text()
+                    if v == "" { v = p.get(k).text() }
+                    if v != "" { let _ = d.put("input_audio.$k", v) }
+                }
+                if !d.get("input_audio.data").exists() { continue }
+            },
+            "input_video" | "video_url" => {
+                let _ = d.put("type", "video_url")
+                let url = p.get("video_url")
+                if url.exists() { let _ = d.put_raw(if url.is_object() { "video_url" } else { "video_url.url" }, url.raw) }
+                if p.get("processing").exists() { let _ = d.put_raw("video_url.processing", p.get("processing").raw) }
+            },
+            _ => continue,
+        }
+        parts.push(d.str())
+    }
+    joined(parts)
+}
+
+priv fn chat_history(b: Json, offers: Offers) -> Vec<str> {
+    let messages: Vec<str> = []
+    if b.get("instructions").exists() { messages.push(built(r#"{"role":"system"}"#, [("content", b.get("instructions").text())])) }
+    let input = b.get("input")
+    if input.is_text() { messages.push(built(r#"{"role":"user"}"#, [("content", input.text())])) }
+    if !input.is_array() { return messages }
+    let items = input.items()
+    let matched = match_outputs(items)
+    let waiting: Set<str> = Set.new()
+    let reasoning: str = ""
+    let i: u64 = 0
+    while i < items.len() {
+        let item = items[i]
+        let kind = item.get("type").text()
+        let role = item.get("role").text()
+        if kind == "reasoning" {
+            for part in item.get("summary").items() { if part.get("type").is("summary_text") { reasoning.push(part.get("text").text()) } }
+            if reasoning == "" { reasoning = "[reasoning unavailable]" }
+            i += 1
+            continue
+        }
+        let m = doc("{}")
+        if kind == "message" || kind == "" {
+            let _ = m.put("role", role)
+            let _ = m.put_raw("content", chat_content(item.get("content")))
+            if role == "assistant" {
+                let own = item.get("reasoning_content").text()
+                if own != "" { reasoning = own }
+                if reasoning != "" { let _ = m.put("reasoning_content", reasoning) }
+            }
+            reasoning = ""
+        } else if kind == "function_call" || kind == "custom_tool_call" {
+            // Consecutive calls belong to one assistant turn, with any words just before them.
+            let n = messages.len()
+            if n > 0 && json(messages[n - 1]).get("role").is("assistant") && !json(messages[n - 1]).get("tool_calls").exists() {
+                m = doc(messages[n - 1])
+                messages.truncate(n - 1)
+            } else { let _ = m.put("role", "assistant") }
+            let calls: Vec<str> = []
+            loop {
+                let c = items[i]
+                let id = call_id(c)
+                if id != "" { let _ = waiting.insert(id.clone()) }
+                let args = c.get("arguments").text()
+                if c.get("type").is("custom_tool_call") { args = built("{}", [("input", c.get("input").text())]) }
+                if args.trim() == "" { args = "{}" }
+                calls.push(built(r#"{"type":"function"}"#, [("id", id), ("function.name", chat_name(c, offers)), ("function.arguments", args)]))
+                if i + 1 >= items.len() || !one_of(items[i + 1].get("type").text(), ["function_call", "custom_tool_call"]) { break }
+                i += 1
+            }
+            let _ = m.put_raw("tool_calls", joined(calls))
+            if reasoning != "" { let _ = m.put("reasoning_content", reasoning); reasoning = "" }
+        } else if is_output(item) {
+            let id = if matched[i] == "" { call_id(item) } else { matched[i].clone() }
+            if waiting.remove(id) { let _ = m.put("role", "tool"); let _ = m.put("tool_call_id", id) }
+            else { let _ = m.put("role", "user") }
+            let _ = m.put("content", item.get("output").text())
+        } else { i += 1; continue }
+        messages.push(m.str())
+        i += 1
+    }
+    messages
+}

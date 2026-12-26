@@ -347,6 +347,22 @@ def gemini(p): return [p.call("POST", GEN + "generateContent", GEMINI), p.call("
 @scene()
 def chat(p): return [p.call("POST", "/v1/chat/completions", {**CHAT, "model": m, "stream": s}) for m in ("gpt-6.1-sol", "claude-opus-5-6", "gemini-4-neon") for s in (False, True)]
 @scene()
+def responses_at_chat(p):
+    simple = {"input": "hello", "instructions": "Be brief.", "tools": [{"type": "function", "name": "shell", "parameters": {}}]}
+    parts = {"input": [{"role": "user", "content": [{"type": "input_text", "text": "hello"}]}], "max_output_tokens": 512}
+    return [p.call("POST", "/v1/chat/completions", {**body, "model": model, "stream": stream})
+            for body in (simple, parts, {**CHAT, "input": "ignored", "instructions": "ignored"})
+            for model in ("gpt-6.1-sol", "claude-opus-5-6", "gemini-4-neon") for stream in (False, True)]
+
+
+@scene()
+def codex_tool_history_at_chat(p):
+    history = [{"role": "user", "content": "hello"}, {"type": "function_call", "name": "shell", "call_id": "call_1", "arguments": "{}"},
+               {"type": "function_call_output", "call_id": "call_1", "output": "done"}]
+    return [p.call("POST", "/v1/chat/completions", response(input=history, stream=s)) for s in (False, True)]
+
+
+@scene()
 def across_families(p): return [p.call("POST", "/v1/messages", message(model="gpt-6.1-sol"), claude_code()), p.call("POST", "/v1/messages", message(model="gpt-6.1-sol", stream=False), claude_code()),
                                 p.call("POST", "/v1/responses", response(model="claude-opus-5-6"), codex_cli()), p.call("POST", "/v1/responses", response(model="claude-opus-5-6", stream=False), codex_cli())]
 @scene()
