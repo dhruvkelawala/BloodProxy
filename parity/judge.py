@@ -866,6 +866,19 @@ def gemini_stream_as_json(p): return [p.call("POST", GEN + "streamGenerateConten
 def usage_by_the_providers_name(p):
     codex(p, model="my-codex"); codex(p)
     return [{"status": [[d[k] for k in ("alias", "model", "provider", "failed")] for d in json.loads(p.call("GET", "/v8/management/observability/usage/queue?count=5", headers={"authorization": "Bearer admin-key"})["body"])]}]
+@scene(logins=(("claude-a", "claude"),), only=("client",), swap=(("oauth:", "observability:\n  usage:\n    usage-statistics-enabled: true\noauth:"),))
+def usage_queue_survives_disabling(p):
+    take = lambda: len(json.loads(p.call("GET", "/v8/management/observability/usage/queue?count=10", headers=ADMIN)["body"]))
+    claude(p); claude(p); time.sleep(0.6)
+    original = p.config.read_text()
+    disabled = original.replace("usage-statistics-enabled: true", "usage-statistics-enabled: false")
+    out = []
+    for text in (disabled, original):
+        p.config.write_text(text); time.sleep(2)
+        saw(json.loads(p.call("GET", "/v8/management/config/observability/usage/usage-statistics-enabled", headers=ADMIN)["body"]) == (text == original), "usage setting")
+        if text == disabled: claude(p); time.sleep(0.5)
+        out.append(take())
+    return [{"status": out}]
 ADMIN = {"authorization": "Bearer admin-key", "content-type": "application/json"}
 # The page a provider sends the browser back to has no key to show.
 @scene(only=("client",))
