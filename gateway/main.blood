@@ -450,24 +450,36 @@ pub fn Cooldowns.save(mut c: Cooldowns) needs { Desk, Log, std.sys.Fs, std.sys.C
 /// What the proxy knows of Claude's threads, in a file, so that they go on after a restart. Go keeps the same in
 /// its `kv.db`.
 pub struct ThreadFile { path: str, turn: u64 = 0, failed: bool = false, stamp: str = "" }
-/// Writes it down if there's more of it.
+/// Another worker can finish between follow and save. Merge the latest file
+/// under the same lock as the replacement, and sample its stamp before unlocking.
+priv fn save_threads(path: str) -> Option<str> needs { Desk, std.sys.Fs, std.sys.Clock } {
+    match accounts.read_whole(path) {
+        .Text(.Some(text)) => if !Desk.restore_threads(text, gateway.seam.now_ns()) { return .None },
+        .Text(.None) => {},
+        _ => return .None,
+    }
+    if (try accounts.write_private(path, Desk.saved_threads())) is .Err(_) { return .None }
+    .Some(stamp_of(path))
+}
+
+
 pub fn ThreadFile.save(mut f: ThreadFile) needs { Desk, Log, std.sys.Fs, std.sys.Clock } {
     let turn = Desk.thread_turn()
     if turn == f.turn { return }
-    if (try accounts.write_private(f.path, Desk.saved_threads())) is .Ok(_) { f.turn = turn; f.failed = false; f.stamp = stamp_of(f.path); return }
+    let path = f.path.clone()
+    let wrote = accounts.with_file_lock(path, { => save_threads(path) }) ?? .None
+    if wrote is .Some(stamp) { f.turn = turn; f.failed = false; f.stamp = stamp.clone(); return }
     if !f.failed { Log.say("warn", "", "what's known of threads couldn't be saved") }
     f.failed = true
 }
 
 /// Takes up what another proxy has written there since: the older one that finishes its answers while this one serves.
-/// Then it's all written again, because each writes only what it knows.
 pub fn ThreadFile.follow(mut f: ThreadFile) needs { Desk, std.sys.Fs, std.sys.Clock } {
     let stamp = stamp_of(f.path)
     if stamp == f.stamp { return }
-    f.stamp = stamp
+    if stamp == "gone" { f.stamp = stamp; return }
     let text = std.sys.Fs.read_text(f.path) catch { _ => return }
-    let before = Desk.saved_threads()
-    if Desk.restore_threads(text, gateway.seam.now_ns()) && Desk.saved_threads() != before { f.turn = Desk.thread_turn().wrapping_sub(1) }
+    if Desk.restore_threads(text, gateway.seam.now_ns()) { f.stamp = stamp }
 }
 
 @derive(Copy, Eq, Show)

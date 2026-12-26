@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The keeper: updates, crashes and bad versions, with answers under way. Nobody may be cut off or refused."""
-import contextlib, http.client, json, os, re, shutil, signal, socket, subprocess, sys, threading, time
+import contextlib, fcntl, http.client, json, os, re, shutil, signal, socket, subprocess, sys, threading, time
 
 import owner, pretend
 
@@ -15,10 +15,12 @@ def check(what, ok, more=""):
 class Slow(pretend.Claude):
     """Takes `gap` seconds before each event."""
     gap = 0.0
+    finish = None
 
     def stream(self, h, events, cut=False):
         def spread():
             for e in events:
+                if self.finish and e[0] == "message_stop": self.finish.wait(10)
                 time.sleep(self.gap)
                 yield e
         super().stream(h, spread(), cut)
@@ -151,6 +153,47 @@ def unfit(k):
     check("and once both are good again, it is", k.update(NEW) and k.answer() == "whole")
 
 
+def threads(k):
+    """Finish two real thread creates together. Hold the same lock as a third writer
+    so both watchers have to wait and refresh their snapshots before publishing."""
+    state = k.p.dir / "auth/blood-threads.state"
+    ids = {"msg_before_update", "msg_after_update"}
+    net = k.net
+    net.finish = threading.Barrier(2)
+    results = []
+
+    def create():
+        request = dict(pretend.message("x", True), thread={"type": "create"})
+        headers = {**k.headers, "anthropic-beta": "message-threads-2026-08-12"}
+        status, body = k.p.call("POST", "/v1/messages", request, headers)
+        results.append(status == 200 and b"message_stop" in body)
+
+    def both():
+        if not state.exists(): return False
+        data = json.loads(state.read_text())
+        return {o["message"] for o in data["owners"]} >= ids and len(data["profiles"]) >= 2
+
+    with open(str(state) + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        before = state.read_bytes() if state.exists() else None
+        n = len(net.work())
+        jobs = []
+        for i, mid in enumerate(sorted(ids, reverse=True)):
+            net.push(pretend.world.CLAUDE, ("events", pretend.world.claude_events("claude-opus-5-6", mid=mid)))
+            t = threading.Thread(target=create)
+            jobs.append(t)
+            t.start()
+            if i == 0:
+                assert owner.until(lambda: len(net.work()) > n, 5)
+                assert k.update(NEW)
+        for t in jobs: t.join(10)
+        net.finish = None
+        time.sleep(0.65)
+        held = (state.read_bytes() if state.exists() else None) == before
+    check("both proxies respect the thread file lock", held)
+    check("both threads keep their owners and beta profiles", results == [True, True] and owner.until(both, 5))
+
+
 def crash(k):
     k.net.gap = 0
     owner.until(lambda: len(k.workers()) == 1, 10)
@@ -212,7 +255,7 @@ def main():
         k = Kept(p, net, headers)
         try:
             check("the keeper starts the proxy", owner.until(lambda: p.call("GET", "/healthz")[0] == 200, 20), k.said())
-            for part in (updates, long_answer, unfit, crash, port, orphan, stop): part(k)
+            for part in (updates, long_answer, unfit, threads, crash, port, orphan, stop): part(k)
             check("no secret is in what they said", not re.search(re.escape(headers["authorization"][7:]), k.said()))
         finally:
             for pid in k.workers():
