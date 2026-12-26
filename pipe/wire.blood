@@ -5,16 +5,33 @@ namespace pipe
 /// An answer longer than this isn't one a sign-in server gives.
 const LONGEST_ANSWER: u64 = 4_194_304
 
-priv fn read_heads(up: Upstream) -> Vec<accounts.Header> needs { Bridge } {
+priv fn parse_heads(bytes: [u8]) -> Vec<accounts.Header> {
     let out: Vec<accounts.Header> = []
-    let room: [u8; 65_536] = [0; 65_536]
-    let n = Bridge.head_lines(up.h, mut room)
-    if n > room.len { return out }
-    for line in std.text.from_utf8_lossy(room[0..n]).lines() {
+    for line in std.text.from_utf8_lossy(bytes).lines() {
         let at = line.find(":") ?? continue
         out.push(accounts.Header { name: line[0..at].trim(), value: line[at + 1..line.len()].trim() })
     }
     out
+}
+
+/// Headers of `n` bytes, too many for the worker's stack. Past 64 KB they are left out, as they always were.
+priv fn read_heads_large(up: Upstream, n: u64) -> Vec<accounts.Header> needs { Bridge } {
+    if n > 65_536 { return [] }
+    let room: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _i in 0..n { room.push(0) }
+    let got = Bridge.head_lines(up.h, mut room.items.slice_mut(0, n))
+    if got > n { return [] }
+    parse_heads(room.view_of()[0..got])
+}
+
+/// The answer's headers. They nearly always fit in 2 KB. Room for 64 KB on the stack of each of several hundred
+/// workers was written to at every request, and so held for good.
+priv fn read_heads(up: Upstream) -> Vec<accounts.Header> needs { Bridge } {
+    let small: [u8; 2_048] = [0; 2_048]
+    let n = Bridge.head_lines(up.h, mut small)
+    if n == 0 { return [] }
+    if n <= small.len { return parse_heads(small[0..n]) }
+    read_heads_large(up, n)
 }
 
 /// What a request that failed may have done. Only "not one byte left" makes it safe to send again.

@@ -62,6 +62,12 @@ def case(name, act, want, count=1, **k):
 
 h = case("a normal answer", lambda c, h: (read(c, h), answer(c, b'{"a":1}', b"X-One: 1\r\nX-Two: 2\r\n")), 'status 200, 3 headers, body {"a":1}')
 assert h[0].startswith(b"POST /token HTTP/1.1") and h[0].endswith(b'{"probe":true}') and b"User-Agent: blood-proxy" in h[0]
+# The headers are read into a small buffer first, a larger one when they don't fit, and are given up past 64 KB.
+pad = lambda n: b"".join(b"X-Pad-%d: %s\r\n" % (i, b"x" * 50) for i in range(n))
+case("headers that fit the small buffer", lambda c, h: (read(c, h), answer(c, head=pad(30))), "status 200, 31 headers")
+case("headers too long for the small buffer", lambda c, h: (read(c, h), answer(c, head=pad(100))), "status 200, 101 headers")
+case("headers of nearly 64 KB", lambda c, h: (read(c, h), answer(c, head=pad(1000))), "status 200, 1001 headers")
+case("headers past 64 KB are left out", lambda c, h: (read(c, h), answer(c, head=pad(1200))), "status 200, 0 headers")
 case("a compressed answer", lambda c, h: (read(c, h), answer(c, gzip.compress(b'{"zip":1}'), b"Content-Encoding: gzip\r\n")), 'body {"zip":1}')
 case("a refusal keeps its body", lambda c, h: (read(c, h), answer(c, b'{"error":"invalid_grant"}', status=b"400 Bad Request")), 'status 400, 1 headers, body {"error":"invalid_grant"}')
 # Neither port ever listens. On Linux a closed listener still accepts while a thread waits in accept(), so closing
