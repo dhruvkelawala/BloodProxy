@@ -237,15 +237,46 @@ priv fn turned_away(g: Guest) -> bool needs { Desk } {
     needs_key(door) && Desk.admit(credentials(list, a.query)) is .Err(_)
 }
 
+/// How requests reach the workers. Every worker keeps the memory of the largest request it has served, and a
+/// queue wakes whoever has waited longest, so with one queue a single client would go round all of them.
+/// Here the first few get the work while one of them is free, and the others only what those can't take.
+pub struct Line {
+    /// For the first few, `few` of them. Nothing ever waits here: `taken` counts what was put in until it's served.
+    near: std.sync.Channel<Parcel>
+    far: std.sync.Channel<Parcel>
+    few: u64
+    taken: std.sync.Atomic<u64>
+}
+pub fn Line.open(few: u64) -> Line { Line { near: std.sync.Channel.unbounded<Parcel>(), far: std.sync.Channel.unbounded<Parcel>(), few, taken: std.sync.Atomic.new<u64>(0) } }
+pub fn Line.release(move l: Line) { let Line { near, far, .. } = move l; std.sync.Channel.release(move near); std.sync.Channel.release(move far) }
+/// Only the lobby puts anything in, so a place it sees free stays free.
+fn Line.has_place(l: Line) -> bool { l.taken.load(.SeqCst) < l.few }
+fn Line.put(l: Line, move v: Parcel) -> bool {
+    if !l.has_place() { return l.far.try_send(move v) is .Ok(_) }
+    let _ = l.taken.fetch_add(1, .SeqCst)
+    l.near.try_send(move v) is .Ok(_)
+}
+/// One of the first few is done with a request.
+fn Line.leave(l: Line) { let _ = l.taken.fetch_sub(1, .SeqCst) }
+/// Gives the first few what still waits for the others. A worker who is done wakes the lobby, so that's soon.
+fn Line.move_up(l: Line) {
+    while l.has_place() {
+        match l.far.try_recv() { .Ok(v) => { if !l.put(move v) { return } }, .Err(_) => return }
+    }
+}
+/// Nothing more will come, and whoever has waited in vain goes home.
+fn Line.close(l: Line) { std.sync.Channel.close(l.near); std.sync.Channel.close(l.far) }
+
 /// Runs until the proxy stops. `out` takes the requests; it's closed at the end, which sends the workers
 /// home.
-pub fn lobby(listener: i32, out: std.sync.Channel<Parcel>) needs { Desk, Front, pipe.Bridge, std.sys.Clock } {
+pub fn lobby(listener: i32, out: Line) needs { Desk, Front, pipe.Bridge, std.sys.Clock } {
     let guests: Vec<Guest> = []
     let ready: Vec<u8> = []
     let buf: [u8; 65_536] = [0; 65_536]
     let plan = Desk.plan()
     let planned = 0i64
     while !Front.stopping() {
+        out.move_up()
         for b in Front.returned() {
             let now = accounts.steady_ms()
             if b.keep { let g = guest(b.fd, b.rest, now); g.cleared = b.cleared; guests.push(g) }
@@ -286,11 +317,11 @@ pub fn lobby(listener: i32, out: std.sync.Channel<Parcel>) needs { Desk, Front, 
     pipe.Bridge.shut_door(listener)
     for b in Front.returned() { pipe.Bridge.hang_up(b.fd) }
     for g in guests { pipe.Bridge.hang_up(g.fd) }
-    std.sync.Channel.close(out)
+    out.close()
 }
 
 /// Reads what a connection has for us. False once it is a worker's, or closed.
-priv fn attend(mut g: Guest, readable: bool, mut buf: [u8; 65_536], max_body: u64, now: i64, out: std.sync.Channel<Parcel>) -> bool needs { Desk, pipe.Bridge, std.sys.Clock } {
+priv fn attend(mut g: Guest, readable: bool, mut buf: [u8; 65_536], max_body: u64, now: i64, out: Line) -> bool needs { Desk, pipe.Bridge, std.sys.Clock } {
     // It sends nothing more, but may still be waiting for the answer to what it sent.
     let over = false
     if readable {
@@ -329,4 +360,4 @@ priv fn attend(mut g: Guest, readable: bool, mut buf: [u8; 65_536], max_body: u6
     }
 }
 
-priv fn hand_over(move v: Parcel, out: std.sync.Channel<Parcel>) needs { pipe.Bridge } { let fd = v.fd; pipe.Bridge.in_line(1); if out.send(move v) is .Err(_) { pipe.Bridge.in_line(-1); pipe.Bridge.hang_up(fd) } }
+priv fn hand_over(move v: Parcel, out: Line) needs { pipe.Bridge } { let fd = v.fd; pipe.Bridge.in_line(1); if !out.put(move v) { pipe.Bridge.in_line(-1); pipe.Bridge.hang_up(fd) } }

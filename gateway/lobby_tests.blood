@@ -18,3 +18,30 @@ test "a chunked body is kept once, not as it came and as it is" {
     g.rx.push_bytes(std.bytes.of_str("0\r\n\r\n").view_of())
     assert g.look(0) is .Ready && g.body.len() == 5_000_000
 }
+
+/// Any order of requests coming, being taken and being done, with two first workers and one other.
+test "no request waits while one of the first workers is free, and each is served once" {
+    let seed: u64 = 88_172_645_463_325_252
+    for _round in 0..300u64 {
+        let l = Line.open(2)
+        let (sent, served, near, far): (i32, u64, u64, u64) = (0, 0, 0, 0)
+        let seen: Set<i32> = Set.new()
+        for _step in 0..120u64 {
+            seed = seed ^ (seed << 13)
+            seed = seed ^ (seed >> 7)
+            seed = seed ^ (seed << 17)
+            match seed % 5 {
+                0 | 1 => { assert l.put(Parcel { fd: sent }); sent += 1 },
+                2 => if near < 2 { if l.near.try_recv() is .Ok(p) { assert seen.insert(p.fd); near += 1; served += 1 } },
+                3 => if far < 1 { if l.far.try_recv() is .Ok(p) { assert seen.insert(p.fd); far += 1; served += 1 } },
+                _ => if near > 0 && seed % 2 == 0 { near -= 1; l.leave() } else if far > 0 { far -= 1 },
+            }
+            // What is given to the first few has somebody free to take it, always.
+            assert l.near.len() + near <= 2
+            // The lobby's next turn, which every worker who is done brings about.
+            if seed % 3 == 0 { l.move_up(); assert l.far.len() == 0 || l.near.len() + near == 2 }
+        }
+        assert served + l.near.len() + l.far.len() == sent.to_u64()
+        Line.release(move l)
+    }
+}

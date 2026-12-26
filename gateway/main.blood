@@ -11,6 +11,8 @@ blood-cliproxy status --config FILE         list the accounts
 
 /// Workers, each busy with one request at a time. Connections that are only open don't need one.
 const WORKERS: u64 = 512
+/// The workers who get the work while one of them is free: more than one person keeps busy at a time.
+const FEW: u64 = 16
 /// `for_n_unordered` runs at most 64 at once, whatever it's asked for, so workers come in crews.
 const CREW: u64 = 60
 
@@ -282,8 +284,8 @@ priv fn run(first: Ready) -> u8 needs { std.sys.Host, std.tasks.Tasks, pipe.Brid
     }
 }
 
-priv fn crew(n: u64, visits: std.sync.Channel<Parcel>, d: dashboard.Dashboard, k: accounts.Keeper) needs { Around, dashboard.Needs } {
-    std.tasks.for_n_unordered(n, n) { _i => worker(visits, d, k) }
+priv fn crew(n: u64, from: u64, line: Line, d: dashboard.Dashboard, k: accounts.Keeper) needs { Around, dashboard.Needs } {
+    std.tasks.for_n_unordered(n, n) { i => worker(line, from + i < line.few, d, k) }
 }
 
 priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener: std.os.Fd) -> u8 needs { Around, dashboard.Needs } {
@@ -297,7 +299,7 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
     if before is .Some(text) { if !Desk.restore_threads(text, gateway.seam.now_ns()) { Log.say("warn", "", "the saved threads couldn't be read; clients have to start theirs over") } }
     // The host may allow fewer threads than asked for.
     let workers = std.num.max(std.num.min(WORKERS, std.num.min(std.tasks.Tasks.width(), std.tasks.Tasks.carrier_limit()).saturating_sub(24)), 4)
-    let visits: std.sync.Channel<Parcel> = std.sync.Channel.unbounded<Parcel>()
+    let line = Line.open(std.num.min(FEW, workers / 2))
     let door = listener.borrow().raw_fd()
     Log.say("info", "", "blood-proxy $VERSION on ${if s.server.host == "" { "every address" } else { s.server.host.clone() }} port ${s.server.port}: ${k.all().len()} account(s) in ${r.auth_dir}, $workers workers")
     for w in warnings(s) { Log.say("warn", "", w) }
@@ -313,15 +315,15 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
             2 => { nurse(k, .Codex, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
             3 => { nurse(k, .Antigravity, crews, ends); let _ = ends.keepers.fetch_add(1, .SeqCst) },
             4 | 5 | 6 => { finish_sign_ins(d, k); let _ = ends.signers.fetch_add(1, .SeqCst); let _ = ends.keepers.fetch_add(1, .SeqCst) },
-            7 => { lobby(door, visits); let _ = ends.others.fetch_add(1, .SeqCst) },
+            7 => { lobby(door, line); let _ = ends.others.fetch_add(1, .SeqCst) },
             8 => { clerk(d, k); let _ = ends.others.fetch_add(1, .SeqCst) },
             9 => { list_models(k); let _ = ends.others.fetch_add(1, .SeqCst) },
             10 => { ask_for_news(k); let _ = ends.others.fetch_add(1, .SeqCst) },
             11 => { keep_page(d); let _ = ends.others.fetch_add(1, .SeqCst) },
-            _ => { crew(std.num.min(CREW, workers - (i - PLACES) * CREW), visits, d, k); let _ = ends.crews.fetch_add(1, .SeqCst) },
+            _ => { crew(std.num.min(CREW, workers - (i - PLACES) * CREW), (i - PLACES) * CREW, line, d, k); let _ = ends.crews.fetch_add(1, .SeqCst) },
         }
     }
-    std.sync.Channel.release(move visits)
+    Line.release(move line)
     0
 }
 /// The places in `serve_all` besides the crews', and how many of them the end does and doesn't wait for.
