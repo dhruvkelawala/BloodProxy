@@ -922,6 +922,18 @@ def a_new_login_in_an_old_file(p):
     out = [claude(p), {"status": known()}]
     put_login(p, "claude-a", "claude-c", "claude"); time.sleep(0.7)
     return out + [{"status": known()}, claude(p), {"status": known()}]
+# A stray comma, or a file that is only half there. The account goes on, with its limit, and both proxies say which file it is.
+def spoilt(p, spoil, ask):
+    f = p.dir / "auth/claude-a.json"; text = f.read_text(); f.write_text(spoil(text)); time.sleep(1.5)
+    out = [ask(), account_state(p, "name", "status", "success", "failed"), {"status": any(x in (p.dir / "log").read_text() for x in ("failed to parse auth file claude-a.json", "claude-a.json isn't a usable account"))}]
+    f.write_text(text); time.sleep(1.5); return out + [ask(), account_state(p, "name", "status", "success", "failed")]
+@scene(logins=(("claude-a", "claude"),), only=("client",))
+def an_account_file_with_a_comma_too_many(p): return [claude(p)] + spoilt(p, lambda t: t.replace(",", ",,", 1), lambda: claude(p))
+@scene(logins=(("claude-a", "claude"),), only=("client",), claude_limits=True)
+def a_limited_account_whose_file_is_cut_short(p): p.world.push(CLAUDE, limit(3600)); return [claude(p)] + spoilt(p, lambda t: t[:50], lambda: {"status": claude(p)["status"]})
+@scene(logins=(("claude-a", "claude"),), only=("client",))
+def an_account_file_that_names_no_provider(p):
+    f = p.dir / "auth/claude-a.json"; text = f.read_text(); out = [claude(p)]; f.write_text("{}"); time.sleep(1.5); out.append({"status": claude(p)["status"]}); f.write_text(text); time.sleep(1.5); return out + [claude(p)]
 # The old login's answer comes when somebody else's is in its file. It says nothing about that one.
 @scene(logins=(("claude-a", "claude"),), only=("client",))
 def an_account_is_replaced_while_it_answers(p):

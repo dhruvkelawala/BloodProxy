@@ -25,3 +25,74 @@ test "an older look at an account doesn't hide a sign-in that was read meanwhile
         assert k.is_behind() && k.get("a.json") is .Some(a) && a.refresh_token() == "r9"
     }
 }
+
+/// A disk that won't give up what's at one path.
+layer Murky(where: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { if path == where { fail std.sys.io_of(std.os.EIO, path) }; std.sys.Fs.read_text(path)? }
+    fn list(path: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { if path == where { fail std.sys.io_of(std.os.EACCES, path) }; std.sys.Fs.list(path)? }
+    ..
+}
+const A: str = "/auth/a.json"
+/// A folder with one account of which something is known that its file doesn't say.
+priv fn known_account(id: str = "a.json") -> Keeper needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/auth/sub")?
+    std.sys.write_text("/auth/$id", accounts.fakes.file(.Claude, "r0", "2026-12-24T13:00:00Z"))?
+    let k = Keeper.open("/auth", Policy {})?
+    let (a, seen) = k.look(id) ?? return k
+    a.standing.refresh_failures = 3
+    k.put(a, mut seen)
+    k
+}
+priv fn failures(k: Keeper, id: str = "a.json") -> u32 { match k.get(id) { .Some(a) => a.standing.refresh_failures, .None => 99 } }
+
+test "an account whose file can't be read or understood for a moment goes on with all that's known of it" {
+    let good = accounts.fakes.file(.Claude, "r0", "2026-12-24T13:00:00Z")
+    for spoilt in ["", "{", "[]", good[0..good.len() - 1].clone(), good.replace("\"email\"", ",\"email\"")] {
+        provide { std.sys.MemFs } {
+            let k = known_account()?
+            defer Keeper.close(move k)
+            std.sys.write_text(A, spoilt)?
+            k.reload()?
+            assert failures(k) == 3 && k.get("a.json") is .Some(a) && a.refresh_token() == "r0"
+            assert k.bad_files().len() == 1 && k.file_trouble("a.json") is .Some(_) && !k.is_blind()
+            std.sys.write_text(A, good)?
+            k.reload()?
+            assert failures(k) == 3 && k.file_trouble("a.json") is .None && k.all().len() == 1
+        }
+    }
+    // The disk won't read the file, or open the folder it's in. That may pass without a change to either.
+    for (id, where) in [("a.json", A.clone()), ("sub/a.json", "/auth/sub")] {
+        provide { std.sys.MemFs } {
+            let k = known_account(id)?
+            defer Keeper.close(move k)
+            provide { Murky(where) } { k.reload()? }
+            assert failures(k, id) == 3 && k.is_blind() && k.file_trouble(id) == .Some("it can't be read")
+            k.reload()?
+            assert failures(k, id) == 3 && !k.is_blind()
+        }
+    }
+}
+
+test "an account stops when its file is gone, or says that it's something else" {
+    for now in ["", "{}", "{\"type\":\"xai\"}", "{\"type\":\"claude\",\"weight\":1.5}"] {
+        provide { std.sys.MemFs } {
+            let k = known_account()?
+            defer Keeper.close(move k)
+            if now == "" { std.sys.Fs.remove(A)? } else { std.sys.write_text(A, now)? }
+            k.reload()?
+            assert k.all().len() == 0 && k.bad_files().len() == (if now == "" { 0u64 } else { 1 })
+        }
+    }
+}
+
+test "a file that's removed while the folder is read is gone, and a link that leads nowhere is not" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("links")?
+        defer std.r#test.TempDir.close(move t)?
+        assert is_gone("${t.path()}/a.json")
+        std.sys.Fs.symlink("nowhere.json", "${t.path()}/a.json")?
+        assert !is_gone("${t.path()}/a.json")
+        let s = Folder.at(t.path()).scan()?
+        assert s.bad.len() == 1 && s.bad[0].trouble is .Unreadable
+    }
+}

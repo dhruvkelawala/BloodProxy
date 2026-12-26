@@ -21,9 +21,23 @@ pub enum Trouble {
     Unreadable,
 }
 
-/// A file in the folder that isn't a usable account. Nothing here ever writes to it.
+/// A file in the folder that isn't a usable account. Nothing here ever writes to it. `mark` tells what it holds now
+/// from what it held before, as far as it can be read.
 @derive(Eq, Show)
-pub struct BadFile { pub id: str, pub trouble: Trouble, pub provider: str = "" }
+pub struct BadFile { pub id: str, pub trouble: Trouble, pub provider: str = "", pub mark: str = "" }
+
+/// What's wrong with it, for the owner.
+pub fn BadFile.why(b: BadFile) -> str {
+    match b.trouble {
+        .Malformed => "it isn't one whole JSON object",
+        .OtherProvider => if b.provider == "" { "it doesn't say which provider it's for" } else { "this proxy has no accounts of type ${b.provider}" },
+        .BadWeight => "its weight isn't a whole number up to a million",
+        .Unreadable => "it can't be read",
+    }
+}
+/// Whether it says nothing about the account that goes by this name: it can't be read now, or not be understood, and
+/// neither can what is in a folder that can't be opened. A file that says it's something else is another matter.
+fn BadFile.hides(b: BadFile, id: str) -> bool { (b.trouble is .Malformed | .Unreadable) && (b.id == id || id.starts_with("${b.id}/")) }
 
 /// `cut_off` are the accounts whose first sign-in may have been staged and no more.
 pub struct Scan { pub accounts: Vec<Account> = [], pub bad: Vec<BadFile> = [], pub cut_off: Vec<str> = [] }
@@ -36,11 +50,11 @@ pub fn Folder.path(f: Folder, id: str) -> str { std.path.join(f.dir, id) }
 
 /// Reads the account in `text`, or says what's wrong with the file.
 pub fn read_account(id: str, text: str) -> Result<Account, BadFile> {
-    let .Some(doc) = parse_doc(text) else { return .Err(BadFile { id: id.clone(), trouble: .Malformed }) }
+    let .Some(doc) = parse_doc(text) else { return .Err(BadFile { id: id.clone(), trouble: .Malformed, mark: short_hash(text) }) }
     canonical_keys(mut doc)
     let said = field(doc, "type")
-    let .Some(provider) = Provider.from_text(said) else { return .Err(BadFile { id: id.clone(), trouble: .OtherProvider, provider: if said.len() <= 40 { said } else { "" } }) }
-    if !weight_ok(doc) { return .Err(BadFile { id: id.clone(), trouble: .BadWeight, provider: provider.label() }) }
+    let .Some(provider) = Provider.from_text(said) else { return .Err(BadFile { id: id.clone(), trouble: .OtherProvider, provider: if said.len() <= 40 { said } else { "" }, mark: short_hash(text) }) }
+    if !weight_ok(doc) { return .Err(BadFile { id: id.clone(), trouble: .BadWeight, provider: provider.label(), mark: short_hash(text) }) }
     let off = as_flag(doc.get_view("disabled")) ?? false
     .Ok(Account { id: id.clone(), provider, doc, standing: Standing { disabled: off, status: if off { .Disabled } else { .Active } } })
 }
@@ -74,9 +88,10 @@ pub fn Folder.scan(f: Folder) -> Scan needs { std.sys.Fs } fails { std.sys.IoErr
             if e.kind is .Dir { if e.name != CODEX_CLAIMS && e.name != CLAUDE_CLAIMS { dirs.push(id) }; continue }
             if first_of(id) is .Some(whose) { out.cut_off.push(whose) }
             if !std.text.lower(e.name).ends_with(".json") { continue }
-            if !(may_be_account(f.path(id)) catch { std.sys.IoError { .. } => false }) { out.bad.push(BadFile { id, trouble: .Unreadable }); continue }
+            let fit = may_be_account(f.path(id)) catch { std.sys.IoError { kind, .. } => { if kind is .NotFound && is_gone(f.path(id)) { continue }; false } }
+            if !fit { out.bad.push(BadFile { id, trouble: .Unreadable }); continue }
             let text = std.sys.Fs.read_text(f.path(id)) catch {
-                std.sys.IoError { .. } => { out.bad.push(BadFile { id, trouble: .Unreadable }); continue },
+                std.sys.IoError { kind, .. } => { if !(kind is .NotFound && is_gone(f.path(id))) { out.bad.push(BadFile { id, trouble: .Unreadable }) }; continue },
                 std.Malformed { .. } => { out.bad.push(BadFile { id, trouble: .Malformed }); continue },
             }
             match read_account(id, text) { .Ok(a) => out.accounts.push(a), .Err(b) => out.bad.push(b) }
@@ -88,6 +103,9 @@ pub fn Folder.scan(f: Folder) -> Scan needs { std.sys.Fs } fails { std.sys.IoErr
 /// Whether a file can be read as an account at all. A pipe would keep whoever reads it waiting for ever, and no
 /// account is as long as some files. A disk that won't say is a failure: there may well be an account.
 pub fn may_be_account(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?; s.kind is .File && s.len <= LONGEST_FILE }
+
+/// Whether a file has been removed since the folder was listed. A link that leads nowhere is still there.
+priv fn is_gone(path: str) -> bool needs { std.sys.Fs } { match try std.sys.Fs.stat_os(std.path.OsPath.from_str(path)) { .Ok(_) => false, .Err(e) => e.kind is .NotFound } }
 
 /// The same, once the first sign-ins that a crash cut off are in their files. Nobody else would look for those:
 /// the rest is mended by whoever holds the account next, and here there's no account yet.

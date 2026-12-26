@@ -350,7 +350,6 @@ priv fn serve_all(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, listener
     let curl = std.text.from_utf8_lossy(v[0..pipe.Bridge.curl_version(mut v).to_u64()]).split(" zlib")[0]
     Log.say("info", "", "blood-proxy $VERSION on ${if s.server.host == "" { "every address" } else { s.server.host.clone() }} port ${s.server.port}: ${k.all().len()} account(s) in ${r.auth_dir}, $workers workers, $curl")
     for w in warnings(s) { Log.say("warn", "", w) }
-    for b in k.bad_files() { Log.say("warn", "", "${b.id} isn't a usable account") }
     pipe.Bridge.listen_for_stop()
     lists_at_start(k, local_models)
     say_ready(inherited.tell)
@@ -465,6 +464,14 @@ priv fn wake_google(k: accounts.Keeper) needs { Around } {
     for a in k.all() { if a.provider is .Antigravity && !a.is_disabled() && !a.has_valid_token(now) && a.standing.next_refresh <= now && Desk.catalog(a.id) is .None && Desk.catalog_due(a.id, now) { let _ = try k.token(a.id) } }
 }
 
+/// Names the files that aren't usable accounts, each once and again when it has changed. `told` is what was said last.
+pub fn tell_bad(k: accounts.Keeper, mut told: Vec<accounts.BadFile>) needs { Log } {
+    let now = k.bad_files()
+    for b in now { if !told.contains(b) { Log.say("warn", "", "${b.id} isn't a usable account: ${b.why()}${if k.goes_on(b) { ". What it held goes on as it was" } else { "" }}") } }
+    for b in told { if !now.any({ x => x.id == b.id }) && k.get(b.id) is .Some(_) { Log.say("info", "", "${b.id} is a usable account again") } }
+    told = now
+}
+
 /// How the files in a folder look from outside, to see whether any changed.
 priv fn look_at(dir: str) -> str needs { std.sys.Fs } {
     let out: str = ""
@@ -473,7 +480,7 @@ priv fn look_at(dir: str) -> str needs { std.sys.Fs } {
         if e.kind is .Dir { if !e.name.starts_with(".") && e.name != "logs" { out.push("${e.name}/{${look_at("$dir/${e.name}")}}") }; continue }
         if !std.text.lower(e.name).ends_with(".json") { continue }
         // What a link leads to is what counts.
-        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$dir/${e.name}"))) is .Ok(s) { out.push("${e.name} ${s.modified.ns} ${s.len} ${s.inode};") }
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$dir/${e.name}"))) is .Ok(s) { out.push("${e.name} ${s.modified.ns} ${s.changed.ns} ${s.len} ${s.inode};") }
     }
     out
 }
@@ -550,6 +557,9 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, 
     let config = Follower {}
     let folder = look_at(r.auth_dir)
     let looked = accounts.steady_ms()
+    let read = looked
+    let bad: Vec<accounts.BadFile> = []
+    tell_bad(k, mut bad)
     let limits = Cooldowns { path: state.clone() }
     let journal = start.clone()
     let sweep = Sweep.new()
@@ -609,10 +619,14 @@ priv fn watch(r: Ready, d: dashboard.Dashboard, k: accounts.Keeper, state: str, 
             looked = now
             if config.look(r.path) is .Some(file) { if follow_config(file) { config.refused = [] } }
             let there = look_at(r.auth_dir)
-            if there != folder || k.is_behind() {
+            let news = there != folder || k.is_behind()
+            if news || (now - read >= 5_000 && k.is_blind()) {
                 folder = there
-                match try k.reload() { .Ok(_) => { seat_everyone(k); Log.say("info", "", "accounts read again: ${k.all().len()}") }, .Err(_) => Log.say("warn", "", "the account folder can't be read; the accounts stay as they were") }
+                read = now
+                match try k.reload() { .Ok(_) => { seat_everyone(k); if news { Log.say("info", "", "accounts read again: ${k.all().len()}") } }, .Err(_) => Log.say("warn", "", "the account folder can't be read; the accounts stay as they were") }
             }
+            // The dashboard may have read them too.
+            tell_bad(k, mut bad)
             // By now the newer proxy knows better.
             if !Front.leaving() { limits.save() }
             notes.save()
