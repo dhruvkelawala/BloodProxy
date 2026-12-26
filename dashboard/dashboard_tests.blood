@@ -857,3 +857,54 @@ test "a sign-in that the disk took late says that it waits, and in the end what 
         }? } }
     }
 }
+
+/// Has an account for as long as `held` is 1, as a refresh has while the provider is silent.
+priv fn hold(path: str, held: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = try accounts.with_account(path) { held.store(1, .SeqCst); while held.load(.SeqCst) == 1 { std.sys.Clock.sleep(std.time.millis(5)) }; true }
+}
+priv fn form(files: Vec<(str, str)>) -> str { let out = ""; for f in files { out.push("--cut\r\nContent-Disposition: form-data; name=\"file\"; filename=\"${f.0}\"\r\n\r\n${f.1}\r\n") }; "$out--cut--\r\n" }
+test "while an account is renewed, changes to it wait and changes to others don't" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage.At(NOON), Provider, accounts.Power.Always, Busy, Few, Parrot, Written, Doors, dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/nowhere/management.html") } {
+        let t = std.r#test.TempDir.with_prefix("dashboard")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        provide { dashboard.ConfigFile.OnDisk("$dir/config.yaml") } {
+            std.sys.write_text("$dir/config.yaml", YAML)?
+            std.sys.write_text("$dir/$CLAUDE", "{\"type\":\"claude\",\"email\":\"a@example.com\",\"access_token\":\"tok-a-secret\",\"refresh_token\":\"ref-a-secret\"}")?
+            std.sys.write_text("$dir/$CODEX", "{\"type\":\"codex\",\"email\":\"c@example.com\",\"access_token\":\"tok-c-secret\",\"refresh_token\":\"ref-c-secret\"}")?
+            let d = dashboard.Dashboard.open(dashboard.Options {})?
+            defer dashboard.Dashboard.close(move d)
+            let k = accounts.Keeper.open(dir, accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            let (good, held) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+            std.tasks.for_n_unordered(5, 5) { i =>
+                if i == 0 { hold("$dir/$CLAUDE", held); return }
+                while held.load(.SeqCst) == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+                let done: Vec<bool> = []
+                if i == 1 { done.push(d.answer(k, ask("PATCH", "/v8/management/credentials/fields", "{\"name\":\"$CLAUDE\",\"note\":\"mine\"}")).status == 200 && held.load(.SeqCst) == 2) }
+                else if i == 2 { done.push(d.answer(k, ask("PATCH", "/v8/management/credentials/status", "{\"name\":\"$CLAUDE\",\"disabled\":true}")).status == 200 && held.load(.SeqCst) == 2) }
+                else if i == 3 {
+                    // Two files at once, and the first is the one that has to wait.
+                    let r = ask("POST", "/v8/management/credentials", form([(CLAUDE.clone(), "{\"type\":\"claude\",\"access_token\":\"x\",\"refresh_token\":\"y\",\"note\":\"mine\",\"disabled\":true}"), ("second.json", "{\"type\":\"claude\",\"access_token\":\"x\",\"refresh_token\":\"y\"}")]))
+                    r.headers.push(accounts.head("Content-Type", "multipart/form-data; boundary=cut"))
+                    done.push(d.answer(k, r).status == 200 && held.load(.SeqCst) == 2)
+                } else {
+                    std.sys.Clock.sleep(std.time.millis(300))
+                    done.push(k.get("second.json").is_some())
+                    done.push(d.answer(k, ask("PATCH", "/v8/management/credentials/fields", "{\"name\":\"$CODEX\",\"note\":\"theirs\"}")).status == 200)
+                    done.push(d.answer(k, ask("PATCH", "/v8/management/credentials/status", "{\"name\":\"$CODEX\",\"disabled\":true}")).status == 200)
+                    done.push(d.answer(k, ask("POST", "/v8/management/client-profile-accounts/enroll", "{\"credential_ref\":\"${settings.credential_ref(CODEX)}\"}")).status == 200)
+                    done.push(d.answer(k, ask("POST", "/v8/management/credentials?name=third.json", "{\"type\":\"claude\",\"access_token\":\"x\"}")).status == 200)
+                    done.push(d.answer(k, ask("DELETE", "/v8/management/credentials?name=third.json")).status == 200 && k.get("third.json") is .None)
+                    let state = signed_in(d, k)
+                    done.push(part(state_of(d, k, state), "status") == "ok")
+                    held.store(2, .SeqCst)
+                }
+                for x in done { if x { let _ = good.fetch_add(1, .SeqCst) } }
+            }
+            assert good.load(.SeqCst) == 10
+            let after = std.sys.Fs.read_text("$dir/$CLAUDE")?
+            assert after.contains("mine") && after.contains("true")
+        }
+    }
+}

@@ -934,6 +934,16 @@ def a_limited_account_whose_file_is_cut_short(p): p.world.push(CLAUDE, limit(360
 @scene(logins=(("claude-a", "claude"),), only=("client",))
 def an_account_file_that_names_no_provider(p):
     f = p.dir / "auth/claude-a.json"; text = f.read_text(); out = [claude(p)]; f.write_text("{}"); time.sleep(1.5); out.append({"status": claude(p)["status"]}); f.write_text(text); time.sleep(1.5); return out + [claude(p)]
+# The login server is silent while the owner edits the account it renews. That edit may wait, and nobody else's does.
+@scene(logins=(("claude-a", "claude"), ("codex-a", "codex")), before=lambda w: w.hangs.update({CLAUDE_LOGIN: 8}), only=("client",))
+def an_edit_waits_for_a_renewal_and_others_go_on(p):
+    change = lambda method, route, body: p.call(method, "/v8/management/credentials" + route, body, ADMIN)
+    with cf.ThreadPoolExecutor(3) as pool:
+        first = [pool.submit(change, "POST", "/refresh", {"name": "claude-a.json"})]; saw(within(3, lambda: p.world.renewals or any(CLAUDE_LOGIN == s["host"] for s in p.world.seen))["status"] == "in time", "a renewal under way")
+        first.append(pool.submit(change, "PATCH", "/fields", {"name": "claude-a.json", "note": "mine"})); time.sleep(0.5)
+        others = pool.submit(lambda: [change("PATCH", "/fields", {"name": "codex-a.json", "note": "theirs"})["status"], change("PATCH", "/status", {"name": "codex-a.json", "disabled": True})["status"], put_login(p, "claude-b", "claude-b", "claude")["status"], change("DELETE", "?name=claude-b.json", None)["status"]])
+        out = [within(4, others.done), {"status": others.result()}, {"status": [f.result()["status"] for f in first]}]
+    return out + [{"status": [json.loads((p.dir / f"auth/{n}.json").read_text())["note"] for n in ("claude-a", "codex-a")]}]
 # Its file is as long as one may be, and the new tokens make it longer. The account still works, after a restart too.
 def fill_up(w):
     f = w.dir / "auth/codex-a.json"; doc = json.loads(f.read_text()); del doc["last_refresh"]; text = json.dumps({**doc, "padding": ""}, separators=(",", ":"))

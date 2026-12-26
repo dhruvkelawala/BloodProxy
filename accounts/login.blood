@@ -340,6 +340,18 @@ pub fn Folder.logins(f: Folder, p: Provider) -> Before needs { std.sys.Fs } {
 /// The same for a sign-in that had to wait since the folder held the sign-ins in `before`. `.None` when somebody has
 /// signed in to the account since: theirs is the newer one, and stays.
 pub fn Folder.put_login(f: Folder, fresh: Account, before: Option<Before>) -> Option<Saved> needs { std.sys.Fs, Wire } fails { LoginError } {
+    match f.place_login(fresh, before, true)? { .Saved(s) => .Some(s.clone()), _ => .None }
+}
+
+enum Placed {
+    Saved(Saved),
+    /// Somebody has signed in to the account since.
+    Newer,
+    /// Somebody refreshes or edits the account just now.
+    Busy,
+}
+/// The same, and without `waits` it doesn't wait for an account that somebody has.
+fn Folder.place_login(f: Folder, fresh: Account, before: Option<Before>, waits: bool) -> Placed needs { std.sys.Fs, Wire } fails { LoginError } {
     make_private_dir(f.dir) catch { std.sys.IoError { .. } => fail .Disk("the auth folder can't be made") }
     let found = f.scan() catch { std.sys.IoError { .. } => fail .Disk("the auth folder can't be read") }
     let a = fresh.clone()
@@ -363,15 +375,17 @@ pub fn Folder.put_login(f: Folder, fresh: Account, before: Option<Before>) -> Op
     }
     let predecessor: Option<Account> = if a.provider is .Claude { claude_predecessor(found.accounts, a) } else { .None }
     // This would remove it.
-    if before is .Some(b) { if predecessor is .Some(p) { match f.is_newer(p.doc, a, b) { .Ok(yes) => if yes { return .None }, .Err(why) => fail .Disk(why) } } }
+    if before is .Some(b) { if predecessor is .Some(p) { match f.is_newer(p.doc, a, b) { .Ok(yes) => if yes { return .Newer }, .Err(why) => fail .Disk(why) } } }
     let path = f.real(a.id)
-    let outcome: Result<Option<std.json.Value>, str> = try { with_account(path) { f.write_login(path, a, old, predecessor, before) }? } catch { std.sys.IoError { .. } => .Err("the account file can't be locked") }
-    match outcome { .Ok(.Some(doc)) => a.doc = doc, .Ok(.None) => return .None, .Err(why) => fail .Disk(why) }
+    let outcome: Option<Result<Option<std.json.Value>, str>> = try {
+        if waits { .Some(with_account(path) { f.write_login(path, a, old, predecessor, before) }?) } else { with_account_now(path) { f.write_login(path, a, old, predecessor, before) }? }
+    } catch { std.sys.IoError { .. } => .Some(.Err("the account file can't be locked")) }
+    match outcome { .None => return .Busy, .Some(.Ok(.Some(doc))) => a.doc = doc, .Some(.Ok(.None)) => return .Newer, .Some(.Err(why)) => fail .Disk(why) }
     let leftover: Option<str> = .None
     if predecessor is .Some(p) { if p.id != a.id { std.sys.Fs.remove(f.path(p.id)) catch { std.sys.IoError { .. } => leftover = .Some(p.id.clone()) } } }
     let off = as_flag(a.doc.get_view("disabled")) ?? false
     a.standing = Standing { disabled: off, status: if off { .Disabled } else { .Active } }
-    .Some(Saved { account: a, in_the_way: blocked, leftover })
+    .Saved(Saved { account: a, in_the_way: blocked, leftover })
 }
 
 /// Writes the sign-in over the file as it is now, provided that's still the account it was a moment ago.

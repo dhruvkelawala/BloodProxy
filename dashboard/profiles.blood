@@ -376,8 +376,7 @@ priv fn enroll_request(d: Dashboard, k: accounts.Keeper, r: Request, s: Seat) ->
     }
     let .Some(fresh) = new_uuid() else { return no_randomness() }
     let id = all[i].id.clone()
-    let done = k.filing.with_mutex({ mut n => n += 1; enroll_file(k, id, fresh) })
-    match done {
+    match enroll_file(k, id, fresh) {
         .Fine => private(reply(200, obj([("credential_ref", text(wanted)), ("account_ref", text(fresh))]))),
         .Already => profile_refusal(409, "already_enrolled", "credential"),
         .Gone => profile_refusal(404, "credential_removed", ""),
@@ -388,12 +387,19 @@ priv fn enroll_request(d: Dashboard, k: accounts.Keeper, r: Request, s: Seat) ->
 @derive(Copy)
 priv enum Enrolled { Fine, Already, Gone, Unwritten }
 
-priv fn enroll_file(k: accounts.Keeper, id: str, fresh: str) -> Enrolled needs { Traffic, std.sys.Fs, std.sys.Clock } {
-    let .Text(.Some(raw)) = accounts.read_whole(k.folder.path(id)) else { return .Gone }
+/// For whoever holds the account.
+priv fn name_file(path: str, fresh: str) -> Enrolled needs { std.sys.Fs } {
+    let .Text(.Some(raw)) = accounts.read_whole(path) else { return .Gone }
     let .Some(doc) = accounts.parse_doc(raw) else { return .Unwritten }
     if accounts.has_key(doc, "account_ref") { return .Already }
     let off = accounts.as_flag(doc.get_view("disabled")) ?? false
-    if k.folder.edit(id, [("account_ref", .Some(text(fresh))), ("disabled", .Some(flag(off)))]) is .Err(_) { return .Unwritten }
+    if accounts.edit_locked(path, [("account_ref", .Some(text(fresh))), ("disabled", .Some(flag(off)))]) is .Err(_) { .Unwritten } else { .Fine }
+}
+
+priv fn enroll_file(k: accounts.Keeper, id: str, fresh: str) -> Enrolled needs { Traffic, std.sys.Fs, std.sys.Clock } {
+    let path = k.folder.real(id)
+    let done = try { accounts.with_account(path) { name_file(path, fresh) }? } catch { std.sys.IoError { .. } => .Unwritten }
+    if !(done is .Fine) { return done }
     k.reload() catch { std.sys.IoError { .. } => return .Unwritten }
     Traffic.accounts_changed()
     .Fine

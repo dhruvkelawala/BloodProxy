@@ -1284,3 +1284,40 @@ test "a sign-in that's over stays over, whatever the disk does then" {
         assert k.get(name(.Claude)) is .Some(b) && b.is_dead() && b.standing.needs_sign_in && k.held_up().len() == 0
     }
 }
+
+/// Has an account for as long as `held` is 1, as a refresh has while the provider is silent.
+priv fn hold(path: str, held: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = try accounts.with_account(path) { held.store(1, .SeqCst); while held.load(.SeqCst) == 1 { std.sys.Clock.sleep(std.time.millis(5)) }; true }
+}
+priv fn somebody_else() -> accounts.Account { let a = signed_in("other", "claude-you.json"); accounts.put_text(mut a.doc, "email", "you@example.com"); a }
+
+test "a sign-in waits for a refresh of its own account, a later one takes its place, and nobody else waits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, accounts.fakes.Control.Fake(accounts.fakes.Provider {}), accounts.fakes.Wired, accounts.Power.Always } {
+        let t = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        std.sys.write_text("$dir/claude-me.json", accounts.fakes.file(.Claude, "r0", GONE))?
+        let k = accounts.Keeper.open(dir, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        let (good, held) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+        std.tasks.for_n_unordered(4, 4) { i =>
+            if i == 0 {
+                // As long as a provider is silent, whoever renews the account has it.
+                hold("$dir/claude-me.json", held)
+                return
+            }
+            while held.load(.SeqCst) == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+            std.sys.Clock.sleep(std.time.millis(i.to_i64() * 100))
+            if i == 1 { if (try k.save_login(signed_in("first"))) is .Err(.Disk(_)) { let _ = good.fetch_add(1, .SeqCst) }; return }
+            if i == 2 { if (try k.save_login(signed_in("second"))) is .Ok(s) { if s.account.id == "claude-me.json" { let _ = good.fetch_add(1, .SeqCst) } }; return }
+            // Both wait. The disk has nothing to do with it, and a third for somebody else goes through.
+            if k.only_here().len() == 1 && k.only_here(.None, true).len() == 0 { let _ = good.fetch_add(1, .SeqCst) }
+            if (try k.save_login(somebody_else())) is .Ok(_) { let _ = good.fetch_add(1, .SeqCst) }
+            // So does a look at the folder, whatever a first sign-in has left there.
+            let _ = try k.reload()
+            held.store(2, .SeqCst)
+        }
+        assert good.load(.SeqCst) == 4 && std.sys.Fs.read_text("$dir/claude-me.json")?.contains("second") && k.only_here().len() == 0
+        assert k.became(accounts.login_key(signed_in("first"))) is .Replaced
+    }
+}
