@@ -7,6 +7,9 @@
 /// sent again.
 ///
 /// The access token has run out from the start, because that's when a claim without an answer gets a last try.
+///
+/// A world is some kilobytes of text, most of which it shares with thousands of others. So `study` walks over all of them
+/// first, keeps each part of a world once, and gives each world a number. The proof is over the numbers.
 namespace accounts.twins
 
 @derive(Copy, Eq, Hash, Show)
@@ -227,46 +230,101 @@ priv fn settles(m: Machine, s: World) -> Option<Law> {
     if w.broken is .Some(_) { w.broken } else if m.apart { if w.token(force) != w.live || w.token(force) == had { .Some(.BothRenewed) } else { .None } } else if w.token(0) != w.live || w.token(1) != w.live { .Some(.BothRenewed) } else { .None }
 }
 
-impl verify.Model<World, Act> for Machine {
-    fn init(m: Self, mut out: Vec<World>) { out.push(World { files: [file("r0", m.grant), file("r0", m.grant)] }) }
-    fn actions(m: Self, s: World, mut out: Vec<Act>) {
-        if s.broken is .Some(_) { return }
-        for i in 0..2u64 {
-            if rests(s, i) { if s.starts[i] < STARTS && !is_shut(m, s, i) { out.push(.Start(i)) }; continue }
-            out.push(.Go(i))
-            // Turned away unread, the token is as good as before.
-            if m.apart && s.refusals < m.refusals { if s.flights[i] is .Busy(r) { if r.step is .Ask { .. } { out.push(.Refuse(i)) } } }
-            if s.faults >= m.faults { continue }
-            if s.flights[i] is .Busy(r) { if r.step is .Ask { .. } { out.push(.Lose(i)) } else if !(r.step is .Read | .Look { .. } | .Rest { .. }) { out.push(.Fail(i)) } }
-        }
-        if s.owed.len() > 0 && !(m.slip is .NeverPays) { out.push(.Pay) }
-        if m.apart && !s.moved { out.push(.Move) }
-        // Once is enough for the last try's time to come.
-        if s.late < 2 { out.push(.Later) }
+priv fn begin(m: Machine) -> World { World { files: [file("r0", m.grant), file("r0", m.grant)] } }
+priv fn choices(m: Machine, s: World, mut out: Vec<Act>) {
+    if s.broken is .Some(_) { return }
+    for i in 0..2u64 {
+        if rests(s, i) { if s.starts[i] < STARTS && !is_shut(m, s, i) { out.push(.Start(i)) }; continue }
+        out.push(.Go(i))
+        // Turned away unread, the token is as good as before.
+        if m.apart && s.refusals < m.refusals { if s.flights[i] is .Busy(r) { if r.step is .Ask { .. } { out.push(.Refuse(i)) } } }
+        if s.faults >= m.faults { continue }
+        if s.flights[i] is .Busy(r) { if r.step is .Ask { .. } { out.push(.Lose(i)) } else if !(r.step is .Read | .Look { .. } | .Rest { .. }) { out.push(.Fail(i)) } }
     }
-    fn step(m: Self, s: World, a: Act) -> Option<World> {
-        let w = s.clone()
-        match a {
-            .Start(i) => { w.starts[i] += 1; w.start(m, i) },
-            .Go(i) => go(m, mut w, i, false, false),
-            .Fail(i) => { w.faults += 1; go(m, mut w, i, true, false) },
-            .Lose(i) => { w.faults += 1; go(m, mut w, i, false, true) },
-            .Refuse(i) => { w.refusals += 1; if w.flights[i].clone() is .Busy(r) { w.flights[i] = .Asked { r: r.clone(), next: "busy" } } },
-            .Pay => w.pay(),
-            // What the journal has needs nobody in memory, and the new folder hears at once what the first one knows.
-            .Move => { w.moved = true; if w.flights[0].clone() is .Kept(r) { if r.end is .Some(.Unsaved { noted: true, .. }) { w.flights[0] = .Idle; w.unsaved[0] = "" } }; w.recall(m, 1, accounts.claim_key(if m.is_codex() { accounts.codex.CLIENT } else { accounts.claude.CLIENT }, w.token(1))) },
-            .Later => w.late += 1,
-        }
-        .Some(w)
-    }
-    fn check(m: Self, s: World, mut broken: Vec<verify.FailureId>) {
-        if s.broken is .Some(law) { broken.push(broke(law)); return }
-        if s.lost.len() == 0 && rests(s, 0) && rests(s, 1) { if settles(m, s) is .Some(law) { broken.push(broke(law)) } }
-    }
+    if s.owed.len() > 0 && !(m.slip is .NeverPays) { out.push(.Pay) }
+    if m.apart && !s.moved { out.push(.Move) }
+    // Once is enough for the last try's time to come.
+    if s.late < 2 { out.push(.Later) }
 }
-impl verify.Named<Act> for Machine { fn action_name(_m: Self, a: Act) -> str { match a { .Start(_) => "start", .Go(_) => "go", .Fail(_) => "fail", .Lose(_) => "lose", .Refuse(_) => "refuse", .Pay => "pay", .Later => "later", .Move => "move" } } }
+priv fn step(m: Machine, s: World, a: Act) -> World {
+    let w = s.clone()
+    match a {
+        .Start(i) => { w.starts[i] += 1; w.start(m, i) },
+        .Go(i) => go(m, mut w, i, false, false),
+        .Fail(i) => { w.faults += 1; go(m, mut w, i, true, false) },
+        .Lose(i) => { w.faults += 1; go(m, mut w, i, false, true) },
+        .Refuse(i) => { w.refusals += 1; if w.flights[i].clone() is .Busy(r) { w.flights[i] = .Asked { r: r.clone(), next: "busy" } } },
+        .Pay => w.pay(),
+        // What the journal has needs nobody in memory, and the new folder hears at once what the first one knows.
+        .Move => { w.moved = true; if w.flights[0].clone() is .Kept(r) { if r.end is .Some(.Unsaved { noted: true, .. }) { w.flights[0] = .Idle; w.unsaved[0] = "" } }; w.recall(m, 1, accounts.claim_key(if m.is_codex() { accounts.codex.CLIENT } else { accounts.claude.CLIENT }, w.token(1))) },
+        .Later => w.late += 1,
+    }
+    w
+}
+priv fn verdict(m: Machine, s: World) -> Option<Law> {
+    if s.broken is .Some(_) { return s.broken }
+    if s.lost.len() == 0 && rests(s, 0) && rests(s, 1) { settles(m, s) } else { .None }
+}
+
+/// The parts of the worlds, each kept once, by number.
+pub struct Table<T> { list: Vec<T>, numbers: Map<T, u32> }
+priv fn Table.number<T: std.Clone + std.Eq + std.Hash>(mut t: Table<T>, x: T) -> u32 {
+    if t.numbers.lookup(x) is .Some(n) { return n }
+    let n = t.list.len().to_u32()
+    t.list.push(x.clone())
+    t.numbers.insert(x.clone(), n)
+    n
+}
+/// A world without what has a table of its own.
+@derive(Copy, Eq, Hash)
+pub struct Packed { flights: [u32; 2], claims: u32, senders: u32, rest: u32, late: i64, faults: u64, refusals: u64 }
+pub struct Parts { flights: Table<Flight>, claims: Table<Vec<Claim>>, senders: Table<accounts.Senders>, rest: Table<World> }
+priv fn Parts.pack(mut p: Parts, w: World) -> Packed {
+    let rest = w.clone()
+    rest.flights = []; rest.claims = []; rest.senders = accounts.Senders {}; rest.late = 0; rest.faults = 0; rest.refusals = 0
+    Packed { flights: [p.flights.number(w.flights[0]), p.flights.number(w.flights[1])], claims: p.claims.number(w.claims), senders: p.senders.number(w.senders), rest: p.rest.number(rest), late: w.late, faults: w.faults, refusals: w.refusals }
+}
+priv fn Parts.unpack(p: Parts, x: Packed) -> World {
+    let w = p.rest.list[x.rest.to_u64()].clone()
+    w.flights = [p.flights.list[x.flights[0].to_u64()].clone(), p.flights.list[x.flights[1].to_u64()].clone()]
+    w.claims = p.claims.list[x.claims.to_u64()].clone()
+    w.senders = p.senders.list[x.senders.to_u64()].clone()
+    w.late = x.late; w.faults = x.faults; w.refusals = x.refusals
+    w
+}
+
+/// Every world there is, by number, with what can happen in it, where that leads, and the law that it breaks.
+pub struct Atlas { ways: Vec<Vec<(Act, u32)>>, laws: Vec<(u32, Law)> }
+/// Walks over all of them on the code that ships. It ends at the first broken law, where the proof does too.
+priv fn study(m: Machine) -> Atlas {
+    let p = Parts { flights: Table { list: [], numbers: Map.new() }, claims: Table { list: [], numbers: Map.new() }, senders: Table { list: [], numbers: Map.new() }, rest: Table { list: [], numbers: Map.new() } }
+    let first = p.pack(begin(m))
+    let all = Table<Packed> { list: [first], numbers: Map.new() }
+    all.numbers.insert(first, 0)
+    let out = Atlas { ways: [], laws: [] }
+    let acts: Vec<Act> = []
+    let at: u64 = 0
+    while at < all.list.len() {
+        let s = p.unpack(all.list[at])
+        if verdict(m, s) is .Some(law) { out.laws.push((at.to_u32(), law)); break }
+        acts.clear()
+        choices(m, s, mut acts)
+        let ways: Vec<(Act, u32)> = Vec.with_capacity(acts.len())
+        for a in acts { ways.push((a, all.number(p.pack(step(m, s, a))))) }
+        out.ways.push(ways)
+        at += 1
+    }
+    out
+}
+impl verify.Model<u32, Act> for Atlas {
+    fn init(_m: Self, mut out: Vec<u32>) { out.push(0) }
+    fn actions(m: Self, s: u32, mut out: Vec<Act>) { if s.to_u64() < m.ways.len() { for w in m.ways[s.to_u64()] { out.push(w.0) } } }
+    fn step(m: Self, s: u32, a: Act) -> Option<u32> { match m.ways[s.to_u64()].find_index({ w => w.0 == a }) { .Some(i) => .Some(m.ways[s.to_u64()][i].1), .None => .None } }
+    fn check(m: Self, s: u32, mut broken: Vec<verify.FailureId>) { for l in m.laws { if l.0 == s { broken.push(broke(l.1)) } } }
+}
+impl verify.Named<Act> for Atlas { fn action_name(_m: Self, a: Act) -> str { match a { .Start(_) => "start", .Go(_) => "go", .Fail(_) => "fail", .Lose(_) => "lose", .Refuse(_) => "refuse", .Pay => "pay", .Later => "later", .Move => "move" } } }
 priv fn broke(law: Law) -> verify.FailureId { verify.FailureId.invariant("twins", .Custom("$law")) }
-priv fn explore(move m: Machine, name: str) -> verify.Proof<Act> { verify.spec<Machine, World, Act>(move m).try_explore(.{ name: name.clone(), max_states: .Some(1_000_000) }).verdict }
+priv fn explore(move m: Machine, name: str) -> verify.Proof<Act> { verify.spec<Atlas, u32, Act>(study(m)).try_explore(.{ name: name.clone(), max_states: .Some(1_000_000) }).verdict }
 priv fn caught(slip: Slip, law: Law, grant: accounts.Grant) -> verify.BreakVerdict { verify.breaks("$slip", explore(Machine { slip, grant }, "$slip"), op: .Some("twins"), kind: .Some(.Custom("$law"))) }
 
 test "two files with one sign-in in one process: its token goes out once, and both get the next one" {
