@@ -21,7 +21,7 @@ priv fn take_visits(visits: std.sync.Channel<Parcel>, line: Line, first: bool, d
             continue
         }
         let rest = v.rest.clone()
-        let keep = serve(v, d, k)
+        let keep = serve(move v, d, k)
         if !Front.give_back(if keep { Back { fd, rest, keep: true } } else { Back { fd } }) { pipe.Bridge.hang_up(fd) }
         if first { line.leave() }
         pipe.Bridge.ring()
@@ -50,7 +50,7 @@ priv fn let_in(v: Visit, d: dashboard.Dashboard) -> bool needs { Around, dashboa
 priv fn is_ai(path: str) -> bool { for p in ["/v1", "/v1beta", "/openai/v1", "/backend-api/codex", "/muse-code"] { if path == p || path.starts_with("$p/") { return true } }; false }
 
 /// Answers one request. True when the connection can carry another.
-priv fn serve(v: Visit, d: dashboard.Dashboard, k: accounts.Keeper) -> bool needs { Around, dashboard.Needs } {
+priv fn serve(move v: Visit, d: dashboard.Dashboard, k: accounts.Keeper) -> bool needs { Around, dashboard.Needs } {
     let began = std.sys.Clock.now()
     let plan = Desk.plan()
     let a = address(v.target)
@@ -63,7 +63,7 @@ priv fn serve(v: Visit, d: dashboard.Dashboard, k: accounts.Keeper) -> bool need
     let who = client_address(v.peer, v.headers, plan.trusted)
     let note = Note {}
     if v.broken != 0 { broken(v, mut out, plan) }
-    else { open_door(find_door(v.method, a.path), v, a, id, who, d, k, mut out, plan, mut note) }
+    else { open_door(find_door(v.method, a.path), mut v, a, id, who, d, k, mut out, plan, mut note) }
     // A door that forgot to answer is a bug, and the client should hear of it.
     if !out.started && !out.gone { out.json(500, "{\"error\":\"internal server error\"}") }
     write_down(v, a, id, who, out, note, std.sys.Clock.now() - began, plan)
@@ -80,7 +80,7 @@ priv fn broken(v: Visit, mut out: Out, plan: Plan) needs { pipe.Bridge, std.sys.
     out.whole(v.broken, [("Content-Type", "text/plain; charset=utf-8")], "${v.broken} ${http.reason(v.broken.to_u16())}")
 }
 
-priv fn open_door(door: Door, v: Visit, a: Address, id: str, who: str, d: dashboard.Dashboard, k: accounts.Keeper, mut out: Out, plan: Plan, mut note: Note) needs { Around, dashboard.Needs } {
+priv fn open_door(door: Door, mut v: Visit, a: Address, id: str, who: str, d: dashboard.Dashboard, k: accounts.Keeper, mut out: Out, plan: Plan, mut note: Note) needs { Around, dashboard.Needs } {
     if plan.example_keys && door != Door.Preflight && warned(door, v.method, a, mut out) { return }
     match door {
         .Preflight => return out.whole(204, [], []),
@@ -105,7 +105,7 @@ priv fn open_door(door: Door, v: Visit, a: Address, id: str, who: str, d: dashbo
         .Model(name) => model_one(v, name, mut out),
         .GeminiList => out.json(200, gemini_list()),
         .GeminiModel(name) => gemini_one(name, mut out),
-        _ => ask_model(door, v, a, id, client, k, mut out, plan, mut note),
+        _ => ask_model(door, mut v, a, id, client, k, mut out, plan, mut note),
     }
 }
 
@@ -189,7 +189,8 @@ const TOO_DEEP: str = "Invalid request: the JSON nests more than 500 levels deep
 /// Unpacks the request's body, or tells the client why not and answers false.
 priv fn unpacked(mut job: Job, plan: Plan, mut out: Out) -> bool needs { pipe.Bridge, std.sys.Clock } {
     let packed = value_of(job.headers, "Content-Encoding")
-    match unpack(job.body, packed, plan.max_body) { .Ok(b) => job.body = b.clone(), .Err(why) => { out.refuse(400, "Invalid request: $why"); return false } }
+    // What isn't packed would come back as it is, by way of two copies.
+    if packs(packed) { match unpack(job.body, packed, plan.max_body) { .Ok(b) => job.body = move b, .Err(why) => { out.refuse(400, "Invalid request: $why"); return false } } }
     job.headers.retain({ h => !std.text.eq_ignore_ascii_case(h.0, "content-encoding") })
     true
 }
@@ -212,14 +213,15 @@ priv fn first_look(b: upstream.Json) -> First {
 }
 
 /// A request for a model, from any door that has one.
-priv fn ask_model(door: Door, v: Visit, a: Address, id: str, client: Option<settings.Client>, k: accounts.Keeper, mut out: Out, plan: Plan, mut note: Note) needs { Around } {
+/// It takes the body out of the visit: nobody after it reads one.
+priv fn ask_model(door: Door, mut v: Visit, a: Address, id: str, client: Option<settings.Client>, k: accounts.Keeper, mut out: Out, plan: Plan, mut note: Note) needs { Around } {
     let binding = match client { .Some(c) => c.binding.clone(), .None => settings.Binding {} }
     let key = match client { .Some(c) => c.key.clone(), .None => "" }
     // Before anything else is said about it, a body that nests too deep is refused, as it came and again as it
     // unpacks. Where it comes plain and gets an index, the index knows, and the body isn't walked for it.
     let plain = !(door is .Gemini(_)) && !packs(value_of(v.headers, "Content-Encoding"))
     if !plain && router.json.deeper(v.body, router.json.MOST_LEVELS) { return out.refuse(400, TOO_DEEP) }
-    let job = Job { id: id.clone(), kind: .Messages, model: "", body: v.body.clone(), headers: v.headers.clone(), scope: gateway.seam.caller_scope(key), cache_name: key, binding }
+    let job = Job { id: id.clone(), kind: .Messages, model: "", body: std.mem.take(mut v.body), headers: v.headers.clone(), scope: gateway.seam.caller_scope(key), cache_name: key, binding }
     if door is .Gemini(rest) {
         match google.api.route(rest) {
             .NoVerb => return out.refuse(404, "${a.path} not found."),
