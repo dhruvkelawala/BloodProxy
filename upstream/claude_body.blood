@@ -474,19 +474,26 @@ priv fn drop_blocks(mut d: Doc, gone: Vec<(u64, u64)>, whole: Vec<u64>) {
 
 /// Turns commentary that a Codex model's answer was relayed as back into plain text. The marker is the
 /// proxy's own and no provider may see it.
-priv fn restore_commentary(mut d: Doc) {
+/// Remember plain conversations so the tool and signature repairs can
+/// skip two more walks over the same blocks.
+priv fn restore_commentary(mut d: Doc) -> bool {
+    let plain = true
     let text_paths: Vec<(str, str)> = []
     let gone: Vec<(u64, u64)> = []
     let whole: Vec<u64> = []
-    if !d.get("messages").is_array() { return }
+    if !d.get("messages").is_array() { return false }
     let turns = d.get("messages").items()
     for i in 0..turns.len() {
-        if !turns[i].get("content").is_array() { continue }
-        let blocks = turns[i].get("content").items()
+        let content = turns[i].get("content")
+        if !content.is_array() { if !content.is_text() { plain = false }; continue }
+        let blocks = content.items()
         let lost: Vec<(u64, u64)> = []
         for j in 0..blocks.len() {
             let b = blocks[j]
-            if !b.get("type").is("thinking") || trim(b.get("signature").text()) != COMMENTARY { continue }
+            let kind = b.get("type")
+            if kind.is("text") { continue }
+            plain = false
+            if !kind.is("thinking") || trim(b.get("signature").text()) != COMMENTARY { continue }
             let t = b.get("thinking").text()
             if t == "" { lost.push((i, j)) } else { text_paths.push(("messages.$i.content.$j", t)) }
         }
@@ -499,13 +506,14 @@ priv fn restore_commentary(mut d: Doc) {
         let _ = Doc.put(mut d, "${p.0}.text", p.1)
     } } }
     drop_blocks(mut d, gone, whole)
+    plain
 }
 
 /// Removes replayed thinking that Claude didn't sign, and the notes other providers leave on tool
 /// calls. Claude refuses the whole request otherwise.
 priv fn drop_foreign_thinking(mut d: Doc) {
     if !d.get("messages").is_array() { return }
-    let notes: Vec<str> = []
+    let notes: Vec<(str, std.bytes.Bytes)> = []
     let resign: Vec<(str, str)> = []
     let gone: Vec<(u64, u64)> = []
     let whole: Vec<u64> = []
@@ -518,7 +526,14 @@ priv fn drop_foreign_thinking(mut d: Doc) {
             let b = blocks[j]
             let t = b.get("type")
             if t.is("tool_use") {
-                for m in b.members() { if m.key.eq("signature") || m.key.eq("thoughtSignature") || m.key.eq("thought_signature") || m.key.eq("model") || m.key.eq("extra_content") { notes.push("messages.$i.content.$j"); break } }
+                for m in b.members() { if m.key.eq("signature") || m.key.eq("thoughtSignature") || m.key.eq("thought_signature") || m.key.eq("model") || m.key.eq("extra_content") {
+                    let block = doc(b.raw)
+                    for f in ["signature", "thoughtSignature", "thought_signature", "extra_content.google.thought_signature", "model"] { let _ = block.delete(f) }
+                    drop_empty(mut block, "extra_content.google")
+                    drop_empty(mut block, "extra_content")
+                    notes.push(("messages.$i.content.$j", block.take()))
+                    break
+                } }
                 continue
             }
             if !t.is("thinking") { continue }
@@ -527,11 +542,7 @@ priv fn drop_foreign_thinking(mut d: Doc) {
         }
         if lost.len() > 0 && lost.len() == blocks.len() { whole.push(i) } else { for l in lost { gone.push(l) } }
     }
-    if notes.len() > 0 { Doc.batch(mut d) { mut d => for p in notes {
-        for f in ["signature", "thoughtSignature", "thought_signature", "extra_content.google.thought_signature", "model"] { let _ = Doc.delete(mut d, "$p.$f") }
-        drop_empty(mut d, "$p.extra_content.google")
-        drop_empty(mut d, "$p.extra_content")
-    } } }
+    Doc.put_raw_each(mut d, notes)
     Doc.put_each(mut d, resign)
     drop_blocks(mut d, gone, whole)
 }
