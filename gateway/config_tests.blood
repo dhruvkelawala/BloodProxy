@@ -639,6 +639,42 @@ test "the log says once that the disk keeps an account from a new token, and why
     } }
 }
 
+test "a renewal that failed is in the log once for each change, by file and kind, and so is the one that works again" {
+    let secret = "{\"error\":\"invalid_grant\",\"error_description\":\"token hunter2 at https://auth.example.com/x\"}"
+    provide { std.sys.MemFs, Notebook.New, accounts.fakes.Control.Fake(accounts.fakes.Provider { lasts: 864_000, refusal: secret }), accounts.fakes.Wired, accounts.keeper_tests.Dial.At(1_798_113_600_000), accounts.keeper_tests.Dialled, accounts.Power.Always } { provide { Heard } {
+        std.sys.Fs.make_dir_all("/auth")?
+        for (id, p) in [("c.json", accounts.Provider.Codex), ("a.json", .Claude)] { std.sys.write_text("/auth/$id", accounts.fakes.file(p, "r0", "2020-01-01T00:00:00Z"))? }
+        let k = accounts.Keeper.open("/auth", accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        // How often each of these goes wrong in a row, and what's said about it.
+        let kinds: Vec<(accounts.fakes.Mishap, str)> = [(.NotSent, "warn the token of c.json couldn't be renewed: the refresh was not sent (connect)"), (.Status(429), "warn the token of c.json couldn't be renewed: token refresh failed with status 429"), (.Status(503), "warn the token of c.json couldn't be renewed: refresh_outcome_unknown: response-status")]
+        for (m, _) in kinds {
+            for _i in 0..3 {
+                let w = accounts.fakes.Control.look(); w.mishaps = [m, m, m]; accounts.fakes.Control.set(w)
+                let _ = try k.force("c.json")
+                gateway.tell_renewals(k)
+                accounts.keeper_tests.Dial.turn(10_000)
+            }
+        }
+        let w = accounts.fakes.Control.look(); w.mishaps = []; w.live = ["r0"]; accounts.fakes.Control.set(w)
+        accounts.keeper_tests.Dial.turn(accounts.HOUR)
+        for _i in 0..2 { let _ = k.force("c.json")?; gateway.tell_renewals(k) }
+        // One that's over. The fake refuses this token, and says more than it should.
+        for _i in 0..3 { let _ = try k.force("a.json"); gateway.tell_renewals(k); accounts.keeper_tests.Dial.turn(accounts.HOUR) }
+        let said = Notebook.all()
+        assert said.len() == 5
+        for i in 0..3u64 { assert said[i].starts_with(kinds[i].1) }
+        assert said[3] == "info the token of c.json could be renewed again" && said[4].starts_with("warn the token of a.json couldn't be renewed: token refresh failed with status 400: invalid_grant")
+        for line in said { assert !line.contains("hunter2") && !line.contains("example.com") && !line.contains("r0") && !line.contains("access-") }
+        // A new login in the file is another matter.
+        std.sys.write_text("/auth/a.json", accounts.fakes.file(.Claude, "r9", "2020-01-01T00:00:00Z"))?
+        k.reload()?
+        let _ = try k.force("a.json")
+        gateway.tell_renewals(k)
+        assert Notebook.all().len() == 6
+    } }
+}
+
 test "a new account folder that can't be used is named once, and taken up as soon as it can" {
     provide { std.sys.MemFs, Notebook.New, accounts.keeper_tests.Dial.At(1_798_113_600_000), accounts.keeper_tests.Dialled } { provide { Heard } {
         std.sys.Fs.make_dir_all("/auth")?
