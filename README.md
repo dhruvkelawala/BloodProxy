@@ -16,6 +16,8 @@ build/blood-cliproxy --config FILE                        # run it
 
 If the browser is on another machine, sign in there, copy the address of the page that doesn't load at the end, and paste it where `login` waits.
 
+On a Mac, `brew install curl` halves what a large request costs: Homebrew's libcurl uses the processor's encryption instructions and the Mac's own doesn't. The proxy finds it by itself when it starts, says in its first log line which one it uses, and falls back on the Mac's. After a `brew upgrade` of curl, restart it. `BLOOD_PROXY_CURL=` (empty) forces the Mac's own.
+
 Ctrl-C stops it once open streams have finished, for as long as `server.shutdown-timeout` allows; a second Ctrl-C stops it at once. It picks up changes to the config and the account folder by itself. Give it an account folder of its own: refresh tokens work once, so sharing one with the Go proxy would sign one of them out.
 
 ## What's missing
@@ -55,7 +57,7 @@ Ctrl-C stops it once open streams have finished, for as long as `server.shutdown
 | `accounts/` | sign-in, token refresh and account files |
 | `settings/` | the config file, client keys and profiles |
 | `dashboard/` | the management API |
-| `pipe/` | HTTP and TLS through the system's libcurl |
+| `pipe/` | HTTP and TLS through libcurl |
 | `parity/` | the proof against the Go proxy; `parity/setup.sh` prepares it, `parity/judge.py` judges |
 
 ## Check it

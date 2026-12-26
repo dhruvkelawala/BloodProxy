@@ -1,4 +1,4 @@
-// The native edge: HTTP and TLS through the system libcurl.
+// The native edge: HTTP and TLS through libcurl: the system's, or on macOS Homebrew's when it is there.
 //
 // Everything here is pull-based. Blood asks for the status, then for bytes, and no C callback ever
 // enters Blood. `curl_easy_setopt` is variadic, and Apple arm64 passes variadic arguments on the
@@ -25,6 +25,7 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <crt_externs.h>
+#include <dlfcn.h>
 #include <mach-o/dyld.h>
 #endif
 #ifdef __GLIBC__
@@ -32,6 +33,62 @@
 #endif
 
 #define HIGH_WATER (256u * 1024u)
+
+#ifdef __APPLE__
+// The libcurl of macOS encrypts with a LibreSSL that leaves the processor's AES instructions unused, which is half
+// of what a large request costs. Homebrew's uses OpenSSL, which doesn't. So every call goes through this table: it
+// starts as the system's libcurl, which is linked, and `pick_curl` turns all of it to Homebrew's, or none.
+#undef curl_easy_setopt
+#undef curl_easy_getinfo
+#define CURL_CALLS(X) X(easy_cleanup) X(easy_getinfo) X(easy_init) X(easy_pause) X(easy_setopt) X(global_init) \
+    X(multi_add_handle) X(multi_cleanup) X(multi_fdset) X(multi_info_read) X(multi_init) X(multi_perform) \
+    X(multi_remove_handle) X(multi_timeout) X(slist_append) X(slist_free_all) X(version) X(version_info)
+#define FIELD(f) __typeof__(&curl_##f) f;
+#define LINKED(f) curl_##f,
+typedef struct { CURL_CALLS(FIELD) } curl_calls;
+static curl_calls lib = { CURL_CALLS(LINKED) };
+#define curl_easy_cleanup lib.easy_cleanup
+#define curl_easy_getinfo lib.easy_getinfo
+#define curl_easy_init lib.easy_init
+#define curl_easy_pause lib.easy_pause
+#define curl_easy_setopt lib.easy_setopt
+#define curl_global_init lib.global_init
+#define curl_multi_add_handle lib.multi_add_handle
+#define curl_multi_cleanup lib.multi_cleanup
+#define curl_multi_fdset lib.multi_fdset
+#define curl_multi_info_read lib.multi_info_read
+#define curl_multi_init lib.multi_init
+#define curl_multi_perform lib.multi_perform
+#define curl_multi_remove_handle lib.multi_remove_handle
+#define curl_multi_timeout lib.multi_timeout
+#define curl_slist_append lib.slist_append
+#define curl_slist_free_all lib.slist_free_all
+#define curl_version lib.version
+
+#ifdef __arm64__
+#define BREW_CURL "/opt/homebrew/opt/curl/lib/libcurl.4.dylib"
+#else
+#define BREW_CURL "/usr/local/opt/curl/lib/libcurl.4.dylib"
+#endif
+
+// Keeps the system's libcurl unless the other one loads, has every call, is no older than the headers this was built
+// with, and speaks TLS and HTTP/2. BLOOD_PROXY_CURL names another file to try; empty, it means the system's.
+static void pick_curl(void) {
+    const char *path = getenv("BLOOD_PROXY_CURL");
+    if (!path) path = BREW_CURL;
+    void *image = *path ? dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST) : NULL;
+    if (!image) return;
+    curl_calls got;
+    bool whole = true;
+#define FIND(f) got.f = (__typeof__(got.f))dlsym(image, "curl_" #f); whole = whole && got.f;
+    CURL_CALLS(FIND)
+    const curl_version_info_data *is = whole ? got.version_info(CURLVERSION_NOW) : NULL;
+    if (is && is->version_num >= LIBCURL_VERSION_NUM && (is->features & CURL_VERSION_SSL) && (is->features & CURL_VERSION_HTTP2)) lib = got;
+    else dlclose(image);
+}
+#else
+static void pick_curl(void) {}
+#endif
 
 typedef struct {
     CURLM *multi;
@@ -136,7 +193,7 @@ static int on_ready(void *arg, char *ip, char *local, int port, int local_port) 
 }
 
 static pthread_once_t once = PTHREAD_ONCE_INIT;
-static void init_curl(void) { curl_global_init(CURL_GLOBAL_DEFAULT); }
+static void init_curl(void) { pick_curl(); curl_global_init(CURL_GLOBAL_DEFAULT); }
 
 static char *copy(const uint8_t *p, size_t n) {
     char *s = malloc(n + 1);
@@ -549,7 +606,7 @@ uint32_t bp_info(uint64_t h, uint32_t what, uint8_t *out, size_t cap) {
     }
 }
 
-uint32_t bp_curl_version(uint8_t *out, size_t cap) { return give(curl_version(), out, cap); }
+uint32_t bp_curl_version(uint8_t *out, size_t cap) { pthread_once(&once, init_curl); return give(curl_version(), out, cap); }
 
 
 // ---- sockets

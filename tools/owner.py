@@ -25,8 +25,8 @@ def until(f, secs=6):
 
 
 class Proxy:
-    def __init__(self, dir, more="", secret="management: {secret-key: admin-key, disable-control-panel: true}\n", keys="[client-key]", link=False, encoding="utf-8", mode=None, mask=0o22):
-        self.dir, self.mask = dir, mask
+    def __init__(self, dir, more="", secret="management: {secret-key: admin-key, disable-control-panel: true}\n", keys="[client-key]", link=False, encoding="utf-8", mode=None, mask=0o22, env={}):
+        self.dir, self.mask, self.more_env = dir, mask, env
         while True:
             with socket.socket() as s: s.bind(("127.0.0.1", 0)); self.port = s.getsockname()[1]
             if self.port not in HANDS_OFF: break
@@ -37,7 +37,7 @@ class Proxy:
         if mode: self.file.chmod(mode)
 
     def run(self, *args): return subprocess.run([BIN, "--config", self.config, *args], cwd=self.dir, env=self.env(), capture_output=True, text=True, timeout=20)
-    def env(self): return {"HOME": str(self.dir), "PATH": os.environ["PATH"], "TMPDIR": str(self.dir)}
+    def env(self): return {"HOME": str(self.dir), "PATH": os.environ["PATH"], "TMPDIR": str(self.dir), **self.more_env}
 
     def start(self, wait=True):
         self.out = open(self.dir / "out", "ab")
@@ -109,6 +109,26 @@ def many_at_once():
     with proxy() as p:
         n = re.search(r"(\d+) workers", p.log())
         check("there are workers enough for a hundred streams, however few processors there are", n and int(n[1]) >= 100, p.log()[:300])
+
+
+def which_curl():
+    """A Mac's own libcurl is the slower one, so Homebrew's goes first. Whatever is wrong with that, the proxy starts all the same."""
+    if sys.platform != "darwin": return
+    def named(**env):
+        with proxy(env=env) as p: return re.search(r"workers, (libcurl/.*)", p.log() + "\n")[1]
+    system = named(BLOOD_PROXY_CURL="")
+    check("the Mac's own libcurl can be asked for", "LibreSSL" in system, system)
+    brew = pathlib.Path("/opt/homebrew/opt/curl/lib/libcurl.4.dylib")
+    if brew.exists(): check("Homebrew's libcurl is used where there is one", " OpenSSL/" in (got := named()), got)
+    check("without it, it's the Mac's own", named(BLOOD_PROXY_CURL="/nowhere/libcurl.4.dylib") == system)
+    check("a library that isn't libcurl is left alone", named(BLOOD_PROXY_CURL="/usr/lib/libz.1.dylib") == system)
+    with tempfile.TemporaryDirectory() as d:
+        for what, version, features in (("is older than the Mac's", "0x070000", "~0"), ("can't do HTTP/2", "0x7f0000", "CURL_VERSION_SSL"), ("can't do TLS", "0x7f0000", "CURL_VERSION_HTTP2")):
+            calls = "easy_cleanup easy_getinfo easy_init easy_pause easy_setopt global_init multi_add_handle multi_cleanup multi_fdset multi_info_read multi_init multi_perform multi_remove_handle multi_timeout slist_append slist_free_all version".split()
+            c = pathlib.Path(d, "fake.c"); c.write_text("#include <curl/curl.h>\n#include <stdlib.h>\n" + "".join(f"#undef curl_{n}\n__attribute__((visibility(\"default\"))) void fake_{n}(void) __asm__(\"_curl_{n}\"); void fake_{n}(void) {{ abort(); }}\n" for n in calls)
+                + f"curl_version_info_data *curl_version_info(CURLversion v) {{ static curl_version_info_data d = {{ .version_num = {version}, .features = (int)({features}) }}; (void)v; return &d; }}\n")
+            subprocess.run(["clang", "-dynamiclib", "-o", c.with_suffix(".dylib"), c], check=True)
+            check(f"a libcurl that {what} is left alone", named(BLOOD_PROXY_CURL=str(c.with_suffix(".dylib"))) == system)
 
 
 def links():
@@ -464,7 +484,7 @@ def signing_in_here():
             check("a pasted address is taken, and a wrong one asked for again", "That isn't the address" in out and "can't be reached" in err and "the-code" not in out + err, (out, err))
 
 
-SCENES = [command_line, signing_in_here, example_keys, callers_behind_a_proxy, google_lists, long_bodies, quiet_after_a_rush, wrapped_bodies, redirects, encodings, edited_while_starting, many_at_once, read_only, links, saved_and_put_back, unusable, broken_and_edited, put_back_at_once, config_in_chunks, odd_account_files, nobody_reads_the_log, no_keys, saved_with_a_warning, told_twice]
+SCENES = [command_line, which_curl, signing_in_here, example_keys, callers_behind_a_proxy, google_lists, long_bodies, quiet_after_a_rush, wrapped_bodies, redirects, encodings, edited_while_starting, many_at_once, read_only, links, saved_and_put_back, unusable, broken_and_edited, put_back_at_once, config_in_chunks, odd_account_files, nobody_reads_the_log, no_keys, saved_with_a_warning, told_twice]
 
 if __name__ == "__main__":
     wanted = [f for f in SCENES if len(sys.argv) < 2 or f.__name__ in sys.argv[1:]]

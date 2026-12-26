@@ -93,5 +93,13 @@ with tempfile.TemporaryDirectory() as d:
     s, port, hits = serve(lambda c, h: (read(c, h), answer(c)), ctx)
     check("a certificate nobody vouches for", f"https://localhost:{port}/token", "not sent", hits, 0)
     check("the same one, trusted", f"https://localhost:{port}/token", "status 200", hits, 1, ("--ca", str(d / "c.pem")))
+    # The Mac's own libcurl looks at the name once the handshake is over, so there the server sees a caller who says nothing.
+    check("trusted, but for another name", f"https://127.0.0.1:{port}/token", "not sent", extra=("--ca", str(d / "c.pem")))
+    time.sleep(0.2)
+    said = sum(map(len, hits[1:])); bad += said > 0
+    print(f"  {'FAIL' if said else 'ok  '} and that server was told nothing: {said} bytes")
+    hits.clear()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    check("a server that speaks only TLS 1.3", f"https://localhost:{port}/token", "status 200", hits, 1, ("--ca", str(d / "c.pem")))
 print("PASS" if not bad else f"{bad} FAILED")
 sys.exit(bool(bad))
