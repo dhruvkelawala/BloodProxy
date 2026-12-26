@@ -57,26 +57,26 @@ priv fn length(header: [u8]) -> Option<u64> {
     if n == 0 || n > MOST_RECORD { .None } else { .Some(FRAME + n) }
 }
 
-/// A short tail may be overwritten. Never write over an unknown format, or
-/// mistake a read error for the end of a file.
-priv fn read_changes(fd: std.os.Fd, path: str, from: u64, size: u64, now: i64) -> Option<u64> needs { Desk, std.sys.Fs } fails { std.sys.IoError } {
+/// Stop at the first damaged record. An I/O error must propagate: it says
+/// nothing about the integrity of bytes the disk wouldn't give us.
+priv fn read_changes(fd: std.os.Fd, path: str, from: u64, size: u64, now: i64) -> u64 needs { Desk, std.sys.Fs } fails { std.sys.IoError } {
     let at = from
     while size - at >= FRAME {
         let head = std.sys.Fs.read_exact_at(fd, at, FRAME)?
-        let .Some(n) = length(head) else { return .None }
+        let .Some(n) = length(head) else { break }
         if n > size - at { break }
         let data = std.sys.Fs.read_exact_at(fd, at + FRAME, n - FRAME)?
-        if !std.bytes.eq(head.view_of()[8..FRAME], checksum(path, data)) { return .None }
-        let text = std.text.from_utf8(data) catch { std.Malformed { .. } => return .None }
-        let c = std.json.decode<Change>(text) catch { std.json.Bad { .. } => return .None }
-        if c.valid(now) { Desk.learn(c) }
+        if !std.bytes.eq(head.view_of()[8..FRAME], checksum(path, data)) { break }
+        let text = std.text.from_utf8(data) catch { std.Malformed { .. } => break }
+        let c = std.json.decode<Change>(text) catch { std.json.Bad { .. } => break }
+        // A clock moved backwards doesn't make the rest of the file corrupt.
+        if c.at <= now {
+            if !c.valid(now) { break }
+            Desk.learn(c)
+        }
         at += n
     }
-    if size - at > 0 && size - at < FRAME {
-        let n = std.num.min(size - at, MAGIC.len())
-        if !std.bytes.eq(std.sys.Fs.read_exact_at(fd, at, n)?, MAGIC[0..n]) { return .None }
-    }
-    .Some(at)
+    at
 }
 
 /// Drop whole oldest records in one go. Copy in small pieces, never holding
@@ -106,25 +106,31 @@ priv fn compact(fd: std.os.Fd, target: str, end: u64, keep: u64, more: [u8]) -> 
 }
 
 @derive(Copy)
-priv struct Position { inode: u64, end: u64 }
+priv struct Position { inode: u64, end: u64, repaired: bool }
 
 priv fn exchange(j: Journal, more: [u8], now: i64) -> Option<Position> needs { std.sys.Fs, Desk } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(j.path), if more.len() == 0 { .ReadNonBlockNoFollow } else { .ReadWriteCreateNoFollow }, accounts.PRIVATE_FILE)?
+    if more.len() == 0 && !(std.sys.Fs.lstat(j.path)?.kind is .File) { return .None }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(j.path), if more.len() == 0 { .ReadWriteNoFollow } else { .ReadWriteCreateNoFollow }, accounts.PRIVATE_FILE)?
     defer std.sys.Fs.close_quiet(move fd)
     let s = std.sys.Fs.stat_fd(fd)?
     if !(s.kind is .File) || s.len > j.limit || (s.mode & 511) != 384 || more.len() > j.limit { return .None }
     let from = if j.inode == s.inode && j.end <= s.len { j.end } else { 0 }
-    let .Some(end) = read_changes(fd, j.path, from, s.len, now)? else { return .None }
+    let end = read_changes(fd, j.path, from, s.len, now)?
+    let repaired = end < s.len
+    if repaired {
+        // Without even one verified record this may be someone else's file.
+        if end == 0 { return .None }
+        std.sys.Fs.truncate(fd, end)?
+    }
     // A concurrent flush may have changed the same slot. Our own batch
     // goes last in the file and must win in memory too.
     if end > from { for (_, c) in j.waiting { Desk.learn(c) } }
-    if more.len() == 0 { return .Some(Position { inode: s.inode, end }) }
+    if more.len() == 0 { return .Some(Position { repaired, inode: s.inode, end }) }
     if end + more.len() > j.limit {
         let keep = std.num.min(j.limit - more.len(), j.limit / 3 * 2)
         let .Some(size) = compact(fd, j.path, end, keep, more)? else { return .None }
-        return .Some(Position { inode: std.sys.Fs.lstat(j.path)?.inode, end: size })
+        return .Some(Position { repaired, inode: std.sys.Fs.lstat(j.path)?.inode, end: size })
     }
-    if end < s.len { std.sys.Fs.truncate(fd, end)? }
     let at: u64 = 0
     while at < more.len() {
         let n = std.sys.Fs.write_at(fd, end + at, more[at..more.len()])?
@@ -132,10 +138,10 @@ priv fn exchange(j: Journal, more: [u8], now: i64) -> Option<Position> needs { s
         at += n
     }
     std.sys.Fs.sync(fd, .Stable)?
-    .Some(Position { inode: s.inode, end: end + at })
+    .Some(Position { repaired, inode: s.inode, end: end + at })
 }
 
-pub fn Journal.follow(mut j: Journal) needs { Desk, std.sys.Fs, std.sys.Clock } {
+pub fn Journal.follow(mut j: Journal) needs { Desk, Log, std.sys.Fs, std.sys.Clock } {
     let stamp = stamp_of(j.path)
     if j.refused && j.stamp == stamp { return }
     if j.waiting.is_empty() { j.waiting = std.OrderedMap.into_entries(Desk.drain_replay()) }
@@ -149,7 +155,11 @@ pub fn Journal.follow(mut j: Journal) needs { Desk, std.sys.Fs, std.sys.Clock } 
     let .Ok(position) = wrote.0 else { return }
     j.stamp = wrote.1.clone()
     j.refused = position.is_none()
-    let .Some(pos) = position else { return }
+    let .Some(pos) = position else {
+        Log.say("warn", "", "the replay file is unusable and was left alone; new answers stay in memory")
+        return
+    }
+    if pos.repaired { Log.say("warn", "", "discarded a damaged tail of the replay file; earlier answers were kept") }
     j.inode = pos.inode
     j.end = pos.end
     j.waiting = []

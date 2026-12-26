@@ -19,7 +19,7 @@ priv fn known(call: str) -> bool needs { gateway.Desk, std.sys.Clock } {
 test "the replay journal restores both Google indexes, with scope and expiry, and records a rejected turn" {
     let file = std.bytes.of_str("config-version: 8\nserver: {port: 1}\n")
     let s = settings.Settings.parse(file)?
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gateway.Log.Live } {
         let d = std.r#test.TempDir.with_prefix("replay")?
         defer std.r#test.TempDir.close(move d)?
         let path = "${d.path()}/state"
@@ -54,7 +54,7 @@ test "the replay journal restores both Google indexes, with scope and expiry, an
 test "a torn replay journal keeps its prefix and accepts the next answer, corrupt and foreign records stay out" {
     let file = std.bytes.of_str("config-version: 8\nserver: {port: 1}\n")
     let s = settings.Settings.parse(file)?
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gateway.Log.Live } {
         let d = std.r#test.TempDir.with_prefix("replay")?
         defer std.r#test.TempDir.close(move d)?
         let path = "${d.path()}/state"
@@ -103,7 +103,7 @@ test "a torn replay journal keeps its prefix and accepts the next answer, corrup
 test "a full replay journal sheds old records, never exceeds its limit and refuses oversized files" {
     let file = std.bytes.of_str("config-version: 8\nserver: {port: 1}\n")
     let s = settings.Settings.parse(file)?
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gateway.Log.Live } {
         let d = std.r#test.TempDir.with_prefix("replay")?
         defer std.r#test.TempDir.close(move d)?
         let path = "${d.path()}/state"
@@ -131,7 +131,7 @@ test "a full replay journal sheds old records, never exceeds its limit and refus
 test "a peer's late flush can't erase a pending refusal or a fresh turn after a refusal" {
     let file = std.bytes.of_str("config-version: 8\nserver: {port: 1}\n")
     let s = settings.Settings.parse(file)?
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gateway.Log.Live } {
         let d = std.r#test.TempDir.with_prefix("replay")?
         defer std.r#test.TempDir.close(move d)?
         let path = "${d.path()}/state"
@@ -155,6 +155,62 @@ test "a peer's late flush can't erase a pending refusal or a fresh turn after a 
             j.follow()
             assert gateway.Desk.turns("refused", now()).is_empty()
             assert gateway.Desk.turns("fresh", now()) == turn
+        }
+    }
+}
+
+test "repair a damaged replay tail once under the lock but never replace a bad first record" {
+    let file = std.bytes.of_str("config-version: 8\nserver: {port: 1}\n")
+    let s = settings.Settings.parse(file)?
+    provide { std.sys.Host, gateway.Log.Live } {
+        let d = std.r#test.TempDir.with_prefix("repair")?
+        defer std.r#test.TempDir.close(move d)?
+        let path = "${d.path()}/state"
+        let log = "${d.path()}/main.log"
+        gateway.Log.configure(true, d.path(), 1, false)
+        provide { gateway.Desk.Live(file, s, "") } {
+            let j = gateway.Journal { path: path.clone() }
+            remember("before")
+            j.follow()
+        }
+        let good = std.sys.Fs.read(path)?
+        let bad = good.clone()
+        bad[8] = bad[8] ^ 1
+        let zeros: Vec<u8> = []
+        for _ in 0..512 { zeros.push(0) }
+        let warnings: u64 = 0
+        for tail in [zeros, bad.clone(), good.slice(0, 13)] {
+            let broken = good.clone()
+            broken.append_cloned(tail)
+            std.sys.Fs.write(path, broken)?
+            provide { gateway.Desk.Live(file, s, "") } {
+                let j = gateway.Journal { path: path.clone() }
+                j.follow()
+                assert std.sys.Fs.read(path)? == good && known("before")
+                remember("after")
+                j.follow()
+                j.follow()
+            }
+            provide { gateway.Desk.Live(file, s, "") } {
+                let j = gateway.Journal { path: path.clone() }
+                j.follow()
+                assert known("before") && known("after")
+            }
+            warnings += 1
+            assert std.sys.Fs.read_text(log)?.lines().len() == warnings
+        }
+        for other in [bad, std.bytes.of_str("BPR2 unrelated private contents")] {
+            std.sys.Fs.write(path, other)?
+            provide { gateway.Desk.Live(file, s, "") } {
+                let j = gateway.Journal { path: path.clone() }
+                j.follow()
+                remember("more")
+                j.follow()
+                assert !known("before") && std.sys.Fs.read(path)? == other
+            }
+            warnings += 1
+            let said = std.sys.Fs.read_text(log)?
+            assert said.lines().len() == warnings && !said.contains("private contents") && !said.contains(signature())
         }
     }
 }
