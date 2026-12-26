@@ -135,14 +135,30 @@ priv fn send_test(url: str, headers: Vec<(str, str)>, body: Vec<u8>, proxy: str,
 }
 
 const REPLACED: dashboard.Unverified = dashboard.Unverified { status: 409, message: "another login took this account's place while it was tested; it was not marked verified" }
-/// Whether the account's file still has the login that this seat was made from.
-priv fn same_login(k: accounts.Keeper, seat: Seat) -> bool { seat.key != "" || (match k.get(seat.id) { .Some(a) => a.provider.label() == seat.provider && owner_of(a) == seat.owner, .None => false }) }
+/// Whether the account's file still has the login that this seat was made from. An old file says more of its owner once its
+/// token has been renewed, and that makes it nobody else's.
+fn same_login(k: accounts.Keeper, seat: Seat) -> bool { seat.key != "" || (match k.get(seat.id) { .Some(a) => whose(a).is_of(seat), .None => false }) }
+/// When an account's token was last renewed here.
+fn renewed_at(k: accounts.Keeper, id: str) -> i64 { match k.get(id) { .Some(a) => a.standing.last_refreshed, .None => accounts.NEVER } }
+/// An account whose token has been renewed here since `was` has the same login as before, whatever its file says of the owner
+/// now, an email that they have changed included. Another login in the file has never been renewed.
+fn follow_owner(k: accounts.Keeper, mut seat: Seat, was: i64) -> bool {
+    let a = k.get(seat.id) ?? return false
+    if a.standing.last_refreshed == accounts.NEVER || a.standing.last_refreshed == was { return false }
+    let now = whose(a)
+    if now.provider != seat.provider || now.owner == seat.owner { return false }
+    seat.owner = now.owner
+    seat.email = now.email
+    seat.account_id = now.account_id
+    true
+}
 
 /// One small request through one account, whatever the router thinks of it. What came of it counts for the
 /// account like any other answer.
 priv fn try_out(k: accounts.Keeper, id: str, asked: str) needs { Desk, pipe.Bridge, accounts.Wire, accounts.Power, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { dashboard.Unverified } {
     if k.get(id) is .Some(a) { if a.is_disabled() { fail dashboard.Unverified { status: 409, message: "auth_disabled: credential is disabled" } } }
     take_up(k)
+    let was = renewed_at(k, id)
     let .Some(seat) = Desk.seat(id) else { fail dashboard.Unverified { status: 404, message: "no such account" } }
     let model = if asked.trim() == "" { small_model(seat) } else { asked.trim().clone() }
     if model == "" { fail dashboard.Unverified { status: 400, message: "the account offers no model" } }
@@ -158,7 +174,7 @@ priv fn try_out(k: accounts.Keeper, id: str, asked: str) needs { Desk, pipe.Brid
     let token = seat.key.clone()
     let renewed = false
     loop {
-        if seat.key == "" { token = k.token(id, main) catch { accounts.Fault { status, message, .. } => fail dashboard.Unverified { status: if status == 0 { 502 } else { status }, message } }; if !same_login(k, seat) { fail REPLACED } }
+        if seat.key == "" { token = k.token(id, main) catch { accounts.Fault { status, message, .. } => fail dashboard.Unverified { status: if status == 0 { 502 } else { status }, message } }; if follow_owner(k, mut seat, was) { seat_everyone(k) }; if !same_login(k, seat) { fail REPLACED } }
         let made = make(job, router.Send { account: id.clone(), provider: seat.provider.clone(), model: model.clone() }, seat, token) catch { f => fail dashboard.Unverified { status: f.status, message: f.text.clone() } }
         let seq = Desk.begin_test()
         let got = send_test(made.url, for_wire(made.headers, seat.headers), made.body, seat.proxy, 60_000)
@@ -167,11 +183,7 @@ priv fn try_out(k: accounts.Keeper, id: str, asked: str) needs { Desk, pipe.Brid
         if status == 401 && seat.key == "" && !renewed {
             if !same_login(k, seat) { fail REPLACED }
             renewed = true
-            let before_refresh = match k.get(id) { .Some(a) => a.standing.last_refreshed, .None => accounts.NEVER }
-            if (try k.refresh(id, token, false, false, main)) is .Ok(fresh) {
-                if fresh.standing.last_refreshed > before_refresh { seat.owner = owner_of(fresh); seat_everyone(k) }
-                continue
-            }
+            if (try k.refresh(id, token, false, false, main)) is .Ok(_) { seat_everyone(k); continue }
         }
         if !same_login(k, seat) { fail REPLACED }
         let now = gateway.seam.now_ns()

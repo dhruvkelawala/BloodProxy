@@ -634,6 +634,13 @@ def refuse_refreshes(w):
 # Refused from the start: both proxies renew an expired token as soon as they run.
 @scene(lasts=-600, logins=(("codex-a", "codex"),), before=refuse_refreshes)
 def refresh_refused(p): out = [codex(p), codex(p)]; saw(p.world.denied, "a refused refresh"); return out
+def without_ids(w):
+    """An account file from before its owner's ids were written there. Its first renewal adds them."""
+    f = w.dir / "auth/claude-a.json"; f.write_text(json.dumps({k: v for k, v in json.loads(f.read_text()).items() if k not in ("account_uuid", "organization_uuid")}))
+@scene(logins=(("claude-a", "claude"),), before=without_ids, only=("client",))
+def first_test_of_an_old_claude_file(p):
+    p.world.tokens.clear(); r = p.call("POST", "/v8/management/credentials/verify", {"name": "claude-a.json"}, ADMIN)
+    return [{"status": [r["status"], json.loads(r["body"]).get("error")]}]
 @scene(logins=(("codex-a", "codex"), ("codex-b", "codex")))
 def refresh_refused_mid_request(p):
     p.world.tokens.clear(); refuse_refreshes(p.world); out = [codex(p), codex(p)]; saw(p.world.denied, "a refused refresh"); return out
