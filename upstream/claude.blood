@@ -123,11 +123,14 @@ priv fn is_claude_user_id(v: Json) -> bool {
 }
 
 /// Works out whether a request came from Claude Code itself, so that its own headers can go through.
-pub fn claude_caller(headers: Vec<(str, str)>, body: [u8], counting: bool) -> Caller {
+pub fn claude_caller(headers: Vec<(str, str)>, body: [u8], counting: bool) -> Caller { claude_caller_of(headers, json(body), counting) }
+
+/// The same for a body that is read already.
+pub fn claude_caller_of(headers: Vec<(str, str)>, b: Json, counting: bool) -> Caller {
     let app = header(headers, "X-App")
     if !(app == "cli" || app == "cli-bg") || !is_claude_code_agent(header(headers, "User-Agent")) { return Caller {} }
     let betas = beta_list(header_list(headers, "Anthropic-Beta"))
-    let known = is_claude_user_id(json(body).get("metadata.user_id"))
+    let known = is_claude_user_id(b.get("metadata.user_id"))
     if betas.contains(CODE_BETA) { return Caller { native: counting || known } }
     if counting || !known { Caller {} } else { Caller { native: true, helper: true } }
 }
@@ -354,12 +357,17 @@ priv fn says_explicit(b: Json) -> bool { low(b.get("prompt_cache_options.mode").
 /// Rewrites a body already in Claude's dialect the way Go does before sending it. `source` is what the
 /// client sent, in the dialect `from`.
 pub fn claude_body(mut d: Doc, source: [u8], from: str, model: str, headers: Vec<(str, str)>, who: Account, shape: Shape) fails { Refused } {
+    claude_body_from(mut d, json(source), from, model, headers, who, shape)?
+}
+
+/// The same for a `source` that is read already.
+priv fn claude_body_from(mut d: Doc, source: Json, from: str, model: str, headers: Vec<(str, str)>, who: Account, shape: Shape) fails { Refused } {
     let base = split_model(model).0
     let native = shape.caller.native
     put_if_other(mut d, "model", base)
     soften_tool_choice(mut d, base)
-    apply_thinking(mut d, source, model, from, "claude", find("claude", base))?
-    let explicit = says_explicit(d.view()) || says_explicit(json(source))
+    apply_thinking_from(mut d, source, model, from, "claude", find("claude", base))?
+    let explicit = says_explicit(d.view()) || says_explicit(source)
     if shape.counting {
         limit_marks(mut d, 4)
         if !explicit { order_ttls(mut d) }
@@ -431,7 +439,13 @@ pub fn claude_open(s: Sending) -> std.bytes.Bytes {
 
 /// What Claude Code's own `/v1/messages` or `count_tokens` request becomes.
 pub fn claude_native(client: Vec<(str, str)>, body: [u8], model: str, who: Account, shape: Shape) -> Sending fails { Refused } {
-    let d = doc(body)
-    claude_body(mut d, body, "claude", model, client, who, shape)?
+    let index = build_index(body)
+    claude_native_of(client, body, index, model, who, shape)?
+}
+
+/// The same for a body whose `index` is made already.
+pub fn claude_native_of(client: Vec<(str, str)>, body: [u8], index: Index, model: str, who: Account, shape: Shape) -> Sending fails { Refused } {
+    let d = doc_with_index(body, index)
+    claude_body_from(mut d, index.view(body), "claude", model, client, who, shape)?
     claude_send(move d, client, who, shape)
 }

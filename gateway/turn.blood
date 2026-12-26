@@ -11,6 +11,11 @@ pub struct Job {
     pub model: str
     pub stream: bool = false
     pub body: Vec<u8>
+    /// Where the values of `body` are. Whoever changes `body` makes it anew, and one that is out of date is not
+    /// believed (`upstream.Index.view`).
+    pub index: upstream.Index = upstream.empty_index()
+    /// The message a Claude thread goes on from, "" for one that starts, or nothing for a request without a thread.
+    pub thread: Option<str> = .None
     pub headers: Vec<(str, str)>
     pub alt: str = ""
     /// The client's key, digested as Go does, and what a chat client's cache key is made from.
@@ -244,13 +249,13 @@ fn make(job: Job, send: router.Send, seat: Seat, token: str, rules: Option<setti
         let who = upstream.account(token, seat.base_url)
         who.login = seat.key == ""
         let counting = job.kind is .Count
-        let caller = if job.kind is .Messages | .Count { upstream.claude_caller(job.headers, job.body, counting) } else { upstream.Caller {} }
+        let caller = if job.kind is .Messages | .Count { upstream.claude_caller_of(job.headers, job.index.view(job.body), counting) } else { upstream.Caller {} }
         let shape = upstream.Shape { caller, counting, stream: job.stream || !(job.kind is .Messages | .Count), agent: AGENT }
         return match job.kind {
             .Chat => from_sending(ruled(upstream.claude_chat(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, rules, job, send.model, who, shape), .ClaudeChat),
             .Responses => from_sending(ruled(upstream.claude_responses(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, rules, job, send.model, who, shape), .ClaudeResponses),
             _ => {
-                let s = ruled(upstream.claude_native(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, rules, job, send.model, who, shape)
+                let s = ruled(upstream.claude_native_of(job.headers, job.body, job.index, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, rules, job, send.model, who, shape)
                 let r = if counting { Recalled {} } else { recall_thread(job, seat, shape, mut s)? }
                 Made { recalled: r, ..from_sending(s, .Claude) }
             },
@@ -577,7 +582,7 @@ priv fn whole(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made:
     let _ = why
     let recalled = made.recalled.clone()
     recalled.keep(if made.lane is .Claude { upstream.json(done).get("id").text() } else { "" }, output)
-    if job.kind is .Messages && upstream.json(job.body).get("thread").is_object() { Desk.own_thread(job.scope, upstream.json(done).get("id").text(), seat.id, now) }
+    if job.kind is .Messages && job.thread.is_some() { Desk.own_thread(job.scope, upstream.json(done).get("id").text(), seat.id, now) }
     if send.shown != "" { done = std.bytes.of_str(shown_in(upstream.text_of(done), send.shown)) }
     if job.legacy { done = std.bytes.of_str(to_completion(upstream.text_of(done))) }
     let h: Vec<(str, str)> = [("Content-Type", "application/json")]
@@ -904,7 +909,8 @@ priv fn feed_end(mut flow: Flow, job: Job, headers: Vec<(str, str)>, shown: str,
 fn stream(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made: Made, up: pipe.Upstream, headers: Vec<(str, str)>, mut out: Out, plan: Plan, mut note: Note, mut told: u64) -> Tried needs { Around } {
     let flow = if made.lane is .Google {
         Flow.of_google(if seat.provider == "gemini" { google.response.Relay.with_key(job.alt) } else { google.response.Relay.new(if job.kind is .Chat { .OpenAi } else { .Gemini }, made.names, job.alt, job.id) }, job.kind is .Chat)
-    } else { Flow.new(made.lane, job.headers, job.body, job.model) }
+    } else if made.lane is .Claude { Flow.of_claude(job.thread.is_some()) }
+    else { Flow.new(made.lane, job.headers, job.body, job.model) }
     flow.recalled = made.recalled.clone()
     let how = pump(up, mut flow, job, headers, send.shown, mut out, plan, mut told)
     let token: str = ""
@@ -975,7 +981,7 @@ fn stream(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made: Mad
         if broke is .Some(w) { if !begun || made.lane is .Claude | .ClaudeChat | .ClaudeResponses { r = router.failure.Failure { text: w.clone(), headers: gateway.seam.to_router(headers), inside: !begun } } }
         return failed(r, begun)
     }
-    if flow.message_id() != "" && upstream.json(job.body).get("thread").is_object() { Desk.own_thread(job.scope, flow.message_id(), seat.id, now) }
+    if flow.message_id() != "" && job.thread.is_some() { Desk.own_thread(job.scope, flow.message_id(), seat.id, now) }
     // An answer that said nothing at all, and nothing went wrong: Google may send none.
     if !begun { if broke is .Some(w) { return failed(router.failure.Failure { text: w.clone(), headers: gateway.seam.to_router(headers), inside: true }) }; out.open(200, stream_headers(job, passed(plan, headers))); out.end() }
     Tried { report: router.Report { ran_as: made.ran_as.clone() } }

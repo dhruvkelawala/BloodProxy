@@ -247,3 +247,61 @@ test "a text with more values than the index may hold is read by the plain reade
     fits.push_str(" ")
     assert build_index(fits.view_of()).valid
 }
+
+/// The gateway keeps a body and its index side by side. Should one ever be changed without the other, the index
+/// has places that the text doesn't, and reading there would trap.
+test "an index is not believed for a text of another length" {
+    let long = "  {\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hello there\"}],\"stream\":true}"
+    let idx = build_index(long)
+    assert idx.valid
+    for other in ["", "{}", "{\"model\":\"x\"}", "[1,2,3]", "  {\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hello there\"}],\"stream\":true} "] {
+        assert_same_tree(idx.view(other), json(other), 0)
+        let d = doc_with_index(other, idx)
+        assert d.bytes().eq(other)
+        assert_same_tree(d.view(), json(other), 0)
+        assert Doc.put(mut d, "model", "y") == Doc.put(mut unindexed_doc(other), "model", "y")
+    }
+    let same = doc_with_index(long, idx)
+    assert same.get("messages.0.content").is("hello there") && same.bytes().eq(long)
+}
+
+test "Claude's own request is made the same from a body and from a body with its index" {
+    let headers: Vec<(str, str)> = [("X-App", "cli"), ("User-Agent", "claude-cli/2.1.354 (external, cli)"), ("Anthropic-Beta", "claude-code-20250219,effort-2025-11-24"), ("Anthropic-Version", "2023-06-01")]
+    let who = account("sk-ant-oat01-testtoken", "")
+    who.login = true
+    let seed: u64 = 0xA24B_AED4_963E_E407
+    let bodies: Vec<str> = [
+        "{\"model\":\"claude-sonnet-4-6\",\"max_tokens\":1024,\"stream\":true,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":2000},\"metadata\":{\"user_id\":\"u\"},\"system\":[{\"type\":\"text\",\"text\":\"sys\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}],\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}]}",
+        "{\"model\":\"claude-opus-5-6(high)\",\"stream\":true,\"output_config\":{\"effort\":\"low\"},\"thread\":{\"previous_message_id\":\"msg_1\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"\"}]}]}",
+        "{\"model\":\"claude-haiku-4-5\",\"max_tokens\":100,\"prompt_cache_options\":{\"mode\":\"explicit\"},\"tool_choice\":{\"type\":\"any\"},\"tools\":[{\"name\":\"t\",\"input_schema\":{\"type\":\"object\"}}],\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+        "  {\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"model\":\"m\",\"model\":\"claude-sonnet-4-6\",\"thinking\":null} ",
+        "{\"model\":\"claude-sonnet-4-6\",\"messages\":[{\"role\":\"user\",\"content\":\"cut",
+        "[1,2,3]",
+        "",
+    ]
+    for _round in 0..40u64 { bodies.push(rand_json(mut seed, 0)) }
+    for raw in bodies {
+        for counting in [false, true] {
+            let idx = build_index(raw)
+            let caller = claude_caller(headers, raw, counting)
+            let seen = claude_caller_of(headers, idx.view(raw), counting)
+            assert caller.native == seen.native && caller.helper == seen.helper
+            assert thread_from(raw) == thread_of(idx.view(raw))
+            let shape = Shape { caller, counting, stream: true, agent: "blood-proxy" }
+            let model = json(raw).get("model").text()
+            // As it was before there was an index: the text edited through the plain reader, read by the plain reader.
+            let plain = unindexed_doc(raw)
+            let old = try { claude_body(mut plain, raw, "claude", model, headers, who, shape)?; claude_send(move plain, headers, who, shape) }
+            let new = try claude_native_of(headers, raw, idx, model, who, shape)
+            let both = try claude_native(headers, raw, model, who, shape)
+            match (old, new, both) {
+                (.Ok(a), .Ok(b), .Ok(c)) => {
+                    assert a.url == b.url && a.headers == b.headers && a.body.view_of().eq(b.body.view_of()) && a.lifted == b.lifted
+                    assert a.url == c.url && a.headers == c.headers && a.body.view_of().eq(c.body.view_of())
+                },
+                (.Err(a), .Err(b), .Err(c)) => assert a.status == b.status && a.message == b.message && a.message == c.message,
+                _ => assert false,
+            }
+        }
+    }
+}

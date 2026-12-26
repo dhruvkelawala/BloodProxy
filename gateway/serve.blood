@@ -145,9 +145,12 @@ priv fn dash(v: Visit, a: Address, who: str, d: dashboard.Dashboard, k: accounts
 const UNPACKED: u64 = 134_217_728
 
 /// Unpacks a request's body as Go does. A body that says it's packed and isn't is taken as it is.
+/// Whether a `Content-Encoding` says anything that `unpack` acts on.
+pub fn packs(encoding: str) -> bool { let e = encoding.trim(); !(e == "" || std.text.eq_ignore_ascii_case(e, "identity")) }
+
 pub fn unpack(body: Vec<u8>, encoding: str, most: u64) -> Result<Vec<u8>, str> {
     let e = encoding.trim()
-    if e == "" || std.text.eq_ignore_ascii_case(e, "identity") { return .Ok(body.clone()) }
+    if !packs(encoding) { return .Ok(body.clone()) }
     let room = if most > 0 { most } else { UNPACKED }
     let out = body.clone()
     let parts = e.split(",")
@@ -187,16 +190,35 @@ const TOO_DEEP: str = "Invalid request: the JSON nests more than 500 levels deep
 priv fn unpacked(mut job: Job, plan: Plan, mut out: Out) -> bool needs { pipe.Bridge, std.sys.Clock } {
     let packed = value_of(job.headers, "Content-Encoding")
     match unpack(job.body, packed, plan.max_body) { .Ok(b) => job.body = b.clone(), .Err(why) => { out.refuse(400, "Invalid request: $why"); return false } }
-    if packed != "" && router.json.deeper(job.body, router.json.MOST_LEVELS) { out.refuse(400, TOO_DEEP); return false }
     job.headers.retain({ h => !std.text.eq_ignore_ascii_case(h.0, "content-encoding") })
     true
+}
+
+/// `router.json.deeper(body, router.json.MOST_LEVELS)`, from an index of `body` where that says as much: text with
+/// an index is sound and at most that deep, and text that was too deep for one is. Only odd text is walked again.
+pub fn too_deep(body: [u8], index: upstream.Index) -> bool {
+    if index.valid { return false }
+    index.too_deep || router.json.deeper(body, router.json.MOST_LEVELS)
+}
+
+/// What every door asks of a request's body before it knows what to do with it.
+priv struct First { model: str, streams: bool, stream_on: bool, stream_off: bool, id: str, for_responses: bool }
+priv fn first_look(b: upstream.Json) -> First {
+    let s = b.get("stream")
+    First {
+        model: b.get("model").text(), streams: s.exists(), stream_on: s.is_true(), stream_off: s.is_false(), id: b.get("id").text(),
+        for_responses: !b.get("messages").exists() && (b.get("input").exists() || b.get("instructions").exists()),
+    }
 }
 
 /// A request for a model, from any door that has one.
 priv fn ask_model(door: Door, v: Visit, a: Address, id: str, client: Option<settings.Client>, k: accounts.Keeper, mut out: Out, plan: Plan, mut note: Note) needs { Around } {
     let binding = match client { .Some(c) => c.binding.clone(), .None => settings.Binding {} }
     let key = match client { .Some(c) => c.key.clone(), .None => "" }
-    if router.json.deeper(v.body, router.json.MOST_LEVELS) { return out.refuse(400, TOO_DEEP) }
+    // Before anything else is said about it, a body that nests too deep is refused, as it came and again as it
+    // unpacks. Where it comes plain and gets an index, the index knows, and the body isn't walked for it.
+    let plain = !(door is .Gemini(_)) && !packs(value_of(v.headers, "Content-Encoding"))
+    if !plain && router.json.deeper(v.body, router.json.MOST_LEVELS) { return out.refuse(400, TOO_DEEP) }
     let job = Job { id: id.clone(), kind: .Messages, model: "", body: v.body.clone(), headers: v.headers.clone(), scope: gateway.seam.caller_scope(key), cache_name: key, binding }
     if door is .Gemini(rest) {
         match google.api.route(rest) {
@@ -204,36 +226,41 @@ priv fn ask_model(door: Door, v: Visit, a: Address, id: str, client: Option<sett
             .Unknown { verb } => return out.refuse(404, "Unsupported method: $verb"),
             .Call { asked } => { job.model = asked.model.clone(); job.kind = if asked.verb is .Count { .GeminiCount } else { .Gemini }; job.stream = asked.verb is .Stream },
         }
+        let packed = value_of(job.headers, "Content-Encoding") != ""
         if !unpacked(mut job, plan, mut out) { return }
+        if packed && router.json.deeper(job.body, router.json.MOST_LEVELS) { return out.refuse(400, TOO_DEEP) }
         for name in ["alt", "$$alt"] { let all = settings.query_values(a.query, name); if all.len() > 0 { job.alt = if all[0] == "sse" { "" } else { all[0].clone() }; break } }
     } else {
+        let packed = value_of(job.headers, "Content-Encoding") != ""
         if !unpacked(mut job, plan, mut out) { return }
-        let given = job.body.clone()
-        let b = upstream.json(given)
-        let s = b.get("stream")
-        job.model = b.get("model").text()
+        // The one reading of the body that everything after this goes by.
+        job.index = upstream.build_index(job.body)
+        if (plain || packed) && too_deep(job.body, job.index) { return out.refuse(400, TOO_DEEP) }
+        let first = first_look(job.index.view(job.body))
+        job.model = first.model.clone()
         match door {
             .Messages | .Count => {
                 let own = upstream.from_claude_menu(job.model)
-                if own != job.model { let d = upstream.doc(job.body); let _ = d.put("model", own); job.body = d.bytes().to_vec(); job.model = own }
-                if door is .Count { job.kind = .Count } else { job.stream = s.exists() && !s.is_false() }
+                if own != job.model { let d = upstream.doc(job.body); let _ = d.put("model", own); job.body = d.bytes().to_vec(); job.index = upstream.build_index(job.body); job.model = own }
+                if door is .Count { job.kind = .Count } else { job.stream = first.streams && !first.stream_off }
             },
-            .Responses => { job.kind = .Responses; job.stream = s.is_true() },
-            .Compact => { if s.is_true() { return out.refuse(400, "Streaming not supported for compact responses") }; job.kind = .Compact },
+            .Responses => { job.kind = .Responses; job.stream = first.stream_on },
+            .Compact => { if first.stream_on { return out.refuse(400, "Streaming not supported for compact responses") }; job.kind = .Compact },
             .Search => {
                 job.kind = .Search
                 if job.binding.is_strict() { return out.json(503, "{\"error\":{\"code\":\"profile_protocol_unsupported\",\"field\":\"direct_transport\"}}") }
                 if job.model.trim() == "" { job.model = search_model() }
-                let talk = b.get("id").text().trim().clone()
+                let talk = first.id.trim().clone()
                 if talk != "" { job.headers.retain({ h => !std.text.eq_ignore_ascii_case(h.0, "x-session-id") }); job.headers.push(("X-Session-ID", talk)) }
             },
-            .Completions => { job.kind = .Chat; job.legacy = true; job.stream = s.is_true(); job.body = from_completion(job.body) },
+            .Completions => { job.kind = .Chat; job.legacy = true; job.stream = first.stream_on; job.body = from_completion(job.body); job.index = upstream.build_index(job.body) },
             _ => {
                 job.kind = .Chat
-                job.stream = s.is_true()
-                if !b.get("messages").exists() && (b.get("input").exists() || b.get("instructions").exists()) { return out.refuse(400, "this is a Responses request: send it to /v1/responses") }
+                job.stream = first.stream_on
+                if first.for_responses { return out.refuse(400, "this is a Responses request: send it to /v1/responses") }
             },
         }
+        job.thread = upstream.thread_of(job.index.view(job.body))
     }
     let (base, suffix) = router.model.split(job.model)
     if base == "auto" { job.model = match suffix { .Some(x) => "${any_model(job.kind)}($x)", .None => any_model(job.kind) } }
