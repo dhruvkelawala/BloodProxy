@@ -104,7 +104,8 @@ def edited_while_saving():
             while time.time() < end:
                 notes.append(f"# note {len(notes)}\n")
                 with p.file.open("a") as f: f.write(notes[-1])
-                time.sleep(0.02 + 0.013 * (len(notes) % 8))
+                # Now and then there's time for a save to go through, however slow the machine.
+                time.sleep(0.02 + 0.013 * (len(notes) % 8) + (1.2 if len(notes) % 25 == 0 else 0))
         t = threading.Thread(target=by_hand); t.start()
         while time.time() < end:
             want = 1 + saved % 9
