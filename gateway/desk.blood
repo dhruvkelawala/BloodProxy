@@ -121,6 +121,7 @@ priv struct Rest {
     read_number: u64 = 0
     flying: Vec<Flying> = []
     usage: Vec<(i64, str)> = []
+    usage_bytes: u64 = 0
     signatures: Ring = Ring { list: [] }
     calls: Ring = Ring { list: [] }
     catalogues: Vec<Catalogue> = []
@@ -455,22 +456,32 @@ priv fn flying(r: Rest) -> dashboard.InFlight {
 }
 /// Go keeps every record. An hour of them mustn't fill the memory, so here the oldest go.
 const MOST_USAGE: u64 = 100_000
+const MOST_USAGE_BYTES: u64 = 67_108_864
 /// Drops the records nobody asked for in time. Pending records stay readable even after collection is turned off.
 priv fn prune_use(mut r: Rest, o: settings.Observability, now_s: i64) {
     let first = r.usage.find_index({ u => u.0 >= now_s - o.usage_queue_seconds }) ?? r.usage.len()
     if r.usage.len() - first >= MOST_USAGE { first = r.usage.len() - MOST_USAGE + MOST_USAGE / 10 }
-    if first > 0 { r.usage = r.usage.slice(first, r.usage.len()) }
+    drop_use(mut r, first)
+    if r.usage_bytes < MOST_USAGE_BYTES { return }
+    let (n, left) = (0u64, r.usage_bytes)
+    while n < r.usage.len() && left > MOST_USAGE_BYTES / 10 * 9 { left -= r.usage[n].1.len(); n += 1 }
+    drop_use(mut r, n)
+}
+priv fn drop_use(mut r: Rest, n: u64) {
+    if n == 0 { return }
+    for i in 0..n { r.usage_bytes -= r.usage[i].1.len() }
+    r.usage = r.usage.slice(n, r.usage.len())
 }
 priv fn put_use(mut r: Rest, record: str, o: settings.Observability, now_s: i64) {
     prune_use(mut r, o, now_s)
-    if o.usage_statistics { r.usage.push((now_s, record.clone())) }
+    if o.usage_statistics { r.usage.push((now_s, record.clone())); r.usage_bytes += record.len() }
 }
 priv fn take_use(mut r: Rest, most: i64, o: settings.Observability, now_s: i64) -> Vec<str> {
     prune_use(mut r, o, now_s)
+    let n = std.num.min(std.num.max(most, 0).to_u64(), r.usage.len())
     let out: Vec<str> = []
-    let rest: Vec<(i64, str)> = []
-    for u in r.usage { if out.len().to_i64() < most { out.push(u.1.clone()) } else { rest.push((u.0, u.1.clone())) } }
-    r.usage = rest
+    for i in 0..n { out.push(r.usage[i].1.clone()) }
+    drop_use(mut r, n)
     out
 }
 
