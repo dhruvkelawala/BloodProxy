@@ -1,0 +1,285 @@
+/// Where every value of a JSON text is, found in one pass. A request can be hundreds of kilobytes and is asked
+/// some hundred questions, and each of them used to walk the text from its start.
+///
+/// Only sound JSON gets an index. For anything else `valid` is false and every question is answered by the plain
+/// reader in `json.blood`, so that damaged, cut-off and odd text is read exactly as before.
+namespace upstream
+
+const NO_NODE: u32 = 4_294_967_295
+/// Matches `router.json.MOST_LEVELS`: a valid index guarantees nesting is within this limit.
+pub const INDEX_MAX_DEPTH: u64 = 500
+
+const FLAG_KEY_ESC: u32 = 1
+const FLAG_VAL_ESC: u32 = 2
+const FLAG_OBJECT: u32 = 4
+const FLAG_ARRAY: u32 = 8
+const FLAG_STRING: u32 = 16
+
+const MAX_INDEXED_LEN: u64 = 4_294_967_290
+/// A text with more values than this gets no index. A slot is 32 bytes and a value can be two, so without a
+/// limit a body of nothing but `0,` would cost sixteen times its own size.
+const MOST_VALUES: u64 = 1_048_576
+
+/// One value in the indexed document, with its member key when inside an object.
+@derive(Copy)
+priv struct Slot {
+    from: u32
+    to: u32
+    key_from: u32
+    key_to: u32
+    first_child: u32
+    next_sibling: u32
+    count: u32
+    flags: u32
+}
+
+/// The values of one JSON text. It is only of use beside the very bytes it was made from. When `valid` is false
+/// (damaged, cut off, more than 500 levels deep or more than `MOST_VALUES` values) the plain reader answers.
+pub struct Index {
+    priv nodes: Vec<Slot> = []
+    priv root: u32 = NO_NODE
+    pub valid: bool = false
+    pub too_deep: bool = false
+}
+
+@inline
+priv fn raw_json(raw: [u8]) -> Json from { raw } { Json { raw, buf: raw[0..0], nodes: .None, at: NO_NODE } }
+
+@derive(Copy)
+priv struct Frame {
+    node: u32
+    last_child: u32
+    is_object: bool
+    expect_comma: bool
+}
+
+/// Parses `s` into `nodes` starting at byte offset `base` (relative to the whole document).
+/// Returns `(root_idx, end_in_s, too_deep)`. `root_idx == NO_NODE` means malformed/unsupported.
+priv fn parse_into(s: [u8], base: u64, mut nodes: Vec<Slot>, max_depth: u64) -> (u32, u64, bool) {
+    if s.len() == 0 || base + s.len() > MAX_INDEXED_LEN { return (NO_NODE, 0, false) }
+    let i = skip_ws(s, 0)
+    if i >= s.len() { return (NO_NODE, 0, false) }
+    let stack = Vec.with_capacity<Frame>(16)
+    let root = NO_NODE
+    loop {
+        let key_from: u32 = 0
+        let key_to: u32 = 0
+        let key_flag: u32 = 0
+        let closed_empty = false
+        if stack.len() > 0 {
+            i = skip_ws(s, i)
+            if i >= s.len() { return (NO_NODE, 0, false) }
+            let top = stack.len() - 1
+            let f = stack[top]
+            if !f.expect_comma && ((f.is_object && s[i] == '}') || (!f.is_object && s[i] == ']')) {
+                nodes[f.node.to_u64()].to = (base + i + 1).to_u32()
+                stack.truncate(top)
+                i += 1
+                closed_empty = true
+            } else if f.is_object {
+                if s[i] != '"' { return (NO_NODE, 0, false) }
+                let (ke, kesc) = string_end_esc(s, i + 1)
+                if ke == NOWHERE { return (NO_NODE, 0, false) }
+                key_from = (base + i + 1).to_u32()
+                key_to = (base + ke - 1).to_u32()
+                if kesc { key_flag = FLAG_KEY_ESC }
+                i = skip_ws(s, ke)
+                if i >= s.len() || s[i] != ':' { return (NO_NODE, 0, false) }
+                i = skip_ws(s, i + 1)
+                if i >= s.len() { return (NO_NODE, 0, false) }
+            }
+        }
+        if !closed_empty {
+            if nodes.len() >= MOST_VALUES { return (NO_NODE, 0, false) }
+            let c = s[i]
+            let idx = nodes.len().to_u32()
+            let val_from = (base + i).to_u32()
+            if stack.len() > 0 {
+                let top = stack.len() - 1
+                let f = stack[top]
+                if f.last_child == NO_NODE { nodes[f.node.to_u64()].first_child = idx }
+                else { nodes[f.last_child.to_u64()].next_sibling = idx }
+                stack[top].last_child = idx
+                nodes[f.node.to_u64()].count += 1
+            } else { root = idx }
+            if c == '{' || c == '[' {
+                if stack.len() + 1 > max_depth { return (NO_NODE, 0, true) }
+                let kind_flag = if c == '{' { FLAG_OBJECT } else { FLAG_ARRAY }
+                nodes.push(Slot { from: val_from, to: 0, key_from, key_to, first_child: NO_NODE, next_sibling: NO_NODE, count: 0, flags: key_flag | kind_flag })
+                stack.push(Frame { node: idx, last_child: NO_NODE, is_object: c == '{', expect_comma: false })
+                i += 1
+                continue
+            } else if c == '"' {
+                let (ve, vesc) = string_end_esc(s, i + 1)
+                if ve == NOWHERE { return (NO_NODE, 0, false) }
+                let vflag = FLAG_STRING | (if vesc { FLAG_VAL_ESC } else { 0 })
+                nodes.push(Slot { from: val_from, to: (base + ve).to_u32(), key_from, key_to, first_child: NO_NODE, next_sibling: NO_NODE, count: 0, flags: key_flag | vflag })
+                i = ve
+            } else if c == 't' || c == 'f' || c == 'n' || c == '-' || (c >= '0' && c <= '9') {
+                i += 1
+                while i < s.len() {
+                    let b = s[i]
+                    if is_ws(b) || b == ',' || b == '}' || b == ']' { break }
+                    if b == '"' || b == '{' || b == '[' || b == ':' || b == '\\' { return (NO_NODE, 0, false) }
+                    i += 1
+                }
+                nodes.push(Slot { from: val_from, to: (base + i).to_u32(), key_from, key_to, first_child: NO_NODE, next_sibling: NO_NODE, count: 0, flags: key_flag })
+            } else { return (NO_NODE, 0, false) }
+        }
+        loop {
+            i = skip_ws(s, i)
+            if stack.len() == 0 { return (root, i, false) }
+            if i >= s.len() { return (NO_NODE, 0, false) }
+            let top = stack.len() - 1
+            let f = stack[top]
+            let c = s[i]
+            if c == ',' {
+                stack[top].expect_comma = true
+                i += 1
+                break
+            }
+            if (f.is_object && c == '}') || (!f.is_object && c == ']') {
+                nodes[f.node.to_u64()].to = (base + i + 1).to_u32()
+                stack.truncate(top)
+                i += 1
+                continue
+            }
+            return (NO_NODE, 0, false)
+        }
+    }
+}
+
+/// An empty, unindexed placeholder.
+pub fn empty_index() -> Index { Index {} }
+
+/// Builds a structural index in one pass over `s`.
+pub fn build_index(s: [u8]) -> Index {
+    if s.len() == 0 || s.len() > MAX_INDEXED_LEN { return Index {} }
+    let cap = std.num.min(512, std.num.max(16, s.len() / 256))
+    let nodes = Vec.with_capacity<Slot>(cap)
+    let (root, end, deep) = parse_into(s, 0, mut nodes, INDEX_MAX_DEPTH)
+    if deep { return Index { too_deep: true } }
+    if root == NO_NODE || end != s.len() { return Index {} }
+    Index { nodes, root, valid: true, too_deep: false }
+}
+
+/// A `Json` value backed by `index` over `buf`.
+pub fn Index.view(idx: Index, buf: [u8]) -> Json from { idx, buf } {
+    if !idx.valid || idx.root == NO_NODE { return json(buf) }
+    let r = idx.nodes[idx.root.to_u64()]
+    let f = r.from.to_u64()
+    let t = r.to.to_u64()
+    let raw = if (r.flags & (FLAG_OBJECT | FLAG_ARRAY)) != 0 { buf[f..] } else { buf[f..t] }
+    Json { raw, buf, nodes: .Some(idx.nodes.view_of()), at: idx.root }
+}
+
+@inline
+priv fn slot_key_is(buf: [u8], s: Slot, key: str) -> bool {
+    let kf = s.key_from.to_u64()
+    let kt = s.key_to.to_u64()
+    if (s.flags & FLAG_KEY_ESC) == 0 {
+        return kt - kf == key.len() && buf[kf..kt].eq(key)
+    }
+    unescaped(buf[kf..kt]) == key
+}
+
+@inline
+priv fn node_json(buf: [u8], nodes: [Slot], idx: u32) -> Json from { buf, nodes } {
+    let s = nodes[idx.to_u64()]
+    Json { raw: buf[s.from.to_u64()..s.to.to_u64()], buf, nodes: .Some(nodes), at: idx }
+}
+
+priv fn idx_member(buf: [u8], nodes: [Slot], parent: u32, key: str) -> u32 {
+    let p = nodes[parent.to_u64()]
+    if (p.flags & FLAG_OBJECT) == 0 { return NO_NODE }
+    let c = p.first_child
+    while c != NO_NODE {
+        let s = nodes[c.to_u64()]
+        if slot_key_is(buf, s, key) { return c }
+        c = s.next_sibling
+    }
+    NO_NODE
+}
+
+priv fn idx_last(buf: [u8], nodes: [Slot], parent: u32, key: str) -> u32 {
+    let p = nodes[parent.to_u64()]
+    if (p.flags & FLAG_OBJECT) == 0 { return NO_NODE }
+    let found = NO_NODE
+    let c = p.first_child
+    while c != NO_NODE {
+        let s = nodes[c.to_u64()]
+        if slot_key_is(buf, s, key) { found = c }
+        c = s.next_sibling
+    }
+    found
+}
+
+priv fn idx_at(nodes: [Slot], parent: u32, index: u64) -> u32 {
+    let p = nodes[parent.to_u64()]
+    if (p.flags & FLAG_ARRAY) == 0 || index >= p.count.to_u64() { return NO_NODE }
+    let c = p.first_child
+    let n: u64 = 0
+    while c != NO_NODE {
+        if n == index { return c }
+        c = nodes[c.to_u64()].next_sibling
+        n += 1
+    }
+    NO_NODE
+}
+
+/// Follows a plain (no backslash) dotted path from `at` without allocating `Vec<str>`.
+priv fn trace_idx_plain(buf: [u8], nodes: [Slot], at: u32, path: str, pos: u64) -> u32 {
+    let p = nodes[at.to_u64()]
+    let obj = (p.flags & FLAG_OBJECT) != 0
+    let arr = (p.flags & FLAG_ARRAY) != 0
+    if !(obj || arr) { return NO_NODE }
+    let dot = std.bytes.find_byte(path, pos, path.len(), '.')
+    let seg = path[pos..dot]
+    let last = dot == path.len()
+    if arr {
+        let want = index_of(seg)
+        if want == NOWHERE { return NO_NODE }
+        let c = idx_at(nodes, at, want)
+        if c == NO_NODE { return NO_NODE }
+        return if last { c } else { trace_idx_plain(buf, nodes, c, path, dot + 1) }
+    }
+    let c = p.first_child
+    while c != NO_NODE {
+        let s = nodes[c.to_u64()]
+        if slot_key_is(buf, s, seg) {
+            if last { return c }
+            let hit = trace_idx_plain(buf, nodes, c, path, dot + 1)
+            if hit != NO_NODE { return hit }
+        }
+        c = s.next_sibling
+    }
+    NO_NODE
+}
+
+/// Follows an escaped path (`Vec<str>`) from `at`, with duplicate-key backtracking.
+priv fn trace_idx_parts(buf: [u8], nodes: [Slot], at: u32, want: Vec<str>, k: u64) -> u32 {
+    let p = nodes[at.to_u64()]
+    let obj = (p.flags & FLAG_OBJECT) != 0
+    let arr = (p.flags & FLAG_ARRAY) != 0
+    if !(obj || arr) { return NO_NODE }
+    let seg = want[k]
+    let last = k + 1 == want.len()
+    if arr {
+        let index = index_of(seg)
+        if index == NOWHERE { return NO_NODE }
+        let c = idx_at(nodes, at, index)
+        if c == NO_NODE { return NO_NODE }
+        return if last { c } else { trace_idx_parts(buf, nodes, c, want, k + 1) }
+    }
+    let c = p.first_child
+    while c != NO_NODE {
+        let s = nodes[c.to_u64()]
+        if slot_key_is(buf, s, seg) {
+            if last { return c }
+            let hit = trace_idx_parts(buf, nodes, c, want, k + 1)
+            if hit != NO_NODE { return hit }
+        }
+        c = s.next_sibling
+    }
+    NO_NODE
+}

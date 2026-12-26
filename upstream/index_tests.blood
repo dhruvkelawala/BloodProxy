@@ -1,0 +1,249 @@
+/// The index against the plain reader it stands in for: the same answer to every question, after every edit, on
+/// sound, damaged and cut-off text.
+namespace upstream
+
+priv fn unindexed_doc(text: [u8]) -> Doc {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_bytes(text)
+    Doc { text: b, index: Index {} }
+}
+
+priv fn rng(mut s: u64) -> u64 { s = s ^ (s << 13); s = s ^ (s >> 7); s = s ^ (s << 17); s }
+
+priv fn rand_str(mut s: u64, long: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    let n = if long { 50 + rng(mut s) % 140 } else { rng(mut s) % 12 }
+    for _i in 0..n {
+        let k = rng(mut s) % 14
+        if k == 0 { out.push_str("\\\"") }
+        else if k == 1 { out.push_str("\\\\") }
+        else if k == 2 { out.push_str("\\n") }
+        else if k == 3 { out.push_str("\\u0061") }
+        else if k == 4 { out.push_byte('{') }
+        else if k == 5 { out.push_byte('}') }
+        else if k == 6 { out.push_byte('[') }
+        else if k == 7 { out.push_byte(']') }
+        else { out.push_byte((97u64 + (rng(mut s) % 8)).to_u8()) }
+    }
+    out.push_byte('"')
+    text_of(out)
+}
+
+priv fn rand_json(mut s: u64, depth: u64) -> str {
+    let kind = if depth >= 3 { rng(mut s) % 4 } else { rng(mut s) % 6 }
+    if kind == 0 { return rand_str(mut s, rng(mut s) % 4 == 0) }
+    if kind == 1 { return "${(rng(mut s) % 200).to_i64() - 50}" }
+    if kind == 2 { return if rng(mut s) % 2 == 0 { "true" } else { "false" } }
+    if kind == 3 { return "null" }
+    let out = std.bytes.Bytes.new()
+    if kind == 4 {
+        out.push_byte('[')
+        let n = rng(mut s) % 5
+        for i in 0..n {
+            if i > 0 { out.push_byte(',') }
+            if rng(mut s) % 3 == 0 { out.push_byte(' ') }
+            out.push_str(rand_json(mut s, depth + 1))
+        }
+        out.push_byte(']')
+        return text_of(out)
+    }
+    let keys: [str; 8] = ["a", "b", "c", "type", "text", "a\\u0062", "x.y", "k"]
+    out.push_byte('{')
+    let n = rng(mut s) % 6
+    for i in 0..n {
+        if i > 0 { out.push_byte(',') }
+        if rng(mut s) % 3 == 0 { out.push_byte('\n') }
+        let k = keys[rng(mut s) % 8]
+        out.push_byte('"'); out.push_str(k); out.push_byte('"'); out.push_byte(':')
+        if rng(mut s) % 3 == 0 { out.push_byte(' ') }
+        out.push_str(rand_json(mut s, depth + 1))
+    }
+    out.push_byte('}')
+    text_of(out)
+}
+
+priv fn assert_views_match(a: Json, b: Json) {
+    assert a.raw.eq(b.raw)
+    assert a.exists() == b.exists()
+    assert a.is_object() == b.is_object()
+    assert a.is_array() == b.is_array()
+    assert a.is_text() == b.is_text()
+    assert a.count() == b.count()
+    assert a.text() == b.text()
+    for w in ["a", "b", "text", "true", "false", ""] { assert a.is(w) == b.is(w) }
+    for k in ["a", "b", "c", "type", "text", "ab", "x.y", "k", "missing"] {
+        assert a.member(k).raw.eq(b.member(k).raw)
+        assert a.last(k).raw.eq(b.last(k).raw)
+    }
+    for i in 0..5u64 { assert a.at(i).raw.eq(b.at(i).raw) }
+    for p in ["a", "b.a", "a.0", "a.0.b", "a.b.c", "c.1.text", "x\\.y", "x\\.y.a", "ab", "missing.0"] {
+        assert a.get(p).raw.eq(b.get(p).raw)
+    }
+    let ia = a.items()
+    let ib = b.items()
+    assert ia.len() == ib.len()
+    for i in 0..ia.len() { assert ia[i].raw.eq(ib[i].raw) }
+    let ma = a.members()
+    let mb = b.members()
+    assert ma.len() == mb.len()
+    for i in 0..ma.len() {
+        assert ma[i].key.eq(mb[i].key)
+        assert ma[i].value.raw.eq(mb[i].value.raw)
+    }
+}
+
+test "indexed json matches plain reader on random valid documents and edits" {
+    let seed: u64 = 0x9E37_79B9_7F4A_7C15
+    let paths: [str; 12] = ["a", "b", "c", "z", "a.b", "a.0", "a.-1", "b.c.d", "x\\.y", "k", "0", "-1"]
+    for _round in 0..300u64 {
+        let lead = if rng(mut seed) % 4 == 0 { "  \n" } else { "" }
+        let trail = if rng(mut seed) % 4 == 0 { " \t" } else { "" }
+        let raw = "$lead${rand_json(mut seed, 0)}$trail"
+        let idx = build_index(raw)
+        assert idx.valid
+        assert !idx.too_deep
+        assert_views_match(idx.view(raw), json(raw))
+
+        let fast = doc(raw)
+        let slow = unindexed_doc(raw)
+        for _step in 0..10u64 {
+            let p = paths[rng(mut seed) % 12]
+            let op = rng(mut seed) % 5
+            let ok_f = false
+            let ok_s = false
+            if op == 0 {
+                let v = rand_str(mut seed, rng(mut seed) % 5 == 0)
+                ok_f = Doc.put_raw(mut fast, p, v)
+                ok_s = Doc.put_raw(mut slow, p, v)
+            } else if op == 1 {
+                let n = (rng(mut seed) % 1000).to_i64() - 500
+                ok_f = Doc.put_int(mut fast, p, n)
+                ok_s = Doc.put_int(mut slow, p, n)
+            } else if op == 2 {
+                let b = rng(mut seed) % 2 == 0
+                ok_f = Doc.put_bool(mut fast, p, b)
+                ok_s = Doc.put_bool(mut slow, p, b)
+            } else if op == 3 {
+                let v = rand_json(mut seed, 2)
+                ok_f = Doc.put_raw(mut fast, p, v)
+                ok_s = Doc.put_raw(mut slow, p, v)
+            } else {
+                ok_f = Doc.delete(mut fast, p)
+                ok_s = Doc.delete(mut slow, p)
+            }
+            assert ok_f == ok_s
+            assert fast.bytes().eq(slow.bytes())
+            assert_views_match(fast.view(), slow.view())
+        }
+    }
+}
+
+test "index respects depth 500 limit and falls back safely on malformed json" {
+    let ok500 = std.bytes.Bytes.new()
+    for _i in 0..500u64 { ok500.push_byte('[') }
+    for _i in 0..500u64 { ok500.push_byte(']') }
+    let idx500 = build_index(ok500.view_of())
+    assert idx500.valid
+    assert !idx500.too_deep
+
+    let bad501 = std.bytes.Bytes.new()
+    for _i in 0..501u64 { bad501.push_byte('[') }
+    for _i in 0..501u64 { bad501.push_byte(']') }
+    let idx501 = build_index(bad501.view_of())
+    assert !idx501.valid
+    assert idx501.too_deep
+
+    for odd in ["", "   ", "{", "}", "[}", "{\"a\":1,}", "{\"a\":1} trailing", "{\"a\":foo\"bar}", "{\"a\":1,,\"b\":2}", "\"unclosed",
+        "[1 2]", "{\"a\":1 \"b\":2}", "[1,,2]", "[,1]", "{\"a\" 1}", "[\"a\":1]", "{\"a\":1}{\"b\":2}", "{a:1}", "[1]]", "{\"a\":}"] {
+        let idx = build_index(odd)
+        assert !idx.valid
+        assert_views_match(idx.view(odd), json(odd))
+        let fast = doc(odd)
+        let slow = unindexed_doc(odd)
+        assert Doc.put(mut fast, "x", "1") == Doc.put(mut slow, "x", "1")
+        assert fast.bytes().eq(slow.bytes())
+    }
+}
+
+/// Every value of both views, down to the leaves.
+priv fn assert_same_tree(a: Json, b: Json, depth: u64) {
+    assert_views_match(a, b)
+    if depth > 8 { return }
+    if a.is_array() {
+        let (ia, ib) = (a.items(), b.items())
+        assert ia.len() == ib.len()
+        for i in 0..ia.len() { assert_same_tree(ia[i], ib[i], depth + 1) }
+    }
+    if a.is_object() {
+        let (ma, mb) = (a.members(), b.members())
+        assert ma.len() == mb.len()
+        for i in 0..ma.len() { assert_same_tree(ma[i].value, mb[i].value, depth + 1) }
+    }
+}
+
+test "every value of a random document reads the same through the index" {
+    let seed: u64 = 0x2545_F491_4F6C_DD1D
+    for _round in 0..400u64 {
+        let raw = rand_json(mut seed, 0)
+        let idx = build_index(raw)
+        assert idx.valid
+        assert_same_tree(idx.view(raw), json(raw), 0)
+    }
+}
+
+/// One byte of a sound document cut out, changed or added, or the document cut short. Most of these are
+/// damaged and get no index. The ones that still get one have to read the same, and none may trap.
+test "damaged and cut-off documents read and edit the same with an index as without" {
+    let marks: [u8; 12] = ['"', '\\', '{', '}', '[', ']', ',', ':', ' ', 'a', '1', 't']
+    let seed: u64 = 0xD1B5_4A32_D192_ED03
+    let (indexed, plain): (u64, u64) = (0, 0)
+    for _round in 0..3_000u64 {
+        let raw = std.bytes.of_str(rand_json(mut seed, 0))
+        let at = rng(mut seed) % (raw.len() + 1)
+        let mark = marks[rng(mut seed) % 12]
+        let how = rng(mut seed) % 4
+        let odd: Vec<u8> = []
+        for i in 0..raw.len() {
+            if i == at {
+                if how == 0 { break }
+                if how == 1 { continue }
+                if how == 2 { odd.push(mark); continue }
+                odd.push(mark)
+            }
+            odd.push(raw[i])
+        }
+        let idx = build_index(odd)
+        if idx.valid { indexed += 1 } else { plain += 1 }
+        assert_same_tree(idx.view(odd), json(odd), 0)
+        let fast = doc(odd)
+        let slow = unindexed_doc(odd)
+        for p in ["a", "b.c", "a.0", "x\\.y", "-1"] {
+            assert Doc.put_raw(mut fast, p, "[1,{\"k\":\"v\"}]") == Doc.put_raw(mut slow, p, "[1,{\"k\":\"v\"}]")
+            assert fast.bytes().eq(slow.bytes())
+            assert Doc.delete(mut fast, p) == Doc.delete(mut slow, p)
+            assert fast.bytes().eq(slow.bytes())
+            assert_same_tree(fast.view(), slow.view(), 0)
+        }
+    }
+    // Both kinds have to turn up, or the test proves less than it says.
+    assert indexed > 200 && plain > 200
+}
+
+test "a text with more values than the index may hold is read by the plain reader, and reads the same" {
+    let text = std.bytes.Bytes.with_capacity(2 * MOST_VALUES + 16)
+    text.push_str("{\"n\":[")
+    for i in 0..MOST_VALUES { if i > 0 { text.push_byte(',') }; text.push_byte('7') }
+    text.push_str("],\"last\":true}")
+    let idx = build_index(text.view_of())
+    assert !idx.valid && !idx.too_deep
+    assert idx.view(text.view_of()).get("last").is_true() && json(text.view_of()).get("last").is_true()
+    // One value fewer, and all of them fit: the root, `n`, its numbers less one, and `last`.
+    let fits = std.bytes.Bytes.with_capacity(2 * MOST_VALUES + 16)
+    fits.push_str("[")
+    for i in 0..MOST_VALUES - 1 { if i > 0 { fits.push_byte(',') }; fits.push_byte('7') }
+    fits.push_str("]")
+    assert build_index(fits.view_of()).valid
+    fits.push_str(" ")
+    assert build_index(fits.view_of()).valid
+}

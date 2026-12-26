@@ -19,30 +19,44 @@ priv fn escaped_in(slashes: u64, carried: u64) -> (u64, u64) {
 }
 
 /// The index after the closing quote of the string whose contents start at `from`.
-fn string_end(s: [u8], from: u64) -> u64 {
+fn string_end(s: [u8], from: u64) -> u64 { string_end_esc(s, from).0 }
+
+/// The index after the closing quote of the string whose contents start at `from`, and whether any
+/// backslash appeared before that quote.
+fn string_end_esc(s: [u8], from: u64) -> (u64, bool) {
     let i = from
+    let esc = false
     let near = if s.len() - std.num.min(from, s.len()) > SHORT { from + SHORT } else { s.len() }
     while i < near {
         let c = s[i]
-        if c == '"' { return i + 1 }
-        i += if c == '\\' { 2 } else { 1 }
+        if c == '"' { return (i + 1, esc) }
+        if c == '\\' { esc = true; i += 2 } else { i += 1 }
     }
     let carried: u64 = 0
+    let saw_slash: u64 = if esc { 1 } else { 0 }
     while i + BLOCK <= s.len() {
         let v = std.simd.u8x64.load_slice(s, i)
-        let (escaped, next) = escaped_in((v == std.simd.u8x64.splat('\\')).bitmask(), carried)
+        let slashes = (v == std.simd.u8x64.splat('\\')).bitmask()
+        let (escaped, next) = escaped_in(slashes, carried)
         let ends = (v == std.simd.u8x64.splat('"')).bitmask() & ~escaped
-        if ends != 0 { return i + ends.trailing_zeros() + 1 }
+        if ends != 0 {
+            let tz = ends.trailing_zeros()
+            let before = if tz == 0 { 0u64 } else { (1u64 << tz) - 1 }
+            return (i + tz + 1, (saw_slash | (slashes & before)) != 0)
+        }
+        saw_slash = saw_slash | slashes
         carried = next
         i += BLOCK
     }
+    if carried != 0 { saw_slash = 1 }
     i += carried
+    esc = saw_slash != 0
     while i < s.len() {
         let c = s[i]
-        if c == '"' { return i + 1 }
-        i += if c == '\\' { 2 } else { 1 }
+        if c == '"' { return (i + 1, esc) }
+        if c == '\\' { esc = true; i += 2 } else { i += 1 }
     }
-    NOWHERE
+    (NOWHERE, esc)
 }
 
 @inline(always)

@@ -14,14 +14,23 @@ const REPLACEMENT: str = "\u{FFFD}"
 
 /// A value inside some JSON text. An empty `raw` means there is no such value.
 @derive(Copy)
-pub struct Json { pub raw: [u8] }
+pub struct Json {
+    pub raw: [u8]
+    priv buf: [u8]
+    priv nodes: Option<[Slot]>
+    priv at: u32
+}
 
 /// One member of an object. `key` keeps its escapes and has no quotes.
 @derive(Copy)
 pub struct Member { pub key: [u8], pub value: Json }
 
-/// JSON text being edited in place.
-pub struct Doc { priv text: std.bytes.Bytes }
+/// JSON text being edited in place. `index` says where its values are, for as long as the text is sound JSON,
+/// and is made anew after every edit, so it never describes an earlier text.
+pub struct Doc {
+    priv text: std.bytes.Bytes
+    priv index: Index = Index {}
+}
 
 priv fn is_ws(b: u8) -> bool { b == ' ' || b == '\n' || b == '\r' || b == '\t' }
 
@@ -149,13 +158,13 @@ priv fn key_is(raw: [u8], key: str) -> bool {
 /// The value the text holds, or no value when it doesn't start with one.
 pub fn json(text: [u8]) -> Json {
     let i = skip_ws(text, 0)
-    if i >= text.len() { return Json { raw: text[0..0] } }
+    if i >= text.len() { return raw_json(text[0..0]) }
     let c = text[i]
     let known = c == '{' || c == '[' || c == '"' || c == 't' || c == 'f' || c == 'n' || c == '-' || (c >= '0' && c <= '9')
-    if !known { return Json { raw: text[0..0] } }
-    if c == '{' || c == '[' { return Json { raw: text[i..] } }
+    if !known { return raw_json(text[0..0]) }
+    if c == '{' || c == '[' { return raw_json(text[i..]) }
     let e = value_end(text, i)
-    Json { raw: text[i..if e == NOWHERE { text.len() } else { e }] }
+    raw_json(text[i..if e == NOWHERE { text.len() } else { e }])
 }
 
 priv fn first(v: Json) -> u8 { if v.raw.len() == 0 { 0 } else { v.raw[0] } }
@@ -181,7 +190,10 @@ priv fn contents(v: Json) -> [u8] {
 /// The value as text: strings decoded, numbers and containers as written, null and missing empty.
 pub fn Json.text(v: Json) -> str {
     let c = first(v)
-    if c == '"' { return unescaped(contents(v)) }
+    if c == '"' {
+        if v.nodes is .Some(ns) { if (ns[v.at.to_u64()].flags & FLAG_VAL_ESC) == 0 { return text_of(contents(v)) } }
+        return unescaped(contents(v))
+    }
     if c == 0 || c == 'n' { return "" }
     if c == 't' { return "true" }
     if c == 'f' { return "false" }
@@ -191,7 +203,10 @@ pub fn Json.text(v: Json) -> str {
 
 /// `v.text() == want`, without building the text for the usual unescaped string.
 pub fn Json.is(v: Json, want: str) -> bool {
-    if v.is_text() { return key_is(contents(v), want) }
+    if v.is_text() {
+        if v.nodes is .Some(ns) { if (ns[v.at.to_u64()].flags & FLAG_VAL_ESC) == 0 { return contents(v).eq(want) } }
+        return key_is(contents(v), want)
+    }
     v.text() == want
 }
 
@@ -240,12 +255,22 @@ pub fn Json.bool(v: Json) -> bool {
 
 /// The elements of an array. Any other value is a list of itself; null and missing are empty.
 pub fn Json.items(v: Json) -> Vec<Json> {
+    if v.is_null() { return [] }
+    if !v.is_array() { return [v] }
+    if v.nodes is .Some(ns) {
+        let p = ns[v.at.to_u64()]
+        let out = Vec.with_capacity<Json>(p.count.to_u64())
+        let c = p.first_child
+        while c != NO_NODE {
+            out.push(node_json(v.buf, ns, c))
+            c = ns[c.to_u64()].next_sibling
+        }
+        return out
+    }
     let out: Vec<Json> = []
-    if v.is_null() { return out }
-    if !v.is_array() { out.push(v.clone()); return out }
     let at: u64 = 1
     while spot_at(v.raw, at, false) is .Some(p) {
-        out.push(Json { raw: v.raw[p.from..p.to] })
+        out.push(raw_json(v.raw[p.from..p.to]))
         at = p.to
     }
     out
@@ -253,11 +278,22 @@ pub fn Json.items(v: Json) -> Vec<Json> {
 
 /// The members of an object, in order, duplicates included.
 pub fn Json.members(v: Json) -> Vec<Member> {
+    if !v.is_object() { return [] }
+    if v.nodes is .Some(ns) {
+        let p = ns[v.at.to_u64()]
+        let out = Vec.with_capacity<Member>(p.count.to_u64())
+        let c = p.first_child
+        while c != NO_NODE {
+            let s = ns[c.to_u64()]
+            out.push(Member { key: v.buf[s.key_from.to_u64()..s.key_to.to_u64()], value: node_json(v.buf, ns, c) })
+            c = s.next_sibling
+        }
+        return out
+    }
     let out: Vec<Member> = []
-    if !v.is_object() { return out }
     let at: u64 = 1
     while spot_at(v.raw, at, true) is .Some(p) {
-        out.push(Member { key: v.raw[p.key_from..p.key_to], value: Json { raw: v.raw[p.from..p.to] } })
+        out.push(Member { key: v.raw[p.key_from..p.key_to], value: raw_json(v.raw[p.from..p.to]) })
         at = p.to
     }
     out
@@ -268,6 +304,7 @@ pub fn Member.name(m: Member) -> str { unescaped(m.key) }
 /// How many elements or members the value has.
 pub fn Json.count(v: Json) -> u64 {
     if !(v.is_array() || v.is_object()) { return if v.is_null() { 0 } else { 1 } }
+    if v.nodes is .Some(ns) { return ns[v.at.to_u64()].count.to_u64() }
     let n: u64 = 0
     let at: u64 = 1
     while spot_at(v.raw, at, v.is_object()) is .Some(p) { n += 1; at = p.to }
@@ -293,12 +330,20 @@ priv fn child(s: [u8], at: u64, key: str, index: u64) -> Option<Range> {
 
 /// The member called `key`, whatever characters it holds.
 pub fn Json.member(v: Json, key: str) -> Json {
+    if v.nodes is .Some(ns) {
+        let hit = idx_member(v.buf, ns, v.at, key)
+        return if hit == NO_NODE { raw_json(v.raw[0..0]) } else { node_json(v.buf, ns, hit) }
+    }
     let r: Range = if v.is_object() { child(v.raw, 0, key, 0) ?? Range { from: 0, to: 0 } } else { Range { from: 0, to: 0 } }
-    Json { raw: v.raw[r.from..r.to] }
+    raw_json(v.raw[r.from..r.to])
 }
 
 /// The last member called `key`: what Go's own decoder keeps when a key appears twice.
 pub fn Json.last(v: Json, key: str) -> Json {
+    if v.nodes is .Some(ns) {
+        let hit = idx_last(v.buf, ns, v.at, key)
+        return if hit == NO_NODE { raw_json(v.raw[0..0]) } else { node_json(v.buf, ns, hit) }
+    }
     let r = Range { from: 0, to: 0 }
     if v.is_object() {
         let at: u64 = 1
@@ -307,12 +352,16 @@ pub fn Json.last(v: Json, key: str) -> Json {
             at = p.to
         }
     }
-    Json { raw: v.raw[r.from..r.to] }
+    raw_json(v.raw[r.from..r.to])
 }
 
 pub fn Json.at(v: Json, index: u64) -> Json {
+    if v.nodes is .Some(ns) {
+        let hit = idx_at(ns, v.at, index)
+        return if hit == NO_NODE { raw_json(v.raw[0..0]) } else { node_json(v.buf, ns, hit) }
+    }
     let r: Range = if v.is_array() { child(v.raw, 0, "", index) ?? Range { from: 0, to: 0 } } else { Range { from: 0, to: 0 } }
-    Json { raw: v.raw[r.from..r.to] }
+    raw_json(v.raw[r.from..r.to])
 }
 
 priv fn index_of(part: str) -> u64 {
@@ -375,8 +424,13 @@ priv fn trace(s: [u8], at: u64, path: Vec<str>, k: u64) -> Option<Range> {
 
 /// The value at a dotted path such as `messages.0.role`.
 pub fn Json.get(v: Json, path: str) -> Json {
+    let plain = std.bytes.find_byte(path, 0, path.len(), '\\') == path.len()
+    if v.nodes is .Some(ns) {
+        let hit = if plain { trace_idx_plain(v.buf, ns, v.at, path, 0) } else { trace_idx_parts(v.buf, ns, v.at, parts(path), 0) }
+        return if hit == NO_NODE { raw_json(v.raw[0..0]) } else { node_json(v.buf, ns, hit) }
+    }
     let r = trace(v.raw, 0, parts(path), 0) ?? Range { from: 0, to: 0 }
-    Json { raw: v.raw[r.from..r.to] }
+    raw_json(v.raw[r.from..r.to])
 }
 
 priv fn valid_string(s: [u8], from: u64) -> u64 {
@@ -554,14 +608,18 @@ pub fn quoted(s: str, html: bool) -> str {
 pub fn doc(text: [u8]) -> Doc {
     let b = std.bytes.Bytes.with_capacity(text.len())
     b.push_bytes(text)
-    Doc { text: b }
+    let index = build_index(b.view_of())
+    Doc { text: b, index }
 }
 
-pub fn Doc.view(d: Doc) -> Json from { d } { json(d.text.view_of()) }
+pub fn Doc.view(d: Doc) -> Json from { d } { if d.index.valid { d.index.view(d.text.view_of()) } else { json(d.text.view_of()) } }
 pub fn Doc.bytes(d: Doc) -> [u8] from { d } { d.text.view_of() }
-pub fn Doc.take(move d: Doc) -> std.bytes.Bytes { let Doc { text } = move d; text }
+pub fn Doc.take(move d: Doc) -> std.bytes.Bytes { let Doc { text, .. } = move d; text }
 pub fn Doc.str(d: Doc) -> str { text_of(d.text.view_of()) }
 pub fn Doc.get(d: Doc, path: str) -> Json from { d } { d.view().get(path) }
+
+/// The index of the text as it is now. A text that had none is damaged, and an edit doesn't mend it.
+priv fn index_again(mut d: Doc, had: bool) { if had { d.index = build_index(d.text.view_of()) } }
 
 /// Replaces `from..to`, keeping only `lo..hi` of the old text around it.
 priv fn splice(mut d: Doc, lo: u64, hi: u64, from: u64, to: u64, ins: [u8]) {
@@ -571,6 +629,7 @@ priv fn splice(mut d: Doc, lo: u64, hi: u64, from: u64, to: u64, ins: [u8]) {
     out.push_bytes(ins)
     out.push_bytes(old[to..hi])
     d.text = move out
+    index_again(mut d, d.index.valid)
 }
 
 /// What goes around a value to create the path parts that don't exist yet.
@@ -607,6 +666,7 @@ pub fn Doc.put_raw(mut d: Doc, path: str, raw: [u8]) -> bool {
         ins.push_bytes(raw)
         ins.push_bytes(tail)
         d.text = move ins
+        index_again(mut d, d.index.valid)
         return true
     }
     let at = lo
