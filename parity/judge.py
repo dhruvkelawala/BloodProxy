@@ -911,6 +911,14 @@ def retry_records_each_attempt(p):
     time.sleep(0.6)
     rows = json.loads(p.call("GET", "/v8/management/observability/usage/queue?count=10", headers=ADMIN)["body"])
     return [{"status": [r["status"], [[x["provider"], x["failed"]] for x in rows]]}]
+@scene(logins=(("claude-a", "claude"),), only=("client",), swap=(("oauth:", "observability:\n  usage:\n    usage-statistics-enabled: true\noauth:"),))
+def usage_records_delivery_mode(p):
+    out = []
+    for s in (False, True):
+        claude(p, stream=s); time.sleep(0.5)
+        rows = json.loads(p.call("GET", "/v8/management/observability/usage/queue?count=5", headers=ADMIN)["body"])
+        out.append([len(rows), rows[0].get("stream") if rows else None])
+    return [{"status": out}]
 ADMIN = {"authorization": "Bearer admin-key", "content-type": "application/json"}
 # The page a provider sends the browser back to has no key to show.
 @scene(only=("client",))
