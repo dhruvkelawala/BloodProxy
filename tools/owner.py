@@ -332,10 +332,18 @@ def quiet_after_a_rush():
     if sys.platform != "linux": return
     with proxy() as p:
         body = json.dumps({"model": "claude-opus-5-6", "max_tokens": 9, "messages": [{"role": "user", "content": 'a "word"\n' * 9} for _ in range(20_000)]}).encode()
-        ask = lambda _: p.call("POST", "/v1/messages", body, {"authorization": "Bearer client-key", "content-type": "application/json"})[0]
-        with concurrent.futures.ThreadPoolExecutor(60) as pool: list(pool.map(ask, range(180)))
+        # Their last bytes come together, so that they really are all at work at once, however slow this client is.
+        at_once = threading.Barrier(60, timeout=60)
+        def ask(_):
+            with socket.create_connection(("127.0.0.1", p.port), timeout=60) as c:
+                c.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer client-key\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body) + body[:-1])
+                at_once.wait(); c.sendall(body[-1:])
+                return c.recv(12)
+        with concurrent.futures.ThreadPoolExecutor(60) as pool: said = set(pool.map(ask, range(180)))
         most = memory(p)
-        check("memory goes back once it's quiet after a rush", until(lambda: memory(p) < most / 2, 10), (most, memory(p)))
+        check("the rush was one, and each of it was answered", most > 400 and all(a.startswith(b"HTTP/1.1 ") for a in said), (most, said))
+        # With `malloc_trim` 35 to 60% of it stays, a few MB for each thread that was at work. Without it all of it does.
+        check("memory goes back once it's quiet after a rush", until(lambda: memory(p) < most * 3 / 4, 10), (most, memory(p)))
 
 
 def wrapped_bodies():
