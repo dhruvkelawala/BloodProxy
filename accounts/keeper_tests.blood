@@ -1223,3 +1223,62 @@ test "a token isn't used up when its file has no room for the next one" {
         }
     }
 }
+
+test "a folder that can't be written puts an account off for seconds, not minutes, and says so" {
+    let p = accounts.Provider.Claude
+    {
+        for (until, spurned) in [(GONE, ""), ("2027-12-24T12:00:00Z", "access-0"), ("2026-12-24T12:10:00Z", "")] {
+            provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+                setup(p, "r0", until)?
+                let id = name(p)
+                let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+                defer accounts.Keeper.close(move k)
+                // Not a claim fits, and so no token leaves.
+                std.sim.Disk.faults(std.sim.SimFsFaults { space: 1, ..FULL })
+                assert (try k.refresh(id, spurned)).is_err()
+                for _i in 0..40u64 {
+                    let .Some(a) = k.get(id) else { assert false; return }
+                    let now = accounts.now_ms()
+                    assert a.standing.next_refresh <= now + 30 * accounts.SECOND && !a.standing.needs_sign_in && k.held_up().len() == 1 && k.held_up()[0].1.contains("the account folder can't be written")
+                    // One whose token still works goes on with it.
+                    assert a.usable(now) == (until != GONE && spurned == "" && now < NOON + 10 * accounts.MINUTE)
+                    Dial.turn(std.num.max(k.tend(), 1))
+                }
+                assert sent().len() == 0
+                std.sim.Disk.faults(FINE)
+                // With room again it comes back by itself.
+                Dial.turn(30 * accounts.SECOND)
+                let _ = k.tend()
+                assert k.token(id)? == "access-1" && sent() == ["r0"] && k.held_up().len() == 0 && k.get(id) is .Some(a) && !a.standing.unavailable && a.standing.disk_failures == 0
+            }
+        }
+    }
+}
+test "a file that can't be used puts its account's refresh off for seconds" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(provider("r0")), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+        setup(.Claude, "r0", GONE)?
+        let whole = std.sys.Fs.read_text(path(.Claude))?
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        std.sys.write_text(path(.Claude), whole[0..40])?
+        k.reload()?
+        for _i in 0..20 { Dial.turn(std.num.max(k.tend(), 1)) }
+        assert sent().len() == 0 && k.held_up() == [(name(.Claude), "the account file could not be used (malformed)")]
+        std.sys.write_text(path(.Claude), whole)?
+        k.reload()?
+        Dial.turn(30 * accounts.SECOND)
+        let _ = k.tend()
+        assert sent() == ["r0"] && k.token(name(.Claude))? == "access-1"
+    }
+}
+test "a sign-in that's over stays over, whatever the disk does then" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(accounts.fakes.Provider { refusal: "{\"error\":\"invalid_grant\",\"error_description\":\"Refresh token expired\"}" }), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+        setup(.Claude, "r0", GONE)?
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        assert (try k.refresh(name(.Claude), "access-0")).is_err() && k.get(name(.Claude)) is .Some(a) && a.is_dead()
+        std.sim.Disk.faults(std.sim.SimFsFaults { space: 1, ..FULL })
+        let _ = try k.force(name(.Claude))
+        assert k.get(name(.Claude)) is .Some(b) && b.is_dead() && b.standing.needs_sign_in && k.held_up().len() == 0
+    }
+}

@@ -56,6 +56,9 @@ pub fn says_invalid_grant(s: str) -> bool { std.text.lower(s).contains("invalid_
 /// The failure a stored fault stands for.
 pub fn Failure.of_fault(f: Fault) -> Failure { Failure { kind: .Refused, status: f.status, code: f.code.clone(), text: "${f.code}: ${f.message}", again: f.code == OUTCOME_UNKNOWN && f.retryable } }
 
+/// This machine's own trouble: a folder that can't be written, or a file that can't be used. The token never left, and it
+/// says nothing about the account.
+priv fn Failure.is_local(f: Failure) -> bool { f.kind is .Disk || (f.kind is .NotSent && f.stage == "claim") }
 priv fn Failure.known(f: Failure) -> bool { !(f.kind is .NotSent) && !(f.kind is .Deferred) }
 
 pub fn Failure.is_unauthorized(f: Failure) -> bool {
@@ -90,7 +93,7 @@ pub fn Failure.fault(f: Failure, p: Provider) -> Fault {
         if !found { let own = std.text.lower(f.code.bare()); if is_safe_code(own) { code = own } else if status == 401 { code = "unauthorized" } }
     }
     let message = match f.kind {
-        .NotSent => "the refresh was not sent (${f.stage})",
+        .NotSent => "the refresh was not sent (${if f.is_local() { "the account folder can't be written" } else { f.stage.clone() }})",
         .Unknown => if f.again { "$OUTCOME_UNKNOWN: ${f.stage}; it's tried once more when the access token has run out" } else { "$OUTCOME_UNKNOWN: ${f.stage}; sign in again if the account stops working" },
         .Refused => "token refresh failed with status $status: $code",
         .Deferred => "refresh put off: ${f.stage}",
@@ -289,6 +292,9 @@ pub fn Account.failed(mut a: Account, fs: [Failure], now: i64, policy: Policy, r
         return out
     }
 
+    if !fs.any({ f => !f.is_local() }) { return a.held_up(fault, now, refused_token) }
+    a.standing.disk_failures = 0
+
     a.standing.last_error = .Some(Fault { code: if status == 401 { "unauthorized" } else { "" }, status, ..fault.clone() })
     if final {
         a.standing.refresh_error = .Some(fault.clone()); a.standing.needs_sign_in = true
@@ -303,7 +309,7 @@ pub fn Account.failed(mut a: Account, fs: [Failure], now: i64, policy: Policy, r
     // Each of Codex's sign-ins is judged by its own answer. When one is over, the other isn't kept from being renewed
     // any longer than its own failure asks for, if it failed at all.
     let next = NEVER
-    if a.is_half_over() { for f in fs { if !f.is_final(p) { next = std.num.max(next, later(now, std.num.max(FAILURE_WAIT, f.retry_after ?? 0))) } } }
+    if a.is_half_over() { for f in fs { if !f.is_final(p) { next = std.num.max(next, later(now, if f.is_local() { LONGEST_DISK_WAIT } else { std.num.max(FAILURE_WAIT, f.retry_after ?? 0) })) } } }
     let valid = a.has_valid_token(now)
     let refused = refused_token.bare() != "" && (a.access_token() == refused_token.bare() || a.outer_token() == refused_token.bare())
     let rescheduled = false
@@ -368,6 +374,21 @@ pub fn Account.failed(mut a: Account, fs: [Failure], now: i64, policy: Policy, r
         if fs.find_index({ f => f.kind is .Refused }) is .Some(i) { a.standing.next_refresh = std.num.max(a.standing.next_refresh, later(now, std.num.max(fs[i].retry_after ?? 0, 0))) }
     }
     out
+}
+
+/// The disk kept the account from being refreshed. It's tried again soon, since there may be room again any moment, and
+/// what the provider said before stands.
+priv fn Account.held_up(mut a: Account, fault: Fault, now: i64, refused_token: str) -> Aftermath {
+    let token = refused_token.bare()
+    let works = a.has_valid_token(now) && (token == "" || (a.access_token() != token && a.outer_token() != token))
+    a.standing.next_refresh = later(now, disk_wait(a.standing.disk_failures))
+    a.standing.disk_failures = a.standing.disk_failures.saturating_add(1)
+    if !a.standing.needs_sign_in { a.standing.refresh_error = .Some(fault.clone()) }
+    if !works && !a.is_disabled() {
+        a.standing.unavailable = true; a.standing.status = .Error; a.standing.status_message = fault.message.clone()
+        a.standing.last_error = .Some(fault.clone())
+    }
+    Aftermath { keeps_access: works }
 }
 
 /// The access token's expiry if that's still to come, else never.

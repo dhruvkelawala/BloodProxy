@@ -588,3 +588,42 @@ test "the log names a file that's no usable account once, and again each time it
         assert said.contains("goes on as it was") && !said.contains("hunter2")
     }
 }
+
+/// Keeps what's said, on a disk or not.
+pub shareable service Notebook { fn write(line: str); fn all() -> Vec<str> }
+priv fn no_lines() -> std.sync.Shared<std.sync.Mutex<Vec<str>>> { std.sync.Shared.new_mutex<Vec<str>>([]) }
+pub layer Notebook.New: Notebook {
+    let lines: std.sync.Shared<std.sync.Mutex<Vec<str>>> = no_lines()
+    fn write(line: str) { lines.with_mutex({ mut l => l.push(line.clone()) }) }
+    fn all() -> Vec<str> { lines.with_mutex({ mut l => l.clone() }) }
+}
+pub layer Heard: gateway.Log needs { Notebook } {
+    fn say(level: str, _id: str, text: str) { Notebook.write("$level $text") }
+    fn configure(_to_file: bool, _folder: str, _most_mb: i64, _debug: bool) {}
+    fn adjust(_to_file: bool, _most_mb: i64, _debug: bool) {}
+    fn failure(_name: str, _text: str, _most: i64) {}
+    fn pump() {}
+    fn pump_reports() {}
+    fn finish() {}
+    fn drained() -> bool { true }
+}
+
+test "the log says once that the disk keeps an account from a new token, and why" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Notebook.New, accounts.fakes.Control.Fake(accounts.fakes.Provider { live: ["r0"] }), accounts.fakes.Wired, std.sys.Clock.Fixed, accounts.Power.Always } { provide { Heard } {
+        std.sys.Fs.make_dir_all("/auth")?
+        std.sys.write_text("/auth/a.json", accounts.fakes.file(.Claude, "r0", "2020-01-01T00:00:00Z"))?
+        let k = accounts.Keeper.open("/auth", accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        let told: Vec<(str, str)> = []
+        gateway.tell_held_up(k, mut told)
+        assert Notebook.all().len() == 0
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+        for _i in 0..3 { let _ = try k.force("a.json"); gateway.tell_held_up(k, mut told) }
+        let said = Notebook.all()
+        assert said.len() == 1 && said[0].starts_with("error a.json can't get a new token") && said[0].contains("the disk is full")
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        let _ = k.force("a.json")?
+        for _i in 0..2 { gateway.tell_held_up(k, mut told) }
+        assert Notebook.all().len() == 2 && Notebook.all()[1] == "info a.json can get new tokens again" && !std.sys.Fs.exists("/auth/.write-test")?
+    } }
+}
