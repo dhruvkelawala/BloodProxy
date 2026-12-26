@@ -16,12 +16,13 @@ const LONGEST_ANSWER: u64 = 268_435_456
 /// One request and its whole answer, or nothing when it didn't come in time.
 pub fn fetch(method: str, url: str, headers: Vec<(str, str)>, body: Vec<u8>, proxy: str, timeout_ms: i64) -> Option<Fetched> needs { Desk, pipe.Bridge, std.sys.Clock } { fetch_by(method, url, headers, body, way_for(proxy), timeout_ms) }
 
-pub fn fetch_by(method: str, url: str, headers: Vec<(str, str)>, body: Vec<u8>, way: pipe.Way, timeout_ms: i64, limit: u64 = LONGEST_ANSWER) -> Option<Fetched> needs { pipe.Bridge, std.sys.Clock } {
+pub fn fetch_by(method: str, url: str, headers: Vec<(str, str)>, body: Vec<u8>, way: pipe.Way, timeout_ms: i64, limit: u64 = LONGEST_ANSWER, config: Option<u64> = .None) -> Option<Fetched> needs { Desk, pipe.Bridge, std.sys.Clock } {
     let .Some(up) = pipe.Upstream.ask(method, url, headers, body, way) else { return .None }
     defer pipe.Upstream.close(move up)
     let end = accounts.steady_ms() + timeout_ms
     let out = Fetched { status: 0 }
     while out.status == 0 {
+        if config is .Some(turn) && turn != Desk.config_turn() { return .None }
         match up.head(-1, 250) { .Status(s) => out.status = s, .Waiting => if accounts.steady_ms() > end { return .None }, .ClientGone | .Failed(_) => return .None }
     }
     out.headers = up.headers()
@@ -29,8 +30,9 @@ pub fn fetch_by(method: str, url: str, headers: Vec<(str, str)>, body: Vec<u8>, 
     let buf: [u8; 65_536] = [0; 65_536]
     let all = std.bytes.Bytes.new()
     loop {
+        if config is .Some(turn) && (turn != Desk.config_turn() || accounts.steady_ms() > end) { return .None }
         match up.pull(-1, 250, mut buf) {
-            .Bytes(n) => { all.push_bytes(buf[0..n]); if all.len() > limit || accounts.steady_ms() > end { out.whole = false; break } },
+            .Bytes(n) => { all.push_bytes(buf[0..n]); if all.len() > limit { out.whole = false; break } },
             .Waiting => if accounts.steady_ms() > end { out.whole = false; break },
             .End => break,
             .ClientGone | .Failed(_) => { out.whole = false; break },
@@ -82,7 +84,7 @@ priv fn is_cloud_code(h: str) -> bool { let b = bare_host(h); b.ends_with("cloud
 /// answer is a 307 or 308, and secrets stay with the first host.
 pub layer Outbound.Curl: dashboard.Outbound needs { Desk, pipe.Bridge, std.sys.Clock } { fn call(c: dashboard.Call) -> dashboard.Answer fails { dashboard.Unreached } { call_out(c)? } }
 
-fn call_out(c: dashboard.Call, limit: u64 = LONGEST_ANSWER) -> dashboard.Answer needs { Desk, pipe.Bridge, std.sys.Clock } fails { dashboard.Unreached } {
+fn call_out(c: dashboard.Call, limit: u64 = LONGEST_ANSWER, config: Option<u64> = .None) -> dashboard.Answer needs { Desk, pipe.Bridge, std.sys.Clock } fails { dashboard.Unreached } {
     let (method, url, body) = (c.method.clone(), c.url.clone(), c.body.clone())
     let headers = gateway.seam.from_accounts(c.headers)
     let asked = value_of(headers, "Accept-Encoding") != ""
@@ -90,10 +92,11 @@ fn call_out(c: dashboard.Call, limit: u64 = LONGEST_ANSWER) -> dashboard.Answer 
     let host = c.host.clone()
     let end = accounts.steady_ms() + c.timeout
     for _hop in 0..11u64 {
+        if config is .Some(turn) && (turn != Desk.config_turn() || accounts.steady_ms() >= end) { fail dashboard.Unreached {} }
         let mine = headers.clone()
         if host != "" { mine.push(("Host", host.clone())) }
         let way = pipe.Way { ca: Desk.plan().ca, proxy: if c.proxy == "" { "direct" } else { c.proxy.clone() }, unpack: !asked }
-        let .Some(r) = fetch_by(method, url, mine, body, way, std.num.max(end - accounts.steady_ms(), 1), limit) else { fail dashboard.Unreached {} }
+        let .Some(r) = fetch_by(method, url, mine, body, way, std.num.max(end - accounts.steady_ms(), 1), limit, config) else { fail dashboard.Unreached {} }
         if !r.whole { fail dashboard.Unreached { partial: true } }
         let to = value_of(r.headers, "Location")
         let moves = r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308

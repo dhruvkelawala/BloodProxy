@@ -133,6 +133,27 @@ def unavailable():
         assert "claude-opus-5-6" in ids(p)
 
 
+def changed_source():
+    # Switch to a local file while the explicitly configured URL has yet to answer.
+    gate = threading.Event()
+    location = "https://raw.githubusercontent.com/old/models.json"
+    def blocked(w):
+        w.hangs["/old/models.json"] = gate
+        w.catalogs[PRIMARY[0], "/old/models.json"] = b'{"claude":[{"id":"claude-obsolete"}]}'
+    with proxy("--local-model", config=f"models:\n  catalog: {location}\n", before=blocked, logins=BOTH) as p:
+        try:
+            assert hits(p) == [(PRIMARY[0], "/old/models.json")]
+            file = p.dir / GENERAL
+            file.write_text(json.dumps(MODELS))
+            p.config.write_text(p.config.read_text().replace(location, str(file)))
+            until(lambda: {CLAUDE, GPT} <= ids(p))
+            refresh(p, True)
+            assert {CLAUDE, GPT} <= ids(p)
+        finally: gate.set()
+        assert {CLAUDE, GPT} <= ids(p) and "claude-obsolete" not in ids(p)
+        assert hits(p) == [(PRIMARY[0], "/old/models.json")]
+
+
 def reachable():
     def setup(w):
         w.catalogs[address(PRIMARY, GENERAL)] = json.dumps({**MODELS, "antigravity": [{"id": "gpt-wrong"}]}).encode()
@@ -155,6 +176,6 @@ def reachable():
 
 
 if __name__ == "__main__":
-    for check in (file_source, failover, unavailable, reachable):
+    for check in (file_source, failover, unavailable, changed_source, reachable):
         check()
         print("ok", check.__name__)
