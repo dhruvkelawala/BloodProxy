@@ -1224,6 +1224,9 @@ def a_thread_outlives_the_proxy(p):
 def other_models_by_their_own_names(p): return [p.call("GET", path, headers={**KEY, "anthropic-version": "2023-06-01"}) for path in ("/v1/models", "/v1/models/gpt-6.1-sol", "/v1/models/claude-opus-5-6")]
 @scene()
 def gemini_stream_as_json(p): return [p.call("POST", GEN + "streamGenerateContent?alt=json", GEMINI)]
+@scene(logins=(("google-a", "antigravity"),))
+def gemini_wrapped_count_tokens(p):
+    return [p.call("POST", GEN + "countTokens", {"generateContentRequest": {"model": "models/gemini-4-neon", **GEMINI}}, KEY)]
 @scene(logins=(("codex-a", "codex"),), only=("client",), swap=(("oauth:", "observability:\n  usage:\n    usage-statistics-enabled: true\noauth:\n  model-alias:\n    codex:\n      - {name: gpt-6.1-sol, alias: my-codex, fork: true}"),))
 def usage_by_the_providers_name(p):
     codex(p, model="my-codex"); codex(p)
