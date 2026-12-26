@@ -358,6 +358,17 @@ def codex_quota_headers_on_the_dashboard(p):
     account = json.loads(p.call("GET", "/v8/management/credentials", headers=ADMIN)["body"])["files"][0]
     return [out, {"body": json.dumps([account["quota"], account.get("model_quotas", {})]).encode()}]
 @scene(logins=(("codex-a", "codex"),))
+def two_codex_limits_at_once_and_a_third_model(p):
+    # Both limit the whole account, but only the models that were refused were told anything of its quota.
+    codex(p, model="gpt-6.3-astra")
+    end = int(time.time()) + 3600
+    for _ in range(2): p.world.push(CODEX, ("status", 429, {"error": {"type": "usage_limit_reached", "message": "spent", "resets_at": end}}, {"x-codex-primary-used-percent": "100", "x-codex-plan-type": "pro"}))
+    p.world.hangs["responses"] = 0.6
+    with cf.ThreadPoolExecutor(2) as pool: got = sorted(r["status"] for r in pool.map(lambda m: codex(p, model=m), ("gpt-6.1-sol", "gpt-6-luna")))
+    saw(got == [429, 429], "two refusals at once")
+    account = json.loads(p.call("GET", "/v8/management/credentials", headers=ADMIN)["body"])["files"][0]
+    return [{"status": sorted([m, sorted(q.get("signals") or {})] for m, q in account["model_quotas"].items())}]
+@scene(logins=(("codex-a", "codex"),))
 def codex_search_failure_leaves_responses_alone(p):
     def search(): return p.call("POST", "/v1/alpha/search", {"model": "gpt-6.1-sol", "query": "example"})
     out = [codex(p), search(), codex(p), search()]
