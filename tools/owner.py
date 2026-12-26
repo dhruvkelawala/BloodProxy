@@ -269,6 +269,21 @@ def another_account_folder():
         until(lambda: (old / "blood-cooldowns.state").exists()); move(old, new)
         check("the accounts of a new folder take the old ones' place without a restart", until(lambda: listed(p) == {"claude-b.json": "", "claude-c.json": ""}), listed(p))
         check("nobody is told to restart", "needs a restart" not in p.log() and f"the accounts are now those in {new}: 2" in p.log(), p.log())
+        # Edit immediately after the move. Wait for the watcher to report
+        # each reload so a dashboard read cannot do its work for it.
+        def recalled(action, count):
+            line = f"accounts read again: {count}"
+            before = p.log().count(line)
+            action()
+            return until(lambda: p.log().count(line) > before)
+        added = new / "claude-now.json"
+        check("the first addition after a move reaches the keeper", recalled(lambda: added.write_text(json.dumps(ACCOUNT)), 3) and added.name in listed(p))
+        changed = "changed@example.com"
+        replacement = p.dir / "replacement"
+        replacement.write_text(json.dumps(dict(ACCOUNT, email=changed)))
+        check("the moved watch follows an atomic replacement", recalled(lambda: replacement.replace(added), 3) and
+              any(f["name"] == added.name and f["label"] == changed for f in json.loads(p.call("GET", "/v8/management/credentials")[1])["files"]))
+        check("a removal after the move reaches the keeper", recalled(added.unlink, 2) and added.name not in listed(p))
         check("what's kept beside the accounts goes there too", until(lambda: (new / "blood-cooldowns.state").exists()), list(new.iterdir()))
         (new / "claude-d.json").write_text(json.dumps(ACCOUNT)); (old / "claude-e.json").write_text(json.dumps(ACCOUNT))
         check("it's the new folder that's watched", until(lambda: "claude-d.json" in listed(p)) and "claude-e.json" not in listed(p), listed(p))

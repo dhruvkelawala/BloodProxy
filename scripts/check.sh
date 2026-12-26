@@ -31,6 +31,7 @@ step "the connection under sign-in and refresh" python3 tools/wire.py
 step "log privacy" python3 tools/privacy.py
 step "local setup" python3 tools/local_setup.py
 step "the config file, as its owner uses it" python3 tools/owner.py
+step "idle wakeups" python3 tools/idle.py
 step "a rush of requests keeps its connections" python3 tools/many.py
 step "a dead connection is told from a slow provider" python3 tools/dead.py
 step "updates and crashes cut nobody off" python3 tools/keep.py

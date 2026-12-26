@@ -21,11 +21,69 @@ test "the file watcher hears both in-place writes and directory changes" {
         std.sys.write_text(path, "before")?
         let b = pipe.sockets.Bell.open()?
         defer b.close()
-        for edit in [true, false] {
+        for target in [path.clone(), "${d.path()}/new"] {
             let e = FileEvents.open(path, d.path(), "", "")
             defer e.close()
             assert !e.wait(b, -1, 0)
-            std.sys.write_text(if edit { path.clone() } else { "${d.path()}/new" }, "after")?
+            std.sys.write_text(target, "after")?
+            assert e.wait(b, -1, 1000)
+        }
+    }
+}
+
+test "the account watch follows a move, including both state files, and leaves the old directory alone" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let d = std.r#test.TempDir.with_prefix("move-watch")?
+        defer std.r#test.TempDir.close(move d)?
+        let config = "${d.path()}/config"
+        std.sys.write_text(config, "before")?
+        let old = "${d.path()}/old"
+        let new = "${d.path()}/new"
+        for dir in [old.clone(), new.clone()] {
+            std.sys.Fs.make_dir_all(dir)?
+            for name in [REPLAY_FILE, THREAD_FILE] { std.sys.write_text("$dir/$name", "before")? }
+        }
+        let k = accounts.Keeper.open(old, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        let b = pipe.sockets.Bell.open()?
+        defer b.close()
+        let e = FileEvents {}
+        defer e.close()
+        e.follow(config, k.folder())
+        let before = look_at(new)
+        let _ = k.move_to(new)?
+        // A creation in the gap is visible to the second stamp scan.
+        std.sys.write_text("$new/during.json", r#"{"type":"claude"}"#)?
+        e.follow(config, k.folder())
+        assert look_at(new) != before
+        k.reload()?
+        assert k.get("during.json").is_some()
+        std.sys.write_text("$old/ignored.json", r#"{"type":"claude"}"#)?
+        for name in [REPLAY_FILE, THREAD_FILE] { std.sys.write_text("$old/$name", "ignored")? }
+        assert !e.wait(b, -1, 0)
+
+        // A timeout returns false. Only a real event can pass these
+        // assertions, independently of the watcher's 500 ms fallback.
+        let path = "$new/after.json"
+        std.sys.write_text(path, r#"{"type":"claude"}"#)?
+        assert e.wait(b, -1, 1000)
+        e.follow(config, k.folder())
+        k.reload()?
+        assert k.get("after.json").is_some() && k.get("ignored.json").is_none()
+        std.sys.write_text("$new/replacement", r#"{"type":"codex"}"#)?
+        e.follow(config, k.folder())
+        std.sys.Fs.rename("$new/replacement", path)?
+        assert e.wait(b, -1, 1000)
+        e.follow(config, k.folder())
+        k.reload()?
+        assert k.get("after.json") is .Some(a) && a.provider is .Codex
+        std.sys.Fs.remove(path)?
+        assert e.wait(b, -1, 1000)
+        k.reload()?
+        assert k.get("after.json").is_none()
+        for name in [REPLAY_FILE, THREAD_FILE] {
+            e.follow(config, k.folder())
+            std.sys.write_text("$new/$name", "after")?
             assert e.wait(b, -1, 1000)
         }
     }
