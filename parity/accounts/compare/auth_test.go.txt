@@ -267,7 +267,18 @@ func TestBloodCompare(t *testing.T) {
 		a := randomAuth(r)
 		in := show(sent(a))
 		at, ok := nextRefreshCheckAtFor(manager, a)
-		c.same("nextRefreshCheckAt", in, ms(at, ok), answer("check", sent(a), noon.UnixMilli(), map[string]any{}))
+		goes, why, own := ms(at, ok), "", ms(at, ok)
+		if outer, second := authRefreshToken(a), authSIWCTokenField(a, "refresh_token"); a.Provider == "codex" && a.RequiresSignIn {
+			// One of them is over, so the other says when.
+			if outerOver, secondOver := a.RejectedRefreshToken == outer, a.RejectedSIWCRefreshToken == second; outer != "" && second != "" && outerOver != secondOver {
+				due, has, _ := CodexOuterNeedsRefresh(a, noon)
+				if outerOver {
+					due, has, _ = CodexSIWCNeedsRefresh(a, noon)
+				}
+				why, own = "each of Codex's sign-ins is judged on its own", ms(due, has)
+			}
+		}
+		c.meant("nextRefreshCheckAt", why, in, goes, answer("check", sent(a), noon.UnixMilli(), map[string]any{}), own)
 		if a.Provider == "codex" {
 			due, has, now := CodexOuterNeedsRefresh(a, noon)
 			c.same("CodexOuterNeedsRefresh", in, triple(due, has, now), tripleOf("outer.due", a))
@@ -344,14 +355,16 @@ func compareFailures(r *rand.Rand, c *tally) {
 		a := randomAuth(r)
 		var err error
 		var fs []map[string]any
+		var over []bool // which of them end a sign-in
 		e1, f1 := randomFailure(r, false)
-		err, fs = e1, append(fs, f1)
+		err, fs, over = e1, append(fs, f1), append(over, isTerminalRefreshError(a, e1))
 		if a.Provider == "codex" && r.Intn(4) == 0 {
 			e2, f2 := randomFailure(r, true)
 			if r.Intn(2) == 0 {
-				err, fs = codex.WrapSIWCRefreshError(e2), []map[string]any{f2}
+				err, fs, over = codex.WrapSIWCRefreshError(e2), []map[string]any{f2}, []bool{isTerminalRefreshError(a, e2)}
 			} else {
 				err, fs = codex.NewPartitionRefreshError(e1, codex.WrapSIWCRefreshError(e2)), append(fs, f2)
+				over = append(over, isTerminalRefreshError(a, e2))
 			}
 		}
 		refused := ""
@@ -360,7 +373,8 @@ func compareFailures(r *rand.Rand, c *tally) {
 		}
 		forced := r.Intn(5) == 0
 		skip := r.Intn(2) == 0
-		in := show(sent(a)) + show(fs) + fmt.Sprint(refused, forced)
+		in0 := sent(a)
+		in := show(in0) + show(fs) + fmt.Sprint(refused, forced)
 		var got struct {
 			Standing map[string]any
 			Doc      map[string]any
@@ -368,10 +382,14 @@ func compareFailures(r *rand.Rand, c *tally) {
 		}
 		bloodcall.Into(&got, "fail", sent(a), fs, noon.UnixMilli(), map[string]any{"skip": skip}, refused, forced)
 		d := ApplyCredentialRefreshFailure(a, err, noon, RefreshFailureOptions{RejectedAccessToken: refused, Force: forced, SkipAntigravityTOS: skip})
+		before, _ := in0["standing"].(map[string]any)
 		want := standing(a)
 		words := func(m map[string]any) string {
 			// Blood words its messages itself, so that no provider's text reaches a log.
 			delete(m, "status_message")
+			// Its own counts of what never left this machine. What they lead to is in next_refresh.
+			delete(m, "disk_failures")
+			delete(m, "unsent")
 			for _, k := range []string{"last_error", "refresh_error"} {
 				if e, ok := m[k].(map[string]any); ok {
 					delete(e, "message")
@@ -383,8 +401,63 @@ func compareFailures(r *rand.Rand, c *tally) {
 			}
 			return show(m)
 		}
-		c.same("ApplyCredentialRefreshFailure", in, words(want)+fmt.Sprint(d.Terminal, d.RetainAccess, d.tosViolation || d.accountOnHold)+show(a.Metadata), words(got.Standing)+fmt.Sprint(got.After.Final, got.After.Keeps_access, got.After.Save)+show(got.Doc))
+		why, other := meantStanding(before, want, fs, over, authSIWCTokenField(a, "refresh_token"), d.Terminal)
+		after := fmt.Sprint(d.Terminal, d.RetainAccess, d.tosViolation || d.accountOnHold) + show(a.Metadata)
+		c.meant("ApplyCredentialRefreshFailure", why, in, words(want)+after, words(got.Standing)+fmt.Sprint(got.After.Final, got.After.Keeps_access, got.After.Save)+show(got.Doc), words(other)+after)
 	}
+}
+
+// What an account looks like where this proxy means to leave it otherwise than Go, and why.
+func meantStanding(before, goes map[string]any, fs []map[string]any, over []bool, siwc string, terminal bool) (string, map[string]any) {
+	m := map[string]any{}
+	for k, v := range goes {
+		m[k] = v
+	}
+	at := func(k string) int64 { n, _ := goes[k].(int64); return n }
+	in := func(d time.Duration) int64 { return noon.Add(d).UnixMilli() }
+	never := bloodcall.Ms(time.Time{})
+	// The wait is that of the first refusal of a sign-in that goes on.
+	unsent, heard, wait := true, false, time.Duration(0)
+	for i, f := range fs {
+		if f["kind"] != "not-sent" {
+			unsent = false
+		}
+		if f["kind"] == "refused" && !over[i] && !heard {
+			ms, _ := f["wait"].(int64)
+			heard, wait = true, time.Duration(ms)*time.Millisecond
+		}
+	}
+	switch {
+	case unsent && !terminal && at("next_refresh") > in(0) && at("next_refresh") <= in(5*time.Minute):
+		m["next_refresh"] = in(time.Second)
+		return "what never left this machine is tried again in a second", m
+	case !terminal && at("next_refresh") == never:
+		n, _ := before["refresh_failures"].(int)
+		m["refresh_failures"] = n + 1
+		m["next_refresh"] = in(max(invalidGrantBackoffDuration(n+1), wait))
+		// So its trouble is that refusal, and not that nobody is let in. Nor does it end a wait that the account had already.
+		if e, ok := goes["last_error"].(map[string]any); ok && e["code"] == "unauthorized" && fs[0]["status"] != 401 && len(fs) == 1 {
+			m["last_error"] = map[string]any{"status": fs[0]["status"]}
+			m["next_retry"] = before["next_retry"]
+		}
+		return "one bare invalid_grant doesn't end an account", m
+	case terminal && len(fs) == 2:
+		m["next_refresh"] = in(max(5*time.Minute, wait))
+		for _, f := range fs {
+			if f["kind"] == "not-sent" {
+				m["next_refresh"] = in(30 * time.Second)
+			}
+		}
+		return "each of Codex's sign-ins is judged on its own", m
+	case terminal && fs[0]["siwc"] == true && goes["rejected_siwc_refresh"] == "" && goes["unavailable"] == true:
+		// Go gave the account up when the main sign-in was over, and hears no more of the second.
+		text := fmt.Sprint(fs[0]["text"])
+		m["rejected_siwc_refresh"] = siwc
+		m["last_error"] = map[string]any{"code": "unauthorized", "status": 401}
+		m["refresh_error"] = map[string]any{"code": strings.ToLower(text[strings.LastIndex(text, " ")+1:]), "status": fs[0]["status"]}
+		return "each of Codex's sign-ins is judged on its own", m
+	}
+	return "", m
 }
 
 func compareMerges(r *rand.Rand, c *tally) {
