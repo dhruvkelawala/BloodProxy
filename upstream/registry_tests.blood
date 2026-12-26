@@ -1,0 +1,36 @@
+namespace upstream
+
+test "a general catalogue replaces omitted sections and indexes the exact plan" {
+    let .Some(d) = read_definitions(r#"{"claude":[{"max_completion_tokens":123,"id":"claude-next"}],"codex-free":[{"id":"gpt-next"}],"copilot":[{"id":"other"}]}"#) else { assert false; return }
+    assert d.served("claude").len() == 1 && d.served("copilot").is_empty()
+    let t = embedded_templates()
+    let picked = d.select(t, "claude", "claude", "claude-next(high)", false)
+    assert picked.known is .Some(m) && m.max_tokens == 123
+    assert d.select(t, "codex", "codex-free", "gpt-next", true).known is .Some(m) && m.own
+    assert d.select(t, "codex", "codex-pro", "gpt-next", true).known.is_none()
+    assert d.select(t, "claude", "claude", "claude-opus-5-6", false).known.is_none()
+    assert read_definitions("{}").is_some()
+}
+
+test "bad or unbounded data cannot replace either catalogue" {
+    for bad in ["", "[]", "null", "{", r#"{"claude":[null]}"#, r#"{"claude":[{"id":7}]}"#, r#"{"codex-plus":{}}"#, r#"{"claude":[{"id":"claude-a"},{"id":"claude-a"}]}"#, r#"{"claude":[{"id":"claude-a","thinking":{"min":1e100}}]}"#, r#"{"claude":[{"id":"gpt-a"}]}"#, r#"{"claude":[{"id":"claude-b","id":"claude-a"}]}"#] {
+        assert read_definitions(bad).is_none()
+    }
+    let nested = "0"
+    for _ in 0..40 { nested = "[$nested]" }
+    assert read_definitions("{\"extra\":$nested}").is_none()
+    let name = "claude-"
+    for _ in 0..300 { name.push("a") }
+    assert read_definitions("{\"claude\":[{\"id\":\"$name\"}]}").is_none()
+    for bad in ["{}", r#"{"models":[]}"#, r#"{"models":[{"slug":"gpt-next"}]}"#] { assert read_templates(bad).is_none() }
+}
+
+test "Codex templates change capabilities but never grant a plan another model" {
+    let raw = r#"{"slug":"gpt-next","display_name":"New","description":"New","visibility":"list","base_instructions":"test","minimal_client_version":"1","context_window":100,"max_context_window":200,"priority":5,"default_reasoning_level":"high","supported_reasoning_levels":[{"effort":"high"}],"supports_reasoning_effort_updates":true,"use_responses_lite":true}"#
+    let .Some(t) = read_templates("{\"models\":[$raw]}") else { assert false; return }
+    assert read_templates("{\"models\":[$raw,$raw]}").is_none()
+    let .Some(d) = read_definitions(r#"{"codex-pro":[{"id":"gpt-next"}]}"#) else { assert false; return }
+    let pick = d.select(t, "codex", "codex-pro", "gpt-next", true)
+    assert pick.lite && pick.known is .Some(m) && m.updates
+    assert !json(t.menu(d.served("codex-free"), "1")).get("models").items().any({ x => x.get("slug").is("gpt-next") })
+}

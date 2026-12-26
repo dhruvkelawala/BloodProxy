@@ -16,10 +16,12 @@ pub struct Served {
 const IMAGE_MODELS: str = "1.5 2 2.5-flare 2.5-sunburst 2.5 2.6-flare 2.6-sunburst 2.6"
 
 /// The models of one kind of account: `claude`, or `codex-` and the plan.
-pub fn served(family: str) -> Vec<Served> {
+pub fn served(family: str) -> Vec<Served> { served_from(family, catalog_text(family)) }
+
+fn served_from(family: str, raw: str) -> Vec<Served> {
     let by: str = if family.starts_with("codex") { "codex" } else { family.clone() }
     let out: Vec<Served> = []
-    for m in json(catalog_text(family)).items() { out.push(Served { entry: text_of(m.raw), by: [by.clone()] }) }
+    for m in json(raw).items() { out.push(Served { entry: text_of(m.raw), by: [by.clone()] }) }
     if by != "codex" { return out }
     for v in IMAGE_MODELS.split(" ") {
         let id: str = "gpt-image-$v"
@@ -272,18 +274,16 @@ priv fn without_extras(mut d: Doc) {
 
 const PLAIN_CODEX: str = "You are Codex, a coding agent. You and the user share one workspace."
 
-priv fn has_codex_entry(id: str) -> bool { id != "" && !id.contains(" ") && " $CODEX_CLIENT_SLUGS ".contains(" $id ") }
-
 /// The name Codex knows a model by.
 priv fn codex_name(m: Served) -> str { if m.like != "" { m.like.clone() } else { trim(json(m.entry).get("id").text()) } }
 
-priv fn codex_entry(m: Served, client: str) -> str {
+priv fn codex_entry(m: Served, client: str, t: Templates) -> str {
     let e = json(m.entry)
     let id = trim(e.get("id").text())
-    let known = has_codex_entry(codex_name(m))
+    let known = t.records.contains(codex_name(m))
     let own = m.by.len() > 0
     for b in m.by { if low(b) != "codex" { own = false } }
-    let d = doc(codex_client_text(if known { codex_name(m) } else { "gpt-5.5" }))
+    let d = doc(t.records.lookup(if known { codex_name(m) } else { t.fallback.clone() }) ?? "{}")
     for p in ["supports_decisions", "supports_openai_grammar_tools", "cpa_capabilities"] { let _ = d.delete(p) }
     let _ = d.put("slug", id)
     let base = inputs(d.get("input_modalities"), false)
@@ -332,16 +332,17 @@ priv fn codex_entry(m: Served, client: str) -> str {
 }
 
 /// `GET /v1/models?client_version=...`, which Codex CLI asks for.
-pub fn codex_models(models: Vec<Served>, client_version: str) -> std.bytes.Bytes {
+pub fn codex_models(models: Vec<Served>, client_version: str) -> std.bytes.Bytes { embedded_templates().menu(models, client_version) }
+
+pub fn Templates.menu(t: Templates, models: Vec<Served>, client_version: str) -> std.bytes.Bytes {
     let all: Vec<(i64, str)> = []
-    let most: i64 = 0
-    for slug in CODEX_CLIENT_SLUGS.split(" ") { let p = json(codex_client_text(slug)).get("priority").int(); if p > most { most = p } }
+    let most = t.most
     let extra: Vec<(str, str, u64)> = []
     for m in in_order(models) {
         let id = trim(json(m.entry).get("id").text())
         if id == "" { continue }
-        let e = codex_entry(m, client_version)
-        if !has_codex_entry(codex_name(m)) { extra.push((std.text.lower(json(e).get("display_name").text()), id, all.len())) }
+        let e = codex_entry(m, client_version, t)
+        if !t.records.contains(codex_name(m)) { extra.push((std.text.lower(json(e).get("display_name").text()), id, all.len())) }
         all.push((json(e).get("priority").int(), e))
     }
     extra.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }

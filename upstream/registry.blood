@@ -1,0 +1,202 @@
+/// The two independent inputs to model discovery. Only a complete, validated replacement is published.
+namespace upstream
+
+pub const CATALOG_LIMIT: u64 = 8_388_608
+const PLANS: [str; 5] = ["claude", "codex-free", "codex-plus", "codex-team", "codex-pro"]
+const SECTIONS: [str; 15] = ["claude", "codex-free", "codex-plus", "codex-team", "codex-pro", "gemini", "antigravity", "vertex", "aistudio", "copilot", "kimi", "xai", "meta", "google-ultra", "devin"]
+
+/// Keep menu entries together, and index just the fields used in a request.
+pub struct Definitions {
+    pub entries: Map<str, str>
+    models: Map<str, Model>
+}
+
+pub struct Templates {
+    records: Map<str, str>
+    fallback: str = ""
+    most: i64 = 0
+    lite: Set<str>
+    updates: Set<str>
+}
+
+/// Catalogue fields are small, except for Codex's instructions. Bound the work of reformatting
+/// a template too, including nested objects whose fields will be sorted for the client.
+priv fn bounded(v: Json, depth: u64) -> bool {
+    if depth > 32 { return false }
+    if v.is_object() {
+        if v.count() > 256 { return false }
+        let seen: Set<str> = Set.new()
+        for m in v.members() {
+            if m.key.len() > 256 || !seen.insert(m.name()) || !bounded(m.value, depth + 1) { return false }
+        }
+    } else if v.is_array() {
+        if v.count() > 1024 { return false }
+        for x in v.items() { if !bounded(x, depth + 1) { return false } }
+    } else if v.is_number() {
+        if v.raw.len() > 32 || !(v.number() >= -9.0e15 && v.number() <= 9.0e15) { return false }
+    }
+    true
+}
+
+priv fn catalog_index(data: [u8]) -> Option<Index> {
+    if data.len() > CATALOG_LIMIT || (try std.text.from_utf8_slice(data)) is .Err(_) { return .None }
+    let idx = build_index(data)
+    if !idx.valid || !idx.view(data).is_object() || !bounded(idx.view(data), 0) { return .None }
+    .Some(idx)
+}
+
+priv fn valid_id(id: str) -> bool {
+    if id == "" || id.len() > 256 || id != trim(id) { return false }
+    for i in 0..id.len() { if id.byte(i) < 33 || id.byte(i) == 127 { return false } }
+    true
+}
+
+priv fn whole_number(v: Json) -> bool {
+    let n: Option<i64> = try std.num.parse_i64(text_of(v.raw))
+    v.is_number() && n.is_some()
+}
+
+priv fn valid_entry(v: Json) -> bool {
+    if !v.is_object() || v.raw.len() > 65_536 || !v.get("id").is_text() || !valid_id(v.get("id").text()) { return false }
+    for key in ["object", "owned_by", "type", "display_name", "name", "version", "description", "thinking.disable_type"] {
+        let x = v.get(key)
+        if x.has() && !x.is_text() { return false }
+    }
+    for key in ["created", "context_length", "max_completion_tokens", "inputTokenLimit", "outputTokenLimit", "thinking.min", "thinking.max"] {
+        let x = v.get(key)
+        if x.has() && !whole_number(x) { return false }
+    }
+    for key in ["supports_web_search", "thinking.zero_allowed", "thinking.dynamic_allowed"] {
+        let x = v.get(key)
+        if x.has() && !x.is_true() && !x.is_false() { return false }
+    }
+    for key in ["thinking.levels", "thinking.modes", "supportedGenerationMethods", "supportedInputModalities", "supportedOutputModalities", "supported_parameters"] {
+        let x = v.get(key)
+        if x.has() && (!x.is_array() || x.count() > 128) { return false }
+        for word in x.items() { if !word.is_text() || word.raw.len() > 256 { return false } }
+    }
+    !v.get("thinking").has() || v.get("thinking").is_object()
+}
+
+priv fn Definitions.add(mut d: Definitions, family: str, items: Json) {
+    d.entries.insert(family.clone(), if items.is_array() { text_of(items.raw) } else { "[]" })
+    if !PLANS.any({ p => p == family }) { return }
+    for v in items.items() {
+        let m = model_of(v, if family == "claude" { "claude" } else { "codex" })
+        d.models.insert("$family/${low(m.id)}", m)
+    }
+}
+
+pub fn embedded_definitions(gemini: str, antigravity: str) -> Definitions {
+    let d = Definitions { entries: Map.new(), models: Map.new() }
+    for family in PLANS { d.add(family, json(catalog_text(family))) }
+    d.add("gemini", json(gemini))
+    d.add("antigravity", json(antigravity))
+    d
+}
+
+/// A missing section is empty. An invalid one rejects the file, even for an unused provider.
+pub fn read_definitions(data: [u8]) -> Option<Definitions> {
+    let idx = catalog_index(data)?
+    let root = idx.view(data)
+    let d = Definitions { entries: Map.new(), models: Map.new() }
+    for family in SECTIONS {
+        let items = root.get(family)
+        if items.has() && !items.is_array() { return .None }
+        let seen: Set<str> = Set.new()
+        for v in items.items() {
+            if !valid_entry(v) { return .None }
+            let id = v.get("id").text()
+            if !seen.insert(id.clone()) { return .None }
+            if PLANS.any({ p => p == family }) {
+                if id.contains("/") || id.contains("(") || id.contains(")") || id.starts_with(MENU_PREFIX) { return .None }
+                let name = low(id)
+                if family == "claude" {
+                    if !name.starts_with("claude-") { return .None }
+                } else if !(name.starts_with("gpt-") || name.starts_with("codex-") || name.starts_with("o1") || name.starts_with("o3") || name.starts_with("o4")) { return .None }
+            }
+        }
+        if PLANS.any({ p => p == family }) || family == "gemini" || family == "antigravity" { d.add(family, items) }
+    }
+    .Some(d)
+}
+
+priv fn valid_template(v: Json) -> bool {
+    if !v.is_object() || v.raw.len() > 524_288 { return false }
+    for key in ["slug", "display_name", "description", "base_instructions", "minimal_client_version", "visibility", "default_reasoning_level"] {
+        let x = v.get(key)
+        if !x.is_text() || trim(x.text()) == "" { return false }
+    }
+    if !valid_id(v.get("slug").text()) { return false }
+    for key in ["context_window", "max_context_window", "priority"] { if !whole_number(v.get(key)) { return false } }
+    if v.get("context_window").int() <= 0 || v.get("context_window").int() > v.get("max_context_window").int() || v.get("priority").int() < 0 { return false }
+    let updates = v.get("supports_reasoning_effort_updates")
+    if updates.exists() && !(updates.is_true() || updates.is_false()) { return false }
+    let levels = v.get("supported_reasoning_levels")
+    if !levels.is_array() || levels.count() > 128 { return false }
+    let seen: Set<str> = Set.new()
+    for l in levels.items() {
+        let e = l.get("effort")
+        if !e.is_text() || !valid_id(e.text()) || !seen.insert(e.text()) { return false }
+    }
+    seen.contains(v.get("default_reasoning_level").text())
+}
+
+priv fn Templates.add(mut t: Templates, v: Json) {
+    let id = v.get("slug").text()
+    if t.fallback == "" || id == "gpt-5.5" { t.fallback = id.clone() }
+    t.most = std.num.max(t.most, v.get("priority").int())
+    if v.get("use_responses_lite").is_true() { t.lite.insert(low(id)) }
+    if v.get("supports_reasoning_effort_updates").is_true() { t.updates.insert(id.clone()) }
+    t.records.insert(id, text_of(v.raw))
+}
+
+priv fn empty_templates() -> Templates { Templates { records: Map.new(), lite: Set.new(), updates: Set.new() } }
+pub fn embedded_templates() -> Templates {
+    let t = empty_templates()
+    for id in CODEX_CLIENT_SLUGS.split(" ") { t.add(json(codex_client_text(id))) }
+    t
+}
+
+pub fn read_templates(data: [u8]) -> Option<Templates> {
+    let idx = catalog_index(data)?
+    let models = idx.view(data).get("models")
+    if !models.is_array() || models.count() == 0 { return .None }
+    let t = empty_templates()
+    for v in models.items() {
+        if !valid_template(v) || t.records.contains(v.get("slug").text()) { return .None }
+        t.add(v)
+    }
+    .Some(t)
+}
+
+pub fn Definitions.served(d: Definitions, family: str) -> Vec<Served> {
+    let .Some(raw) = d.entries.get_view(family) else { return [] }
+    served_from(family, raw)
+}
+
+/// One lookup, shared by translation, thinking and token limits. A miss in a replacement
+/// catalogue is final. Standalone callers without a selection use the bundled lists.
+pub struct Selection {
+    active: bool = false
+    pub known: Option<Model> = .None
+    lite: bool = false
+}
+
+fn Selection.info(s: Selection, provider: str, id: str) -> Option<Model> {
+    if s.active { s.known.clone() } else { find(provider, id) }
+}
+
+pub fn Definitions.select(d: Definitions, t: Templates, provider: str, family: str, model: str, own: bool) -> Selection {
+    let id = low(split_model(model).0)
+    let known = d.models.lookup("$family/$id")
+    if known is .Some(m) {
+        known = .Some(Model { own, updates: provider == "codex" && t.updates.contains(m.id), ..m })
+    } else {
+        known = resolve_model(provider, id, { p, name =>
+            let section = if p == "codex" { "codex-pro" } else { "claude" }
+            d.models.lookup("$section/$name")
+        })
+    }
+    Selection { active: true, known, lite: provider == "codex" && (id.starts_with("gpt-6") || t.lite.contains(id)) }
+}
