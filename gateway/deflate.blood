@@ -1,0 +1,44 @@
+/// HTTP deflate is still offered alongside gzip. Unlike whole answers,
+/// a stream can't wait for the last event to decode the first one.
+namespace gateway
+
+pub shareable extern service Zlib {
+    fn open(wrapped: i32) -> u64 = "bp_inflater"
+    fn step(handle: u64, bytes: [u8], mut out: [u8], mut counts: [u64]) -> i32 = "bp_inflate"
+    fn close(handle: u64) = "bp_inflate_end"
+}
+
+struct Deflate { handle: u64 = 0, ended: bool = false, first: Vec<u8> = [] }
+
+fn Deflate.close(d: Deflate) needs { Zlib } {
+    if d.handle != 0 { Zlib.close(d.handle) }
+}
+
+fn Deflate.take(mut d: Deflate, chunk: [u8]) -> Vec<u8> needs { Zlib } fails { Garbled } {
+    if d.ended { fail Garbled {} }
+    if d.handle == 0 {
+        d.first.append_cloned(chunk.to_vec())
+        if d.first.len() < 2 { return [] }
+        // RFC 1950 starts with the method, window and a check modulo 31.
+        let h = d.first[0].to_u32() * 256 + d.first[1].to_u32()
+        let wrapped = d.first[0] & 15 == 8 && d.first[0] <= 0x78 && h % 31 == 0
+        d.handle = Zlib.open(if wrapped { 1 } else { 0 })
+        if d.handle == 0 { fail Garbled {} }
+        let all = std.mem.take(mut d.first)
+        return d.take(all)?
+    }
+    let buf: [u8; 16_384] = [0; 16_384]
+    let counts: [u64; 2] = [0; 2]
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    loop {
+        let rc = Zlib.step(d.handle, chunk[at..chunk.len()], mut buf, mut counts)
+        if rc < 0 || counts[0] > chunk.len() - at || counts[1] > buf.len() { fail Garbled {} }
+        at += counts[0]
+        out.append_cloned(buf[0..counts[1]].to_vec())
+        if rc == 1 { d.ended = true; break }
+        if at == chunk.len() && counts[1] < buf.len() { break }
+        if counts[0] == 0 && counts[1] == 0 { fail Garbled {} }
+    }
+    out
+}

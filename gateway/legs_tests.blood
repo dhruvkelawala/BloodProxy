@@ -26,16 +26,36 @@ test "tokens are counted in events of several lines" {
     assert upstream.text_of(out).contains("\"completion_tokens\":8")
 }
 
-test "gzip that nobody announced is unpacked, wherever it's cut, and anything else goes through as it is" {
+test "gzip and zstd are unpacked wherever cut, including a split signature or a second member" {
     let plain: Vec<u8> = std.bytes.of_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
     let packed = std.compress.gzip.compress(plain)
+    let two = std.compress.gzip.compress(plain.view_of()[0..10])
+    two.append_cloned(std.compress.gzip.compress(plain.view_of()[10..plain.len()]))
+    let zstd = std.compress.zstd.compress(plain)
     for size in [1u64, 2, 7, 4096] {
-        for (given, broken) in [(plain.clone(), false), (packed.clone(), false), (packed.slice(0, packed.len() - 9), true), ([0x1fu8], false), ([0x1f, 'x'], false)] {
+        for (given, broken) in [(plain.clone(), false), (packed.clone(), false), (two.clone(), false), (zstd.clone(), false), (zstd.slice(0, zstd.len() - 1), true), ([0x28, 0xb5], false), (packed.slice(0, packed.len() - 9), true), ([0x1fu8], false), ([0x1f, 'x'], false)] {
             let u = Unpacker {}
             let got: Vec<u8> = []
             let at: u64 = 0
             while at < given.len() { let end = std.num.min(at + size, given.len()); got.append_cloned(u.take(given.view_of()[at..end]) catch { Garbled {} => { assert false; return } }); at = end }
-            match try u.finish() { .Ok(rest) => { got.append_cloned(rest); assert !broken && got == (if given == packed { plain } else { given }) }, .Err(_) => { assert broken } }
+            match try u.finish() { .Ok(rest) => { got.append_cloned(rest); assert !broken && got == (if given == packed || given == two || given == zstd { plain } else { given }) }, .Err(_) => { assert broken } }
+        }
+    }
+}
+
+test "deflate still delivers bytes before the end, with or without a zlib wrapper" {
+    provide { Zlib } {
+        let text = std.bytes.of_str("a complete event followed by a long answer")
+        for data in [std.compress.deflate.deflate_zlib(text), std.compress.deflate.deflate(text)] {
+            let d = Deflate {}
+            defer d.close()
+            let got: Vec<u8> = []
+            let early = false
+            for i in 0..data.len() {
+                got.append_cloned(d.take(data.view_of()[i..i + 1]) catch { Garbled {} => { assert false; return } })
+                if got.len() > 0 && !d.ended { early = true }
+            }
+            assert early && d.ended && got == text
         }
     }
 }

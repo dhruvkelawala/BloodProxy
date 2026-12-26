@@ -52,7 +52,7 @@ pub struct Note { pub model: str = "", pub ran: str = "", pub account: str = "",
 pub fn Kind.metered(k: Kind) -> bool { !(k is .Count | .GeminiCount) }
 
 /// Everything a turn needs around it.
-pub bundle Around = { Desk, ToClient, Log, pipe.Bridge, accounts.Wire, accounts.Power, std.sys.Fs, std.sys.Clock, std.sys.Random }
+pub bundle Around = { Zlib, Desk, ToClient, Log, pipe.Bridge, accounts.Wire, accounts.Power, std.sys.Fs, std.sys.Clock, std.sys.Random }
 
 /// Whether a request goes out through the account's second sign-in, to OpenAI's own API. Codex's own clients
 /// and its search never do.
@@ -517,7 +517,7 @@ fn await_head(up: pipe.Upstream, job: Job, mut out: Out, plan: Plan, mut told: u
 const LONGEST_WHOLE: u64 = 268_435_456
 pub enum Read { All(Vec<u8>), Gone, Cut { code: i32, had: Vec<u8> } }
 /// The whole body of an answer, or as much of it as came before its connection broke.
-fn read_all(up: pipe.Upstream, job: Job, mut out: Out, plan: Plan, mut told: u64) -> Read needs { Listening } {
+fn read_all(up: pipe.Upstream, job: Job, mut out: Out, plan: Plan, mut told: u64, encoding: str = "") -> Read needs { Listening } {
     let heard = std.sys.Clock.now()
     // On the worker's stack, and written to each time: 64 KB here was 64 KB held by every worker that had served.
     let buf: [u8; 16_384] = [0; 16_384]
@@ -534,7 +534,7 @@ fn read_all(up: pipe.Upstream, job: Job, mut out: Out, plan: Plan, mut told: u64
                 keep_alive(job, mut out, plan, mut told)
                 if out.gone { return .Gone }
             },
-            .End => return .All(std.bytes.Bytes.into_vec(move all)),
+            .End => return .All(unpack_answer(move all, encoding) catch { Garbled {} => return .Cut { code: BAD_ENCODING, had: [] } }),
             .ClientGone => return .Gone,
             .Failed(code) => return .Cut { code, had: std.bytes.Bytes.into_vec(move all) },
         }
@@ -542,6 +542,7 @@ fn read_all(up: pipe.Upstream, job: Job, mut out: Out, plan: Plan, mut told: u64
 }
 /// The code of an answer too long to hold, which is libcurl's for running out of memory.
 const TOO_LONG: i32 = 27
+const BAD_ENCODING: i32 = 61
 
 const HOP: [str; 6] = ["connection", "accept-encoding", "content-length", "host", "transfer-encoding", "expect"]
 /// Headers for libcurl, which writes the ones about the connection itself.
@@ -555,6 +556,19 @@ fn for_wire(h: Vec<(str, str)>, own: Vec<(str, str)>) -> Vec<(str, str)> {
         out.push((n, x.1.clone()))
     }
     out
+}
+
+/// libcurl stops after one gzip member. Keep advertising the same encodings,
+/// but let Blood read the complete answer. Other uses of the pipe keep libcurl's decoder.
+priv fn model_way(proxy: str) -> pipe.Way needs { Desk } {
+    let way = way_for(proxy)
+    way.unpack = false
+    way
+}
+priv fn model_headers(h: Vec<(str, str)>, own: Vec<(str, str)>) -> Vec<(str, str)> {
+    let headers = for_wire(h, own)
+    headers.push(("Accept-Encoding", "gzip, deflate"))
+    headers
 }
 
 /// One provider's refusal as the router wants it.
@@ -663,7 +677,7 @@ priv fn carry_once(job: Job, send: router.Send, mut run: router.Run, k: accounts
     let told = std.sys.Clock.now()
     // The body is sent from where it lies. `made` is only lent to this function, so nobody can change or take its
     // body before `up` is closed, which is at every way out of here.
-    let .Some(up) = pipe.Upstream.ask_lent("POST", made.url, for_wire(made.headers, seat.headers), made.body, way_for(seat.proxy)) else { return failed(router.failure.Failure { text: "the request couldn't be made", sent: false }) }
+    let .Some(up) = pipe.Upstream.ask_lent("POST", made.url, model_headers(made.headers, seat.headers), made.body, model_way(seat.proxy)) else { return failed(router.failure.Failure { text: "the request couldn't be made", sent: false }) }
     defer pipe.Upstream.close(move up)
     tr.asked = true
     let status: u32 = 0
@@ -678,7 +692,7 @@ priv fn carry_once(job: Job, send: router.Send, mut run: router.Run, k: accounts
     tr.status = status
     let headers = up.headers()
     if status < 200 || status > 299 {
-        let body = match read_all(up, job, mut out, plan, mut told) { .All(b) => b.clone(), .Gone => { out.cut(); return left() }, .Cut { code: QUIET, .. } => return failed(went_quiet(false)), .Cut { had, .. } => had.clone() }
+        let body = match read_all(up, job, mut out, plan, mut told, value_of(headers, "Content-Encoding")) { .All(b) => b.clone(), .Gone => { out.cut(); return left() }, .Cut { code: QUIET, .. } => return failed(went_quiet(false)), .Cut { had, .. } => had.clone() }
         tr.fail_body = upstream.without_secrets(upstream.text_of(body))
         if job.kind is .Search { return failed(router.failure.Failure { status, text: upstream.without_secrets(upstream.text_of(body)) }) }
         made.recalled.refused(status, upstream.text_of(body))
@@ -687,7 +701,7 @@ priv fn carry_once(job: Job, send: router.Send, mut run: router.Run, k: accounts
     note.first_ns = tr.first_ns
     if job.stream { return stream(job, send, mut run, k, seat, made, up, headers, mut out, plan, mut note, mut tr, mut told) }
     let body: Vec<u8> = []
-    match read_all(up, job, mut out, plan, mut told) {
+    match read_all(up, job, mut out, plan, mut told, value_of(headers, "Content-Encoding")) {
         .All(b) => body = b.clone(),
         .Gone => { out.cut(); return left() },
         .Cut { code, had } => {
@@ -707,9 +721,6 @@ priv fn whole(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keep
     let now = gateway.seam.now_ns()
     let s = gateway.seam.seconds(now)
     let body = given.clone()
-    // Claude has been seen to send gzip without saying so.
-    if body.len() > 2 && body[0] == 0x1f && body[1] == 0x8b { body = std.compress.gzip.decompress(body, LONGEST_WHOLE) catch { _ => given.clone() } }
-    else if body.len() > 4 && body[0] == 0x28 && body[1] == 0xb5 && body[2] == 0x2f && body[3] == 0xfd { body = std.compress.zstd.decompress(body, LONGEST_WHOLE) catch { _ => given.clone() } }
     let done: Vec<u8> = []
     let ran = made.ran_as.clone()
     let why: Option<upstream.Failure> = .None
@@ -860,7 +871,7 @@ priv fn one_leg(job: Job, seat: Seat, made: Made, token: str, mut out: Out, plan
     let body = next_leg(made, token)
     let tries: u64 = 0
     loop {
-        let .Some(up) = pipe.Upstream.ask("POST", made.url, for_wire(made.headers, seat.headers), body, way_for(seat.proxy)) else { return .Failed(router.failure.Failure { text: "the request couldn't be made", sent: false }) }
+        let .Some(up) = pipe.Upstream.ask("POST", made.url, model_headers(made.headers, seat.headers), body, model_way(seat.proxy)) else { return .Failed(router.failure.Failure { text: "the request couldn't be made", sent: false }) }
         defer pipe.Upstream.close(move up)
         let status: u32 = 0
         match await_head(up, job, mut out, plan, mut told) {
@@ -873,7 +884,7 @@ priv fn one_leg(job: Job, seat: Seat, made: Made, token: str, mut out: Out, plan
         let headers = up.headers()
         let fine = status >= 200 && status <= 299
         let got: Vec<u8> = []
-        match read_all(up, job, mut out, plan, mut told) {
+        match read_all(up, job, mut out, plan, mut told, value_of(headers, "Content-Encoding")) {
             .All(b) => got = b.clone(),
             .Gone => return .Left,
             .Cut { code, had } => { if code == QUIET || (code == LOST && fine) { return .Failed(went_quiet(false, code)) }; if fine { return .Failed(router.failure.Failure { text: wire_words(code, true, up.error()), headers: gateway.seam.to_router(headers), inside: true }) }; got = had.clone() },
@@ -1006,46 +1017,89 @@ priv fn Spent.payload(s: Spent) -> str {
 pub enum Ending { Over, Left, Broke(i32) }
 
 pub struct Garbled {}
-/// Claude has been seen to send gzip without saying so, which shows only in the first two bytes.
-pub struct Unpacker { pub plain: bool = false, priv first: Vec<u8> = [], priv gzip: Vec<std.compress.gzip.Decoder> = [] }
-/// What these bytes come to, as far as that can be told by now.
+priv fn gzip_magic(b: [u8]) -> bool { b.len() >= 2 && b[0] == 0x1f && b[1] == 0x8b }
+priv fn zstd_magic(b: [u8]) -> bool { b.len() >= 4 && b[0] == 0x28 && b[1] == 0xb5 && b[2] == 0x2f && b[3] == 0xfd }
+
+priv fn unpack_answer(move all: std.bytes.Bytes, encoding: str) -> Vec<u8> fails { Garbled } {
+    let raw = all.view_of()
+    if gzip_magic(raw) { return std.compress.gzip.decompress(raw, LONGEST_WHOLE) catch { _ => fail Garbled {} } }
+    if zstd_magic(raw) { return std.compress.zstd.decompress(raw, LONGEST_WHOLE) catch { _ => fail Garbled {} } }
+    if std.text.eq_ignore_ascii_case(encoding, "deflate") {
+        let options = std.compress.deflate.Options { max_out: LONGEST_WHOLE }
+        return std.compress.deflate.inflate_zlib(raw, options) catch {
+            _ => std.compress.deflate.inflate(raw, options) catch { _ => fail Garbled {} },
+        }
+    }
+    if encoding != "" && !std.text.eq_ignore_ascii_case(encoding, "identity") { fail Garbled {} }
+    std.bytes.Bytes.into_vec(move all)
+}
+
+/// Providers sometimes omit Content-Encoding. Wait only for as much of the
+/// signature as could still be gzip or zstd. Plain streams need no decoder.
+pub struct Unpacker {
+    pub plain: bool = false
+    priv first: Vec<u8> = []
+    priv gzip: Vec<std.compress.gzip.Decoder> = []
+    priv zstd: Vec<std.compress.zstd.Decoder> = []
+}
 pub fn Unpacker.take(mut u: Unpacker, chunk: [u8]) -> Vec<u8> fails { Garbled } {
     if u.plain { return chunk.to_vec() }
-    let all = chunk.to_vec()
-    if u.gzip.len() == 0 {
-        all = std.mem.take(mut u.first)
-        all.append_cloned(chunk.to_vec())
-        if all.len() == 0 || (all.len() == 1 && all[0] == 0x1f) { u.first = all; return [] }
-        if all[0] != 0x1f || all[1] != 0x8b { u.plain = true; return all }
-        u.gzip.push(std.compress.gzip.Decoder.new())
+    let out: Vec<u8> = []
+    if u.gzip.len() != 0 {
+        let _ = u.gzip[0].push_bounded(chunk, 0, mut out) catch { _ => fail Garbled {} }
+        return out
     }
-    let out: Vec<u8> = []
-    let _ = u.gzip[0].push_bounded(all, 0, mut out) catch { _ => fail Garbled {} }
-    out
+    if u.zstd.len() != 0 {
+        u.zstd[0].push(chunk, mut out) catch { _ => fail Garbled {} }
+        return out
+    }
+    u.first.append_cloned(chunk.to_vec())
+    if u.first.len() == 0 { return [] }
+    if u.first[0] == 0x1f && u.first.len() < 2 { return [] }
+    if u.first.len() < 4 && u.first[0] == 0x28 && (u.first.len() < 2 || u.first[1] == 0xb5) && (u.first.len() < 3 || u.first[2] == 0x2f) { return [] }
+    let all = std.mem.take(mut u.first)
+    if gzip_magic(all) { u.gzip.push(std.compress.gzip.Decoder.new()) }
+    else if zstd_magic(all) { u.zstd.push(std.compress.zstd.Decoder.new()) }
+    else { u.plain = true; return all }
+    u.take(all)?
 }
-/// What was still to come when the bytes are over.
 pub fn Unpacker.finish(mut u: Unpacker) -> Vec<u8> fails { Garbled } {
-    if u.gzip.len() == 0 { return std.mem.take(mut u.first) }
     let out: Vec<u8> = []
-    let _ = u.gzip[0].finish(mut out) catch { _ => fail Garbled {} }
+    if u.gzip.len() > 0 { let _ = u.gzip[0].finish(mut out) catch { _ => fail Garbled {} } }
+    else if u.zstd.len() > 0 { let _ = u.zstd[0].finish_reuse(mut out) catch { _ => fail Garbled {} } }
+    else { return std.mem.take(mut u.first) }
     out
 }
 
 /// Passes on what comes until the answer or the connection is over. What is left in `last` is for the client too: the
 /// end of its answer, which the caller sends along with it.
-fn pump(up: pipe.Upstream, mut flow: Flow, job: Job, headers: Vec<(str, str)>, shown: str, mut out: Out, plan: Plan, mut told: u64, mut last: std.bytes.Bytes) -> Ending needs { Listening, Desk } {
+fn pump(up: pipe.Upstream, mut flow: Flow, job: Job, headers: Vec<(str, str)>, shown: str, mut out: Out, plan: Plan, mut told: u64, mut last: std.bytes.Bytes) -> Ending needs { Listening, Desk, Zlib } {
     let heard = std.sys.Clock.now()
     let buf: [u8; 8_192] = [0; 8_192]
     let text = std.bytes.Bytes.new()
     let un = Unpacker {}
+    let encoding = std.text.ascii_lower_str(value_of(headers, "Content-Encoding"))
+    let deflate = encoding == "deflate"
+    let sniff = encoding == "" || encoding == "identity"
+    if !sniff && !deflate {
+        if encoding == "gzip" || encoding == "x-gzip" { un.gzip.push(std.compress.gzip.Decoder.new()) }
+        else if encoding == "zstd" { un.zstd.push(std.compress.zstd.Decoder.new()) }
+        else { return .Broke(BAD_ENCODING) }
+    }
+    let z = Deflate {}
+    defer z.close()
     let pulse = pipe.Pulse.of_answer()
     loop {
         match up.pull(out.fd, 250, mut buf) {
             .Bytes(n) => {
                 heard = std.sys.Clock.now()
                 text.clear()
+                // The first byte of plain JSON or SSE already rules out both signatures.
+                // Feed it straight from the read buffer, just like every later chunk.
+                if sniff { sniff = false; un.plain = buf[0] != 0x1f && buf[0] != 0x28 }
                 let more = if un.plain { flow.feed(buf[0..n], gateway.seam.seconds(gateway.seam.now_ns()), mut text) } else {
-                    let got = un.take(buf[0..n]) catch { Garbled {} => return .Broke(18) }
+                    let got = if deflate { z.take(buf[0..n]) catch { Garbled {} => return .Broke(18) } }
+                        else { un.take(buf[0..n]) catch { Garbled {} => return .Broke(18) } }
                     got.len() == 0 || flow.feed(got, gateway.seam.seconds(gateway.seam.now_ns()), mut text)
                 }
                 flow.settle()
@@ -1061,6 +1115,7 @@ fn pump(up: pipe.Upstream, mut flow: Flow, job: Job, headers: Vec<(str, str)>, s
                 if out.gone { return .Left }
             },
             .End => {
+                if deflate && !z.ended { return .Broke(18) }
                 let got = un.finish() catch { Garbled {} => return .Broke(18) }
                 if got.len() > 0 {
                     text.clear()
@@ -1133,7 +1188,7 @@ fn stream(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, 
         if legs > MOST_LEGS { feed_end(mut flow, job, headers, send.shown, mut out, plan); break }
         let tries: u64 = 0
         loop {
-            let .Some(more) = pipe.Upstream.ask("POST", made.url, for_wire(made.headers, seat.headers), next_leg(made, token), way_for(seat.proxy)) else { missing = .Some(router.failure.Failure { text: "the request couldn't be made", sent: false }); break }
+            let .Some(more) = pipe.Upstream.ask("POST", made.url, model_headers(made.headers, seat.headers), next_leg(made, token), model_way(seat.proxy)) else { missing = .Some(router.failure.Failure { text: "the request couldn't be made", sent: false }); break }
             defer pipe.Upstream.close(move more)
             let status: u32 = 0
             match await_head(more, job, mut out, plan, mut told) {
@@ -1146,7 +1201,7 @@ fn stream(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, 
             if status >= 200 && status <= 299 { how = pump(more, mut flow, job, headers, send.shown, mut out, plan, mut told, mut last); if how is .Over { finish_reading(more) }; break }
             let refusal = more.headers()
             let body: Vec<u8> = []
-            match read_all(more, job, mut out, plan, mut told) {
+            match read_all(more, job, mut out, plan, mut told, value_of(refusal, "Content-Encoding")) {
                 .All(b) => body = b.clone(),
                 // It has had its hour, and nobody is asked again after that.
                 .Cut { code, had } => { if code == QUIET { how = .Broke(QUIET); break }; body = had.clone() },

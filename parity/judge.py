@@ -1031,6 +1031,21 @@ def claude_torn(p):
 @scene(logins=(("claude-a", "claude"),), only=("client",))
 def claude_packed_without_a_word(p):
     p.world.push(CLAUDE, ("raw", gzip.compress(as_stream(claude_events("claude-opus-5-6"))), "text/event-stream")); return [claude(p)]
+@scene(logins=(("claude-a", "claude"),), only=("client",))
+def packed_streams(p):
+    from compression import zstd
+    events = as_stream(claude_events("claude-opus-5-6"))
+    at = events.index(b"content_block_delta") + 5
+    multiple = gzip.compress(events[:at]) + gzip.compress(events[at:])
+    out = []
+    for data, headers in [(multiple, {"Content-Encoding": "gzip"}), (zstd.compress(events), {}), (zstd.compress(events), {"Content-Encoding": "zstd"})]:
+        p.world.push(CLAUDE, ("raw", data, "text/event-stream", headers))
+        r = claude(p)
+        saw(r["status"] == 200 and b"message_stop" in r["body"], "the last event")
+        out.append(r)
+    return out
+
+
 # Who started a thread before a restart has to start it over.
 @scene(logins=(("claude-a", "claude"),), only=("client",))
 def a_thread_outlives_the_proxy(p):
