@@ -36,12 +36,14 @@ struct Replay {
     pending: std.OrderedMap<u64, Change>
     /// On their way into the file. Until they're there, a peer's change counts as older than these too.
     leaving: std.OrderedMap<u64, Change>
+    /// The conversations whose reasoning was refused here meanwhile.
+    refused: Set<str>
     next: u64 = 0
     bytes: u64 = 0
 }
 
 fn Replay.new() -> Replay {
-    Replay { pending: std.OrderedMap.new(), leaving: std.OrderedMap.new(), memory: upstream.Memory.new(upstream.Limits {}), signatures: Ring { list: std.OrderedMap.new() }, calls: Ring { list: std.OrderedMap.new() } }
+    Replay { pending: std.OrderedMap.new(), leaving: std.OrderedMap.new(), refused: Set.new(), memory: upstream.Memory.new(upstream.Limits {}), signatures: Ring { list: std.OrderedMap.new() }, calls: Ring { list: std.OrderedMap.new() } }
 }
 
 priv fn Change.size(c: Change) -> u64 {
@@ -71,11 +73,21 @@ fn Replay.drain(mut r: Replay) -> std.OrderedMap<u64, Change> {
     }
     r.leaving.clone()
 }
-/// It's in the file now. A peer's signatures that were read before it may have pushed these out here, though they're
-/// newer. Conversations need no second look: `learn` has minded their order. Whether that was all there is to write.
+/// It's in the file now. A peer's records that were read before it may have pushed these out here, though they're newer:
+/// then they come back. A conversation that's still there needs no second look, since `learn` has minded the order, and
+/// one that was refused here stays away. Whether that was all there is to write.
 fn Replay.written(mut r: Replay) -> bool {
     let mine = std.mem.replace(mut r.leaving, std.OrderedMap.new())
-    for i in 0..mine.len() { if mine.value_view_at(i) is .Some(c) { if c.kind == "owner" || c.kind == "call" { r.apply(c) } } }
+    let refused = std.mem.replace(mut r.refused, Set.new())
+    let gone: Set<str> = Set.new()
+    for i in 0..mine.len() {
+        let .Some(c) = mine.value_view_at(i) else { break }
+        if c.kind == "turn" {
+            if refused.contains(c.slot) || (r.memory.holds(c.slot) && !gone.contains(c.slot)) { continue }
+            gone.insert(c.slot.clone())
+        }
+        if c.kind == "turn" || c.kind == "owner" || c.kind == "call" { r.apply(c) }
+    }
     r.pending.is_empty()
 }
 
@@ -124,6 +136,7 @@ fn Replay.learn(mut r: Replay, c: Change) {
 }
 
 fn Replay.record(mut r: Replay, move c: Change) {
+    if c.kind == "forget" { r.refused.insert(c.slot.clone()) }
     r.apply(c)
     r.queue(move c)
 }
