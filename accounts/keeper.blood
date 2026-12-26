@@ -84,6 +84,8 @@ priv struct Book {
     unsure_since: Option<i64> = .None
     /// How often the folder has been read.
     reads: u64 = 0
+    /// New rotations waiting for disk since startup, excluding retries.
+    queued: u64 = 0
     /// How far the wall clock is ahead of the steady one.
     ahead: Option<i64> = .None
 }
@@ -239,6 +241,13 @@ fn Keeper.put(k: Keeper, a: Account, mut seen: u64) {
 
 /// Goes up whenever the folder has been read, after which something may be due that wasn't before.
 pub fn Keeper.reads(k: Keeper) -> u64 { k.book.with_mutex({ mut b => b.reads }) }
+
+/// A request or sign-in can leave a new one-second disk deadline
+/// while the token workers are asleep, without a folder reload.
+pub fn Keeper.queued_writes(k: Keeper) -> (u64, u64) {
+    k.book.with_mutex({ mut b => (b.queued, b.homeless.last) })
+}
+
 /// Whether a token is on its way that would be lost if the process ended now.
 pub fn Keeper.at_stake(k: Keeper) -> bool { k.sending.load(.SeqCst) > 0 }
 
@@ -657,7 +666,10 @@ priv fn Keeper.keep_unsaved(k: Keeper, id: str, path: str, place: u64, r: Rotati
         b.unsaved.retain({ u => !u.is(id, place, r.grant) })
         let u = Unsaved { id: id.clone(), path: path.clone(), place, r: r.clone(), failure: f.clone(), tries, next: now + disk_wait(tries) }
         // The accounts may have moved meanwhile, and then a result that the journal has needs nobody here.
-        if place == b.folder.place || is_only_here(u) { b.unsaved.push(u) }
+        if place == b.folder.place || is_only_here(u) {
+            if tries == 0 { b.queued += 1 }
+            b.unsaved.push(u)
+        }
     })
 }
 
