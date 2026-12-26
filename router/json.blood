@@ -30,19 +30,53 @@ pub fn skip(b: [u8], from: u64) -> u64 {
     i
 }
 
+const BLOCK: u64 = 64
+const SHORT: u64 = 16
+const ODD_BITS: u64 = 0xAAAA_AAAA_AAAA_AAAA
+
+@inline(always)
+@overflow(wrap)
+priv fn escaped_in(slashes: u64, carried: u64) -> (u64, u64) {
+    if slashes == 0 { return (carried, 0) }
+    let starts = slashes & ~carried
+    let ends = (((starts << 1) | ODD_BITS) - starts) ^ ODD_BITS
+    (ends ^ (slashes | carried), (ends & slashes) >> 63)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn low_bit(x: u64) -> u64 { x & (0 - x) }
+
 /// The index after the closing quote of the string whose opening quote is at `from`, or none.
 pub fn string_end(b: [u8], from: u64) -> Option<u64> {
     let i = from + 1
+    let near = if b.len() - std.num.min(i, b.len()) > SHORT { i + SHORT } else { b.len() }
+    while i < near {
+        let c = b[i]
+        if c == '"' { return .Some(i + 1) }
+        i += if c == '\\' { 2 } else { 1 }
+    }
+    let carried: u64 = 0
+    while i + BLOCK <= b.len() {
+        let v = std.simd.u8x64.load_slice(b, i)
+        let (escaped, next) = escaped_in((v == std.simd.u8x64.splat('\\')).bitmask(), carried)
+        let ends = (v == std.simd.u8x64.splat('"')).bitmask() & ~escaped
+        if ends != 0 { return .Some(i + ends.trailing_zeros() + 1) }
+        carried = next
+        i += BLOCK
+    }
+    i += carried
     while i < b.len() {
-        if b[i] == '"' { return .Some(i + 1) }
-        if b[i] == '\\' { i += 2 } else { i += 1 }
+        let c = b[i]
+        if c == '"' { return .Some(i + 1) }
+        i += if c == '\\' { 2 } else { 1 }
     }
     .None
 }
 
-priv fn tree_end(b: [u8], from: u64) -> Option<u64> {
+priv fn plain_tree_end(b: [u8], from: u64, depth_there: u64) -> Option<u64> {
     let i = from
-    let depth: u64 = 0
+    let depth = depth_there
     while i < b.len() {
         let c = b[i]
         if c == '"' { i = string_end(b, i)?; continue }
@@ -52,6 +86,48 @@ priv fn tree_end(b: [u8], from: u64) -> Option<u64> {
             depth -= 1
             if depth == 0 { return .Some(i) }
         }
+    }
+    .None
+}
+
+priv fn tree_end(b: [u8], from: u64) -> Option<u64> {
+    let i = from
+    let depth: u64 = 0
+    let carried: u64 = 0
+    let inside: u64 = 0
+    while i + BLOCK <= b.len() {
+        let v = std.simd.u8x64.load_slice(b, i)
+        let slashes = (v == std.simd.u8x64.splat('\\')).bitmask()
+        let (escaped, next) = escaped_in(slashes, carried)
+        let quoted = ((v == std.simd.u8x64.splat('"')).bitmask() & ~escaped).prefix_xor() ^ inside
+        if slashes & ~quoted != 0 { return plain_tree_end(b, from, 0) }
+        let folded = v | std.simd.u8x64.splat(32)
+        let opens = (folded == std.simd.u8x64.splat('{')).bitmask() & ~quoted
+        let shuts = (folded == std.simd.u8x64.splat('}')).bitmask() & ~quoted
+        if shuts.popcount() >= depth {
+            let marks = opens | shuts
+            while marks != 0 {
+                let bit = low_bit(marks)
+                if opens & bit != 0 { depth += 1 } else { depth -= 1; if depth == 0 { return .Some(i + bit.trailing_zeros() + 1) } }
+                marks = marks ^ bit
+            }
+        } else { depth = depth + opens.popcount() - shuts.popcount() }
+        carried = next
+        inside = if quoted >> 63 == 1 { std.u64.MAX } else { 0 }
+        i += BLOCK
+    }
+    if inside != 0 {
+        i = string_end_from(b, i + carried)?
+    }
+    plain_tree_end(b, i, depth)
+}
+
+priv fn string_end_from(b: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' { return .Some(i + 1) }
+        i += if c == '\\' { 2 } else { 1 }
     }
     .None
 }

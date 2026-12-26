@@ -1,0 +1,60 @@
+/// Differential tests proving the SIMD scanner in `router.json` matches the byte-by-byte version.
+namespace router.json
+
+priv fn ref_string_end(b: [u8], from: u64) -> Option<u64> {
+    let i = from + 1
+    while i < b.len() {
+        if b[i] == '"' { return .Some(i + 1) }
+        if b[i] == '\\' { i += 2 } else { i += 1 }
+    }
+    .None
+}
+
+priv fn ref_tree_end(b: [u8], from: u64) -> Option<u64> {
+    let i = from
+    let depth: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' { i = ref_string_end(b, i)?; continue }
+        i += 1
+        if c == '{' || c == '[' { depth += 1 }
+        if c == '}' || c == ']' {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn step(mut seed: u64) -> u64 { seed = seed ^ (seed << 13); seed = seed ^ (seed >> 7); seed = seed ^ (seed << 17); seed }
+
+test "simd router json scanner matches byte-by-byte" {
+    let marks: [u8; 12] = ['"', '\\', '{', '}', '[', ']', ',', ':', ' ', 'a', 200, '\n']
+    let seed: u64 = 0x517C_C1B7_2722_0A95
+    for round in 0..4_000u64 {
+        let size = step(mut seed) % 350
+        let rare = 1 + round % 40
+        let text: Vec<u8> = if round % 2 == 0 { [] } else { ['{', '[', '['] }
+        for _i in 0..size + 1 { text.push(if step(mut seed) % rare == 0 { marks[step(mut seed) % 12] } else { 'x' }) }
+        for at in 0..std.num.min(text.len(), 60) {
+            if text[at] == '"' { assert string_end(text, at) == ref_string_end(text, at) }
+            if text[at] == '{' || text[at] == '[' { assert tree_end(text, at) == ref_tree_end(text, at) }
+        }
+    }
+}
+
+/// Runs of backslashes of either parity, ending anywhere in a block, the one before it or the bytes after
+/// the last whole block. The random test above seldom puts one across the end of the last block.
+test "a string ends after an even run of backslashes, wherever the run falls" {
+    for n in 0..192u64 {
+        for width in 0..150u64 {
+            let text: Vec<u8> = ['"']
+            for _i in 0..n { text.push('x') }
+            for _i in 0..width { text.push('\\') }
+            text.push('"')
+            let want: Option<u64> = if width % 2 == 0 { .Some(text.len()) } else { .None }
+            assert string_end(text, 0) == want
+            assert string_end(text, 0) == ref_string_end(text, 0)
+        }
+    }
+}
