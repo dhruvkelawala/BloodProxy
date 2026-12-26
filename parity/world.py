@@ -3,7 +3,7 @@
 A proxy under test reaches it through `requests.proxy-url` and trusts its certificates through SSL_CERT_FILE.
 The sandbox it runs in lets nothing past 127.0.0.1, so a request this world doesn't know can't leak out.
 """
-import base64, collections, datetime, http.server, json, os, pathlib, socket, socketserver, ssl, subprocess, threading, time
+import base64, collections, datetime, http.server, json, os, pathlib, socket, socketserver, ssl, struct, subprocess, threading, time
 
 CLAUDE, CLAUDE_LOGIN, CODEX, CODEX_LOGIN = "api.anthropic.com", "platform.claude.com", "chatgpt.com", "auth.openai.com"
 OPENAI = "api.openai.com"
@@ -33,6 +33,75 @@ def codex_events(model, text="hello there", rid="resp_01"):
     return [(n, {**d, "sequence_number": i}) for i, (n, d) in enumerate(ev)]
 
 
+def close_politely(sock):
+    """Ends a TLS connection the way a server does that shuts down: with a goodbye, and no reset."""
+    sock.settimeout(1)
+    try: sock = sock.unwrap()
+    except (OSError, ValueError): pass
+    try: sock.shutdown(socket.SHUT_RDWR)
+    except OSError: pass
+
+
+class Http2:
+    """A provider that speaks just enough HTTP/2 to be asked, and to go wrong the ways only HTTP/2 can.
+
+    `decide(body)` gives the answer's bytes and what else happens, `None` or one of
+      close    the request is taken and the connection closed
+      reset    the same, without a goodbye
+      goaway   the connection is wound up; the last request it looked at is an earlier one
+      refuse   the request is refused unseen (REFUSED_STREAM)
+      deaf     it's answered, and from then on nothing is read from the connection any more
+      mute     it's taken, and from then on nothing is said on the connection any more, not even to a PING
+      a number the seconds it takes to think; a PING is answered meanwhile
+    `log` gets the number of the connection, of the request on it, what happened, and later how many PINGs were answered."""
+    count = 0
+
+    def __init__(self, sock, decide, log):
+        self.sock, self.decide, self.log, self.lock, self.bodies, self.mute, self.pings = sock, decide, log, threading.Lock(), {}, False, 0
+        Http2.count += 1; self.n = Http2.count
+
+    def frame(self, kind, flags, stream, body=b""):
+        with self.lock:
+            if not self.mute: self.sock.sendall(struct.pack(">I", len(body))[1:] + bytes([kind, flags]) + struct.pack(">I", stream) + body)
+
+    def read(self, n):
+        b = b""
+        while len(b) < n:
+            d = self.sock.recv(n - len(b))
+            if not d: raise EOFError
+            b += d
+        return b
+
+    def serve(self):
+        try:
+            self.read(24); self.frame(4, 0, 0)
+            while True:
+                head = self.read(9); n, kind, flags, stream = int.from_bytes(head[:3], "big"), head[3], head[4], int.from_bytes(head[5:], "big") & 0x7FFFFFFF
+                body = self.read(n)
+                if kind == 4 and not flags & 1: self.frame(4, 1, 0)
+                if kind == 6 and not flags & 1: self.pings += not self.mute; self.frame(6, 1, 0, body)
+                if kind == 1 and flags & 1: self.frame(1, 5, stream, b"\x8d")     # a question without a body: 404
+                if kind == 0:
+                    self.bodies[stream] = self.bodies.get(stream, b"") + body
+                    if n: self.frame(8, 0, 0, struct.pack(">I", n)); self.frame(8, 0, stream, struct.pack(">I", n))
+                    if flags & 1 and not self.asked(stream, self.bodies.pop(stream)): return
+        except (OSError, EOFError, ValueError): pass
+
+    def asked(self, stream, body):
+        """False when the connection is over, or as good as that."""
+        answer, act = self.decide(body); self.log.append({"on": self.n, "stream": stream, "act": act, "pings": lambda: self.pings})
+        if act == "close": close_politely(self.sock); return False
+        if act == "reset": self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)); self.sock.close(); return False
+        if act == "goaway": self.frame(7, 0, 0, struct.pack(">II", max(stream - 2, 0), 0)); time.sleep(0.05); close_politely(self.sock); return False
+        if act == "refuse": self.frame(3, 0, stream, struct.pack(">I", 7)); return True
+        if act == "mute": self.mute = True; return True
+        def give(): self.frame(1, 4, stream, b"\x88\x00\x0ccontent-type\x11text/event-stream"); self.frame(0, 1, stream, answer)
+        if isinstance(act, (int, float)): threading.Timer(act, give).start(); return True
+        give()
+        if act == "deaf": time.sleep(40); return False
+        return True
+
+
 class Tcp(socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads, allow_reuse_address, request_queue_size = True, True, 256
 
@@ -59,6 +128,7 @@ class World:
         self.catalogs = {}          # (host, path) -> JSON bytes
         self.gap = 0.0
         self.hangs = {}             # part of an address -> seconds before anything there answers, or an event to wait for
+        self.http2 = []             # requests that came over HTTP/2, see `Http2`
         self.certs()
         world = self
 
@@ -71,6 +141,7 @@ class World:
                 self.host = self.path.rsplit(":", 1)[0]
                 self.send_response(200, "Connected"); self.end_headers(); self.wfile.flush()
                 self.connection = world.tls.wrap_socket(self.connection, server_side=True)
+                if self.connection.selected_alpn_protocol() == "h2": Http2(self.connection, lambda body: world.answer_http2(self.host, body), world.http2).serve(); self.close_connection = True; return
                 self.rfile, self.wfile = self.connection.makefile("rb"), self.connection.makefile("wb", 0)
                 self.close_connection = False
 
@@ -98,6 +169,16 @@ class World:
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.tls.load_cert_chain(d / "s.pem", d / "s.key")
         self.tls.set_alpn_protocols(["http/1.1"])
+
+    def speak_http2(self):
+        """From now on whoever offers HTTP/2 gets it. Little is taken in ahead of being read, so that a provider that
+        stops reading leaves a long request half sent."""
+        self.tls.set_alpn_protocols(["h2", "http/1.1"]); self.server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+
+    def answer_http2(self, host, raw):
+        body = json.loads(raw); time.sleep(self.gap)
+        with self.lock: act = self.script[host].popleft()[0] if self.script[host] else None
+        return sse((claude_events if host == CLAUDE else codex_events)(body.get("model", ""))), act
 
     # ---- accounts
     def mint(self, account):
@@ -153,6 +234,8 @@ class World:
         if act:
             kind = act[0]
             if kind == "status": return self.reply(h, act[1], json.dumps(act[2]).encode(), extra=act[3] if len(act) > 3 else {})
+            # The last three are for HTTP/2, and HTTP/1.1 has one way to do them.
+            if kind in ("close", "goaway", "refuse"): h.close_connection = True; close_politely(h.connection); return
             if kind == "hangup": h.close_connection = True; h.connection.close(); return
             if kind == "cut": return self.stream(h, act[1], cut=True)
             if kind == "events": return self.stream(h, act[1])

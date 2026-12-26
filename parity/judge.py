@@ -788,6 +788,32 @@ def account_state(p, *names): return {"status": [{k: f.get(k) for k in names} fo
 def turned_off_in_words(p): return [account_state(p, "disabled"), claude(p)]
 @scene(logins=(("codex-a", "codex"),), only=("client",))
 def counting_proves_nothing(p): return [p.call("POST", "/v1/messages/count_tokens", message(model="gpt-6.1-sol"), claude_code()), account_state(p, "inference_verified", "success")]
+# A provider that closes a connection, winds it up or refuses a request on it says nothing about the account, and the
+# request goes out again. Over HTTP/2, which Go doesn't speak with Claude, there are more ways to do it.
+def rests(p): return account_state(p, "status", "unavailable")
+def after(p, host, ask, *acts):
+    out = [ask(p)]; p.world.push(host, *[(a,) for a in acts]); out += [ask(p), ask(p), rests(p)]
+    saw(not p.world.script[host], "the end of its connections"); return out
+ONE_CLAUDE, ONE_CODEX = {"logins": (("claude-a", "claude"),), "only": ("client",)}, {"logins": (("codex-a", "codex"),), "only": ("client",)}
+over_http2 = lambda w: w.speak_http2()
+@scene(**ONE_CLAUDE)
+def claude_closes_politely(p): return after(p, CLAUDE, claude, "close")
+@scene(**ONE_CODEX)
+def codex_closes_politely(p): return after(p, CODEX, codex, "close")
+@scene(**ONE_CODEX)
+def codex_closes_every_time(p): return after(p, CODEX, codex, "close", "close", "close", "close")
+@scene(**ONE_CLAUDE, before=over_http2)
+def claude_closes_over_http2(p): return after(p, CLAUDE, claude, "close")
+@scene(**ONE_CODEX, before=over_http2)
+def codex_closes_over_http2(p): return after(p, CODEX, codex, "close")
+@scene(**ONE_CLAUDE, before=over_http2)
+def claude_winds_its_connection_up(p): return after(p, CLAUDE, claude, "goaway")
+@scene(**ONE_CLAUDE, before=over_http2)
+def claude_refuses_a_request_unseen(p): return after(p, CLAUDE, claude, "refuse")
+@scene(logins=(("google-a", "antigravity"),), only=("client",))
+def google_ends_a_stream_before_it_begins(p):
+    ask = lambda: p.call("POST", GEN + "streamGenerateContent?alt=sse", GEMINI)
+    p.world.push_google(("cut", [])); return [ask(), ask(), rests(p)]
 # Claude knows its models by their own names, whatever the owner calls them here.
 def only_real_names(w):
     answer = w.answer
