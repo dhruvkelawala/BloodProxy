@@ -140,7 +140,9 @@ priv fn is_hold_address(uri: str) -> bool {
     path == "/restricted" || path.starts_with("/restricted/")
 }
 
-/// How long after a failure to try again.
+/// How long after a failure to try again. One that never left this machine says nothing about the provider or the account, and
+/// the network may be back any moment, as after a laptop wakes up. So that's tried again as soon as after a failure of the
+/// disk: in a second, doubling to half a minute. Go waits as long as after a refusal.
 pub const FAILURE_WAIT: i64 = 5 * MINUTE
 /// After a refresh that worked and left the account still due.
 pub const NO_GAIN_WAIT: i64 = 30 * SECOND
@@ -292,6 +294,9 @@ pub fn Account.failed(mut a: Account, fs: [Failure], now: i64, policy: Policy, r
 
     if !fs.any({ f => !f.is_local() }) { return a.held_up(fault, now, refused_token) }
     a.standing.disk_failures = 0
+    let unsent = !fs.any({ f => f.known() })
+    let pause = if unsent { disk_wait(a.standing.unsent) } else { FAILURE_WAIT }
+    a.standing.unsent = if unsent { a.standing.unsent.saturating_add(1) } else { 0 }
 
     a.standing.last_error = .Some(Fault { code: if status == 401 { "unauthorized" } else { "" }, status, ..fault.clone() })
     if final {
@@ -307,7 +312,7 @@ pub fn Account.failed(mut a: Account, fs: [Failure], now: i64, policy: Policy, r
     // Each of Codex's sign-ins is judged by its own answer. When one is over, the other isn't kept from being renewed
     // any longer than its own failure asks for, if it failed at all.
     let next = NEVER
-    if a.is_half_over() { for f in fs { if !f.is_final(p) { next = std.num.max(next, later(now, if f.is_local() { LONGEST_DISK_WAIT } else { std.num.max(FAILURE_WAIT, f.retry_after ?? 0) })) } } }
+    if a.is_half_over() { for f in fs { if !f.is_final(p) { next = std.num.max(next, later(now, if !f.known() || f.is_local() { LONGEST_DISK_WAIT } else { std.num.max(FAILURE_WAIT, f.retry_after ?? 0) })) } } }
     let valid = a.has_valid_token(now)
     let refused = refused_token.bare() != "" && (a.access_token() == refused_token.bare() || a.outer_token() == refused_token.bare())
     let rescheduled = false
@@ -319,12 +324,12 @@ pub fn Account.failed(mut a: Account, fs: [Failure], now: i64, policy: Policy, r
             if a.standing.status_message == "" { a.standing.status_message = "disabled" }
             if final {
                 a.standing.refresh_failures = 0
-                if !a.all_grants_refused() { a.standing.next_refresh = later(now, FAILURE_WAIT) }
+                if !a.all_grants_refused() { a.standing.next_refresh = later(now, pause) }
                 else { a.standing.next_refresh = if valid && !refused { a.until_expiry(now) } else { NEVER } }
             } else if grant {
                 a.standing.refresh_failures += 1
                 a.standing.next_refresh = later(now, grant_wait(a.standing.refresh_failures)); rescheduled = true
-            } else { a.standing.next_refresh = later(now, FAILURE_WAIT); rescheduled = true }
+            } else { a.standing.next_refresh = later(now, pause); rescheduled = true }
         }
     } else if refused && final {
         // Neither token is any good. Requests stop coming here until the file changes. Go does the same after an
@@ -349,7 +354,7 @@ pub fn Account.failed(mut a: Account, fs: [Failure], now: i64, policy: Policy, r
             rescheduled = true
         } else {
             a.standing.refresh_failures = 0
-            a.standing.next_refresh = later(now, FAILURE_WAIT); a.standing.status_message = "token expired"
+            a.standing.next_refresh = later(now, pause); a.standing.status_message = "token expired"
             rescheduled = true
         }
     } else if final {
@@ -361,7 +366,7 @@ pub fn Account.failed(mut a: Account, fs: [Failure], now: i64, policy: Policy, r
         if !a.standing.unavailable && a.standing.warned_for != key { a.standing.warned_for = key }
     } else {
         out.keeps_access = true
-        next = later(now, FAILURE_WAIT)
+        next = later(now, pause)
         if grant { a.standing.refresh_failures += 1; next = later(now, grant_wait(a.standing.refresh_failures)) } else { a.standing.refresh_failures = 0 }
         if a.token_expiry() is .Some(e) { if e != NEVER { next = std.num.min(next, e) } }
         a.standing.next_refresh = next

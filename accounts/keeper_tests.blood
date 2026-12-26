@@ -1078,11 +1078,38 @@ test "codex: one sign-in refused for good and the other only for now: that one w
         two_sign_ins(GONE, GONE)?
         let k = accounts.Keeper.open(DIR, accounts.Policy {})?
         defer accounts.Keeper.close(move k)
-        // OpenAI can't be reached for the main one, however often it's tried.
-        for _i in 0..3 { mishap(.NotSent) }
-        for _i in 0..4 { let _ = k.tend(); assert sent() == ["s0"] && !codex(k).is_dead(); Dial.turn(accounts.MINUTE) }
+        // OpenAI turns the main one's away for now.
+        mishap(.Status(429))
+        for _i in 0..4 { let _ = k.tend(); assert sent() == ["r0", "s0"] && !codex(k).is_dead(); Dial.turn(accounts.MINUTE) }
         for _i in 0..3 { let _ = k.tend(); Dial.turn(accounts.MINUTE) }
-        assert sent() == ["s0", "r0"] && k.token(name(.Codex), true)? == "access-1"
+        assert sent() == ["r0", "s0", "r0"] && k.token(name(.Codex), true)? == "access-1"
+    }
+}
+
+test "a renewal that never left this machine is tried again within half a minute, and one that was turned away in five" {
+    for p in [accounts.Provider.Claude, .Codex, .Antigravity] {
+        for (m, longest) in [(accounts.fakes.Mishap.NotSent, 30 * accounts.SECOND), (.Status(429), 5 * accounts.MINUTE)] {
+            provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(lasting(p)), accounts.fakes.Wired, Dial.At(NOON), Dialled, accounts.Power.Always } {
+                // Awake again after a night, and nothing gets through yet.
+                setup(p, "r0", GONE)?
+                let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+                defer accounts.Keeper.close(move k)
+                let waits: Vec<i64> = []
+                for _i in 0..8 {
+                    for _n in 0..3 { mishap(m) }
+                    let _ = k.tend()
+                    let w = accounts.fakes.Control.look(); w.mishaps = []; accounts.fakes.Control.set(w)
+                    let s = standing(k, p)
+                    assert !s.needs_sign_in && s.unavailable
+                    waits.push(s.next_refresh - accounts.now_ms())
+                    Dial.turn(waits[waits.len() - 1])
+                }
+                for w in waits { assert w >= accounts.SECOND && w <= longest }
+                assert waits[7] == longest && (longest > accounts.MINUTE || waits[0] == accounts.SECOND)
+                let _ = k.tend()
+                assert !standing(k, p).unavailable && k.token(name(p))? != "access-0"
+            }
+        }
     }
 }
 
