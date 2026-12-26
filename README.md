@@ -2,7 +2,7 @@
 
 A local AI proxy in [Blood](https://github.com/anomalyco/blood) 0.0.21, built to replace [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) without changing anything around it: the same config file, account files, client keys and dashboard. It spreads requests over several Claude, Codex and Antigravity logins.
 
-**Status: on trial.** It matches the Go proxy in every scene of `parity/judge.py`, but has only met pretend providers so far. Blood is pre-alpha, so keep the Go proxy installed.
+**Status: on trial.** It matches the Go proxy in every scene of `parity/judge.py`. Since 26 December 2026 it also answers the real Claude Code and Codex on a real Claude and a real ChatGPT account. Blood is pre-alpha, so keep the Go proxy installed.
 
 ## Run it
 
@@ -29,7 +29,7 @@ Ctrl-C stops it once open streams have finished, for as long as `server.shutdown
 - A provider that sends nothing at all for an hour is given up, because it holds one of those places. Go waits for ever.
 - `requests.payload` rules can't change a request's model. In Go they can, except for Antigravity.
 - Only HTTP/2 connections to providers are kept for the next request, so a provider or proxy that speaks HTTP/1.1 costs a new connection each time.
-- It doesn't disguise clients, as the Go proxy does. Whether every provider accepts that is what the trial is for.
+- It doesn't disguise clients, as the Go proxy does. Claude and ChatGPT accept that. Google doesn't: a new Antigravity sign-in is refused its personal plan (`UNSUPPORTED_CLIENT`), so use a Gemini API key or keep Gemini on the Go proxy.
 
 ## Where it means to differ from Go
 
@@ -63,8 +63,9 @@ Ctrl-C stops it once open streams have finished, for as long as `server.shutdown
 ```sh
 scripts/check.sh              # everything CI and the push hook run
 parity/setup.sh               # once: builds the Go proxy to compare with (macOS)
-python3 parity/judge.py       # 88 scenes against the Go proxy
+python3 parity/judge.py       # 110 scenes against the Go proxy
 parity/gateway/run.sh         # the judge, then load, fuzzing and a soak; about half an hour
+parity/bench/bench.py         # speed, processor time and memory of both proxies; about two minutes
 parity/router/run.sh          # Go's own tests answered by Blood; each piece has one
 ```
 
