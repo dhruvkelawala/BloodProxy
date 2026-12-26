@@ -519,9 +519,9 @@ def wrapped_bodies():
         head = b"GET /healthz HTTP/1.1\nHost: x\n"
         check("a page without a body still answers a client that sends one", all(raw(p, head + more, body).startswith(b"HTTP/1.1 200") for more, body in ((b"Content-Length: 5\n\n", b"hello"), (b"Transfer-Encoding: chunked\n\n", b"5\r\nhello\r\n0\r\n\r\n"))))
     # What the lobby holds has a test of its own. This looks at the whole process, where the numbers are steady
-    # enough for it: on macOS they differ by tens of MB from run to run. Growing the room for a body leaves up to
-    # 64 MB behind however long the body is, and 20 MB more or less from run to run, because glibc keeps the free end
-    # of a thread's heap. So what counts is how much more a much longer one takes: 114 MB, or 228 if it were kept twice.
+    # enough for it: on macOS they differ by tens of MB from run to run. On Linux, glibc maps buffers from 16 MB
+    # directly and trims the 8 MB step left behind on growth, so growing a very long body leaves only a small amount
+    # behind; comparing 180 MB against 60 MB still measures the body itself (~114 MB, or ~228 if kept twice).
     if sys.platform != "linux": return
     took = []
     for size in (60_000, 180_000):
@@ -534,6 +534,36 @@ def wrapped_bodies():
                 if abs(memory(p) - now) > 1: now, since = memory(p), time.time()
             took.append(now - before)
     check("a chunked body is kept once, not as it came and as it is", 85 < took[1] - took[0] < 160, took)
+
+
+def quiet_after_long_bodies():
+    """After very long bodies (60 MB and 180 MB, chunked and with a length, alone, in a row and at once), memory returns."""
+    if sys.platform != "linux": return
+    def send(port, size_mb, chunked):
+        payload = b'{"model":"claude-opus-5-6","messages":[{"role":"user","content":"' + b"x" * (size_mb * 1024 * 1024 - 100) + b'"}]}'
+        with socket.create_connection(("127.0.0.1", port), timeout=120) as s:
+            head = b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer client-key\r\nContent-Type: application/json\r\nConnection: close\r\n"
+            if chunked:
+                s.sendall(head + b"Transfer-Encoding: chunked\r\n\r\n")
+                for i in range(0, len(payload), 65536):
+                    c = payload[i:i + 65536]
+                    s.sendall(b"%x\r\n" % len(c) + c + b"\r\n")
+                s.sendall(b"0\r\n\r\n")
+            else:
+                s.sendall(head + b"Content-Length: %d\r\n\r\n" % len(payload))
+                s.sendall(payload)
+            return s.recv(4096).split(b"\r\n")[0]
+
+    with proxy() as p:
+        before = memory(p)
+        for label, size_mb, chunked in (("60 MB chunked", 60, True), ("60 MB with a length", 60, False), ("180 MB chunked", 180, True), ("180 MB with a length", 180, False)):
+            got = send(p.port, size_mb, chunked)
+            check(f"memory goes back within 5 MB after {label}", got.startswith(b"HTTP/1.1 ") and until(lambda: memory(p) - before <= 5, 10), (got, before, memory(p)))
+        seq = [send(p.port, 60, i % 2 == 0) for i in range(3)]
+        check("memory goes back within 5 MB after several 60 MB bodies in a row", all(g.startswith(b"HTTP/1.1 ") for g in seq) and until(lambda: memory(p) - before <= 5, 10), (seq, before, memory(p)))
+        with concurrent.futures.ThreadPoolExecutor(3) as pool:
+            con = list(pool.map(lambda i: send(p.port, 60, i % 2 == 0), range(3)))
+        check("memory goes back within 5 MB after several 60 MB bodies at once", all(g.startswith(b"HTTP/1.1 ") for g in con) and until(lambda: memory(p) - before <= 5, 10), (con, before, memory(p)))
 
 
 def redirects():
@@ -781,7 +811,7 @@ def flat_config_and_dotenv():
         check("malformed .env warns without blocking startup or leaking secrets", p.proc.poll() is None and p.call("GET", "/healthz")[0] == 200 and until(lambda: "could not load .env" in all_logs(), 3) and secret not in all_logs(), all_logs())
 
 
-SCENES = [command_line, which_curl, signing_in_here, example_keys, callers_behind_a_proxy, google_lists, long_bodies, quiet_after_a_rush, wrapped_bodies, redirects, encodings, edited_while_starting, edited_while_saving, many_at_once, read_only, links, saved_and_put_back, unusable, broken_and_edited, put_back_at_once, config_in_chunks, odd_account_files, another_account_folder, the_account_folder_goes_away, nobody_reads_the_log, no_keys, saved_with_a_warning, told_twice, flat_config_and_dotenv]
+SCENES = [command_line, which_curl, signing_in_here, example_keys, callers_behind_a_proxy, google_lists, long_bodies, quiet_after_a_rush, wrapped_bodies, redirects, encodings, edited_while_starting, edited_while_saving, many_at_once, read_only, links, saved_and_put_back, unusable, broken_and_edited, put_back_at_once, config_in_chunks, odd_account_files, another_account_folder, the_account_folder_goes_away, nobody_reads_the_log, no_keys, saved_with_a_warning, told_twice, flat_config_and_dotenv, quiet_after_long_bodies]
 
 if __name__ == "__main__":
     wanted = [f for f in SCENES if len(sys.argv) < 2 or f.__name__ in sys.argv[1:]]
