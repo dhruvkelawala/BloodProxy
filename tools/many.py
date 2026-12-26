@@ -5,10 +5,13 @@ A TLS handshake costs both sides more than a whole small request, so the connect
 next one. The provider here speaks just enough HTTP/2 to be asked, and answers nobody before everybody has asked, so
 that every request needs a connection of its own. Everything is on 127.0.0.1.
 """
-import http.client, json, pathlib, socket, ssl, struct, subprocess, sys, tempfile, threading
+import http.client, json, pathlib, resource, socket, ssl, struct, subprocess, sys, tempfile, threading
 import owner
 
 MANY = 150
+# The clients and the provider are all in here, two files to a request, and a shell may start with leave for 256.
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+if soft != resource.RLIM_INFINITY and soft < 1024: resource.setrlimit(resource.RLIMIT_NOFILE, (1024 if hard == resource.RLIM_INFINITY else min(1024, hard), hard))
 ANSWER = "".join(f"event: {k}\ndata: {json.dumps({'type': k, **more})}\n\n" for k, more in (
     ("message_start", {"message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "m", "content": [], "usage": {"input_tokens": 1, "output_tokens": 1}}}), ("message_stop", {}))).encode()
 
