@@ -1139,7 +1139,8 @@ def testing_an_account_that_is_off(p):
         r = p.call("POST", "/v8/management/credentials/verify", {"name": name}, ADMIN)
         d = json.loads(r["body"])
         c = d.get("credential") or {}
-        out.append({"status": [r["status"], d.get("status"), d.get("verified"), d.get("error"), c.get("disabled"), c.get("status"), c.get("status_message"), c.get("success"), c.get("failed"), c.get("inference_verified"), c.get("unavailable")]})
+        # Not its status_message: Go shows "disabled via management API" there until it rereads the file, sooner or later.
+        out.append({"status": [r["status"], d.get("status"), d.get("verified"), d.get("error"), c.get("disabled"), c.get("status"), c.get("success"), c.get("failed"), c.get("inference_verified"), c.get("unavailable")]})
     out.append(p.call("POST", "/v8/management/credentials/refresh", {"all": True}, ADMIN))
     # Re-signing in to a disabled account with verify=true also refuses verification without sending a work request.
     r = p.call("POST", "/v8/management/oauth/auth-url", {"provider": "codex", "name": "codex-a.json", "verify": True}, ADMIN)
