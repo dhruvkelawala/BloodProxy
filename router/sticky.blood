@@ -343,7 +343,9 @@ priv fn detach(mut c: Cache, key: str, session: str, now: i64) {
 
 /// Binds a conversation. `chosen` says the account was selected for it now; without it an existing
 /// binding is only refreshed, and keeps its place among the session's others.
-pub fn Cache.bind(mut c: Cache, claim: Claim, chosen: bool, now: i64) {
+pub fn Cache.bind(mut c: Cache, claim: Claim, chosen: bool, now: i64) { c.bind_by(claim, chosen, now, true) }
+/// Without `quick` it goes the long way even where nothing is new, which comes to the same.
+fn Cache.bind_by(mut c: Cache, claim: Claim, chosen: bool, now: i64, quick: bool) {
     if claim.account == "" { return }
     if !claim.main.is_empty() { detach(mut c, claim.main[0].key, claim.session, now) }
     let asked: Vec<str> = []
@@ -360,8 +362,55 @@ pub fn Cache.bind(mut c: Cache, claim: Claim, chosen: bool, now: i64) {
         if a.verified || alike(claim.session, a.session) { router.text.add(mut same, a.session) } else { router.text.add(mut loose, a.session) }
     }
     added.loose = loose
+    if quick && chosen && !claim.moved && bind_again(mut c, claim.account, added, asked, now) { return }
     write(mut c, claim.account, added, chosen, claim.moved, asked, now)
     if !chosen && claim.moved { c.mark(same, claim.provider, claim.scope, claim.account, now) }
+}
+
+priv fn begins(all: Vec<str>, with: Vec<str>) -> bool {
+    if all.len() < with.len() { return false }
+    for i in 0..with.len() { if all[i] != with[i] { return false } }
+    true
+}
+priv fn begins_named(all: Vec<Name>, with: Vec<Name>) -> bool {
+    if all.len() < with.len() { return false }
+    for i in 0..with.len() { if all[i] != with[i] { return false } }
+    true
+}
+
+/// Binds a conversation that is bound to this account already, under the same names. Nearly every request does that,
+/// and then only the time of its last use changes. False, and nothing done, when there's anything new to write down.
+priv fn bind_again(mut c: Cache, account: str, given: Binding, asked: Vec<str>, now: i64) -> bool {
+    if asked.is_empty() || given.session == "" || given.provider == "" { return false }
+    let .Some(i) = at(c, asked[0]) else { return false }
+    let g = c.groups[i]
+    let b = g.binding
+    if now >= g.expires || g.account != account || b.session != given.session || b.scope != given.scope || b.provider != given.provider { return false }
+    if !begins(g.keys, asked) || !begins(b.aliases, given.aliases) || !begins(b.loose, given.loose) || !begins_named(b.alias_keys, given.alias_keys) || !begins_named(b.main_keys, given.main_keys) { return false }
+    // The parent's name may be the one the conversation goes by, and is written down twice the first time.
+    for k in 1..b.main_keys.len() { for j in 0..k { if b.main_keys[j].key == b.main_keys[k].key { return false } } }
+    // A name that was only borrowed and is proved now.
+    for k in given.loose.len()..b.loose.len() { if given.aliases.contains(b.loose[k]) { return false } }
+    // Another binding of the same conversation, for another model, has a say in whether it has moved.
+    for k in 0..b.aliases.len() + 1 {
+        let name = if k == 0 { b.session } else { b.aliases[k - 1] }
+        let like = bits(name)
+        for j in 0..c.groups.len() {
+            if j != i && c.may_have(j, like) && owns(b, name) && c.groups[j].binding.order != 0 && c.groups[j].binding.provider == b.provider && c.groups[j].binding.scope == b.scope && now < c.groups[j].expires && owns(c.groups[j].binding, name) { return false }
+        }
+    }
+    c.order += 1
+    c.groups[i].binding.order = c.order
+    c.groups[i].expires = now.saturating_add(c.ttl)
+    c.turn += 1
+    c.turns[i] = c.turn
+    if !c.past.is_empty() { let now_bound = c.groups[i].binding.clone(); not_past(mut c, now_bound) }
+    true
+}
+/// Whoever served a conversation before doesn't matter once it's bound.
+priv fn not_past(mut c: Cache, b: Binding) {
+    for s in identities(b) { c.past.forget(past_key(b.provider, s, b.scope)) }
+    for n in b.main_keys { c.past.forget(past_key(b.provider, n.session, b.scope)) }
 }
 
 priv fn write(mut c: Cache, account: str, given: Binding, chosen: bool, crossed: bool, asked: Vec<str>, now: i64) {
@@ -436,10 +485,7 @@ priv fn write(mut c: Cache, account: str, given: Binding, chosen: bool, crossed:
     for i in stale { c.groups[i].account = account.clone(); c.groups[i].moved = true }
     c.take_all(before)
     store(mut c, account, now.saturating_add(c.ttl), kept, b, moved)
-    if chosen {
-        for s in identities(b) { c.past.forget(past_key(b.provider, s, b.scope)) }
-        for n in b.main_keys { c.past.forget(past_key(b.provider, n.session, b.scope)) }
-    }
+    if chosen { not_past(mut c, b) }
     if moved { c.mark(identities(b), b.provider, b.scope, account, now) }
 }
 
