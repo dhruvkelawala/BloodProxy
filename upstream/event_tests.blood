@@ -1,0 +1,130 @@
+/// What a stream notes of an event, against how it was noted before the event's members were gone through once.
+namespace upstream
+
+/// `end_event` as it was: every question asked of the event from its start.
+priv fn plain_end_event(mut s: ClaudeStream, mut out: std.bytes.Bytes) {
+    if s.event.len() == 0 { return }
+    let event = std.mem.replace(mut s.event, std.bytes.Bytes.new())
+    let data = claude_data(event)
+    if is_error_answer(if data.len() == 0 { bare(event) } else { data.view_of() }) { event = hush.clean(event); data = claude_data(event) }
+    if !s.thread { out.push_bytes(event) } else { pass_in_thread(mut s, event, data, mut out) }
+    s.started = true
+    let whole = data.len() == 0
+    let raw = if whole { bare(event) } else { data.view_of() }
+    if !is_json(raw) { return }
+    let b = json(raw)
+    if !b.is_object() { return }
+    let kind = b.get("type").text()
+    if kind == "message_start" {
+        let id = trim(b.get("message.id").text())
+        if id != "" { s.message_id = id }
+        s.model = trim(b.get("message.model").text())
+    }
+    if kind == "message_stop" { s.complete = true }
+    if kind == "message" && whole && trim(b.get("stop_reason").text()) != "" {
+        s.message_id = trim(b.get("id").text())
+        s.complete = true
+        s.whole = true
+    }
+    let u = if b.get("usage").exists() { b.get("usage") } else { b.get("message.usage") }
+    if u.exists() { s.usage = claude_usage(u, s.usage) }
+    if whole { return }
+    if kind == "error" { s.error_sent = true }
+    if s.failure.is_some() { return }
+    if kind == "error" { s.failure = .Some(Failure { status: 502, text: text_of(raw) }) }
+    else if claude_refusal(b) is .Some(m) { s.failure = .Some(Failure { status: 400, text: m, blame: .Request }) }
+}
+
+priv fn roll_e(mut s: u64) -> u64 { s = s ^ (s << 13); s = s ^ (s >> 7); s = s ^ (s << 17); s }
+
+const USAGE: str = "{\"input_tokens\":9,\"output_tokens\":4,\"cache_creation_input_tokens\":2,\"cache_read_input_tokens\":3}"
+/// What Claude sends, what it sends when something is wrong, and what nobody should send: members that come twice,
+/// where the first one counts or the first that holds what is asked for.
+priv fn payloads() -> Vec<str> {
+    [
+        "{\"type\":\"message_start\",\"message\":{\"id\":\" msg_1 \",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"m\",\"content\":[],\"usage\":$USAGE}}",
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi \\\"there\\\"\"}}",
+        "{\"type\":\"content_block_stop\",\"index\":0}",
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":$USAGE}",
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"\"},\"usage\":{\"output_tokens\":7}}",
+        "{\"type\":\"message_stop\"}",
+        "{\"type\":\"ping\"}",
+        "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789 is busy\"}}",
+        "{\"error\":{\"message\":\"Bearer sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789\"}}",
+        "{\"error\":null}",
+        "{\"error\":null,\"error\":{\"message\":\"second\"},\"note\":\"Bearer sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789\"}",
+        "{\"error\":{\"message\":\"first\"},\"error\":null}",
+        "{\"response\":{\"error\":null},\"response\":{\"error\":{\"m\":1}},\"note\":\"Bearer sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789\"}",
+        "{\"response\":{},\"response\":{\"error\":\"x\"}}",
+        "{\"response\":\"x\",\"response\":{\"error\":null}}",
+        "{\"response\":[{\"error\":1}]}",
+        "{\"message\":\"a plain text\"}",
+        "{\"message\":{},\"message\":\"text second\"}",
+        "{\"type\":\"message_start\",\"message\":{},\"message\":{\"id\":\"msg_2\",\"model\":\"later\",\"usage\":$USAGE}}",
+        "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_3\"},\"message\":{\"id\":\"msg_4\",\"model\":\"later\",\"usage\":{\"input_tokens\":1}}}",
+        "{\"message\":{\"usage\":$USAGE},\"type\":\"message_start\",\"type\":\"message_stop\"}",
+        "{\"type\":\"message\",\"id\":\" msg_whole \",\"stop_reason\":\"end_turn\",\"usage\":$USAGE,\"content\":[]}",
+        "{\"type\":\"message\",\"id\":\"a\",\"id\":\"b\",\"stop_reason\":\"\",\"stop_reason\":\"end_turn\"}",
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\",\"explanation\":\"no\"}}}",
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_details\":null},\"stop_reason\":\"refusal\",\"stop_details\":{\"explanation\":\"\"}}",
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_details\":\"x\"},\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":[1]},\"stop_details\":[2]}",
+        "{\"stop_details\":{\"category\":\"bio\"},\"usage\":{\"output_tokens\":1},\"usage\":$USAGE}",
+        "{\"type\":\"t\\u0079pe\",\"t\\u0079pe\":\"error\",\"\\u0065rror\":{\"a\":1}}",
+        "{\"usage\":null,\"message\":{\"usage\":$USAGE}}",
+        "[{\"type\":\"error\"}]", "\"error\"", "null", "true", "12", "{}", "", " ",
+        "{\"type\":\"error\"", "not json at all", "{\"type\":\"message_stop\"} trailing",
+    ]
+}
+
+/// An event as it comes off the wire, in the ways it can be framed.
+priv fn framed(payload: str, how: u64) -> str {
+    match how % 8 {
+        0 => "data: $payload\n",
+        1 => "event: x\ndata: $payload\n",
+        2 => "data:$payload\r\n",
+        3 => "$payload\n",
+        4 => "data: $payload\ndata: $payload\n",
+        5 => "data:\ndata: $payload\n: comment\n",
+        6 => "event: x\n",
+        _ => "data: \n$payload\n",
+    }
+}
+
+priv fn same_stream(a: ClaudeStream, b: ClaudeStream) -> bool {
+    let same_failure = match (a.failure, b.failure) { (.Some(x), .Some(y)) => x.status == y.status && x.text == y.text && x.blame == y.blame, (.None, .None) => true, _ => false }
+    same_failure && a.usage == b.usage && a.message_id == b.message_id && a.model == b.model && a.started == b.started && a.complete == b.complete
+        && a.error_sent == b.error_sent && a.whole == b.whole && a.thread == b.thread && a.held.view_of().eq(b.held.view_of()) && a.event.len() == 0 && b.event.len() == 0
+}
+
+test "an event is passed on and noted the same when its members are gone through once" {
+    let all = payloads()
+    let marks: [u8; 10] = ['"', '\\', '{', '}', '[', ']', ',', ':', ' ', 'n']
+    let seed: u64 = 0x6A09_E667_F3BC_C908
+    let (failed, refused, cleaned): (u64, u64, u64) = (0, 0, 0)
+    for round in 0..6_000u64 {
+        let (now, before) = (if round % 2 == 0 { ClaudeStream.new() } else { ClaudeStream.of_thread() }, if round % 2 == 0 { ClaudeStream.new() } else { ClaudeStream.of_thread() })
+        let (out_now, out_before) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        for _step in 0..1 + roll_e(mut seed) % 6 {
+            let text = std.bytes.of_str(all[roll_e(mut seed) % all.len()])
+            // One time in three a byte of it is cut out, changed or added.
+            if roll_e(mut seed) % 3 == 0 && text.len() > 0 {
+                let (at, mark, how) = (roll_e(mut seed) % text.len(), marks[roll_e(mut seed) % 10], roll_e(mut seed) % 3)
+                let odd: Vec<u8> = []
+                for i in 0..text.len() { if i == at { if how == 0 { continue }; odd.push(mark); if how == 1 { continue } }; odd.push(text[i]) }
+                text = move odd
+            }
+            let event = framed(text_of(text), roll_e(mut seed))
+            now.event.push_str(event)
+            before.event.push_str(event)
+            end_event(mut now, mut out_now)
+            plain_end_event(mut before, mut out_before)
+            assert out_now.view_of().eq(out_before.view_of())
+            assert same_stream(now, before)
+        }
+        if now.failure is .Some(f) { if f.status == 502 { failed += 1 } else { refused += 1 } }
+        if now.error_sent { cleaned += 1 }
+    }
+    // Each way an event can go has to have been gone.
+    assert failed > 100 && refused > 100 && cleaned > 100
+}

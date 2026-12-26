@@ -491,37 +491,148 @@ priv fn is_cut_short(event: [u8], broken: bool) -> bool {
     begins(event, "event:") || (broken && !is_json(bare(event)))
 }
 
-priv fn end_event(mut s: ClaudeStream, mut out: std.bytes.Bytes) {
-    if s.event.len() == 0 { return }
-    let event = std.mem.replace(mut s.event, std.bytes.Bytes.new())
-    let data = claude_data(event)
-    if is_error_answer(if data.len() == 0 { bare(event) } else { data.view_of() }) { event = hush.clean(event); data = claude_data(event) }
+/// What `claude_data` gives for an event with one line of data, which is nearly every event, without putting it
+/// together: that line, and how many lines with data there are. With two or more the first part is empty.
+priv fn claude_data_single(event: [u8]) -> ([u8], u64) from { event } {
+    let found: [u8] = event[0..0]
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < event.len() {
+        let end = std.bytes.find_byte(event, at, event.len(), '\n')
+        let line = bare(event[at..end])
+        if begins(line, "data:") {
+            let data = bare(line[5..])
+            if data.len() > 0 {
+                count += 1
+                if count == 1 { found = data } else { return (event[0..0], count) }
+            }
+        }
+        at = end + 1
+    }
+    (found, count)
+}
+
+/// Passes one event on and notes what it says. A stream has an event for every few words, and each used to be asked
+/// some ten things one after the other, each from the start of the event. Its members are now gone through once.
+priv fn take_event(mut s: ClaudeStream, event: [u8], data: [u8], whole: bool, mut out: std.bytes.Bytes) {
+    let raw = if whole { bare(event) } else { data }
+    let valid = raw.len() > 0 && is_json(raw)
+    // What `is_error_answer` asks.
+    let err_like = raw.len() > 0 && !valid
+    let kind_raw: [u8] = raw[0..0]
+    let msg_raw: [u8] = raw[0..0]
+    let usage_raw: [u8] = raw[0..0]
+    let delta_raw: [u8] = raw[0..0]
+    let stop_det_raw: [u8] = raw[0..0]
+    let stop_reason_raw: [u8] = raw[0..0]
+    let id_raw: [u8] = raw[0..0]
+    let has_err_key = false
+    let has_resp_err = false
+    // Of members with the same name the first one counts, or for `response.error` and what is in `message` the
+    // first that holds what is asked for. A second `message` is rare enough to ask the old way.
+    let (seen_err, seen_resp, messages): (bool, bool, u64) = (false, false, 0)
+    let is_obj = false
+    if valid {
+        let b = json(raw)
+        if b.is_object() {
+            is_obj = true
+            let at: u64 = 1
+            while spot_at(b.raw, at, true) is .Some(p) {
+                let k = b.raw[p.key_from..p.key_to]
+                let v = b.raw[p.from..p.to]
+                if kind_raw.len() == 0 && key_is(k, "type") { kind_raw = v }
+                else if !seen_err && key_is(k, "error") { seen_err = true; has_err_key = raw_json(v).has() }
+                else if !seen_resp && key_is(k, "response") { let e = raw_json(v).get("error"); if e.exists() { seen_resp = true; has_resp_err = e.has() } }
+                else if key_is(k, "message") { messages += 1; if messages == 1 { msg_raw = v } }
+                else if usage_raw.len() == 0 && key_is(k, "usage") { usage_raw = v }
+                else if delta_raw.len() == 0 && key_is(k, "delta") { delta_raw = v }
+                else if stop_det_raw.len() == 0 && key_is(k, "stop_details") { stop_det_raw = v }
+                else if stop_reason_raw.len() == 0 && key_is(k, "stop_reason") { stop_reason_raw = v }
+                else if id_raw.len() == 0 && key_is(k, "id") { id_raw = v }
+                at = p.to
+            }
+            if raw_json(kind_raw).is("error") || has_err_key || has_resp_err || raw_json(msg_raw).is_text() { err_like = true }
+        }
+    }
+    if err_like {
+        let clean = hush.clean(event)
+        let clean_data = claude_data(clean)
+        if !s.thread { out.push_bytes(clean) } else { pass_in_thread(mut s, clean, clean_data, mut out) }
+        s.started = true
+        let clean_whole = clean_data.len() == 0
+        let clean_raw = if clean_whole { bare(clean) } else { clean_data.view_of() }
+        if !is_json(clean_raw) { return }
+        let b = json(clean_raw)
+        if !b.is_object() { return }
+        let kind = b.get("type").text()
+        if kind == "message_start" {
+            let id = trim(b.get("message.id").text())
+            if id != "" { s.message_id = id }
+            s.model = trim(b.get("message.model").text())
+        }
+        if kind == "message_stop" { s.complete = true }
+        if kind == "message" && clean_whole && trim(b.get("stop_reason").text()) != "" {
+            s.message_id = trim(b.get("id").text())
+            s.complete = true
+            s.whole = true
+        }
+        let u = if b.get("usage").exists() { b.get("usage") } else { b.get("message.usage") }
+        if u.exists() { s.usage = claude_usage(u, s.usage) }
+        if clean_whole { return }
+        if kind == "error" { s.error_sent = true }
+        if s.failure.is_some() { return }
+        if kind == "error" { s.failure = .Some(Failure { status: 502, text: text_of(clean_raw) }) }
+        else if claude_refusal(b) is .Some(m) { s.failure = .Some(Failure { status: 400, text: m, blame: .Request }) }
+        return
+    }
     if !s.thread { out.push_bytes(event) } else { pass_in_thread(mut s, event, data, mut out) }
     s.started = true
-    let whole = data.len() == 0
-    let raw = if whole { bare(event) } else { data.view_of() }
-    if !is_json(raw) { return }
-    let b = json(raw)
-    if !b.is_object() { return }
-    let kind = b.get("type").text()
-    if kind == "message_start" {
-        let id = trim(b.get("message.id").text())
+    if !is_obj { return }
+    let kv = raw_json(kind_raw)
+    // With one `message` its members are it. With two, a later one answers for what the first one lacks.
+    let within = if messages > 1 { json(raw).get("message.id") } else { raw_json(msg_raw).get("id") }
+    if kv.is("message_start") {
+        let id = trim(within.text())
         if id != "" { s.message_id = id }
-        s.model = trim(b.get("message.model").text())
-    }
-    if kind == "message_stop" { s.complete = true }
-    if kind == "message" && whole && trim(b.get("stop_reason").text()) != "" {
-        s.message_id = trim(b.get("id").text())
+        s.model = trim((if messages > 1 { json(raw).get("message.model") } else { raw_json(msg_raw).get("model") }).text())
+    } else if kv.is("message_stop") {
+        s.complete = true
+    } else if kv.is("message") && whole && trim(raw_json(stop_reason_raw).text()) != "" {
+        s.message_id = trim(raw_json(id_raw).text())
         s.complete = true
         s.whole = true
     }
-    let u = if b.get("usage").exists() { b.get("usage") } else { b.get("message.usage") }
-    if u.exists() { s.usage = claude_usage(u, s.usage) }
-    if whole { return }
-    if kind == "error" { s.error_sent = true }
-    if s.failure.is_some() { return }
-    if kind == "error" { s.failure = .Some(Failure { status: 502, text: text_of(raw) }) }
-    else if claude_refusal(b) is .Some(m) { s.failure = .Some(Failure { status: 400, text: m, blame: .Request }) }
+    if usage_raw.len() > 0 { s.usage = claude_usage(raw_json(usage_raw), s.usage) }
+    else if msg_raw.len() > 0 {
+        let mu = if messages > 1 { json(raw).get("message.usage") } else { raw_json(msg_raw).get("usage") }
+        if mu.exists() { s.usage = claude_usage(mu, s.usage) }
+    }
+    if whole || s.failure.is_some() { return }
+    if delta_raw.len() > 0 {
+        let dv = raw_json(delta_raw)
+        let dd = dv.member("stop_details")
+        if (dd.is_object() || dd.is_array()) {
+            if claude_refusal(json(raw)) is .Some(m) { s.failure = .Some(Failure { status: 400, text: m, blame: .Request }); return }
+        }
+    }
+    if stop_det_raw.len() > 0 {
+        let sd = raw_json(stop_det_raw)
+        if sd.is_object() || sd.is_array() {
+            if claude_refusal(json(raw)) is .Some(m) { s.failure = .Some(Failure { status: 400, text: m, blame: .Request }) }
+        }
+    }
+}
+
+priv fn end_event(mut s: ClaudeStream, mut out: std.bytes.Bytes) {
+    if s.event.len() == 0 { return }
+    let event = std.mem.replace(mut s.event, std.bytes.Bytes.new())
+    let (one, count) = claude_data_single(event.view_of())
+    if count <= 1 {
+        take_event(mut s, event.view_of(), one, count == 0, mut out)
+    } else {
+        let data = claude_data(event.view_of())
+        take_event(mut s, event.view_of(), data.view_of(), false, mut out)
+    }
 }
 
 /// Adds bytes from upstream and appends what the client should get now. It answers false once the
