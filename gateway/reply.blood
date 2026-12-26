@@ -145,7 +145,7 @@ pub fn bodiless(status: u32) -> bool { status < 200 || status == 204 || status =
 
 /// Sends a whole answer. After [[Out.open]] it adds the body and ends the stream.
 pub fn Out.whole(mut o: Out, status: u32, headers: Vec<(str, str)>, body: [u8]) needs { pipe.Bridge, std.sys.Clock } {
-    if o.started { let _ = o.write(body); o.end(); return }
+    if o.started { o.end(body); return }
     // Only a provider that breaks the rules ends with an interim status, and no client could read it.
     if status < 200 { return o.whole(502, headers, body) }
     o.started = true
@@ -167,9 +167,10 @@ pub fn Out.whole(mut o: Out, status: u32, headers: Vec<(str, str)>, body: [u8]) 
     let _ = o.push(all)
 }
 
-/// Starts an answer that comes in pieces.
-pub fn Out.open(mut o: Out, status: u32, headers: Vec<(str, str)>) needs { pipe.Bridge, std.sys.Clock } {
-    if o.started { return }
+/// Starts an answer that comes in pieces, with its first one, which leaves together with the head. When that is also the
+/// last one, so does the end. False once the client has left.
+pub fn Out.open(mut o: Out, status: u32, headers: Vec<(str, str)>, first: [u8], ends: bool = false) -> bool needs { pipe.Bridge, std.sys.Clock } {
+    if o.started { if ends { o.end(first); return !o.gone }; return o.write(first) }
     o.started = true
     o.status = status
     if bodiless(status) { o.bare = true }
@@ -183,17 +184,28 @@ pub fn Out.open(mut o: Out, status: u32, headers: Vec<(str, str)>) needs { pipe.
     let h = o.head(status, mine, gateway.seam.seconds(gateway.seam.now_ns()))
     if o.chunked { h.push("Transfer-Encoding: chunked\r\n") }
     h.push("\r\n")
-    let _ = o.push(h)
+    let all = std.bytes.Bytes.with_capacity(h.len() + first.len() + 24)
+    all.push_str(h)
+    o.add(first, mut all)
+    if ends && !o.close(mut all) { return false }
+    o.push(all)
 }
 
-priv fn Out.piece(mut o: Out, bytes: [u8]) -> bool needs { pipe.Bridge } {
-    if bytes.len() == 0 { return !o.gone }
-    if !o.chunked { return o.push(bytes) }
-    let all = std.bytes.Bytes.with_capacity(bytes.len() + 24)
-    all.push_str("${hex(bytes.len())}\r\n")
-    all.push_bytes(bytes)
-    all.push_str("\r\n")
-    o.push(all)
+/// Adds a piece as it goes over the wire: packed if the answer is, and then in a chunk if it comes in those.
+priv fn Out.add(mut o: Out, bytes: [u8], mut to: std.bytes.Bytes) {
+    if bytes.len() == 0 || o.bare { return }
+    if o.packer.len() == 0 { o.frame(bytes, mut to); return }
+    let packed: Vec<u8> = []
+    o.packer[0].push(bytes, mut packed)
+    o.packer[0].flush(mut packed)
+    o.frame(packed, mut to)
+}
+priv fn Out.frame(o: Out, bytes: [u8], mut to: std.bytes.Bytes) {
+    if bytes.len() == 0 { return }
+    if !o.chunked { to.push_bytes(bytes); return }
+    to.push_str("${hex(bytes.len())}\r\n")
+    to.push_bytes(bytes)
+    to.push_str("\r\n")
 }
 priv fn hex(n: u64) -> str {
     let out: str = ""
@@ -208,24 +220,28 @@ priv fn hex(n: u64) -> str {
 
 /// Sends the client what there is now. False once it has left.
 pub fn Out.write(mut o: Out, bytes: [u8]) -> bool needs { pipe.Bridge } {
-    if bytes.len() == 0 || o.bare { return !o.gone }
-    if o.packer.len() == 0 { return o.piece(bytes) }
-    let packed: Vec<u8> = []
-    o.packer[0].push(bytes, mut packed)
-    o.packer[0].flush(mut packed)
-    o.piece(packed)
+    let all = std.bytes.Bytes.with_capacity(bytes.len() + 24)
+    o.add(bytes, mut all)
+    if all.len() == 0 { !o.gone } else { o.push(all) }
 }
 
-/// Ends an answer that came in pieces.
-pub fn Out.end(mut o: Out) needs { pipe.Bridge } {
+/// Ends an answer that came in pieces, with its last one if there is any left.
+pub fn Out.end(mut o: Out, last: [u8]) needs { pipe.Bridge } {
+    let all = std.bytes.Bytes.with_capacity(last.len() + 32)
+    o.add(last, mut all)
+    if o.close(mut all) && all.len() > 0 { let _ = o.push(all) }
+}
+/// Adds what ends an answer. False when it can't be ended soundly, and is cut.
+priv fn Out.close(mut o: Out, mut all: std.bytes.Bytes) -> bool {
     if o.packer.len() > 0 {
         let last: Vec<u8> = []
         let fine = (try o.packer[0].finish_reuse(mut last)) is .Ok(_)
         o.packer.clear()
-        if !fine { o.cut(); return }
-        let _ = o.piece(last)
+        if !fine { o.cut(); return false }
+        o.frame(last, mut all)
     }
-    if o.chunked { let _ = o.push("0\r\n\r\n") }
+    if o.chunked { all.push_str("0\r\n\r\n") }
+    true
 }
 /// Breaks the answer off so that the client sees it isn't whole.
 pub fn Out.cut(mut o: Out) { o.keep = false; o.gone = true }

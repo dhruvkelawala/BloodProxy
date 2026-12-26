@@ -386,8 +386,8 @@ priv fn keep_alive(job: Job, mut out: Out, plan: Plan, mut told: u64) needs { pi
     let now = std.sys.Clock.now()
     if now - told < std.num.min(every, 1_000_000_000).to_u64() * 1_000_000_000 { return }
     told = now
-    if !out.started { out.open(200, if job.stream { stream_headers(job, []) } else { [("Content-Type", "application/json")] }) }
-    let _ = out.write(if !job.stream { "\n" } else if job.kind is .Gemini { google.api.HEARTBEAT } else { upstream.KEEP_ALIVE })
+    let sign = if !job.stream { "\n" } else if job.kind is .Gemini { google.api.HEARTBEAT } else { upstream.KEEP_ALIVE }
+    let _ = if out.started { out.write(sign) } else { out.open(200, if job.stream { stream_headers(job, []) } else { [("Content-Type", "application/json")] }, sign) }
 }
 
 priv fn stream_headers(job: Job, more: Vec<(str, str)>) -> Vec<(str, str)> {
@@ -892,8 +892,9 @@ pub fn Unpacker.finish(mut u: Unpacker) -> Vec<u8> fails { Garbled } {
     out
 }
 
-/// Passes on what comes until the answer or the connection is over.
-fn pump(up: pipe.Upstream, mut flow: Flow, job: Job, headers: Vec<(str, str)>, shown: str, mut out: Out, plan: Plan, mut told: u64) -> Ending needs { Listening, Desk } {
+/// Passes on what comes until the answer or the connection is over. What is left in `last` is for the client too: the
+/// end of its answer, which the caller sends along with it.
+fn pump(up: pipe.Upstream, mut flow: Flow, job: Job, headers: Vec<(str, str)>, shown: str, mut out: Out, plan: Plan, mut told: u64, mut last: std.bytes.Bytes) -> Ending needs { Listening, Desk } {
     let heard = std.sys.Clock.now()
     let buf: [u8; 8_192] = [0; 8_192]
     let text = std.bytes.Bytes.new()
@@ -908,8 +909,10 @@ fn pump(up: pipe.Upstream, mut flow: Flow, job: Job, headers: Vec<(str, str)>, s
                     got.len() == 0 || flow.feed(got, gateway.seam.seconds(gateway.seam.now_ns()), mut text)
                 }
                 flow.settle()
+                // The last events of an answer leave with its end, which follows at once unless Google pauses here.
+                if !more && !(flow.lane is .Google) { last = std.mem.take(mut text); return .Over }
                 if text.len() > 0 { if !give(job, headers, shown, text, mut out, plan) { return .Left }; told = std.sys.Clock.now() }
-                if !more { finish_reading(up); return .Over }
+                if !more { return .Over }
             },
             .Waiting => {
                 if std.sys.Clock.now().saturating_sub(heard) >= LONGEST_SILENCE { return .Broke(QUIET) }
@@ -940,9 +943,17 @@ priv fn finish_reading(up: pipe.Upstream) needs { pipe.Bridge } {
 }
 
 priv fn give(job: Job, headers: Vec<(str, str)>, shown: str, text: std.bytes.Bytes, mut out: Out, plan: Plan) -> bool needs { pipe.Bridge, std.sys.Clock } {
-    if !out.started { out.open(200, stream_headers(job, passed(plan, headers))) }
-    if job.legacy { return out.write(to_completion_events(text)) }
-    if shown != "" { out.write(shown_in_events(text, shown)) } else { out.write(text) }
+    if job.legacy { return hand(job, headers, to_completion_events(text), false, mut out, plan) }
+    if shown != "" { hand(job, headers, shown_in_events(text, shown), false, mut out, plan) } else { hand(job, headers, text, false, mut out, plan) }
+}
+/// The same for the last of it, with the answer's end.
+priv fn give_last(job: Job, headers: Vec<(str, str)>, shown: str, text: std.bytes.Bytes, mut out: Out, plan: Plan) needs { pipe.Bridge, std.sys.Clock } {
+    let _ = if job.legacy { hand(job, headers, to_completion_events(text), true, mut out, plan) }
+        else if shown != "" { hand(job, headers, shown_in_events(text, shown), true, mut out, plan) } else { hand(job, headers, text, true, mut out, plan) }
+}
+priv fn hand(job: Job, headers: Vec<(str, str)>, piece: [u8], ends: bool, mut out: Out, plan: Plan) -> bool needs { pipe.Bridge, std.sys.Clock } {
+    if !out.started { return out.open(200, stream_headers(job, passed(plan, headers)), piece, ends) }
+    if ends { out.end(piece); !out.gone } else { out.write(piece) }
 }
 
 /// Ends a chat answer that Google paused and won't go on with.
@@ -959,7 +970,11 @@ fn stream(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made: Mad
     } else if made.lane is .Claude { Flow.of_claude(job.thread.is_some()) }
     else { Flow.new(made.lane, job.headers, job.body, job.model) }
     flow.recalled = made.recalled.clone()
-    let how = pump(up, mut flow, job, headers, send.shown, mut out, plan, mut told)
+    let last = std.bytes.Bytes.new()
+    let how = pump(up, mut flow, job, headers, send.shown, mut out, plan, mut told, mut last)
+    // The client has what there is of this part, or gets it now; then its connection is made ready for the next request.
+    let over = how is .Over
+    if over && flow.lane is .Google { finish_reading(up) }
     let token: str = ""
     let legs: u64 = 1
     // Why a later part didn't come.
@@ -986,7 +1001,7 @@ fn stream(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made: Mad
                 .Broke(QUIET) => { how = .Broke(QUIET); break },
                 .Broke(code) => { missing = .Some(router.failure.Failure { text: "Post \"${made.url.split("?")[0]}\": ${wire_words(code, false, more.error())}" }); break },
             }
-            if status >= 200 && status <= 299 { how = pump(more, mut flow, job, headers, send.shown, mut out, plan, mut told); break }
+            if status >= 200 && status <= 299 { how = pump(more, mut flow, job, headers, send.shown, mut out, plan, mut told, mut last); if how is .Over { finish_reading(more) }; break }
             let refusal = more.headers()
             let body: Vec<u8> = []
             match read_all(more, job, mut out, plan, mut told) {
@@ -1015,8 +1030,13 @@ fn stream(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made: Mad
     if how is .Broke(QUIET) && google_failure is .Some(_) { google_failure = .Some(went_quiet(flow.started())) }
     if google_failure is .Some(f) { if flow.started() { text.push_str(if job.kind is .Chat { "data: ${upstream.openai_error(f.status.to_u16(), f.text)}\n\n" } else { google.api.error_frame(f.status.to_u16(), f.text, job.alt) }) } }
     let begun = flow.started()
-    if text.len() > 0 && begun { if !give(job, headers, send.shown, text, mut out, plan) { return left() } }
-    if begun { settle_file(k, seat.id); out.end(); if out.gone { return left() } }
+    if begun {
+        last.push_bytes(text)
+        settle_file(k, seat.id)
+        give_last(job, headers, send.shown, last, mut out, plan)
+    } else if last.len() > 0 { if !give(job, headers, send.shown, last, mut out, plan) { return left() } }
+    if over && !(flow.lane is .Google) { finish_reading(up) }
+    if begun && out.gone { return left() }
     Desk.remember(seat.id, flow.signatures(), flow.kept())
     if flow.continuation() != "" && job.kind is .Gemini { Desk.own_continuation(job.scope, flow.continuation(), seat.id, now) }
     // Go asks for a later part again itself, and never for the ones the client may have seen.
@@ -1030,7 +1050,7 @@ fn stream(job: Job, send: router.Send, k: accounts.Keeper, seat: Seat, made: Mad
     }
     if flow.message_id() != "" && job.thread.is_some() { Desk.own_thread(job.scope, flow.message_id(), seat.id, now) }
     // An answer that said nothing at all, and nothing went wrong: Google may send none.
-    if !begun { if broke is .Some(w) { return failed(router.failure.Failure { text: w.clone(), headers: gateway.seam.to_router(headers), inside: true }) }; out.open(200, stream_headers(job, passed(plan, headers))); out.end() }
+    if !begun { if broke is .Some(w) { return failed(router.failure.Failure { text: w.clone(), headers: gateway.seam.to_router(headers), inside: true }) }; let _ = out.open(200, stream_headers(job, passed(plan, headers)), [], true) }
     Tried { report: router.Report { ran_as: made.ran_as.clone() } }
 }
 
@@ -1048,8 +1068,7 @@ priv fn write_refusal(job: Job, mut out: Out, plan: Plan, refusal: router.refusa
     }
     if out.started {
         // Signs of life have gone out, so the status can't say it any more.
-        let _ = out.write(if !job.stream { body } else if format == "claude" { "event: error\ndata: $body\n\n" } else if format == "gemini" { google.api.error_frame(r.status.to_u16(), body, job.alt) } else if format == "openai" { "data: $body\n\n" } else { "\n${upstream.responses_failure(r.status.to_u16(), body, job.headers)}" })
-        out.end()
+        out.end(if !job.stream { body } else if format == "claude" { "event: error\ndata: $body\n\n" } else if format == "gemini" { google.api.error_frame(r.status.to_u16(), body, job.alt) } else if format == "openai" { "data: $body\n\n" } else { "\n${upstream.responses_failure(r.status.to_u16(), body, job.headers)}" })
         return
     }
     let h = gateway.seam.from_router(r.headers)

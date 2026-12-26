@@ -1,0 +1,136 @@
+/// What an answer is on the wire, on a real connection to this machine.
+namespace gateway.replies
+
+priv fn shaped(keep: bool, modern: bool, bare: bool, packing: str) -> gateway.Out { let o = gateway.Out.to(-1); o.keep = keep; o.modern = modern; o.bare = bare; o.packing = packing.clone(); o }
+/// What the client got, from the first byte to the end of the connection.
+priv fn sent(move out: gateway.Out, status: u32, pieces: Vec<str>) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, pipe.Bridge } fails { std.sys.IoError } {
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move door)
+    std.sys.Net.set_nonblocking(door, true)?
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(door)?), .None)?
+    defer std.sys.Net.close_quiet(move client)
+    let fd = -1i32
+    while fd < 0 { fd = pipe.Bridge.accept(door.borrow().raw_fd()) }
+    out.fd = fd
+    for i in 0..pieces.len() {
+        assert if i == 0 { out.open(status, [("Content-Type", "text/event-stream")], pieces[i]) } else { out.write(pieces[i]) }
+        assert out.started && out.status == status
+    }
+    out.end([])
+    pipe.Bridge.hang_up(fd)
+    let (all, buf): (Vec<u8>, [u8; 512]) = ([], [0; 512])
+    loop {
+        let n = pipe.Bridge.take(client.borrow().raw_fd(), mut buf)
+        if n == -1 { let _ = pipe.Bridge.wait_readable(client.borrow().raw_fd(), 1_000); continue }
+        if n <= 0 { break }
+        for c in buf[0..n.to_u64()] { all.push(c) }
+    }
+    assert out.bytes == all.len()
+    all
+}
+/// The head and what comes after it.
+priv fn halves(all: Vec<u8>) -> (str, Vec<u8>) { let t = std.text.from_utf8_lossy(all); let at = (t.find("\r\n\r\n") ?? 0) + 4; (std.text.from_utf8_lossy(all.view_of()[0..at]), all.view_of()[at..all.len()].to_vec()) }
+
+test "an answer in pieces is its head, a chunk for each piece that says something, and an end" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, pipe.Bridge } {
+        let (head, body) = halves(sent(shaped(true, true, false, ""), 200, ["one", "", "sixteen letters!"])?)
+        assert head.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n") && head.contains("Transfer-Encoding: chunked\r\n") && !head.contains("Connection: close")
+        assert std.text.from_utf8_lossy(body) == "3\r\none\r\n10\r\nsixteen letters!\r\n0\r\n\r\n"
+        // The first piece may say nothing yet, and the head goes out all the same.
+        let (_h, late) = halves(sent(shaped(false, true, false, ""), 200, ["", "one"])?)
+        assert std.text.from_utf8_lossy(late) == "3\r\none\r\n0\r\n\r\n"
+        // A client of HTTP/1.0 knows no chunks, and takes the end of the connection for the end.
+        let (old, plain) = halves(sent(shaped(true, false, false, ""), 200, ["one", "two"])?)
+        assert old.contains("Connection: close\r\n") && !old.contains("chunked") && std.text.from_utf8_lossy(plain) == "onetwo"
+        // Nothing follows the head of an answer to HEAD, nor a status that has no body.
+        for (bare, status) in [(true, 200u32), (false, 204)] { let (_n, nothing) = halves(sent(shaped(false, true, bare, ""), status, ["one", "two"])?); assert nothing.len() == 0 }
+    }
+}
+
+test "a packed answer can be unpacked piece by piece, the first one too" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, pipe.Bridge } {
+        let (head, body) = halves(sent(shaped(false, true, false, "zstd"), 200, ["one", "two"])?)
+        assert head.contains("Content-Encoding: zstd\r\n")
+        let coder = http.ChunkedDecoder.new()
+        let packed = std.bytes.Bytes.new()
+        let _n = coder.feed_bounded(body, mut packed, 10_000)?
+        assert coder.is_done() && std.text.from_utf8_lossy(std.compress.zstd.decompress(packed, 100)?) == "onetwo"
+    }
+}
+
+const ANSWER: str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"m\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+
+/// Streams `ANSWER` to a client. The provider keeps back the last ten bytes it promised until the client has its end.
+/// Answers whether the client got the end with the last event, and whether all was as it should be: the client didn't wait
+/// for the provider to close, and the provider's connection was read to its end.
+priv fn stream_once() -> (bool, bool) needs { gateway.Around, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let k = accounts.Keeper.open("/auth", accounts.Policy {})?
+    defer accounts.Keeper.close(move k)
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move door)
+    std.sys.Net.set_nonblocking(door, true)?
+    let port = std.sys.Net.local_port(door)?
+    let listener = door.borrow().raw_fd()
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move client)
+    let me = client.borrow().raw_fd()
+    let fd = -1i32
+    while fd < 0 { fd = pipe.Bridge.accept(listener) }
+    let (with_end, to_its_end) = (std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0))
+    let provider = std.sync.Atomic.new<i32>(-1)
+    let (asked_at, had_at) = (std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0))
+    std.tasks.for_n_unordered(2, 2) { i =>
+        if i == 0 {
+            let (got, buf): (str, [u8; 4_096]) = ("", [0; 4_096])
+            for _n in 0..100u64 {
+                if pipe.Bridge.wait_readable(me, 50) != 1 { continue }
+                let n = pipe.Bridge.take(me, mut buf)
+                if n <= 0 { break }
+                got.push(std.text.from_utf8_lossy(buf[0..n.to_u64()]))
+                if got.contains("message_stop\"}") { if got.ends_with("\r\n0\r\n\r\n") { with_end.store(1, .SeqCst) }; had_at.store(std.sys.Clock.now(), .SeqCst); let _ = pipe.Bridge.put(provider.load(.SeqCst), "0123456789", 1_000); break }
+            }
+        } else {
+            let job = gateway.Job { id: "", kind: .Messages, model: "m", stream: true, body: [], headers: [] }
+            let made = gateway.Made { url: "http://127.0.0.1:$port/x", headers: [], body: std.bytes.of_str("{}"), lane: .Claude }
+            let out = gateway.Out.to(fd)
+            let note = gateway.Note {}
+            if pipe.Upstream.ask("POST", made.url, [], made.body, pipe.Way {}) is .Some(up) {
+                let there = -1i32
+                while there < 0 { let _h = up.head(-1, 20); there = pipe.Bridge.accept(listener) }
+                provider.store(there, .SeqCst)
+                asked_at.store(std.sys.Clock.now(), .SeqCst)
+                let _p = pipe.Bridge.put(there, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${ANSWER.len() + 10}\r\n\r\n$ANSWER", 1_000)
+                let told = std.sys.Clock.now()
+                if gateway.await_head(up, job, mut out, gateway.Plan {}, mut told) is .Status(200) {
+                    let t = gateway.stream(job, router.Send { account: "a", provider: "claude", model: "m" }, k, gateway.Seat { id: "a", provider: "claude", index: "" }, made, up, [], mut out, gateway.Plan {}, mut note, mut told)
+                    let buf: [u8; 64] = [0; 64]
+                    if t.report.failure is .None && !t.left && up.pull(-1, 0, mut buf) is .End { to_its_end.store(1, .SeqCst) }
+                }
+                pipe.Upstream.close(move up)
+                // The client's side may still be about to write to it.
+                std.sys.Clock.sleep(std.time.millis(5))
+                pipe.Bridge.hang_up(there)
+            }
+        }
+    }
+    pipe.Bridge.hang_up(fd)
+    // Reading on for the provider's end takes a tenth of a second when it doesn't come.
+    let soon = had_at.load(.SeqCst).saturating_sub(asked_at.load(.SeqCst)) < 80_000_000
+    (with_end.load(.SeqCst) == 1, soon && to_its_end.load(.SeqCst) == 1)
+}
+
+test "a client has the end of its answer with the last event, before the provider has closed" {
+    let file = std.bytes.of_str("config-version: 8\n")
+    let s = settings.Settings.parse(file)?
+    provide { std.sys.Net.Live, pipe.Bridge, gateway.Front.Live, std.sys.Clock.Live, std.sys.MemFs, std.sys.Random.Live, std.tasks.PoolTasks, accounts.Power.Always, gateway.silence.NoWire, gateway.silence.NoLog, gateway.Desk.Live(file, s, "") } {
+        std.sys.Fs.make_dir_all("/auth")?
+        // The provider gets a tenth of a second to close. A machine that is too busy for that has a few more tries.
+        let read = false
+        for _try in 0..5u64 {
+            let (with_end, fine) = stream_once()?
+            assert with_end
+            if fine { read = true; break }
+        }
+        assert read
+    }
+}
