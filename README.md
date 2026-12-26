@@ -20,6 +20,65 @@ On a Mac, `brew install curl` halves what a large request costs: Homebrew's libc
 
 Ctrl-C stops it once open streams have finished, for as long as `server.shutdown-timeout` allows; a second Ctrl-C stops it at once. It picks up changes to the config and the account folder by itself. Give it an account folder of its own: refresh tokens work once, so sharing one with the Go proxy would sign one of them out.
 
+## Start again after a crash
+
+Use one supervisor. Replace `/absolute/proxy` and `/absolute/config.yaml` with full paths. After a reboot, sign in and check the listener again. Both user services start at login. For Linux before login, enable lingering with `loginctl enable-linger "$USER"`.
+
+On macOS save this as `~/Library/LaunchAgents/local.blood-proxy.plist`.
+
+```xml
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.blood-proxy</string>
+  <key>ProgramArguments</key><array>
+    <string>/absolute/proxy</string><string>--config</string><string>/absolute/config.yaml</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>Umask</key><integer>63</integer>
+</dict></plist>
+```
+
+```sh
+job="$HOME/Library/LaunchAgents/local.blood-proxy.plist"
+launchctl bootstrap "gui/$(id -u)" "$job"    # start
+launchctl bootout "gui/$(id -u)" "$job"      # stop until next login
+rm "$job"                                    # remove after stopping
+```
+
+launchd spaces repeated starts about ten seconds apart. It keeps trying indefinitely, so unload the job while fixing a bad config.
+
+On Linux save this as `~/.config/systemd/user/blood-proxy.service`.
+
+```ini
+[Unit]
+StartLimitIntervalSec=60
+StartLimitBurst=3
+[Service]
+ExecStart=/absolute/proxy --config /absolute/config.yaml
+UMask=0077
+Restart=on-failure
+RestartSec=2
+[Install]
+WantedBy=default.target
+```
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now blood-proxy    # install and start
+systemctl --user stop blood-proxy            # stop until next login or start
+systemctl --user start blood-proxy           # start again
+systemctl --user disable --now blood-proxy   # remove with the next two lines
+rm ~/.config/systemd/user/blood-proxy.service
+systemctl --user daemon-reload
+```
+
+After three starts in a minute systemd blocks the next one. Fix the config, run `systemctl --user reset-failed blood-proxy` and start again.
+
+Run `python3 tools/recovery.py` after building. It uses a temporary job, account folder, pretend provider and free loopback port. It kills its own gateway mid-stream, times the next authenticated answer and checks for replay, a deliberate stop and repeated bad starts. It unloads the job and removes the folder even on Ctrl-C. If the script itself is killed, run the cleanup command it printed.
+
+A client can see HTTP 200 and part of an answer, then a broken connection with no final event. The gateway never replays that request. Check what the provider already did before retrying.
+
 ## What's missing
 
 - Plugins, images, audio, video, live sessions, Responses over WebSocket, and providers other than Claude, Codex, Antigravity and Gemini API keys.
