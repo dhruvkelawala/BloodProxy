@@ -68,7 +68,24 @@ priv fn find_session(d: Dashboard, state: str, now: i64) -> Option<Session> {
 priv struct Unasked { status: u32, why: str }
 
 /// What the page asked for: from the query, or from the body of a POST.
-priv struct Wish { provider: str = "", name: str = "", index: str = "", web: bool = false, verify: bool = false, model: str = "" }
+priv struct Wish { provider: str = "", name: str = "", index: str = "", proxy: str = "", web: bool = false, verify: bool = false, model: str = "" }
+
+/// A proxy address for a sign-in: `http`, `https`, `socks5` or `socks5h`, with a host, no path beyond `/`,
+/// no query or fragment, and a port from 1 to 65535 when given (required for SOCKS5).
+priv fn signin_proxy(raw: str) -> Option<str> {
+    let t = accounts.trimmed(raw)
+    if t == "" || t.contains("?") || t.contains("#") { return .None }
+    let .Some(a) = read_address(t) else { return .None }
+    let socks = a.scheme == "socks5" || a.scheme == "socks5h"
+    if !socks && a.scheme != "http" && a.scheme != "https" { return .None }
+    if a.name == "" || (a.path != "" && a.path != "/") || a.host.ends_with(":") { return .None }
+    if a.port == "" { if socks { return .None } }
+    else {
+        let .Some(p) = go_atoi(a.port) else { return .None }
+        if p < 1 || p > 65_535 { return .None }
+    }
+    .Some(t)
+}
 
 priv fn is_yes(s: str) -> bool { let t = std.text.lower(accounts.trimmed(s)); t == "1" || t == "true" || t == "yes" || t == "on" }
 
@@ -89,8 +106,11 @@ priv fn read_wish(r: Request) -> Wish fails { Unasked } {
     if w.index == "" { w.index = index }
     let proxies: Vec<str> = []
     for q in ["proxy_url", "proxy-url"] { let t = body_text(b, q) catch { Unasked { .. } => fail Unasked { status: 400, why: "invalid proxy_url" } }; if t != "" { proxies.push(t) } }
-    // `accounts` connects directly. Going around a proxy the owner asked for would be worse than refusing.
-    if proxies.len() > 0 { fail Unasked { status: 400, why: if proxy_address(proxies[0]) is .None || proxies[0] != proxies[proxies.len() - 1] { "invalid proxy_url" } else { "proxy_url is not supported for sign-in" } } }
+    if proxies.len() > 0 {
+        if proxies[0] != proxies[proxies.len() - 1] { fail Unasked { status: 400, why: "invalid proxy_url" } }
+        let .Some(via) = signin_proxy(proxies[0]) else { fail Unasked { status: 400, why: "invalid proxy_url" } }
+        w.proxy = via
+    }
     let _ = body_text(b, "domain")?
     if !r.has("is_webui") { w.web = body_yes(b, "is_webui")? ?? false }
     w.verify = body_yes(b, "verify")? ?? w.verify
@@ -141,7 +161,7 @@ priv fn auth_url(d: Dashboard, k: accounts.Keeper, r: Request, s: Seat) -> Respo
     }
     if w.provider == "" { return refusal(400, "provider is required") }
     let .Some(p) = accounts.Provider.from_text(w.provider) else { return refusal(404, "provider_not_found") }
-    let login = accounts.Login.begin(p, 0, p is .Claude && wants_console()) catch { std.os.Errno { .. } => return refusal(500, "failed to generate state parameter") }
+    let login = accounts.Login.begin(p, 0, p is .Claude && wants_console(), w.proxy) catch { std.os.Errno { .. } => return refusal(500, "failed to generate state parameter") }
     let me = Session { login, target: target.clone(), since: s.now, until: s.now + SESSION_LIFE }
     if w.web {
         let port = s.settings.server.port

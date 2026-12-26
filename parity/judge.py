@@ -1070,6 +1070,64 @@ def verifying_accounts(p):
     out = [verify("claude-a"), verify("codex-a"), verify("google-a"), known()]
     p.world.push(CODEX, ("events", spent_codex)); p.world.push(CLAUDE, limit(300)); p.world.push_google(("status", 200, google_error()))
     return out + [verify("codex-a"), verify("claude-a"), verify("google-a"), known(), verify("codex-a"), known()]
+def trades_codes(w):
+    """Lets the pretend internet also trade OAuth sign-in codes and answer userinfo/profile lookups."""
+    import urllib.parse
+    old_login, old_answer = w.login_server, w.answer
+    def server(h, host, raw):
+        body = json.loads(raw) if raw[:1] == b"{" else dict(urllib.parse.parse_qsl(raw.decode()))
+        if body.get("grant_type") != "authorization_code": return old_login(h, host, raw)
+        code = body.get("code", "")
+        with w.lock: a, r = w.mint(code)
+        uid = f"{abs(hash_of(code)):032x}"; u = f"{uid[:8]}-{uid[8:12]}-4{uid[13:16]}-8{uid[17:20]}-{uid[20:32]}"
+        out = {"access_token": a, "refresh_token": r, "expires_in": 28800, "token_type": "Bearer", "scope": "user:inference user:profile" if host != GOOGLE_LOGIN else "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email"}
+        if host == CLAUDE_LOGIN: out |= {"account": {"uuid": u, "email_address": code + "@example.com"}, "organization": {"uuid": u, "name": "org"}}
+        if host == CODEX_LOGIN: out["id_token"] = w.jwt(code)
+        w.reply(h, 200, json.dumps(out).encode())
+    def answer(h, host, raw):
+        if host.endswith("googleapis.com") and "userinfo" in h.path:
+            n = w.tokens.get(h.headers.get("authorization", "")[7:], "?")
+            return w.reply(h, 200, json.dumps({"email": n + "@example.com", "id": str(abs(hash_of(n)))[:20], "verified_email": True}).encode())
+        if h.path.startswith("/api/oauth/profile"):
+            n = w.tokens.get(h.headers.get("authorization", "")[7:], "?")
+            return w.reply(h, 200, json.dumps({"account": {"uuid": "u-" + n, "email": n + "@example.com"}, "organization": {"uuid": "o-" + n, "name": "n"}}).encode())
+        return old_answer(h, host, raw)
+    w.login_server, w.answer = server, answer
+# A sign-in with its own proxy sends every request over it, saves it, and refuses bad addresses without leaking passwords.
+@scene(logins=(), before=trades_codes, swap=(('proxy-url: "', 'proxy-url: "http://127.0.0.1:9" # '),), only=("client",))
+def signing_in_over_a_proxy(p):
+    out = []
+    secret = "proxy-secret-pw"
+    for bad in ("direct", "none", "ftp://127.0.0.1:8080", "http://:8080", "http://127.0.0.1:0", "http://127.0.0.1:8080/p", "socks5://127.0.0.1", f"http://u:{secret}@bad host:80"):
+        r = p.call("POST", "/v8/management/oauth/auth-url", {"provider": "claude", "proxy_url": bad}, ADMIN)
+        out.append({"status": [r["status"], json.loads(r["body"]).get("error"), secret in r["body"].decode()]})
+    # A dead sign-in proxy fails without sending a byte elsewhere or leaking its password.
+    r = p.call("POST", "/v8/management/oauth/auth-url", {"provider": "claude", "proxy_url": f"http://u:{secret}@127.0.0.1:9"}, ADMIN)
+    st = json.loads(r["body"]).get("state", "")
+    if st:
+        p.call("POST", "/v8/management/oauth/callback", {"provider": "claude", "state": st, "code": "via-dead"}, ADMIN)
+        within(15, lambda: json.loads(p.call("GET", f"/v8/management/oauth/status?state={st}", headers=ADMIN)["body"]).get("status") != "wait")
+        sr = p.call("GET", f"/v8/management/oauth/status?state={st}", headers=ADMIN)
+        out.append({"status": [sr["status"], json.loads(sr["body"]).get("status"), len(p.world.seen), secret in sr["body"].decode()]})
+    # Global proxy is dead (127.0.0.1:9); sign-in succeeds only if every request uses proxy_url.
+    via = p.world.url.replace("http://", f"http://u:{secret}@")
+    for prov in ("claude", "codex", "antigravity"):
+        r = p.call("POST", "/v8/management/oauth/auth-url", {"provider": prov, "proxy_url": via}, ADMIN)
+        st = json.loads(r["body"]).get("state", "")
+        out.append({"status": [r["status"], bool(st), secret in r["body"].decode()]})
+        if st:
+            p.call("POST", "/v8/management/oauth/callback", {"provider": prov, "state": st, "code": f"via-{prov}"}, ADMIN)
+            within(15, lambda st=st: json.loads(p.call("GET", f"/v8/management/oauth/status?state={st}", headers=ADMIN)["body"]).get("status") != "wait")
+            sr = p.call("GET", f"/v8/management/oauth/status?state={st}", headers=ADMIN)
+            out.append({"status": [sr["status"], json.loads(sr["body"]).get("status"), secret in sr["body"].decode()]})
+    saved = sorted((p.dir / "auth").glob("*.json"))
+    out.append({"status": [(f.name, json.loads(f.read_text()).get("proxy_url") == via) for f in saved]})
+    # Renewing every saved account uses its saved proxy_url, not the dead global proxy, and sends each refresh token once.
+    for f in saved:
+        rr = p.call("POST", "/v8/management/credentials/refresh", {"name": f.name}, ADMIN)
+        out.append({"status": [rr["status"], json.loads(rr["body"]).get("ok")]})
+    out.append({"status": [sorted({t for t in p.world.used if t and p.world.used.count(t) > 1 and "google" not in t}), secret in (p.dir / "log").read_text(errors="replace")]})
+    return out
 @scene()
 def stops_cleanly(p):
     p.world.gap = 0.3

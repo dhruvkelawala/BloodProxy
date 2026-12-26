@@ -290,6 +290,42 @@ test "signing in: each provider's code becomes an account file, once" {
     }? }
 }
 
+test "signing in: a proxy of its own is checked before opening a port, used throughout, saved and never leaked" {
+    provide { World, Stage.At(NOON), dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } { staged() { d, k =>
+        let secret = "proxy-secret-pw"
+        for bad in ["direct", "none", "not-a-url", "ftp://127.0.0.1:8080", "http://", "http://:8080", "http://127.0.0.1:", "http://127.0.0.1:0", "http://127.0.0.1:65536", "http://127.0.0.1:8080/path", "http://127.0.0.1:8080?q=1", "http://127.0.0.1:8080#f", "socks5://127.0.0.1", "socks5h://127.0.0.1", "http://u:$secret@bad host:80"] {
+            let r = d.answer(k, ask("POST", "/v8/management/oauth/auth-url", "{\"provider\":\"claude\",\"is_webui\":true,\"proxy_url\":\"$bad\"}"))
+            assert r.status == 400 && part(r, "error") == "invalid proxy_url" && !whole(r).contains(secret) && Stage.look().ports.len() == 0
+        }
+        assert d.answer(k, ask("POST", "/v8/management/oauth/auth-url", "{\"provider\":\"claude\",\"proxy_url\":\"http://127.0.0.1:1\",\"proxy-url\":\"http://127.0.0.1:2\"}")).status == 400
+        let via = "http://u:$secret@127.0.0.1:8080"
+        for p in ["claude", "codex", "antigravity"] {
+            let before = Stage.look().asked.len()
+            let r = d.answer(k, ask("POST", "/v8/management/oauth/auth-url", "{\"provider\":\"$p\",\"proxy_url\":\"$via\"}"))
+            let state = part(r, "state")
+            assert r.status == 200 && state != "" && !whole(r).contains(secret)
+            assert d.answer(k, ask("GET", "/${if p == "claude" { "anthropic" } else { p }}/callback?code=code-secret&state=$state", "", "")).status == 200
+            while d.tend(k) == 0 {}
+            let done = d.answer(k, ask("GET", "/v8/management/oauth/status?state=$state"))
+            assert part(done, "status") == "ok" && !whole(done).contains(secret)
+            let sent = Stage.look().asked
+            assert sent.len() > before
+            for i in before..sent.len() { assert sent[i].proxy == via }
+            let found = false
+            for a in k.all() { if a.provider.label() == p && a.email() == "new@example.com" && accounts.field(a.doc, "proxy_url") == via { found = true } }
+            assert found
+        }
+        // Even a failed sign-in over a proxy with a password never puts it in a reply or a note.
+        let s = Stage.look(); s.refuses = true; Stage.set(s)
+        let state = part(d.answer(k, ask("POST", "/v8/management/oauth/auth-url", "{\"provider\":\"claude\",\"proxy_url\":\"$via\"}")), "state")
+        let _ = d.answer(k, ask("GET", "/anthropic/callback?code=code-secret&state=$state", "", ""))
+        while d.tend(k) == 0 {}
+        let failed = d.answer(k, ask("GET", "/v8/management/oauth/status?state=$state"))
+        assert part(failed, "status") == "error" && !whole(failed).contains(secret)
+        for n in Stage.look().notes { assert !n.contains(secret) && !gives_away(n) }
+    }? }
+}
+
 test "signing in: a refused code, a cancelled sign-in and a late one leave no file" {
     provide { World, Stage.At(NOON), dashboard.LogFolder.OnDisk(LOGS), dashboard.Panel.OnDisk("/static/management.html") } { staged() { d, k =>
         let start = "/v8/management/oauth/auth-url?provider=codex&is_webui=true"

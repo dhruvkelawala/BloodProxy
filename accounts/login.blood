@@ -37,6 +37,8 @@ pub struct Login {
     pub redirect: str
     pub port: u32
     pub state: str
+    /// The proxy to use for the whole sign-in, and to save on the account, or empty.
+    pub proxy: str = ""
     priv verifier: str
 }
 
@@ -47,18 +49,19 @@ priv fn random_text(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno
 pub fn challenge_of(verifier: str) -> str { std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad) }
 
 /// Starts a sign-in. `port` replaces Antigravity's usual callback port; the other two providers accept
-/// only their own.
-pub fn Login.begin(p: Provider, port: u32 = 0, console: bool = true) -> Login needs { std.sys.Random } fails { std.os.Errno } {
+/// only their own. `proxy`, when given, is used for every request of the sign-in and saved on the account.
+pub fn Login.begin(p: Provider, port: u32 = 0, console: bool = true, proxy: str = "") -> Login needs { std.sys.Random } fails { std.os.Errno } {
     let verifier = random_text(96)?
     let state = if p is .Claude { random_text(32)? } else { std.enc.hex_str(std.sys.Random.bytes(16)?) }
     let challenge = challenge_of(verifier)
+    let via = proxy.bare()
     match p {
-        .Claude => Login { provider: p, url: claude.authorize_url(state, challenge, console), redirect: claude.REDIRECT, port: claude.PORT, state, verifier },
-        .Codex => Login { provider: p, url: codex.authorize_url(state, challenge), redirect: codex.REDIRECT, port: codex.PORT, state, verifier },
+        .Claude => Login { provider: p, url: claude.authorize_url(state, challenge, console), redirect: claude.REDIRECT, port: claude.PORT, state, proxy: via, verifier },
+        .Codex => Login { provider: p, url: codex.authorize_url(state, challenge), redirect: codex.REDIRECT, port: codex.PORT, state, proxy: via, verifier },
         .Antigravity => {
             let at = if port == 0 { google.PORT } else { port }
             let redirect = google.redirect(at)
-            Login { provider: p, url: google.authorize_url(state, challenge, redirect), redirect, port: at, state, verifier }
+            Login { provider: p, url: google.authorize_url(state, challenge, redirect), redirect, port: at, state, proxy: via, verifier }
         },
     }
 }
@@ -187,6 +190,7 @@ priv fn read_head(conn: std.os.Fd, deadline: i64) -> str needs { std.sys.Net, st
 }
 
 priv fn send(req: Request) -> Response needs { Wire } fails { LoginError } { Wire.send(req) catch { e => fail .Wire(e) } }
+priv fn through(move req: Request, proxy: str) -> Request { req.proxy = proxy.clone(); req }
 
 /// Trades the code for tokens and finds out whose they are. The account isn't saved yet: see
 /// `Folder.save_login`.
@@ -205,7 +209,7 @@ priv fn safe_word(s: str) -> str {
 }
 
 priv fn Login.finish_claude(l: Login, c: Callback) -> Account needs { Wire, std.sys.Clock } fails { LoginError } {
-    let r = send(claude.exchange(c.code, l.state, l.verifier))?
+    let r = send(through(claude.exchange(c.code, l.state, l.verifier), l.proxy))?
     if r.status != 200 { fail .Refused { status: r.status } }
     let now = now_ms()
     let .Some(value) = claude.read_tokens(r.body, "", now) else { fail .BadAnswer }
@@ -214,14 +218,15 @@ priv fn Login.finish_claude(l: Login, c: Callback) -> Account needs { Wire, std.
     put_text(mut doc, "id_token", "")
     claude.apply(mut doc, value, now)
     // The profile knows the plan. Without it the token answer has to do.
-    let said: Option<Response> = try { .Some(Wire.send(claude.profile(field(value, "access_token")))?) } catch { WireError.NotSent | WireError.Unknown => .None }
+    let said: Option<Response> = try { .Some(Wire.send(through(claude.profile(field(value, "access_token")), l.proxy))?) } catch { WireError.NotSent | WireError.Unknown => .None }
     if said is .Some(p) { let _ = claude.apply_profile(mut doc, p) }
     if field(doc, "email") == "" { fail .NoIdentity }
+    put_known(mut doc, "proxy_url", l.proxy)
     Account { id: claude.file_name(field(doc, "email"), field(doc, "organization_uuid"), field(doc, "account_uuid")), provider: .Claude, doc }
 }
 
 priv fn Login.finish_codex(l: Login, c: Callback) -> Account needs { Wire, std.sys.Clock } fails { LoginError } {
-    let r = send(codex.exchange(c.code, l.verifier))?
+    let r = send(through(codex.exchange(c.code, l.verifier), l.proxy))?
     if r.status != 200 { fail .Refused { status: r.status } }
     let now = now_ms()
     let .Some(value) = codex.read_tokens(r.body, now) else { fail .BadAnswer }
@@ -229,6 +234,7 @@ priv fn Login.finish_codex(l: Login, c: Callback) -> Account needs { Wire, std.s
     let doc = empty_doc()
     put_text(mut doc, "account_id", "")
     codex.apply(mut doc, value, now)
+    put_known(mut doc, "proxy_url", l.proxy)
     let account = field(value, "account_id")
     Account { id: codex.file_name(field(doc, "email"), field(doc, "plan_type"), if account == "" { "" } else { short_hash(account) }), provider: .Codex, doc }
 }
@@ -241,19 +247,19 @@ priv fn google_tokens(req: Request) -> std.json.Value needs { Wire, std.sys.Cloc
 }
 
 priv fn Login.finish_google(l: Login, c: Callback) -> Account needs { Wire, std.sys.Clock } fails { LoginError } {
-    let value = google_tokens(google.exchange(c.code, l.redirect, l.verifier))?
+    let value = google_tokens(through(google.exchange(c.code, l.redirect, l.verifier), l.proxy))?
     let refresh = field(value, "refresh_token")
     if refresh == "" { fail .BadAnswer }
     if !google.has_scopes(field_raw(value, "scope")) {
-        let more = google_tokens(google.refresh(refresh, true))?
+        let more = google_tokens(through(google.refresh(refresh, true), l.proxy))?
         for k in ["refresh_token", "scope"] { if field(more, k) == "" { put_text(mut more, k, field_raw(value, k)) } }
         value = more
     }
     let access = field(value, "access_token")
-    let who = send(google.userinfo(access))?
+    let who = send(through(google.userinfo(access), l.proxy))?
     if !who.ok() { fail .Refused { status: who.status } }
     let .Some((email, subject)) = google.read_userinfo(who) else { fail .NoIdentity }
-    let project = find_project(access, true, true) catch { e => fail .Project(e) }
+    let project = find_project(access, true, true, l.proxy) catch { e => fail .Project(e) }
     let doc = empty_doc()
     google.apply(mut doc, value)
     drop_key(mut doc, "last_refresh")
@@ -268,6 +274,7 @@ priv fn Login.finish_google(l: Login, c: Callback) -> Account needs { Wire, std.
     put_text(mut doc, "region", project.place)
     let binding = google.binding(subject)
     put_text(mut doc, BINDING, binding)
+    put_known(mut doc, "proxy_url", l.proxy)
     Account { id: "antigravity-$binding.json", provider: .Antigravity, doc }
 }
 
@@ -436,7 +443,8 @@ priv fn Folder.same_google_account(f: Folder, found: Scan, a: Account) -> Option
         if its == "" {
             let token = x.outer_token()
             if token == "" || std.text.eq_ignore_ascii_case(x.id, a.id) { fail .Ambiguous(x.id.clone()) }
-            let r = send(google.userinfo(token).by_way_of(x.doc))?
+            let via = own_proxy(a.doc)
+            let r = send(through(google.userinfo(token), if via != "" { via } else { own_proxy(x.doc) }))?
             let .Some((_, subject)) = google.read_userinfo(r) else { fail .Ambiguous(x.id.clone()) }
             if google.binding(subject) != mark { fail .Ambiguous(x.id.clone()) }
         }

@@ -56,6 +56,39 @@ test "what a Claude file holds is what Go would have written" {
     }
 }
 
+test "a sign-in with its own proxy sends every request through it and saves it" {
+    let proxy = "http://alice:secretpass@127.0.0.1:9"
+    for p in [accounts.Provider.Claude, accounts.Provider.Codex, accounts.Provider.Antigravity] {
+        provide { std.sys.MemFs, std.sys.Random.Live, accounts.fakes.Control.Fake(accounts.fakes.Provider { scope: "" }), accounts.fakes.Wired, accounts.keeper_tests.Dial.At(NOON), accounts.keeper_tests.Dialled, accounts.Power.Always } {
+            let l = accounts.Login.begin(p, 0, true, proxy)?
+            let fresh = l.finish(accounts.Callback { code: "the-code", state: l.state.clone() })?
+            let ways = accounts.fakes.Control.look().ways
+            let min_calls: u64 = match p { .Claude => 2, .Codex => 1, .Antigravity => 4 }
+            assert ways.len() >= min_calls && !ways.any({ w => w != proxy })
+            let saved = accounts.Folder.at(DIR).save_login(fresh)?.account
+            assert accounts.field(saved.doc, "proxy_url") == proxy
+            // Re-signing in without a proxy keeps it; with another proxy replaces it.
+            let same = accounts.Folder.at(DIR).save_login(sign_in(p)?)?.account
+            assert accounts.field(same.doc, "proxy_url") == proxy
+            let next_proxy = "socks5://127.0.0.1:1080"
+            let l2 = accounts.Login.begin(p, 0, true, next_proxy)?
+            let moved = accounts.Folder.at(DIR).save_login(l2.finish(accounts.Callback { code: "the-code", state: l2.state.clone() })?)?.account
+            assert accounts.field(moved.doc, "proxy_url") == next_proxy
+        }
+    }
+    // Even matching an old Antigravity file goes through the sign-in's proxy.
+    provide { std.sys.MemFs, std.sys.Random.Live, accounts.fakes.Control.Fake(accounts.fakes.Provider {}), accounts.fakes.Wired, accounts.keeper_tests.Dial.At(NOON), accounts.keeper_tests.Dialled } {
+        std.sys.Fs.make_dir_all(DIR)?
+        std.sys.write_text("$DIR/antigravity-me@example.com.json", accounts.fakes.file(.Antigravity, "old", "2020-01-01T00:00:00Z"))?
+        let l = accounts.Login.begin(.Antigravity, 0, true, proxy)?
+        let fresh = l.finish(accounts.Callback { code: "the-code", state: l.state.clone() })?
+        let saved = accounts.Folder.at(DIR).save_login(fresh)?.account
+        assert saved.id == "antigravity-me@example.com.json" && accounts.field(saved.doc, "proxy_url") == proxy
+        let ways = accounts.fakes.Control.look().ways
+        assert ways.len() >= 4 && !ways.any({ w => w != proxy })
+    }
+}
+
 test "a damaged file in the way is left alone and the sign-in goes beside it" {
     provide { std.sys.MemFs, std.sys.Random.Live, accounts.fakes.Control.Fake(accounts.fakes.Provider {}), accounts.fakes.Wired, accounts.keeper_tests.Dial.At(NOON), accounts.keeper_tests.Dialled } {
         std.sys.Fs.make_dir_all(DIR)?
