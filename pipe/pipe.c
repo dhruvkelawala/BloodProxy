@@ -387,15 +387,32 @@ static bool hung_up(int fd, bool *bytes) {
 // Returns when the variable is already set, or on a system where this isn't written.
 void bp_threads(uint32_t n) {
     if (getenv("BLOOD_THREADS")) return;
-#ifdef __APPLE__
-    char text[16], path[4096];
-    uint32_t size = sizeof path;
+    char text[16], path[4096], **argv = NULL;
     snprintf(text, sizeof text, "%u", n);
-    if (_NSGetExecutablePath(path, &size) || setenv("BLOOD_THREADS", text, 1)) return;
-    execv(path, *_NSGetArgv());
-#else
-    (void)n;
+#ifdef __APPLE__
+    uint32_t size = sizeof path;
+    if (_NSGetExecutablePath(path, &size)) return;
+    argv = *_NSGetArgv();
+#elif defined(__linux__)
+    // glibc tells a library neither, but the kernel does.
+    static char words[65536], *list[1024];
+    ssize_t len = readlink("/proc/self/exe", path, sizeof path - 1), got;
+    int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+    size_t used = 0, count = 0;
+    if (fd < 0) return;
+    while (used < sizeof words - 1 && (got = read(fd, words + used, sizeof words - 1 - used)) > 0) used += (size_t)got;
+    close(fd);
+    // An argument that isn't there whole is worse than too few threads.
+    if (len <= 0 || (size_t)len >= sizeof path - 1 || used == 0 || used >= sizeof words - 1) return;
+    path[len] = 0;
+    for (size_t at = 0; at < used; at += strlen(words + at) + 1) {
+        if (count >= sizeof list / sizeof *list - 1) return;
+        list[count++] = words + at;
+    }
+    argv = list;
 #endif
+    if (!argv || setenv("BLOOD_THREADS", text, 1)) return;
+    execv(path, argv);
 }
 
 // 1 when `fd` has bytes, a new connection or an end to report; 0 when `wait_ms` passed first.

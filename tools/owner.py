@@ -3,7 +3,7 @@
 from the dashboard. It needs only the binary. Everything is on 127.0.0.1 in folders of its own, and no
 provider is asked anything.
 """
-import concurrent.futures, contextlib, gzip, http.client, http.server, json, os, pathlib, signal, socket, subprocess, sys, tempfile, threading, time
+import concurrent.futures, contextlib, gzip, http.client, http.server, json, os, pathlib, re, signal, socket, subprocess, sys, tempfile, threading, time
 
 BIN = pathlib.Path(__file__).resolve().parent.parent / "build/blood-cliproxy"
 HANDS_OFF = (8317, 8318, 18317)
@@ -101,6 +101,14 @@ def read_only():
         ids = {json.loads(p.call("GET", "/v8/management/server/server-id")[1])["server-id"] for _ in range(2)}
         check("a read-only config is left as it is", p.file.read_text() == p.text and p.file.stat().st_mode & 0o777 == 0o444 and p.proc.poll() is None)
         check("and the proxy has one id all the same", len(ids) == 1 and len(ids.pop()) == 36)
+
+
+def many_at_once():
+    """Each worker is busy with one answer until it ends, so a proxy with a few of them makes everybody wait.
+    A system that gives a program one thread per processor, as Linux does, mustn't decide how many there are."""
+    with proxy() as p:
+        n = re.search(r"(\d+) workers", p.log())
+        check("there are workers enough for a hundred streams, however few processors there are", n and int(n[1]) >= 100, p.log()[:300])
 
 
 def links():
@@ -445,7 +453,7 @@ def signing_in_here():
             check("a pasted address is taken, and a wrong one asked for again", "That isn't the address" in out and "can't be reached" in err and "the-code" not in out + err, (out, err))
 
 
-SCENES = [command_line, signing_in_here, example_keys, callers_behind_a_proxy, google_lists, long_bodies, wrapped_bodies, redirects, encodings, edited_while_starting, read_only, links, saved_and_put_back, unusable, broken_and_edited, put_back_at_once, config_in_chunks, odd_account_files, nobody_reads_the_log, no_keys, saved_with_a_warning, told_twice]
+SCENES = [command_line, signing_in_here, example_keys, callers_behind_a_proxy, google_lists, long_bodies, wrapped_bodies, redirects, encodings, edited_while_starting, many_at_once, read_only, links, saved_and_put_back, unusable, broken_and_edited, put_back_at_once, config_in_chunks, odd_account_files, nobody_reads_the_log, no_keys, saved_with_a_warning, told_twice]
 
 if __name__ == "__main__":
     wanted = [f for f in SCENES if len(sys.argv) < 2 or f.__name__ in sys.argv[1:]]
