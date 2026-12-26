@@ -380,3 +380,89 @@ test "a Content-Encoding that changes nothing is known as one" {
     let body = std.bytes.of_str("{\"a\":1}")
     for e in ["", " ", "identity", " Identity "] { match gateway.unpack(body, e, 0) { .Ok(b) => assert b == body, .Err(_) => assert false } }
 }
+
+priv fn roll(mut s: u64) -> u64 { s = s ^ (s << 13); s = s ^ (s >> 7); s = s ^ (s << 17); s }
+
+/// Names a session can be given by, at the top of a body or a step below it, and what holds a conversation.
+const NAMING: [str; 22] = ["session_id", "sessionId", "thread_id", "conversation_id", "chat_id", "prompt_cache_key", "task_id", "parent_id", "parent_session_id",
+    "cachedContent", "user", "user_id", "agent_id", "parent_agent_id", "cascade_id", "root_cascade_id", "forked_from_id", "id", "previous_message_id", "conversation", "contents", "model"]
+const HOLDERS: [str; 8] = ["metadata", "labels", "extra_body", "request", "thread", "conversation", "forkSource", "other"]
+const CONVERSATION: [str; 5] = ["messages", "tools", "system", "input", "instructions"]
+
+priv fn some_value(mut s: u64) -> str {
+    match roll(mut s) % 6 {
+        0 => "\"s-${roll(mut s) % 5}\"",
+        1 => "\"\"",
+        2 => "${roll(mut s) % 9}",
+        3 => "null",
+        4 => "\"{\\\"session_id\\\":\\\"11111111-2222-4333-8444-55555555555${roll(mut s) % 3}\\\",\\\"device_id\\\":\\\"d\\\"}\"",
+        _ => "\"user_x_account__session_11111111-2222-4333-8444-55555555555${roll(mut s) % 3}\"",
+    }
+}
+priv fn some_object(mut s: u64, depth: u64) -> str {
+    let out: str = "{"
+    let n = roll(mut s) % 5
+    for i in 0..n {
+        if i > 0 { out.push(",") }
+        out.push("\"${NAMING[roll(mut s) % 22]}\":")
+        out.push(if depth < 2 && roll(mut s) % 4 == 0 { some_object(mut s, depth + 1) } else { some_value(mut s) })
+    }
+    out.push("}")
+    out
+}
+/// A request with names for its session all over it, also inside the conversation, where they mean nothing.
+priv fn some_request(mut s: u64) -> str {
+    let out: str = "{"
+    let n = 1 + roll(mut s) % 9
+    for i in 0..n {
+        if i > 0 { out.push(if roll(mut s) % 5 == 0 { " ,\n" } else { "," }) }
+        let kind = roll(mut s) % 10
+        if kind < 3 { out.push("\"${NAMING[roll(mut s) % 22]}\":${some_value(mut s)}") }
+        else if kind < 6 { out.push("\"${HOLDERS[roll(mut s) % 8]}\":${if roll(mut s) % 5 == 0 { some_value(mut s) } else { some_object(mut s, 0) }}") }
+        else if kind < 9 { out.push("\"${CONVERSATION[roll(mut s) % 5]}\":${if roll(mut s) % 3 == 0 { some_object(mut s, 0) } else { "[${some_object(mut s, 0)},{\"role\":\"user\",\"content\":\"hello ${roll(mut s) % 4}\"}]" }}") }
+        else { out.push("\"mess\\u0061ges\":[${some_object(mut s, 0)}]") }
+    }
+    out.push("}")
+    out
+}
+
+priv fn cut(text: str) -> str { match gateway.without_bulk(text, upstream.build_index(text)) { .Some(b) => upstream.text_of(b), .None => "none" } }
+/// As `Router.thread_owner` reads it.
+priv fn thread_named(t: [u8]) -> str { router.json.text(t, router.json.get(t, router.json.parse(t), "thread.previous_message_id")) }
+
+test "a body without its conversation keeps every other member as it was written" {
+    assert cut("{\"model\":\"m\",\"messages\":[1],\"stream\":true}") == "{\"model\":\"m\",\"stream\":true}"
+    assert cut(" { \"messages\" : [ {\"session_id\":\"x\"} ] , \"a\" : { \"b\" : [1, 2] } ,\"tools\":[],\"system\":\"s\",\"input\":1,\"instructions\":\"\",\"a\":null } ") == "{\"a\":{ \"b\" : [1, 2] },\"a\":null}"
+    assert cut("{\"messages\":[]}") == "{}" && cut("{}") == "{}"
+    // Spelt with an escape it is kept, and so is a member of anything but the body itself.
+    assert cut("{\"mess\\u0061ges\":[1],\"x\":{\"messages\":[2]}}") == "{\"mess\\u0061ges\":[1],\"x\":{\"messages\":[2]}}"
+    for odd in ["", "[1]", "\"messages\"", "{\"messages\":[1]", "{\"messages\":[1],}", "{\"a\":1} x", "null"] { assert cut(odd) == "none" }
+}
+
+/// The router is given a body without its conversation when that body names a session. It has to find the same
+/// session there as in the whole body, and the same thread, or the request would go to another account.
+test "the router finds the same session in a body without its conversation" {
+    let seed: u64 = 0x94D0_49BB_1331_11EB
+    let (named, unnamed): (u64, u64) = (0, 0)
+    for round in 0..4_000u64 {
+        let text = some_request(mut seed)
+        let whole = std.bytes.of_str(text)
+        let .Some(less) = gateway.without_bulk(whole, upstream.build_index(whole)) else { assert false; return }
+        let format: str = match round % 4 { 0 => "claude", 1 => "openai", 2 => "openai-response", _ => "codex" }
+        let headers: Vec<router.text.Header> = if round % 7 == 0 { [router.text.Header { name: "X-Claude-Code-Session-Id", value: "11111111-2222-4333-8444-555555555555" }] } else { [] }
+        let a = router.session.Request { headers: headers.clone(), body: whole.clone(), format: format.clone(), caller_scope: "scope" }
+        let b = router.session.Request { headers, body: less.clone(), format, caller_scope: "scope" }
+        let (na, nb) = (router.session.names(a), router.session.names(b))
+        // Whatever the smaller body names, the whole one names, and the other way about.
+        assert na.id == nb.id && na.fallback == nb.fallback && na.aliases == nb.aliases && na.fork == nb.fork
+        match (router.session.explicit(a), router.session.explicit(b)) {
+            (.Some(x), .Some(y)) => assert x.id == y.id && x.parent == y.parent && x.root == y.root && x.aliases == y.aliases && x.agent == y.agent && x.client == y.client && x.fork == y.fork && x.subagent == y.subagent,
+            (.None, .None) => {},
+            _ => assert false,
+        }
+        assert router.session.says_anything(a) == router.session.says_anything(b)
+        assert thread_named(whole) == thread_named(less)
+        if nb.id == "" { unnamed += 1 } else { named += 1 }
+    }
+    assert named > 500 && unnamed > 500
+}

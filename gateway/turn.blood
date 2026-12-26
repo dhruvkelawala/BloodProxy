@@ -64,6 +64,50 @@ priv fn left() -> Tried { Tried { left: true } }
 /// The names of the images only OpenAI's image endpoints take.
 priv fn is_image_model(model: str) -> bool { let m = std.text.lower(router.model.base(model)); m.starts_with("gpt-image-") }
 
+/// The members of a request that hold its conversation, which is nearly all of it.
+const BULK: [str; 5] = ["messages", "tools", "system", "input", "instructions"]
+
+/// A shorter body costs the router less to read whole than it costs to cut down: 64 small requests at once ran
+/// 3% more instructions when theirs were cut too.
+const WORTH_CUTTING: u64 = 8_192
+
+/// A request's body without its conversation: every other member of it, in order, as it was written. Nothing when
+/// the body isn't a sound JSON object.
+pub fn without_bulk(body: [u8], index: upstream.Index) -> Option<Vec<u8>> {
+    if !index.valid { return .None }
+    let b = index.view(body)
+    if !b.is_object() { return .None }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    for m in b.members() {
+        // A key spelt with an escape stays, whatever it spells: keeping too much costs time and nothing else.
+        if BULK.any({ k => m.key.eq(k) }) { continue }
+        if out.len() > 1 { out.push_byte(',') }
+        out.push_byte('"')
+        out.push_bytes(m.key)
+        out.push_str("\":")
+        out.push_bytes(m.value.raw)
+    }
+    out.push_byte('}')
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// What the router is told of a request. It reads a body for three things: the session the request names, which
+/// is never in the conversation; the conversation itself, to recognise a session that names none; and Google's
+/// signatures. So a request that names its session and can't go to Antigravity is passed on without its
+/// conversation, which the router would only have copied and stepped over.
+priv fn for_router(job: Job, providers: Vec<str>) -> router.session.Request {
+    let q = router.session.Request { headers: gateway.seam.to_router(job.headers), body: [], format: job.format(), caller_scope: job.scope.clone() }
+    if job.body.len() >= WORTH_CUTTING && !providers.contains("antigravity") {
+        if without_bulk(job.body, job.index) is .Some(less) {
+            q.body = move less
+            if router.session.names(q).id != "" { return q }
+        }
+    }
+    q.body = job.body.clone()
+    q
+}
+
 /// Serves a request for a model to its end.
 pub fn serve_turn(job: Job, mut out: Out, k: accounts.Keeper, mut note: Note) needs { Around } {
     let plan = Desk.plan()
@@ -81,7 +125,7 @@ pub fn serve_turn(job: Job, mut out: Out, k: accounts.Keeper, mut note: Note) ne
         return write_refusal(job, mut out, plan, router.refusal.Refusal { kind: .Provider, failure: router.failure.Failure { status: 400, text: why, sent: false } }, mut note)
     }
     let ask = router.Ask {
-        request: router.session.Request { headers: gateway.seam.to_router(job.headers), body: job.body.clone(), format: job.format(), caller_scope: job.scope.clone() },
+        request: for_router(job, providers),
         model: job.model.clone(), providers, count: job.kind is .Count | .GeminiCount, stream: job.stream, compact: job.kind is .Compact, by_main: job.by_main(), profile: gateway.seam.profile(job.binding, Desk.stale(job.binding)),
     }
     let (run, step) = Desk.begin(ask, gateway.seam.now_ns())
