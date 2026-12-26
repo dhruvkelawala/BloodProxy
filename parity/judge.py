@@ -348,6 +348,16 @@ def far_off_codex_reset(p):
     account = json.loads(page["body"])["files"][0]
     dates = [account["next_retry_after"], *(c["retry_at"] for c in account["cooldowns"])]
     return [{"status": [status, page["status"], [date[:10] for date in dates]]}]
+@scene(logins=(("codex-a", "codex"),))
+def codex_quota_headers_on_the_dashboard(p):
+    headers = {"x-codex-primary-used-percent": "100", "x-codex-primary-window-minutes": "300", "x-codex-primary-reset-after-seconds": "3600",
+               "x-codex-secondary-used-percent": "41", "x-codex-plan-type": "pro", "x-codex-turn-state": "unrelated", "anthropic-ratelimit-unified-status": "rejected"}
+    p.world.push(CODEX, ("status", 429, {"error": {"type": "usage_limit_reached", "message": "spent", "resets_in_seconds": 3600}}, headers))
+    out = codex(p)
+    saw(out["status"] == 429, "a Codex usage limit")
+    account = json.loads(p.call("GET", "/v8/management/credentials", headers=ADMIN)["body"])["files"][0]
+    return [out, {"body": json.dumps([account["quota"], account.get("model_quotas", {})]).encode()}]
+@scene(logins=(("codex-a", "codex"),))
 def codex_search_failure_leaves_responses_alone(p):
     def search(): return p.call("POST", "/v1/alpha/search", {"model": "gpt-6.1-sol", "query": "example"})
     out = [codex(p), search(), codex(p), search()]

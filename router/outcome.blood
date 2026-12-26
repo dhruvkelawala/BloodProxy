@@ -22,7 +22,7 @@ pub struct Outcome {
     pub whole: bool = false
     /// The number the attempt got when it started; 0 when unknown.
     pub seq: u64 = 0
-    /// Claude's rate-limit headers, when one of them says "rejected".
+    /// The provider's quota headers on this refusal.
     pub signals: Vec<router.text.Header> = []
     /// The request went out with the main one of the account's two sign-ins.
     pub main: bool = false
@@ -153,7 +153,7 @@ fn refuses_token(f: router.fault.Fault) -> bool {
 }
 
 /// Applies an outcome. False when it came too late to count. `clock` is the last attempt number given out.
-pub fn Account.record_outcome(mut a: Account, o: Outcome, p: Policy, clock: u64, now: i64) -> bool {
+pub fn Account.record_outcome(mut a: Account, move o: Outcome, p: Policy, clock: u64, now: i64) -> bool {
     let model = router.model.base(o.model)
     let at = a.find(model)
     let before: Option<Model> = match at { .Some(i) => .Some(a.models[i].clone()), .None => .None }
@@ -161,8 +161,16 @@ pub fn Account.record_outcome(mut a: Account, o: Outcome, p: Policy, clock: u64,
     let was_out = a.signed_out()
     let updated = match before { .Some(m) => m.updated, .None => 0 }
     if o.fault is .Some(f) {
+        // Codex's headers describe this account and the model asked for. A cooldown may cover
+        // other models too, but the dashboard mustn't show these values as observations of them.
+        let observed = if !o.signals.is_empty() && a.runs_on() == "codex" { std.mem.take(mut o.signals) } else { [] }
         if !a.off() {
             if model != "" { if !f.harmless() { fail_model(mut a, model, o, f, p, clock, was_out, now) } } else if !was_out { fail_account(mut a, o, f, p, clock, now) }
+            if f.status == 429 && !observed.is_empty() {
+                if a.find(model) is .Some(i) { a.models[i].quota.signals = observed.clone(); a.models[i].quota.observed_at = now }
+                a.quota.signals = observed
+                a.quota.observed_at = now
+            }
         }
         if f.code == router.fault.GRANT_GONE && a.runs_on() == "antigravity" && a.can_refresh {
             a.sign_in = true

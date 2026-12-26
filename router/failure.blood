@@ -197,21 +197,45 @@ priv fn fast_credits(body: str) -> bool {
     m.contains("fast request rejected") || (m.contains("fast") && (m.contains("usage credits") || m.contains("credits are required")))
 }
 
-/// Claude's `anthropic-ratelimit-unified-*` lines and its `Retry-After`, sorted, when one says "rejected".
+/// Codex names extra limits between the prefix and the measurement.
+priv fn codex_signal(name: str) -> bool {
+    if name.starts_with("x-ratelimit-") { return true }
+    if !name.starts_with("x-codex-") { return false }
+    if name == "x-codex-active-limit" || name == "x-codex-plan-type" || name.starts_with("x-codex-credits-") { return true }
+    ["-allowed", "-limit-reached", "-limit-name", "-used-percent", "-window-minutes", "-reset-after-seconds", "-reset-at", "-over-secondary-limit-percent"].any({ marker => name.contains(marker) })
+}
+
+/// Keep the account's limits ahead of additional ones when there are too many to show.
+priv fn rank(name: str) -> u8 {
+    let n = std.text.lower(name)
+    if n == "retry-after" { return 0 }
+    if n == "x-codex-plan-type" || n == "x-codex-active-limit" || n.starts_with("x-codex-credits-") { return 1 }
+    if n == "x-codex-allowed" || n == "x-codex-limit-reached" || n.starts_with("x-codex-primary-") || n.starts_with("x-codex-secondary-") { return 2 }
+    if n.starts_with("x-codex-code-review-") { return 3 }
+    if n.starts_with("x-codex-additional-") { return 5 }
+    if n.starts_with("x-codex-") { 4 } else { 6 }
+}
+
+/// The quota headers on a refusal. Claude's count only when a window says "rejected".
 pub fn rejected_signals(provider: str, headers: [router.text.Header]) -> Vec<router.text.Header> {
     let out: Vec<router.text.Header> = []
-    if router.text.key(provider) != "claude" { return out }
+    let on = router.text.key(provider)
+    if on != "claude" && on != "codex" { return out }
     for h in headers {
         let name = router.text.canonical(router.text.trim(h.name))
         let low = std.text.lower(name)
         let v = router.text.trim(h.value)
-        if low != "retry-after" && !low.starts_with("anthropic-ratelimit-unified-") { continue }
+        if low != "retry-after" && !(if on == "codex" { codex_signal(low) } else { low.starts_with("anthropic-ratelimit-unified-") }) { continue }
         if v == "" || v.len() > 512 || std.bytes.of_str(v).find_index({ c => c < 0x20 || c == 0x7f }) is .Some(_) { continue }
         if out.find_index({ x => x.name == name }) is .Some(i) { out[i].value = v } else { out.push(router.text.Header { name, value: v }) }
     }
-    let hit = out.find_index({ x => std.text.lower(x.value) == "rejected" && (x.name == "Anthropic-Ratelimit-Unified-Status" || window(x.name) != "") }) is .Some(_)
-    if !hit { return [] }
-    out.sort_by({ a, b => a.name.cmp(b.name) })
+    if on == "claude" {
+        let hit = out.find_index({ x => std.text.lower(x.value) == "rejected" && (x.name == "Anthropic-Ratelimit-Unified-Status" || window(x.name) != "") }) is .Some(_)
+        if !hit { return [] }
+        out.sort_by({ a, b => a.name.cmp(b.name) })
+    } else {
+        out.sort_by({ a, b => let x = rank(a.name); let y = rank(b.name); if x == y { a.name.cmp(b.name) } else { x.cmp(y) } })
+    }
     out.truncate(64)
     out
 }
