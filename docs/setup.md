@@ -19,7 +19,7 @@ blood build gateway.main -o build/blood-cliproxy
 build/blood-cliproxy --config "$config" --check
 ```
 
-Building requires [Blood](https://github.com/anomalyco/blood) 0.0.21 plus a C toolchain and libcurl development files (Xcode Command Line Tools on macOS; `clang` and `libcurl4-openssl-dev` on Ubuntu or Debian).
+Building requires [Blood](https://github.com/anomalyco/blood) 0.0.21 plus a C toolchain and libcurl development files (Xcode Command Line Tools on macOS; `clang`, `libcurl4-openssl-dev` and `zlib1g-dev` on Ubuntu or Debian).
 
 ## Keep the accounts separate
 

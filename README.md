@@ -40,7 +40,7 @@ Raw numbers, machine specs and commands are in [docs/bench/results.json](docs/be
 
 ### Build from source
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.21 plus a C compiler and libcurl headers (Xcode Command Line Tools on macOS; `clang` and `libcurl4-openssl-dev` on Ubuntu or Debian). On macOS, `brew install curl` is also recommended because it halves large-request CPU cost and brings libcurl 8.10+ for faster dead-connection checks.
+You need [Blood](https://github.com/anomalyco/blood) 0.0.21 plus a C compiler and the headers of libcurl and zlib (Xcode Command Line Tools on macOS; `clang`, `libcurl4-openssl-dev` and `zlib1g-dev` on Ubuntu or Debian). On macOS, `brew install curl` is also recommended because it halves large-request CPU cost and brings libcurl 8.10+ for faster dead-connection checks.
 
 Install Blood 0.0.21 if you do not already have it:
 

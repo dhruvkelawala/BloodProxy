@@ -22,7 +22,7 @@ Follow every rule below before running any command:
 
 Prerequisites:
 - **macOS (Apple Silicon):** Xcode Command Line Tools (`xcode-select --install`). Optional but strongly recommended: `brew install curl` (halves large-request CPU cost and brings libcurl 8.10+ for faster dead-connection detection).
-- **Linux (x86_64 or arm64):** `clang`, `libcurl4-openssl-dev`, `openssl`, `curl`, `git`.
+- **Linux (x86_64 or arm64):** `clang`, `libcurl4-openssl-dev`, `zlib1g-dev`, `openssl`, `curl`, `git`.
 
 Install Blood 0.0.21 if `blood --version` is missing or not `0.0.21`:
 
