@@ -304,6 +304,17 @@ def long_bodies():
         check(f"{len(packed)} bytes that unpack to 800 MB are refused", got[0] == 400 and memory(p) - before < 450, (got, before, memory(p)))
 
 
+def quiet_after_a_rush():
+    """glibc keeps what each thread has freed. The proxy has it give that back once nobody asks for anything."""
+    if sys.platform != "linux": return
+    with proxy() as p:
+        body = json.dumps({"model": "claude-opus-5-6", "max_tokens": 9, "messages": [{"role": "user", "content": 'a "word"\n' * 9} for _ in range(20_000)]}).encode()
+        ask = lambda _: p.call("POST", "/v1/messages", body, {"authorization": "Bearer client-key", "content-type": "application/json"})[0]
+        with concurrent.futures.ThreadPoolExecutor(60) as pool: list(pool.map(ask, range(180)))
+        most = memory(p)
+        check("memory goes back once it's quiet after a rush", until(lambda: memory(p) < most / 2, 10), (most, memory(p)))
+
+
 def wrapped_bodies():
     """Chunks that are all wrapping, and long bodies for pages that take none, don't fill the memory."""
     with proxy() as p:
@@ -453,7 +464,7 @@ def signing_in_here():
             check("a pasted address is taken, and a wrong one asked for again", "That isn't the address" in out and "can't be reached" in err and "the-code" not in out + err, (out, err))
 
 
-SCENES = [command_line, signing_in_here, example_keys, callers_behind_a_proxy, google_lists, long_bodies, wrapped_bodies, redirects, encodings, edited_while_starting, many_at_once, read_only, links, saved_and_put_back, unusable, broken_and_edited, put_back_at_once, config_in_chunks, odd_account_files, nobody_reads_the_log, no_keys, saved_with_a_warning, told_twice]
+SCENES = [command_line, signing_in_here, example_keys, callers_behind_a_proxy, google_lists, long_bodies, quiet_after_a_rush, wrapped_bodies, redirects, encodings, edited_while_starting, many_at_once, read_only, links, saved_and_put_back, unusable, broken_and_edited, put_back_at_once, config_in_chunks, odd_account_files, nobody_reads_the_log, no_keys, saved_with_a_warning, told_twice]
 
 if __name__ == "__main__":
     wanted = [f for f in SCENES if len(sys.argv) < 2 or f.__name__ in sys.argv[1:]]

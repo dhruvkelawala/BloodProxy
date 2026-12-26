@@ -27,6 +27,9 @@
 #include <crt_externs.h>
 #include <mach-o/dyld.h>
 #endif
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 #define HIGH_WATER (256u * 1024u)
 
@@ -85,8 +88,26 @@ static void keep_idle(CURLM *m, char *key) {
     free(old_key);
 }
 
-// Closes connections nobody has used for a while. Call it now and then.
+// When the last request came in, by `clock_s`.
+static _Atomic time_t last_in;
+#define QUIET_SECONDS 3
+
+// Gives memory back once nobody has asked for anything for a moment. glibc keeps what each thread has freed, and
+// after 150 long requests at once that was hundreds of megabytes for good. Its settings for giving it back at once
+// cost every long request 40% more processor time.
+static void give_back(void) {
+#ifdef __GLIBC__
+    static time_t done;   // only `bp_tidy`'s one caller comes here
+    time_t at = atomic_load(&last_in);
+    if (at == done || clock_s() - at < QUIET_SECONDS) return;
+    done = at;
+    malloc_trim(0);
+#endif
+}
+
+// Closes connections nobody has used for a while, and gives memory back. Call it now and then, from one thread.
 void bp_tidy(void) {
+    give_back();
     for (;;) {
         CURLM *m = NULL; char *key = NULL; time_t now = clock_s();
         pthread_mutex_lock(&idle_lock);
@@ -569,7 +590,7 @@ int32_t bp_poll(const int32_t *fds, size_t n, uint8_t *out, size_t cap, uint32_t
 // Requests waiting for a worker, and whether answers under way have to end now.
 static atomic_int in_line;
 static atomic_bool over;
-void bp_in_line(int32_t more) { atomic_fetch_add(&in_line, more); }
+void bp_in_line(int32_t more) { atomic_fetch_add(&in_line, more); if (more > 0) atomic_store(&last_in, clock_s()); }
 void bp_end_all(void) { atomic_store(&over, true); }
 
 // How long a client may take nothing while others wait for the worker it holds.
