@@ -72,7 +72,7 @@ After three starts in a minute systemd blocks the next one. Fix the config, run 
 
 ### In a container
 
-Give it cores and not a share of time: `--cpuset-cpus 0-9`, say, and not `--cpus 10`. With a share, Linux freezes everything in the container for the rest of each tenth of a second in which the share is used up. In a test with 64 clients at once the slowest hundredth of the answers then began after 65 ms, and after 8 ms on ten cores of its own, with twice as many answers a second.
+Give it cores and not a share of time: with Docker `--cpuset-cpus 0-9`, say, and not `--cpus 10`. With a share, Linux freezes everything in the container for the rest of each tenth of a second in which the share is used up. In a test with 64 clients at once and a share worth ten cores, the slowest hundredth of the answers began after 66 ms. On ten cores of its own it was 9 ms, with 1.8 times as many answers a second.
 
 ### Test crash recovery
 
