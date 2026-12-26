@@ -152,11 +152,13 @@ priv fn dash(v: Visit, a: Address, who: str, d: dashboard.Dashboard, k: accounts
 /// bytes can take a gigabyte. No request is anywhere near this long.
 const UNPACKED: u64 = 134_217_728
 
-/// Unpacks a request's body as Go does. A body that says it's packed and isn't is taken as it is.
 /// Whether a `Content-Encoding` says anything that `unpack` acts on.
 pub fn packs(encoding: str) -> bool { let e = encoding.trim(); !(e == "" || std.text.eq_ignore_ascii_case(e, "identity")) }
 
-pub fn unpack(body: Vec<u8>, encoding: str, most: u64) -> Result<Vec<u8>, str> {
+@derive(Eq) pub enum UnpackError { TooLarge, Bad(str) }
+
+/// Bound each layer separately. A limit is final even for a body that looks like plain JSON.
+pub fn unpack(body: Vec<u8>, encoding: str, most: u64) -> Result<Vec<u8>, UnpackError> {
     let e = encoding.trim()
     if !packs(encoding) { return .Ok(body.clone()) }
     let room = if most > 0 { most } else { UNPACKED }
@@ -168,11 +170,15 @@ pub fn unpack(body: Vec<u8>, encoding: str, most: u64) -> Result<Vec<u8>, str> {
         let how = std.text.lower(parts[i].trim())
         let done: Result<Vec<u8>, str> = match how {
             "" | "identity" => continue,
-            "zstd" => match try std.compress.zstd.decompress(out, room) { .Ok(b) => .Ok(b.clone()), .Err(_) => .Err("failed to decode zstd request body") },
-            "gzip" | "x-gzip" => match try std.compress.gzip.decompress(out, room) { .Ok(b) => .Ok(b.clone()), .Err(_) => .Err("failed to decode gzip request body") },
+            "zstd" => match try std.compress.zstd.decompress(out, room) {
+                .Ok(b) => .Ok(b.clone()), .Err(.OutputTooLarge) => return .Err(.TooLarge), .Err(_) => .Err("failed to decode zstd request body"),
+            },
+            "gzip" | "x-gzip" => match try std.compress.gzip.decompress(out, room) {
+                .Ok(b) => .Ok(b.clone()), .Err(.OutputTooLarge) => return .Err(.TooLarge), .Err(_) => .Err("failed to decode gzip request body"),
+            },
             _ => .Err("unsupported request content encoding: $how"),
         }
-        match done { .Ok(b) => out = b.clone(), .Err(why) => return if upstream.is_json(body) { .Ok(body.clone()) } else { .Err(why.clone()) } }
+        match move done { .Ok(b) => out = move b, .Err(why) => return if upstream.is_json(body) { .Ok(body.clone()) } else { .Err(.Bad(why)) } }
     }
     .Ok(out)
 }
@@ -200,7 +206,13 @@ const TOO_DEEP: str = "Invalid request: the JSON nests more than 500 levels deep
 priv fn unpacked(mut job: Job, plan: Plan, mut out: Out) -> bool needs { ToClient, std.sys.Clock } {
     let packed = value_of(job.headers, "Content-Encoding")
     // What isn't packed would come back as it is, by way of two copies.
-    if packs(packed) { match unpack(job.body, packed, plan.max_body) { .Ok(b) => job.body = move b, .Err(why) => { out.refuse(400, "Invalid request: $why"); return false } } }
+    if packs(packed) {
+        match unpack(job.body, packed, plan.max_body) {
+            .Ok(b) => job.body = move b,
+            .Err(.TooLarge) => { out.refuse(413, "Invalid request: http: request body too large"); return false },
+            .Err(.Bad(why)) => { out.refuse(400, "Invalid request: $why"); return false },
+        }
+    }
     job.headers.retain({ h => !std.text.eq_ignore_ascii_case(h.0, "content-encoding") })
     true
 }

@@ -333,6 +333,13 @@ def across_families(p): return [p.call("POST", "/v1/messages", message(model="gp
 @scene()
 def model_lists(p): return [p.call("GET", "/v1/models", headers=KEY), p.call("GET", "/v1/models", headers=claude_code()), p.call("GET", "/v1/models?client_version=0.152.0", headers=codex_cli()), p.call("GET", "/v1/models/gpt-6.1-sol", headers=KEY),
                             p.call("GET", "/v1beta/models", headers=KEY), p.call("GET", "/v1beta/models/gemini-4-neon", headers=KEY)]
+@scene(swap=(("server:", "server:\n  max-request-body-bytes: 5000"),), only=("client",))
+def oversized_requests(p):
+    body = json.dumps(message(stream=False)).encode().ljust(6000)
+    return [p.call("POST", "/v1/messages", body, claude_code()),
+            p.call("POST", "/v1/messages", gzip.compress(body), {**claude_code(), "content-encoding": "gzip"})]
+
+
 @scene()
 def bad_requests(p): return [p.call("POST", "/v1/messages", b"{", claude_code()), p.call("POST", "/v1/messages", {"messages": []}, claude_code()), p.call("POST", "/v1/messages", message(model="no-such-model"), claude_code()), p.call("POST", "/v1/responses", b"nope", codex_cli()),
                              p.call("POST", "/v1/responses", response(model="no-such-model"), codex_cli()), p.call("POST", "/v1beta/models/nope:generateContent", GEMINI), p.call("POST", "/v1/chat/completions", {**CHAT, "model": "nope"})]

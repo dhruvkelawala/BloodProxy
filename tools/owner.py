@@ -420,7 +420,7 @@ def long_bodies():
         before = memory(p)
         packed = gzip.compress(gzip.compress(b" " * 800_000_000, 9), 9)
         got = p.call("POST", "/v1/messages", packed, {"authorization": "Bearer client-key", "content-type": "application/json", "content-encoding": "gzip, gzip"})
-        check(f"{len(packed)} bytes that unpack to 800 MB are refused", got[0] == 400 and memory(p) - before < 450, (got, before, memory(p)))
+        check(f"{len(packed)} bytes that unpack to 800 MB are refused", got[0] == 413 and memory(p) - before < 450, (got, before, memory(p)))
 
 
 def quiet_after_a_rush():
