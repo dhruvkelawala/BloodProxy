@@ -34,7 +34,7 @@ def old_config(r):
 
 
 def keys_and_bans(r):
-    # Go counts a missing key as a wrong one towards the lockout. Here only wrong ones count, by Dhruv's decision,
+    # Go counts a missing key as a wrong one towards the lockout. Here only wrong ones count, by the owner's decision,
     # so a right key wipes the count before it matters.
     good = lambda: r.do("GET", "server/server-id")
     r.do("GET", "credentials", key=None); r.do("GET", "credentials", key="wrong"); r.do("GET", "nope", key=None); r.do("GET", "nope", key=None, v0=True); good()

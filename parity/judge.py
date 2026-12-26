@@ -24,7 +24,7 @@ CLAUDE_HEADERS = ("x-claude-1p-request-class", "x-claude-code-prompt-id", "x-cla
 
 
 # On a real Claude login Go goes further: it signs Claude Code's billing line itself, gives the account a device id,
-# and sends every other client's request as if Claude Code had made it. Dhruv decided on 25 December 2026 that this
+# and sends every other client's request as if Claude Code had made it. The owner decided on 25 December 2026 that this
 # proxy doesn't, and that a live trial shows whether Claude minds. Each rule below knows the exact disguise, so
 # that something lost from the client's own request still counts as a difference.
 DISGUISE = "Go disguises requests on Claude logins as Claude Code's own; ours go out as the client made them"
@@ -156,12 +156,12 @@ def meant(at, go, other):
     if at.startswith("provider.") and (at.endswith(".body.request.labels") or at.endswith(".body.userAgent")) and other == "(absent)": return OWN_GOOGLE
     if at.startswith("provider.") and at.endswith(".body.requestId") and str(go).startswith("agent/") and other == "agent/<uuid>": return OWN_GOOGLE
     if at.startswith("provider.") and at.endswith(".body.metadata") and go == {"user_id": "<hex>"} and other == "(absent)": return "Go invents a user id for clients that aren't Claude Code"
-    # Dhruv, 2026-12-25: "answers from the management API that hold tokens, keys or config carry `Cache-Control: no-store`".
+    # The owner, 2026-12-25: "answers from the management API that hold tokens, keys or config carry `Cache-Control: no-store`".
     if re.fullmatch(r"client\.\d+\.headers\.cache-control", at) and go == "(absent)" and other == "no-store": return "answers that hold tokens, keys or config aren't for a browser to keep"
-    # Dhruv, 2026-12-25: a half event isn't passed on, and the dashboard doesn't offer what this proxy can't do.
+    # The owner, 2026-12-25: a half event isn't passed on, and the dashboard doesn't offer what this proxy can't do.
     if at.startswith("client.") and at.endswith(".body") and torn(go, other): return "Go passes on half an event when Claude's connection breaks, and a client that reads JSON trips over it"
     if at.startswith("client.") and at.endswith(".siwc_bind_supported") and go is True and other is False: return "a second Codex sign-in can't be added here, so the dashboard doesn't offer it"
-    if reachable_menu(at, go, other): return "#11, Dhruv: leave models out of a list whose clients can't use them"
+    if reachable_menu(at, go, other): return "#11, the owner: leave models out of a list whose clients can't use them"
     return DISGUISE if disguised(at, go, other) else ""
 
 

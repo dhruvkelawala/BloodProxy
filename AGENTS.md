@@ -7,7 +7,7 @@ A drop-in replacement for the owner's CLIProxyAPI (Go), written in Blood 0.0.21,
 `main` is the trunk. There are no pull requests and no long-lived branches.
 
 - **Small and often.** Finish one step, commit it, `git pull --rebase origin main`, push to `main`.
-- **Before every push** the hook runs `scripts/check.sh` on a clean copy of the commit. Push an exact commit (`git push origin <sha>:main`): git looks at `HEAD` again after the hook, so a commit made meanwhile would go out unchecked. Dhruv's global git hooks already call lefthook; elsewhere run `lefthook install` once per clone. Never bypass it (`--no-verify`, `LEFTHOOK=0`) unless Dhruv says so.
+- **Before every push** the hook runs `scripts/check.sh` on a clean copy of the commit. Push an exact commit (`git push origin <sha>:main`): git looks at `HEAD` again after the hook, so a commit made meanwhile would go out unchecked. Run `lefthook install` once per clone, unless your global git hooks call lefthook already. Never bypass it (`--no-verify`, `LEFTHOOK=0`) unless the owner says so.
 - **After every push** check that CI passed for your commit: `gh run list -c <sha>`. If `main` is red, the next commit fixes it or reverts.
 - **trunkr reviews every push** and files what it finds. Its reviews advise and never block, but high and critical findings get fixed next.
 - **Unfinished work stays off**, behind a config key or flag that isn't documented until the work is done.
@@ -16,7 +16,7 @@ A drop-in replacement for the owner's CLIProxyAPI (Go), written in Blood 0.0.21,
 ## What must stay true
 
 - **Blood first.** Use C only for what Blood’s library lacks. Every C function must say in a comment what is missing.
-- **Match Go.** `parity/judge.py` runs the owner's real Go proxy and this one through the same scenes and has to say every scene is the same. A difference is a bug here unless `meant` in that file gives a reason. Adding a reason is Dhruv's decision.
+- **Match Go.** `parity/judge.py` runs the owner's real Go proxy and this one through the same scenes and has to say every scene is the same. A difference is a bug here unless `meant` in that file gives a reason. Adding a reason is the owner's decision.
 - **Never change the model a client asked for,** and never send a model that isn't Google's to Antigravity.
 - **Don't disguise clients.** Go passes clients off as Claude Code, codex-tui or Google's desktop app, and copies browser TLS fingerprints. This proxy passes a client's own headers through and calls itself `blood-proxy`.
 - **A refresh token is sent once.** Only "not one byte left this machine", or an answer that proves it unused (`claude.proves_unused` and `codex.proves_unused` say which do), allows a second try. There is one exception: a token, Claude's or Codex's, whose answer was lost gets one last try when nothing can be lost by it any more, which means that the access token has run out, no receipt or file has its successor, and no other proxy on the folder is alive. One `accounts.Keeper` per process holds what the disk wouldn't take. `tools/wire.py` and the model in `accounts/` prove it.

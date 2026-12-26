@@ -326,7 +326,7 @@ def compare(name, steps):
 
 
 def meant(x, y):
-    """Where Dhruv decided on 25 December 2026 to differ from Go: "answers from the management API that hold tokens,
+    """Where the owner decided on 25 December 2026 to differ from Go: "answers from the management API that hold tokens,
     keys or config carry `Cache-Control: no-store`", and only wrong keys count towards the lockout, not missing ones."""
     try: p, q = json.loads(x), json.loads(y)
     except ValueError: return False
