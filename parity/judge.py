@@ -294,6 +294,10 @@ def codex_other_doors(p): return [p.call("POST", "/backend-api/codex/responses",
 @scene()
 def codex_models(p): return [p.call("POST", "/v1/responses", response(model=m), codex_cli()) for m in ("gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna", "gpt-5.6-sol")]
 @scene()
+def codex_disabled_summaries(p):
+    return [codex(p, model=model, reasoning=reasoning) for model in ("gpt-6.1-sol", "gpt-6-luna", "gpt-5.6-sol")
+            for reasoning in ({"summary": "none"}, {"effort": "high", "summary": "none"}, {"summary": "concise"})]
+@scene()
 def plain_api_clients(p): return [p.call("POST", "/v1/messages", {"model": "claude-opus-5-6", "max_tokens": 50, "messages": [{"role": "user", "content": "hello"}]}, {**KEY, "anthropic-version": "2023-06-01"}), p.call("POST", "/v1/responses", {"model": "gpt-6.1-sol", "input": "hello"}, KEY)]
 @scene()
 def gemini(p): return [p.call("POST", GEN + "generateContent", GEMINI), p.call("POST", GEN + "streamGenerateContent?alt=sse", GEMINI), p.call("POST", GEN + "countTokens", GEMINI), p.call("POST", "/v1beta/models/gemini-helium-high:generateContent", GEMINI)]
