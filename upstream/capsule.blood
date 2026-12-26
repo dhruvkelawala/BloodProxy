@@ -1,0 +1,52 @@
+/// CLIProxyAPI's portable conversation summaries. The key is derived entirely from the
+/// application name. Anyone can make one of these, so even authenticated contents are input.
+namespace upstream
+
+const CAPSULE: str = "cpa-ag-compact-v1:"
+const COMPACT_ITEM: str = "cmp_ag_compact_"
+/// Bound one encoded item to the same space as the default replay store.
+const MAX_CAPSULE: u64 = 16_777_216
+
+priv fn cannot_seal() -> Failure { Failure { status: 500, text: "could not seal compaction capsule" } }
+
+priv fn seal_capsule(plain: [u8]) -> str needs { std.sys.Random } fails { Failure } {
+    if plain.len() > MAX_CAPSULE || std.enc.base64_encoded_len(plain.len() + 28, .UrlNoPad) > MAX_CAPSULE { fail cannot_seal() }
+    let nonce = std.sys.Random.bytes(12) catch { _ => fail cannot_seal() }
+    let sealed = std.bytes.Bytes.new()
+    sealed.push_bytes(nonce)
+    std.crypto.aes_gcm_seal(std.crypto.sha256("CLIProxyAPI"), nonce, [], plain, mut sealed) catch { _ => fail cannot_seal() }
+    "$CAPSULE${std.enc.base64_str(sealed, .UrlNoPad)}"
+}
+
+priv fn invalid_capsule(why: str) -> Refused { Refused { message: "invalid compaction capsule: $why" } }
+
+/// Go reports the byte offset, never the offending data.
+priv fn bad_encoding(raw: str) -> Refused {
+    let at: u64 = 0
+    while at < raw.len() {
+        let c = raw.byte(at)
+        if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_') { break }
+        at += 1
+    }
+    if at == raw.len() && at > 0 { at -= 1 }
+    invalid_capsule("decode compaction capsule: illegal base64 data at input byte $at")
+}
+
+priv fn open_capsule(content: str) -> str fails { Refused } {
+    if !content.starts_with(CAPSULE) { fail invalid_capsule("unrecognized compaction capsule format") }
+    if content.len() - CAPSULE.len() > MAX_CAPSULE { fail invalid_capsule("compaction capsule too large") }
+    let raw = content[CAPSULE.len()..].clone()
+    if raw.contains("\r") || raw.contains("\n") { raw = raw.replace("\r", "").replace("\n", "") }
+    let data = std.enc.base64_decode_vec_with(raw, .UrlNoPad, .Lenient) catch { _ => fail bad_encoding(raw) }
+    if data.len() < 28 { fail invalid_capsule("compaction capsule ciphertext too short") }
+    let plain = std.bytes.Bytes.new()
+    let bytes = data.view_of()
+    std.crypto.aes_gcm_open(std.crypto.sha256("CLIProxyAPI"), bytes[..12], [], bytes[12..], mut plain) catch {
+        _ => fail invalid_capsule("invalid or corrupted compaction capsule: cipher: message authentication failed")
+    }
+    let index = build_index(plain)
+    if !index.valid || !std.bytes.is_valid_utf8(plain) || !is_json(plain) { fail invalid_capsule("invalid summary data") }
+    let summary = index.view(plain).get("summary")
+    if !summary.is_text() { fail invalid_capsule("invalid summary data") }
+    summary.text()
+}
