@@ -512,3 +512,44 @@ test "a refusal that fell out of the queue holds for the batch that was on its w
         }
     }
 }
+
+/// How long it takes to acknowledge a full batch of turns whose conversations are all still there, with `waiting` more in the queue.
+priv fn acknowledging(file: Vec<u8>, s: settings.Settings, waiting: u64) -> i64 needs { std.sys.Clock, std.sys.Host } {
+    let best = std.i64.MAX
+    for _i in 0..3 {
+        provide { gateway.Desk.Live(file, s, "") } {
+            let turn = upstream.turn_to_keep(upstream.request_mark("{}"), ONE_CALL)
+            for i in 0..8_000u64 { gateway.Desk.keep_turn("mine ${i % 4_000}", turn, now()) }
+            let _ = gateway.Desk.drain_replay()
+            for i in 0..waiting { gateway.Desk.remember("client\0model", "account", [], [("crowd $i", signature())], now()) }
+            let began = std.sys.Clock.now()
+            let _ = gateway.Desk.replay_written()
+            best = std.num.min(best, (std.sys.Clock.now() - began).to_i64())
+        }
+    }
+    best
+}
+test "what still waits in the queue doesn't make the acknowledgement of a batch any longer, since requests wait for it" {
+    let file = std.bytes.of_str("config-version: 8\nserver: {port: 1}\n")
+    let s = settings.Settings.parse(file)?
+    provide { std.sys.Host } {
+        let (alone, crowded) = (acknowledging(file, s, 0), acknowledging(file, s, 8_000))
+        // Looking through the queue for each turn made it sixty times as long.
+        assert crowded < 10 * alone
+    }
+}
+
+test "a conversation refused while its turns are on their way stays away, however many others are refused too" {
+    let file = std.bytes.of_str("config-version: 8\nserver: {port: 1}\n")
+    let s = settings.Settings.parse(file)?
+    provide { std.sys.Host, gateway.Desk.Live(file, s, "") } {
+        let turn = turn_of("a")
+        for name in ["mine", "refused"] { gateway.Desk.keep_turn(name, turn, now()) }
+        let _ = gateway.Desk.drain_replay()
+        gateway.Desk.forget_turns("refused", now())
+        for i in 0..17_000u64 { gateway.Desk.forget_turns("other $i", now()) }
+        peers("peer", 4_096)
+        let _ = gateway.Desk.replay_written()
+        assert gateway.Desk.turns("mine", now()) == turn && gateway.Desk.turns("refused", now()).is_empty()
+    }
+}

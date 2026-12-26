@@ -36,14 +36,14 @@ struct Replay {
     pending: std.OrderedMap<u64, Change>
     /// On their way into the file. Until they're there, a peer's change counts as older than these too.
     leaving: std.OrderedMap<u64, Change>
-    /// The conversations whose refusal had no more room in the queue. It only matters to what was on its way before it.
-    refused: Set<str>
+    /// The conversations that have turns among those, but for the ones that have been refused here since.
+    owed: Set<str>
     next: u64 = 0
     bytes: u64 = 0
 }
 
 fn Replay.new() -> Replay {
-    Replay { pending: std.OrderedMap.new(), leaving: std.OrderedMap.new(), refused: Set.new(), memory: upstream.Memory.new(upstream.Limits {}), signatures: Ring { list: std.OrderedMap.new() }, calls: Ring { list: std.OrderedMap.new() } }
+    Replay { pending: std.OrderedMap.new(), leaving: std.OrderedMap.new(), owed: Set.new(), memory: upstream.Memory.new(upstream.Limits {}), signatures: Ring { list: std.OrderedMap.new() }, calls: Ring { list: std.OrderedMap.new() } }
 }
 
 priv fn Change.size(c: Change) -> u64 {
@@ -54,6 +54,8 @@ priv fn Change.size(c: Change) -> u64 {
 
 /// An unwritable disk can't keep an unbounded queue alive.
 fn Replay.queue(mut r: Replay, move c: Change) {
+    // Noted now, since it may fall out of the queue before the batch that it's newer than is written.
+    if c.kind == "forget" { let _ = r.owed.remove(c.slot) }
     r.bytes += c.size()
     r.pending.insert(r.next, move c)
     r.next += 1
@@ -61,7 +63,6 @@ fn Replay.queue(mut r: Replay, move c: Change) {
         let first = r.pending.key_at(0) catch { NotFound => break }
         let .Some(gone) = r.pending.remove(first) else { break }
         r.bytes -= gone.size()
-        if gone.kind == "forget" && !r.leaving.is_empty() { if r.refused.len() >= 8192 { r.refused = Set.new() }; r.refused.insert(gone.slot.clone()) }
     }
 }
 
@@ -71,18 +72,16 @@ fn Replay.drain(mut r: Replay) -> std.OrderedMap<u64, Change> {
         r.bytes = 0
         r.next = 0
         r.leaving = std.mem.replace(mut r.pending, std.OrderedMap.new())
+        r.owed = Set.new()
+        for i in 0..r.leaving.len() { if r.leaving.value_view_at(i) is .Some(c) { if c.kind == "turn" { r.owed.insert(c.slot.clone()) } } }
     }
     r.leaving.clone()
-}
-/// Whether a refusal of this conversation still waits to be written.
-priv fn Replay.refuses_yet(r: Replay, slot: str) -> bool {
-    for i in 0..r.pending.len() { if r.pending.value_view_at(i) is .Some(c) { if c.kind == "forget" && c.slot == slot { return true } } }
-    false
 }
 
 /// It's in the file now. A peer's records that were read before it may have pushed these out here, though they're newer:
 /// then they come back. A conversation that's still there needs no second look, since `learn` has minded the order, and
-/// one that was refused here stays away. Whether that was all there is to write.
+/// one that was refused here stays away. Whether that was all there is to write. Requests wait meanwhile, so it looks at
+/// this batch and at nothing else.
 fn Replay.written(mut r: Replay) -> bool {
     let mine = std.mem.replace(mut r.leaving, std.OrderedMap.new())
     let gone: Set<str> = Set.new()
@@ -91,12 +90,12 @@ fn Replay.written(mut r: Replay) -> bool {
         if c.kind == "use" { continue }
         if c.kind == "turn" || c.kind == "forget" {
             // One that was refused after this went on its way stays away. A later turn comes back with its own batch.
-            if r.refused.contains(c.slot) || r.refuses_yet(c.slot) || (r.memory.holds(c.slot) && !gone.contains(c.slot)) { continue }
+            if !r.owed.contains(c.slot) || (r.memory.holds(c.slot) && !gone.contains(c.slot)) { continue }
             gone.insert(c.slot.clone())
         }
         r.apply(c)
     }
-    r.refused = Set.new()
+    r.owed = Set.new()
     r.pending.is_empty()
 }
 
