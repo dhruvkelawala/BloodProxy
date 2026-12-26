@@ -1,0 +1,209 @@
+/// A Google login that was suspended for its terms stays off, whatever the disk, the owner and other files do meanwhile.
+namespace accounts.suspended_tests
+
+const DIR: str = "/auth"
+const NEXT: str = "/next"
+const ID: str = "google.json"
+const LATER: str = "2027-12-24T12:00:00Z"
+const APPEAL: (str, str) = ("https://support.google.com/appeal", "Submit an appeal")
+
+priv fn login(email: str, refresh: str) -> str {
+    let doc = accounts.parse_doc(accounts.fakes.file(.Antigravity, refresh, LATER)) ?? accounts.empty_doc()
+    accounts.put_text(mut doc, "email", email)
+    accounts.render(doc)
+}
+/// What a file says of itself: on, off with the reason and the link, off without, or that there's none.
+priv fn says(path: str) -> str needs { std.sys.Fs } {
+    let doc = accounts.parse_doc(std.sys.Fs.read_text(path) ?? "") ?? return "no account"
+    if !(accounts.as_flag(doc.get_view("disabled")) ?? false) { return "on${accounts.field(doc, "disabled_reason")}${accounts.field(doc, "tos_appeal_url")}" }
+    "off ${accounts.field(doc, "disabled_reason")} ${accounts.field(doc, "tos_appeal_url")} ${accounts.field(doc, "tos_appeal_url_text")}".bare()
+}
+const SUSPENDED: str = "off TOS_VIOLATION https://support.google.com/appeal Submit an appeal"
+priv fn is_off(k: accounts.Keeper, id: str) -> bool { match k.get(id) { .Some(a) => a.is_disabled(), .None => false } }
+priv fn change(path: str, key: str, value: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let doc = accounts.parse_doc(std.sys.Fs.read_text(path)?) ?? accounts.empty_doc()
+    accounts.put_text(mut doc, key, value)
+    std.sys.write_text(path, accounts.render(doc))?
+}
+priv fn a_minute(k: accounts.Keeper) needs { std.sys.Fs, accounts.Wire, std.sys.Clock, accounts.Power, std.tasks.Tasks, accounts.keeper_tests.Dial } { for _i in 0..2 { accounts.keeper_tests.Dial.turn(30 * accounts.SECOND); let _ = k.tend(.Some(.Antigravity)) } }
+priv fn nobody() -> accounts.fakes.Provider { accounts.fakes.Provider { sent: ["x"] } }
+
+test "a suspended account says so in its file, once, and stays off until the owner turns it on" {
+    provide { std.sys.MemFs, accounts.fakes.Control.Fake(nobody()), accounts.fakes.Wired, accounts.keeper_tests.Dial.At(accounts.keeper_tests.NOON), accounts.keeper_tests.Dialled, accounts.Power.Always } {
+        std.sys.Fs.make_dir_all(DIR)?
+        std.sys.write_text("$DIR/$ID", login("me@example.com", "r0"))?
+        std.sys.write_text("$DIR/codex.json", accounts.fakes.file(.Codex, "c0", LATER))?
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        k.suspend(ID, APPEAL)
+        assert says("$DIR/$ID") == SUSPENDED && std.sys.Fs.read_text("$DIR/$ID")?.contains("\"priority\":7") && k.get(ID) is .Some(a) && a.tos_violation() && a.is_disabled()
+        // Nothing is written again for what's there, and only Google's have such a thing.
+        let text = "${std.sys.Fs.read_text("$DIR/$ID")?}\n"
+        std.sys.write_text("$DIR/$ID", text)?
+        k.suspend(ID, ("", ""))
+        k.suspend("codex.json", ("", ""))
+        assert std.sys.Fs.read_text("$DIR/$ID")? == text && says("$DIR/codex.json") == "on"
+        // Neither another file's change nor a restart brings it back.
+        change("$DIR/codex.json", "note", "changed")?
+        k.reload()?
+        assert is_off(k, ID)
+        { let again = accounts.Keeper.open(DIR, accounts.Policy {})?; assert is_off(again, ID); accounts.Keeper.close(move again) }
+        // The owner can, here and in the file.
+        assert k.set_disabled(ID, false) && says("$DIR/$ID") == "on"
+        k.reload()?
+        assert !is_off(k, ID)
+        k.suspend(ID, ("", ""))
+        assert says("$DIR/$ID") == "off TOS_VIOLATION"
+        std.sys.write_text("$DIR/$ID", login("me@example.com", "r0"))?
+        k.reload()?
+        assert !is_off(k, ID)
+    }
+}
+
+test "a suspension that waits for the disk holds meanwhile, and ends up in the file as it is by then" {
+    for how in ["as it was", "changed", "turned on", "somebody else's", "somebody else's, unseen", "damaged", "renamed", "taken away"] {
+        provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(nobody()), accounts.fakes.Wired, accounts.keeper_tests.Dial.At(accounts.keeper_tests.NOON), accounts.keeper_tests.Dialled, accounts.Power.Always } {
+            let path = "$DIR/$ID"
+            std.sys.Fs.make_dir_all(DIR)?
+            std.sys.write_text(path, login("me@example.com", "r0"))?
+            let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            provide { accounts.keeper_tests.Stuck(DIR) } {
+                k.suspend(ID, APPEAL)
+                k.reload()?
+                a_minute(k)
+                assert is_off(k, ID) && says(path) == "on" && !k.set_disabled(ID, false) && is_off(k, ID)
+            }
+            match how {
+                "changed" => { change(path, "access_token", "newer")?; change(path, "note", "kept")? },
+                "turned on" => { assert k.set_disabled(ID, false) },
+                "somebody else's" | "somebody else's, unseen" => std.sys.write_text(path, login("else@example.com", "e0"))?,
+                "damaged" => std.sys.write_text(path, "{\"type\":\"antigr")?,
+                "renamed" => std.sys.Fs.rename(path, "$DIR/other.json")?,
+                "taken away" => std.sys.Fs.rename(path, "/away.json")?,
+                _ => {},
+            }
+            let unseen = how == "somebody else's, unseen"
+            if how != "as it was" && !unseen { k.reload()? }
+            // The account goes on without its file, and so does the suspension.
+            assert is_off(k, ID) == (how == "as it was" || how == "changed" || how == "damaged" || unseen) && is_off(k, "other.json") == (how == "renamed")
+            a_minute(k)
+            if how == "damaged" || how == "taken away" {
+                std.sys.write_text(path, login("me@example.com", "r0"))?
+                k.reload()?
+                assert is_off(k, ID)
+                a_minute(k)
+            }
+            let (off, on) = (how != "turned on" && how != "somebody else's" && !unseen && how != "renamed", how == "turned on" || how == "somebody else's" || unseen)
+            assert says(path) == (if off { SUSPENDED } else if on { "on" } else { "no account" }) && says("$DIR/other.json") == (if how == "renamed" { SUSPENDED } else { "no account" })
+            if how == "changed" { let text = std.sys.Fs.read_text(path)?; assert text.contains("\"newer\"") && text.contains("\"kept\"") }
+            k.reload()?
+            assert is_off(k, ID) == off && k.all().len() == 1
+        }
+    }
+}
+
+test "a suspension goes along to another folder, into the file of the same person, and still gets into the first one" {
+    for (whose, id) in [("me@example.com", ID), ("me@example.com", "other.json"), ("else@example.com", ID), ("", ID)] {
+        provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(nobody()), accounts.fakes.Wired, accounts.keeper_tests.Dial.At(accounts.keeper_tests.NOON), accounts.keeper_tests.Dialled, accounts.Power.Always } {
+            for dir in [DIR, NEXT] { std.sys.Fs.make_dir_all(dir)? }
+            std.sys.write_text("$DIR/$ID", login("me@example.com", "r0"))?
+            std.sys.write_text("$NEXT/$id", login(whose, if whose == "" { "e0" } else { "r1" }))?
+            let mine = whose == "me@example.com"
+            let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+            defer accounts.Keeper.close(move k)
+            provide { accounts.keeper_tests.Stuck(DIR) } {
+                k.suspend(ID, APPEAL)
+                assert k.move_to(NEXT)? && is_off(k, id) == mine
+                a_minute(k)
+                assert says("$NEXT/$id") == (if mine { SUSPENDED } else { "on" }) && says("$DIR/$ID") == "on"
+                // What the owner says there isn't undone by the one that still waits for the first folder.
+                if mine { assert k.set_disabled(id, false); k.suspend(id, APPEAL) }
+            }
+            a_minute(k)
+            // To turn on an account is to say that Google has let go of it, wherever its files are.
+            assert says("$DIR/$ID") == (if mine { "on" } else { SUSPENDED }) && says("$NEXT/$id") == (if mine { SUSPENDED } else { "on" })
+            k.reload()?
+            assert is_off(k, id) == mine
+        }
+    }
+}
+
+test "the first folder's file gets a suspension late, and the accounts find it there when they come back" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(nobody()), accounts.fakes.Wired, accounts.keeper_tests.Dial.At(accounts.keeper_tests.NOON), accounts.keeper_tests.Dialled, accounts.Power.Always } {
+        std.sys.Fs.make_dir_all(DIR)?
+        std.sys.write_text("$DIR/$ID", login("me@example.com", "r0"))?
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        provide { accounts.keeper_tests.Stuck(DIR) } {
+            k.suspend(ID, APPEAL)
+            assert k.move_to(NEXT)? && k.all().len() == 0
+            a_minute(k)
+            assert k.move_to(DIR)? && is_off(k, ID) && k.move_to(NEXT)?
+        }
+        a_minute(k)
+        assert says("$DIR/$ID") == SUSPENDED && k.move_to(DIR)? && is_off(k, ID)
+    }
+}
+
+/// Has the account as a renewal has it while Google is silent, and brings back what it knew of it.
+priv fn renews(path: str, k: accounts.Keeper, held: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some((a, at)) = k.look(ID) else { return }
+    let _ = try accounts.with_account(path) { held.store(1, .SeqCst); while held.load(.SeqCst) == 1 { std.sys.Clock.sleep(std.time.millis(5)) }; true }
+    let seen = at
+    k.put(a, mut seen)
+}
+test "a suspension waits for nobody, and isn't undone by a renewal that ends after it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, accounts.fakes.Control.Fake(nobody()), accounts.fakes.Wired, accounts.Power.Always } {
+        let t = std.r#test.TempDir.with_prefix("suspended")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        std.sys.write_text("$dir/$ID", login("me@example.com", "r0"))?
+        let k = accounts.Keeper.open(dir, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        let (held, good) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+        std.tasks.for_n_unordered(2, 2) { i =>
+            if i == 0 {
+                renews("$dir/$ID", k, held)
+            } else {
+                while held.load(.SeqCst) == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+                k.suspend(ID, APPEAL)
+                if held.load(.SeqCst) == 1 && says("$dir/$ID") == "on" && is_off(k, ID) { let _ = good.fetch_add(1, .SeqCst) }
+                held.store(2, .SeqCst)
+            }
+        }
+        assert good.load(.SeqCst) == 1 && is_off(k, ID)
+        let _ = k.tend_disk(.Some(.Antigravity))
+        assert says("$dir/$ID") == SUSPENDED && is_off(k, ID)
+    }
+}
+
+test "a reading of the folder from just before the file was written doesn't turn the account on" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(nobody()), accounts.fakes.Wired, accounts.keeper_tests.Dial.At(accounts.keeper_tests.NOON), accounts.keeper_tests.Dialled, accounts.Power.Always } {
+        std.sys.Fs.make_dir_all(DIR)?
+        std.sys.write_text("$DIR/$ID", login("me@example.com", "r0"))?
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        provide { accounts.keeper_tests.Stuck(DIR) } { k.suspend(ID, APPEAL) }
+        let (began, found) = (k.turn(), k.folder().gather()?)
+        a_minute(k)
+        assert says("$DIR/$ID") == SUSPENDED && !k.take(found, began, false) && k.take(found, began, true) && is_off(k, ID)
+    }
+}
+
+test "a renewal that Google refuses for its terms counts as well when the disk is full" {
+    let refusal = "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"TOS_VIOLATION\"}]}}"
+    provide { std.sys.MemFs, std.tasks.PoolTasks, accounts.fakes.Control.Fake(accounts.fakes.Provider { sent: ["x"], refusal, mishaps: [.Status(403)] }), accounts.fakes.Wired, accounts.keeper_tests.Dial.At(accounts.keeper_tests.NOON), accounts.keeper_tests.Dialled, accounts.Power.Always } {
+        std.sys.Fs.make_dir_all(DIR)?
+        std.sys.write_text("$DIR/$ID", login("me@example.com", "r0"))?
+        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        provide { accounts.keeper_tests.Stuck(DIR) } {
+            assert (try k.force(ID)).is_err() && is_off(k, ID) && says("$DIR/$ID") == "on"
+            k.reload()?
+            assert is_off(k, ID)
+        }
+        a_minute(k)
+        assert says("$DIR/$ID") == "off TOS_VIOLATION"
+    }
+}

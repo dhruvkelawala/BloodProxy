@@ -662,3 +662,64 @@ test "a malformed Gemini tool call doesn't cool the model down, and retries when
         assert !eb.passing && gateway.broken_google("antigravity", eb, [], true, now).code == ""
     }
 }
+
+test "only a Google terms-of-service refusal disables an Antigravity account, and it stays off across reloads" {
+    let dir = "/auth-tos"
+    let cfg = "server:\n  port: 8317\naccess:\n  api-keys: [k]\nrouting:\n  session-affinity: false\noauth:\n  auth-dir: $dir\n"
+    let s = settings.Settings.parse(cfg) catch { _ => { assert false; return } }
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, gateway.Desk.Live(std.bytes.of_str(cfg), s, "") } {
+        std.sys.Fs.make_dir_all(dir)?
+        let a_json = "{\"type\":\"antigravity\",\"email\":\"a@example.com\",\"access_token\":\"tok-a\",\"refresh_token\":\"ref-a\",\"project_id\":\"proj-a\",\"disabled\":false,\"priority\":5,\"antigravity_capability_hints\":{\"model_ids\":[\"gemini-4-neon\"],\"project_id\":\"proj-a\"}}"
+        let b_json = "{\"type\":\"antigravity\",\"email\":\"b@example.com\",\"access_token\":\"tok-b\",\"refresh_token\":\"ref-b\",\"project_id\":\"proj-b\",\"disabled\":false,\"antigravity_capability_hints\":{\"model_ids\":[\"gemini-4-neon\"],\"project_id\":\"proj-b\"}}"
+        std.sys.write_text("$dir/google-a.json", a_json)?
+        std.sys.write_text("$dir/google-b.json", b_json)?
+        let k = accounts.Keeper.open(dir, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        for a in k.all() { if gateway.saved_catalog(a) is .Some(c) { gateway.Desk.set_catalog(a.id, .Some(c), 0, "") } }
+        gateway.seat_everyone(k)
+        let now = gateway.seam.now_ns()
+        let req = router.session.Request { body: std.bytes.of_str("{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}"), format: "gemini" }
+        // Non-TOS 403, quota 429, and model 404 must not disable the account in Keeper or on disk.
+        let seat_a = gateway.Desk.lean_seat("google-a.json") ?? gateway.Seat { id: "", provider: "", index: "" }
+        for (st, body) in [
+            (403u32, "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"denied\"}}"),
+            (403u32, "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"validate\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"VALIDATION_REQUIRED\"}]}}"),
+            (429u32, "{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"quota\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"QUOTA_EXHAUSTED\"}]}}"),
+            (404u32, "{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\",\"message\":\"model not found\"}}"),
+        ] {
+            let f = gateway.read_refusal("antigravity", st, [], std.bytes.of_str(body), now)
+            gateway.suspend_if_tos(k, seat_a, f, gateway.google_appeal("antigravity", st, std.bytes.of_str(body)))
+            assert k.get("google-a.json") is .Some(x) && !x.is_disabled()
+        }
+        // A Gemini API key with TOS_VIOLATION never touches any account file.
+        let tos_body = "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"terms\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"TOS_VIOLATION_CONTACT_SUPPORT\",\"metadata\":{\"appeal_url\":\"https://support.google.com/appeal\",\"appeal_url_link_text\":\"Appeal\"}}]}}"
+        let tos_fail = gateway.read_refusal("antigravity", 403, [], std.bytes.of_str(tos_body), now)
+        let key_seat = gateway.Seat { id: "google-a.json", provider: "gemini", index: "k", key: "api-key" }
+        gateway.suspend_if_tos(k, key_seat, tos_fail, gateway.google_appeal("antigravity", 403, std.bytes.of_str(tos_body)))
+        assert k.get("google-a.json") is .Some(x0) && !x0.is_disabled()
+        // An Antigravity TOS refusal disables google-a in router, Keeper, and on disk.
+        let (run, step, first) = gateway.Desk.begin(router.Ask { request: req.clone(), model: "gemini-4-neon", providers: ["antigravity"], pin: "google-a.json" }, false, now)
+        assert step is .Send { send } && send.account == "google-a.json"
+        let _ = gateway.Desk.report(mut run, router.Report { failure: .Some(tos_fail.clone()) }, first, true, now)
+        gateway.suspend_if_tos(k, seat_a, tos_fail, gateway.google_appeal("antigravity", 403, std.bytes.of_str(tos_body)))
+        assert gateway.Desk.is_off("google-a.json") && k.get("google-a.json") is .Some(off_a) && off_a.is_disabled()
+        let saved = accounts.parse_doc(std.sys.Fs.read_text("$dir/google-a.json")?) ?? accounts.empty_doc()
+        assert accounts.as_flag(saved.get_view("disabled")) == .Some(true) && accounts.field(saved, "disabled_reason") == "TOS_VIOLATION"
+        assert accounts.field(saved, "tos_appeal_url") == "https://support.google.com/appeal" && accounts.field(saved, "tos_appeal_url_text") == "Appeal"
+        // Editing another account's file + reload + seat_everyone keeps google-a disabled.
+        let b_doc = accounts.parse_doc(std.sys.Fs.read_text("$dir/google-b.json")?) ?? accounts.empty_doc()
+        accounts.put_text(mut b_doc, "note", "changed")
+        std.sys.write_text("$dir/google-b.json", accounts.render(b_doc))?
+        k.reload()?
+        gateway.seat_everyone(k)
+        for _ in 0..4 {
+            let (_, pick, _) = gateway.Desk.begin(router.Ask { request: req.clone(), model: "gemini-4-neon", providers: ["antigravity"] }, false, now + 1000)
+            assert pick is .Send { send } && send.account == "google-b.json"
+        }
+        // Turning google-a back on brings it back into rotation.
+        assert k.set_disabled("google-a.json", false)
+        gateway.seat_everyone(k)
+        let (_, back, _) = gateway.Desk.begin(router.Ask { request: req.clone(), model: "gemini-4-neon", providers: ["antigravity"], pin: "google-a.json" }, false, now + 2000)
+        assert back is .Send { send } && send.account == "google-a.json"
+    }
+}

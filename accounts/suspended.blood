@@ -1,0 +1,142 @@
+/// Google logins that were suspended for breaking its terms. Asking on with one makes it worse, so it's turned off here at
+/// once, and in its file for the next start. What the disk won't take waits, and until then the file is wrong: whoever
+/// reads it goes by what waits.
+///
+/// A suspension is about a person's Google login and not about a file. So it's never written into a file that has somebody
+/// else's by then, it goes along when the file gets another name, and to the folder that the accounts move to.
+///
+/// Whoever writes one, or drops one because the owner turned the account on, has the account's lock.
+namespace accounts
+
+/// Whose login a Google file holds, as far as it says: Google's own mark for them, their email, and a digest of the
+/// refresh token, which Google doesn't change.
+priv struct Holder { mark: str, email: str, token: str }
+priv fn holder_of(doc: std.json.Value) -> Holder {
+    let token = Grant.Antigravity.token(doc)
+    Holder { mark: field(doc, BINDING), email: google.clean_email(field(doc, "email")), token: if token == "" { "" } else { hash_hex(token) } }
+}
+/// The first that both of them say decides.
+priv fn Holder.is(a: Holder, b: Holder) -> bool {
+    if a.mark != "" && b.mark != "" { return a.mark == b.mark }
+    if a.email != "" && b.email != "" { return std.text.eq_ignore_ascii_case(a.email, b.email) }
+    a.token != "" && a.token == b.token
+}
+
+/// One that the file `id`, in the folder at `place`, doesn't show yet. `appeal` is Google's link for an appeal and its text.
+struct Suspension { id: str, place: u64, holder: Holder, appeal: (str, str) }
+fn Account.suspension(a: Account, place: u64, appeal: (str, str)) -> Suspension { Suspension { id: a.id.clone(), place, holder: holder_of(a.doc), appeal: (appeal.0.bare(), appeal.1.bare()) } }
+priv fn Suspension.is_of(s: Suspension, a: Account) -> bool { a.provider is .Antigravity && s.holder.is(holder_of(a.doc)) }
+priv fn Suspension.fields(s: Suspension) -> Vec<(str, Option<std.json.Value>)> {
+    let out: Vec<(str, Option<std.json.Value>)> = [("disabled", .Some(flag_value(true))), ("disabled_reason", .Some(text_value(TOS)))]
+    if s.appeal.0 != "" {
+        out.push(("tos_appeal_url", .Some(text_value(s.appeal.0))))
+        if s.appeal.1 != "" { out.push(("tos_appeal_url_text", .Some(text_value(s.appeal.1)))) }
+    }
+    out
+}
+const TOS: str = "TOS_VIOLATION"
+/// Whether the account says all that already.
+priv fn Suspension.is_known(s: Suspension, a: Account) -> bool {
+    a.is_disabled() && is_tos_reason(field(a.doc, "disabled_reason")) && (s.appeal.0 == "" || (field(a.doc, "tos_appeal_url") == s.appeal.0 && (s.appeal.1 == "" || field(a.doc, "tos_appeal_url_text") == s.appeal.1)))
+}
+priv fn Suspension.apply(s: Suspension, mut a: Account) {
+    for f in s.fields() { if f.1 is .Some(v) { put(mut a.doc, f.0, v) } }
+    a.standing.disabled = true
+    a.standing.status = .Disabled
+    a.standing.status_message = ""
+    a.standing.unavailable = false
+}
+
+/// Keeps one until the disk has it, in place of an older one for the same file. `.None` if that says as much.
+fn Book.suspend(mut b: Book, s: Suspension, now: i64) -> Option<u64> {
+    if b.suspended.list.any({ w => w.what.place == s.place && w.what.id == s.id && w.what.holder.is(s.holder) && (s.appeal.0 == "" || w.what.appeal == s.appeal) }) { return .None }
+    b.suspended.forget({ x => x.place == s.place && x.id == s.id })
+    .Some(b.suspended.add(s, now))
+}
+/// An account about to go into the book, with what its file doesn't show yet.
+fn Book.with_suspension(b: Book, mut a: Account) {
+    for w in b.suspended.list { if w.what.place == b.folder.place && w.what.id == a.id && w.what.is_of(a) { w.what.apply(mut a) } }
+    // The file was turned off after whoever brings this had looked at the account.
+    if !a.standing.disabled && (as_flag(a.doc.get_view("disabled")) ?? false) { a.standing.disabled = true; a.standing.status = .Disabled }
+}
+/// The accounts have just been read from the folder in force. With `moved` it's another one than before.
+fn Book.carry_suspensions(mut b: Book, moved: bool) {
+    let here = b.folder.place
+    // Somebody else has signed in there.
+    for a in b.accounts.clone() { b.suspended.forget({ s => s.place == here && s.id == a.id && !s.is_of(a) }) }
+    for i in 0..b.accounts.len() {
+        let a = b.accounts[i].clone()
+        if !(a.provider is .Antigravity) || b.suspended.list.any({ w => w.what.place == here && w.what.id == a.id }) { continue }
+        // Its file has another name now.
+        let old = b.suspended.list.find_index({ w => w.what.place == here && b.at(w.what.id) is .None && w.what.is_of(a) })
+        if old is .Some(j) { b.suspended.list[j].what.id = a.id.clone(); continue }
+        // The first folder's file still gets it as well, once its disk is well again.
+        if !moved { continue }
+        if b.suspended.list.find_index({ w => w.what.place != here && w.what.is_of(a) && !w.what.is_known(a) }) is .Some(j) { let s = b.suspended.list[j].what.clone(); s.id = a.id.clone(); s.place = here; let _ = b.suspended.add(s, 0) }
+    }
+    for i in 0..b.accounts.len() { let a = b.accounts[i].clone(); b.with_suspension(mut a); b.accounts[i] = a }
+}
+/// The owner says that it's over.
+fn Book.unsuspend(mut b: Book, a: Account) { let here = b.folder.place; b.suspended.forget({ s => (s.place == here && s.id == a.id) || s.is_of(a) }) }
+/// How long until one of them has to be tried again. One whose file is gone waits for it to come back.
+fn Book.suspension_wait(b: Book, now: i64) -> Option<i64> {
+    let out: Option<i64> = .None
+    for w in b.suspended.list { if w.what.place != b.folder.place || b.at(w.what.id) is .Some(_) { let left = std.num.max(w.next - now, 0); out = .Some(std.num.min(out ?? left, left)) } }
+    out
+}
+
+/// Google has suspended this account: turns it off here and in its file. While somebody has the account, or while the disk
+/// won't take it, the file waits and nobody else does.
+pub fn Keeper.suspend(k: Keeper, id: str, appeal: (str, str)) needs { std.sys.Fs, std.sys.Clock } {
+    let now = steady_ms()
+    let number = k.book.with_mutex({ mut b =>
+        let i = b.at(id) ?? return Option<u64>.None
+        let a = b.accounts[i].clone()
+        if !(a.provider is .Antigravity) { return Option<u64>.None }
+        let s = a.suspension(b.folder.place, appeal)
+        if s.is_known(a) { return Option<u64>.None }
+        s.apply(mut a)
+        b.accounts[i] = a
+        let _ = b.count(id)
+        b.suspend(s, now)
+    })
+    if number is .Some(n) { k.write_suspension(n) }
+}
+
+priv enum Shown { Written, NotTheirs, Failed }
+/// For whoever has the account.
+priv fn Suspension.write(s: Suspension, path: str) -> Shown needs { std.sys.Fs } {
+    let .Text(.Some(text)) = read_whole(path) else { return .Failed }
+    // It may be a file that somebody is just writing.
+    let .Some(doc) = parse_doc(text) else { return .Failed }
+    canonical_keys(mut doc)
+    if Provider.from_text(field(doc, "type")) != .Some(.Antigravity) || !s.holder.is(holder_of(doc)) { return .NotTheirs }
+    if edit_locked(path, s.fields()) is .Ok(_) { .Written } else { .Failed }
+}
+priv fn Keeper.write_suspension(k: Keeper, number: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let (held, places) = k.book.with_mutex({ mut b => (b.suspended.held(number), b.places.clone()) })
+    let .Some(s) = held else { return }
+    let path = places[s.place].real(s.id)
+    // A lock would leave a file of its own where there's no account.
+    let gone = is_gone(path)
+    let done: Option<bool> = if gone { .Some(false) } else { try { with_account_now(path) { k.write_held(number, path) }? } catch { std.sys.IoError { .. } => .Some(false) } }
+    if done is .Some(false) { let now = steady_ms(); k.book.with_mutex({ mut b => b.suspended.written(number, false, now) }) }
+}
+/// The same for whoever has the account. The owner may have turned it on by now, or removed it, and then there's nothing to
+/// write. False if it has to be tried again.
+priv fn Keeper.write_held(k: Keeper, number: u64, path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(s) = k.book.with_mutex({ mut b => b.suspended.held(number) }) else { return true }
+    if s.write(path) is .Failed { return false }
+    let now = steady_ms()
+    k.book.with_mutex({ mut b =>
+        b.suspended.written(number, true, now)
+        // Somebody may have read the file just before that, and mustn't take what it said for the latest.
+        if s.place == b.folder.place { let _ = b.count(s.id); b.behind = true }
+    })
+    true
+}
+/// Another go at those whose time has come, or at all of them.
+fn Keeper.write_suspensions(k: Keeper, hurry: bool = false) needs { std.sys.Fs, std.sys.Clock } {
+    let now = steady_ms()
+    for n in k.book.with_mutex({ mut b => b.suspended.due(if hurry { std.i64.MAX } else { now }) }) { k.write_suspension(n) }
+}

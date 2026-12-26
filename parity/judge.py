@@ -1461,6 +1461,40 @@ def old_google_file_named_sign_in(p):
     sr = p.call("GET", f"/v8/management/oauth/status?state={st}", headers=ADMIN)
     within(5, lambda: "antigravity_capability_hints" in json.loads((p.dir / "auth/google-a.json").read_text()))
     return [cb, sr]
+# A Google account suspended for TOS_VIOLATION stays off across reloads, verify, and restart until re-enabled.
+@scene(logins=(("google-a", "antigravity"), ("google-b", "antigravity")), swap=(("session-affinity: true", "session-affinity: false"),), only=("client",))
+def google_suspended_for_terms(p):
+    tos = ("status", 403, {"error": {"code": 403, "status": "PERMISSION_DENIED", "message": "This service has been disabled in this account for violation of Terms of Service.", "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "TOS_VIOLATION", "domain": "cloudcode-pa.googleapis.com", "metadata": {"appeal_url": "https://support.google.com/appeal", "appeal_url_link_text": "Submit an appeal"}}]}})
+    ask = lambda: p.call("POST", GEN + "generateContent", GEMINI)
+    cred = lambda name: [f for f in json.loads(p.call("GET", "/v8/management/credentials", headers=ADMIN)["body"])["files"] if f["name"] == f"{name}.json"][0]
+    snap = lambda name: {k: cred(name).get(k) for k in ("status", "status_message", "unavailable", "disabled", "tos_appeal_url", "tos_appeal_url_text")}
+    disk = lambda name: {k: v for k, v in json.loads((p.dir / f"auth/{name}.json").read_text()).items() if "disab" in k or "tos" in k}
+    p.world.push_google(tos)
+    r1 = ask()
+    w = p.world.work()[0]["account"]
+    o = "google-b" if w == "google-a" else "google-a"
+    out = [r1, {"status": snap(w)}, {"status": disk(w)}]
+    # Verify refuses without sending a work request.
+    n = len(p.world.work())
+    v = p.call("POST", "/v8/management/credentials/verify", {"name": f"{w}.json"}, ADMIN)
+    out.append({"status": [v["status"], len(p.world.work()) - n]})
+    # Changing another account's file does not bring the suspended account back.
+    f = p.dir / f"auth/{o}.json"; d = json.loads(f.read_text()); d["note"] = "edited"; f.write_text(json.dumps(d)); time.sleep(1.5)
+    n = len(p.world.work())
+    for _ in range(6): ask()
+    out.append({"status": sum(x["account"] == w for x in p.world.work()[n:])})
+    # Restart keeps it off.
+    p.stop(); p.log.close(); p.start()
+    n = len(p.world.work())
+    for _ in range(4): ask()
+    out.append({"status": [snap(w), sum(x["account"] == w for x in p.world.work()[n:])]})
+    # Turning it back on via the dashboard clears the TOS fields and lets it serve again.
+    en = p.call("PATCH", "/v8/management/credentials/status", {"name": f"{w}.json", "disabled": False}, ADMIN)
+    time.sleep(0.5)
+    n = len(p.world.work())
+    for _ in range(4): ask()
+    out.append({"status": [en["status"], snap(w), disk(w), sum(x["account"] == w for x in p.world.work()[n:]) > 0]})
+    return out
 @scene()
 def stops_cleanly(p):
     p.world.gap = 0.3

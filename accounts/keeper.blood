@@ -49,7 +49,7 @@ priv struct Homeless { login: Account, before: Before, busy: bool = false, targe
 /// Anthropic asked for no more refreshes with this token until then, by the steady clock.
 priv struct Block { key: str, until: i64 }
 
-priv struct Book {
+struct Book {
     /// The folder in force, and all that have been, each at the number of its place.
     folder: Folder
     places: Vec<Folder>
@@ -63,6 +63,8 @@ priv struct Book {
     homeless: Waiting<Homeless> = Waiting {}
     /// The latest of those that were saved after all, by `login_key`, with the account that each became.
     housed: Vec<(str, str)> = []
+    /// Suspended Google logins whose files don't say so yet.
+    suspended: Waiting<Suspension> = Waiting {}
     blocks: Vec<Block> = []
     /// When each Claude account's access token runs out, by the steady clock, as it looked when the token was first
     /// seen here. And when a token whose answer was lost may have its last try. Whoever sets the clock changes neither.
@@ -89,9 +91,9 @@ priv struct Book {
     /// How far the wall clock is ahead of the steady one.
     ahead: Option<i64> = .None
 }
-priv fn Book.at(b: Book, id: str) -> Option<u64> { b.accounts.find_index({ a => a.id == id }) }
+fn Book.at(b: Book, id: str) -> Option<u64> { b.accounts.find_index({ a => a.id == id }) }
 priv fn Book.turn_of(b: Book, id: str) -> u64 { std.num.max(b.turns.lookup(id) ?? 0, b.floor) }
-priv fn Book.count(mut b: Book, id: str) -> u64 { b.turn += 1; b.turns.insert(id.clone(), b.turn); b.turn }
+fn Book.count(mut b: Book, id: str) -> u64 { b.turn += 1; b.turns.insert(id.clone(), b.turn); b.turn }
 
 /// How long after the `tries`th failure of the disk to try it again: a second, doubling to half a minute.
 priv fn disk_wait(tries: u32) -> i64 { if tries >= 5 { LONGEST_DISK_WAIT } else { SECOND << tries.to_i64() } }
@@ -183,6 +185,7 @@ priv fn Book.settle_in(mut b: Book, next: Folder, found: Scan) {
     b.unsaved.retain({ u => u.place == next.place || is_only_here(u) })
     // What there was in the other folder says little about this one.
     for w in mut b.homeless.list { w.what.before.sure = false }
+    b.carry_suspensions(true)
 }
 priv fn is_only_here(u: Unsaved) -> bool { u.r.end is .Some(.Unsaved { noted: false, .. }) }
 
@@ -232,7 +235,9 @@ fn Keeper.put(k: Keeper, a: Account, mut seen: u64) {
         if mine is .Some(i) {
             // The files were read meanwhile, and what they said is being replaced.
             if b.turn_of(a.id) != seen { b.behind = true }
-            b.accounts[i] = a.clone()
+            let mine = a.clone()
+            b.with_suspension(mut mine)
+            b.accounts[i] = mine
             turn = b.count(a.id)
         }
         turn
@@ -287,6 +292,7 @@ priv fn Book.take(mut b: Book, found: Scan, began: u64, last: bool) -> bool {
     // Of these the folder says nothing now, so they go on as they are. One whose file is gone doesn't.
     for old in b.accounts { if !next.any({ a => a.id == old.id }) && found.bad.any({ f => f.hides(old.id) }) { next.push(old.clone()) } }
     b.accounts = next
+    b.carry_suspensions(false)
     b.bad = found.bad.clone()
     b.behind = crossed
     b.reads += 1
@@ -528,7 +534,8 @@ priv fn Keeper.refresh_locked(k: Keeper, f: Folder, mut a: Account, path: str, s
     // The disk failing again says nothing new about the account.
     if rescues > 0 && !failures.any({ e => !(e.kind is .Disk) }) { return .Err(failures[0].clone()) }
     let after = a.failed(failures, done, policy, spurned, forced)
-    if after.save { save_shut(a, path) }
+    // Google's suspension waits for the disk.
+    if after.save && !save_shut(a, path) && a.tos_violation() { let (s, now) = (a.suspension(f.place, ("", "")), steady_ms()); k.book.with_mutex({ mut b => let _ = b.suspend(s, now) }) }
     k.put(a, mut seen)
     for e in failures { if e.siwc == (a.uses_siwc() && !main) { return .Err(e.clone()) } }
     .Err(failures[0].clone())
@@ -673,10 +680,10 @@ priv fn Keeper.keep_unsaved(k: Keeper, id: str, path: str, place: u64, r: Rotati
     })
 }
 
-/// Writes down that the provider shut the account, so a restart doesn't try it again.
-priv fn save_shut(a: Account, path: str) needs { std.sys.Fs } {
-    if !(read_whole(path) is .Text(.Some(_))) { return }
-    let _ = edit_locked(path, [("disabled", .Some(flag_value(true))), ("disabled_reason", .Some(text_value(field(a.doc, "disabled_reason"))))])
+/// Writes down that the provider shut the account, so a restart doesn't try it again. False if the disk won't have it.
+priv fn save_shut(a: Account, path: str) -> bool needs { std.sys.Fs } {
+    if !(read_whole(path) is .Text(.Some(_))) { return false }
+    edit_locked(path, [("disabled", .Some(flag_value(true))), ("disabled_reason", .Some(text_value(field(a.doc, "disabled_reason"))))]) is .Ok(_)
 }
 
 /// How much longer Anthropic wants to be left alone about a token.
@@ -756,7 +763,13 @@ priv fn is_same_login(a: Account, b: Account) -> bool {
 
 /// The owner has put another file in this account's place, or removed it. A sign-in from before that
 /// mustn't come back. For whoever holds `filing`.
-pub fn Keeper.superseded(k: Keeper, id: str) { k.book.with_mutex({ mut b => b.homeless.forget({ old => std.text.eq_ignore_ascii_case(old.login.id, id) }) }) }
+pub fn Keeper.superseded(k: Keeper, id: str) {
+    k.book.with_mutex({ mut b =>
+        b.homeless.forget({ old => std.text.eq_ignore_ascii_case(old.login.id, id) })
+        let here = b.folder.place
+        b.suspended.forget({ s => s.place == here && std.text.eq_ignore_ascii_case(s.id, id) })
+    })
+}
 
 /// Sees to the sign-ins that wait and whose time has come, or to the one that goes by `key`, whatever its time.
 priv fn Keeper.house_logins(k: Keeper, only: Option<Provider>, key: str = "") needs { std.sys.Fs, Wire, std.sys.Clock } {
@@ -837,6 +850,7 @@ pub fn Keeper.tend(k: Keeper, only: Option<Provider> = .None) -> i64 needs { std
     std.tasks.par_for(ids) { id => let _ = k.refresh(id, "", false, true) catch { Fault { .. } => return } }
     k.finish_elsewhere(only, false)
     k.house_logins(only)
+    if is_of(.Antigravity, only) { k.write_suspensions() }
     let now = steady_ms()
     // An account with something unsaved keeps the disk's times and not the provider's.
     let rest: Vec<Account> = k.book.with_mutex({ mut b => let out: Vec<Account> = [a.clone() for a in b.accounts if is_of(a.provider, only) && !b.unsaved.any({ u => u.id == a.id && u.place == b.folder.place })]; out })
@@ -845,6 +859,7 @@ pub fn Keeper.tend(k: Keeper, only: Option<Provider> = .None) -> i64 needs { std
         let out = wait
         // One whose file is gone waits for it to come back.
         for u in b.unsaved { if is_of(u.r.grant.provider(), only) && (u.place != b.folder.place || b.at(u.id) is .Some(_)) { out = std.num.min(out, std.num.max(u.next - now, 0)) } }
+        if is_of(.Antigravity, only) { out = std.num.min(out, b.suspension_wait(now) ?? out) }
         std.num.min(out, b.homeless.wait(now) ?? out)
     })
 }
@@ -858,6 +873,7 @@ pub fn Keeper.tend_disk(k: Keeper, only: Option<Provider> = .None) -> i64 needs 
     k.finish_elsewhere(only, true)
     for id in k.only_here(only) { let _ = try k.refresh(id, "", false, true) }
     k.house_logins(only)
+    if is_of(.Antigravity, only) { k.write_suspensions(true) }
     if k.only_here(only).len() == 0 { 0 } else { SECOND }
 }
 
@@ -879,12 +895,21 @@ priv fn Keeper.mind_the_clock(k: Keeper, steady: i64, wall: i64) {
     })
 }
 
-/// Turns an account off or on, in its file and here.
+/// Turns an account off or on, in its file and here. On also ends a suspension, whether or not the disk has it yet.
 pub fn Keeper.set_disabled(k: Keeper, id: str, off: bool) -> bool needs { std.sys.Fs } {
     let .Some((a, seen)) = k.look(id) else { return false }
     let changes: Vec<(str, Option<std.json.Value>)> = [("disabled", .Some(flag_value(off)))]
-    if !off { changes.push(("disabled_reason", .None)) }
-    match k.folder().edit(id, changes) {
+    if !off { for key in ["disabled_reason", "tos_appeal_url", "tos_appeal_url_text"] { changes.push((key.clone(), .None)) } }
+    let path = k.folder().real(id)
+    let done: Result<std.json.Value, Trouble> = try {
+        with_account(path) {
+            let done = edit_locked(path, changes)
+            // Before anybody else can have the account and write a suspension that waited.
+            if !off && done is .Ok(_) { k.book.with_mutex({ mut b => b.unsuspend(a) }) }
+            done
+        }?
+    } catch { std.sys.IoError { .. } => .Err(.Unreadable) }
+    match done {
         .Ok(doc) => { canonical_keys(mut doc); a.doc = doc; a.standing = Standing { disabled: off, status: if off { .Disabled } else { .Active } }; k.put(a, mut seen); true },
         .Err(_) => false,
     }

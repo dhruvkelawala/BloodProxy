@@ -79,9 +79,24 @@ pub fn new_id() -> str needs { std.sys.Random } { let u = std.Uuid.v4() catch { 
 /// How one try ended. `left` is a client that has gone, or a proxy that is closing: nothing more to do.
 /// `last` is a failure after which the same account isn't asked again, however passing it looks.
 /// `step` is what the router said, if it has been told already.
-struct Tried { report: router.Report = router.Report {}, left: bool = false, last: bool = false, step: Option<router.Step> = .None }
-priv fn failed(f: router.failure.Failure, begun: bool = false) -> Tried { Tried { report: router.Report { failure: .Some(f.clone()), begun } } }
+struct Tried { report: router.Report = router.Report {}, left: bool = false, last: bool = false, step: Option<router.Step> = .None, appeal: Option<google.errors.Appeal> = .None }
+priv fn failed(f: router.failure.Failure, begun: bool = false, appeal: Option<google.errors.Appeal> = .None) -> Tried { Tried { report: router.Report { failure: .Some(f.clone()), begun }, appeal: appeal.clone() } }
 priv fn left() -> Tried { Tried { left: true } }
+
+/// Google's link for an appeal, in its refusal of a login that it has suspended. Read from the answer itself, because what
+/// the router and the log get has the part taken out that signs the owner in.
+fn google_appeal(provider: str, status: u32, body: [u8]) -> Option<google.errors.Appeal> {
+    if provider != "antigravity" || status != 403 { return .None }
+    let g = google.errors.read(403, [], body, 0)
+    if g.terms { g.appeal } else { .None }
+}
+
+/// Has a login that Google suspended turned off for good, once the router took the refusal for this login's.
+fn suspend_if_tos(k: accounts.Keeper, who: Seat, f: router.failure.Failure, appeal: Option<google.errors.Appeal>) needs { Desk, std.sys.Fs, std.sys.Clock } {
+    if who.provider != "antigravity" || who.key != "" || !f.fault().terms() || !Desk.is_off(who.id) || !same_login(k, who) { return }
+    let got: Option<google.errors.Appeal> = match appeal { .Some(a) => .Some(a.clone()), .None => google_appeal(who.provider, f.status, std.bytes.of_str(f.text)) }
+    k.suspend(who.id, match got { .Some(a) => (a.url, a.text), .None => ("", "") })
+}
 
 /// The names of the images only OpenAI's image endpoints take.
 priv fn is_image_model(model: str) -> bool { let m = std.text.lower(router.model.base(model)); m.starts_with("gpt-image-") }
@@ -164,7 +179,7 @@ pub fn serve_turn(job: Job, offered: Vec<str>, mut out: Out, k: accounts.Keeper,
                 let who = if first is .Some(_) { std.mem.take(mut first) } else { Desk.lean_seat(send.account) }
                 let t = match who { .Some(s) => attempt(job, send, s, mut run, mut out, plan, k, mut note, mut sent), .None => failed(router.failure.Failure { text: "the account was removed", sent: false }) }
                 if t.left { note.why = who_left(mut out); return }
-                step = match t.step { .Some(s) => s.clone(), .None => tell_router(job, mut run, who, t.report, k) }
+                step = match t.step { .Some(s) => s.clone(), .None => tell_router(job, mut run, who, t.report, k, t.appeal) }
                 if t.report.failure is .Some(f) {
                     Log.say("debug", job.id, "try on ${send.account} failed: status ${f.status}")
                     // The client has part of this answer and its ending already.
@@ -191,7 +206,7 @@ pub fn serve_turn(job: Job, offered: Vec<str>, mut out: Out, k: accounts.Keeper,
 
 /// Writes down how a try went. The client may ask again the moment it has the end of an answer, and must then find the
 /// account resting, or its conversation bound: so this comes before the end is sent.
-priv fn tell_router(job: Job, mut run: router.Run, who: Option<Seat>, r: router.Report, k: accounts.Keeper) -> router.Step needs { Around } {
+priv fn tell_router(job: Job, mut run: router.Run, who: Option<Seat>, r: router.Report, k: accounts.Keeper, appeal: Option<google.errors.Appeal> = .None) -> router.Step needs { Around } {
     // Search borrows the model's account once. Its endpoint says nothing about the model,
     // so neither retry the search nor record its result as a generation.
     if job.kind is .Search {
@@ -200,7 +215,10 @@ priv fn tell_router(job: Job, mut run: router.Run, who: Option<Seat>, r: router.
     }
     mind_profile(job, mut run)
     let step = Desk.report(mut run, r, who, !(job.kind is .Count && who is .Some(w) && w.provider == "codex"), gateway.seam.now_ns())
-    if who is .Some(w) { settle_file(k, w.id) }
+    if who is .Some(w) {
+        if r.failure is .Some(f) { suspend_if_tos(k, w, f, appeal) }
+        settle_file(k, w.id)
+    }
     step
 }
 
@@ -706,7 +724,7 @@ priv fn carry_once(job: Job, send: router.Send, mut run: router.Run, k: accounts
         tr.fail_body = upstream.without_secrets(upstream.text_of(body))
         if job.kind is .Search { return failed(router.failure.Failure { status, text: upstream.without_secrets(upstream.text_of(body)) }) }
         made.recalled.refused(status, upstream.text_of(body))
-        return failed(read_refusal(seat.provider, status, headers, body, gateway.seam.now_ns()))
+        return failed(read_refusal(seat.provider, status, headers, body, gateway.seam.now_ns()), false, google_appeal(seat.provider, status, body))
     }
     note.first_ns = tr.first_ns
     if job.stream && !made.summary { return stream(job, send, mut run, k, seat, made, up, headers, mut out, plan, mut note, mut tr, mut told) }
@@ -785,7 +803,7 @@ priv fn whole(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keep
                     match more_legs(job, seat, made, body, mut out, plan, mut told) {
                         .Whole(b) => legs = b.clone(),
                         .Left => { out.cut(); return left() },
-                        .Failed(f) => return Tried { report: router.Report { failure: .Some(f.clone()) }, last: true },
+                        .Failed(f, appeal) => return Tried { report: router.Report { failure: .Some(f.clone()) }, last: true, appeal },
                     }
                 }
                 let joined = legs != body
@@ -801,7 +819,7 @@ priv fn whole(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keep
                         done = std.bytes.of_str(w.body)
                         own_pause(job, seat, body, now)
                     },
-                    .Err(b) => { let whole = b.clone(); whole.message = as_sent(body, b.message); return failed(broken_google(seat.provider, whole, headers, true, now)) },
+                    .Err(b) => { let whole = b.clone(); whole.message = as_sent(body, b.message); return failed(broken_google(seat.provider, whole, headers, true, now), false, google_appeal(seat.provider, b.status.to_u32(), std.bytes.of_str(whole.message))) },
                 }
             }
         },
@@ -901,21 +919,21 @@ priv fn full_stop(last: upstream.Json) -> str {
     d.str()
 }
 
-priv enum Leg { Body(Vec<u8>), Full, Left, Failed(router.failure.Failure) }
+priv enum Leg { Body(Vec<u8>), Full, Left, Failed(router.failure.Failure, Option<google.errors.Appeal>) }
 /// Asks for one more part, again when Google only stumbles.
 priv fn one_leg(job: Job, seat: Seat, made: Made, token: str, mut out: Out, plan: Plan, mut told: u64) -> Leg needs { Around } {
     let body = next_leg(made, token)
     let tries: u64 = 0
     loop {
-        let .Some(up) = pipe.Upstream.ask("POST", made.url, model_headers(made.headers, seat.headers), body, model_way(seat.proxy)) else { return .Failed(router.failure.Failure { text: "the request couldn't be made", sent: false }) }
+        let .Some(up) = pipe.Upstream.ask("POST", made.url, model_headers(made.headers, seat.headers), body, model_way(seat.proxy)) else { return .Failed(router.failure.Failure { text: "the request couldn't be made", sent: false }, .None) }
         defer pipe.Upstream.close(move up)
         let status: u32 = 0
         match await_head(up, job, mut out, plan, mut told) {
             .Status(s) => status = s,
             .Left => return .Left,
-            .Broke(QUIET) => return .Failed(went_quiet(false)),
-            .Broke(LOST) => return .Failed(went_quiet(false, LOST)),
-            .Broke(code) => return .Failed(router.failure.Failure { text: "Post \"${made.url.split("?")[0]}\": ${wire_words(code, false, up.error())}" }),
+            .Broke(QUIET) => return .Failed(went_quiet(false), .None),
+            .Broke(LOST) => return .Failed(went_quiet(false, LOST), .None),
+            .Broke(code) => return .Failed(router.failure.Failure { text: "Post \"${made.url.split("?")[0]}\": ${wire_words(code, false, up.error())}" }, .None),
         }
         let headers = up.headers()
         let fine = status >= 200 && status <= 299
@@ -923,7 +941,7 @@ priv fn one_leg(job: Job, seat: Seat, made: Made, token: str, mut out: Out, plan
         match read_all(up, job, mut out, plan, mut told, value_of(headers, "Content-Encoding")) {
             .All(b) => got = b.clone(),
             .Gone => return .Left,
-            .Cut { code, had } => { if code == QUIET || (code == LOST && fine) { return .Failed(went_quiet(false, code)) }; if fine { return .Failed(router.failure.Failure { text: wire_words(code, true, up.error()), headers: gateway.seam.to_router(headers), inside: true }) }; got = had.clone() },
+            .Cut { code, had } => { if code == QUIET || (code == LOST && fine) { return .Failed(went_quiet(false, code), .None) }; if fine { return .Failed(router.failure.Failure { text: wire_words(code, true, up.error()), headers: gateway.seam.to_router(headers), inside: true }, .None) }; got = had.clone() },
         }
         if fine {
             let .Some(e) = google.errors.in_band(google.json.parse(upstream.text_of(got)) catch { google.json.NotJson { .. } => return .Body(got) }) else { return .Body(got) }
@@ -933,7 +951,7 @@ priv fn one_leg(job: Job, seat: Seat, made: Made, token: str, mut out: Out, plan
         if out_of_room(status, got) { return .Full }
         let now = gateway.seam.now_ns()
         let pause = if tries < LEG_TRIES { may_go_on(status, headers, got, gateway.seam.seconds(now)) } else { Option<i64>.None }
-        let .Some(asked) = pause else { let f = read_refusal(seat.provider, status, headers, got, now); f.inside = fine; return .Failed(f) }
+        let .Some(asked) = pause else { let f = read_refusal(seat.provider, status, headers, got, now); f.inside = fine; return .Failed(f, google_appeal(seat.provider, status, got)) }
         if !wait_until(now + std.num.max(asked, leg_pause(tries)), job, mut out, plan) { return .Left }
         tries += 1
     }
@@ -955,7 +973,7 @@ pub fn no_leg(body: [u8]) -> str {
 }
 priv fn bad_leg(why: str) -> router.failure.Failure { router.failure.Failure { status: 502, text: why.clone() } }
 
-priv enum Legs { Whole(Vec<u8>), Left, Failed(router.failure.Failure) }
+priv enum Legs { Whole(Vec<u8>), Left, Failed(router.failure.Failure, Option<google.errors.Appeal>) }
 /// The payloads of one part: the body itself, or the events of one that came as a stream, and whether a piece of
 /// it is missing.
 priv fn payloads(body: [u8], events: bool) -> (Vec<str>, bool) {
@@ -990,13 +1008,13 @@ priv fn more_legs(job: Job, seat: Seat, made: Made, first: Vec<u8>, mut out: Out
         spent.add(part)
         legs += 1
         if !paused { break }
-        if token == "" { return .Failed(bad_leg("upstream returned CONTINUATION finishReason without continuationToken")) }
+        if token == "" { return .Failed(bad_leg("upstream returned CONTINUATION finishReason without continuationToken"), .None) }
         if legs >= MOST_LEGS { all.push("data: ${full_stop(upstream.json(last))}\n\n"); break }
         match one_leg(job, seat, made, token, mut out, plan, mut told) {
-            .Body(b) => { let why = if made.gather { "" } else { no_leg(b) }; if why != "" { return .Failed(bad_leg(why)) }; let (next, lost) = payloads(b, made.gather); if lost { return .Failed(bad_leg(google.response.CUT)) }; part = next },
+            .Body(b) => { let why = if made.gather { "" } else { no_leg(b) }; if why != "" { return .Failed(bad_leg(why), .None) }; let (next, lost) = payloads(b, made.gather); if lost { return .Failed(bad_leg(google.response.CUT), .None) }; part = next },
             .Full => { all.push("data: ${full_stop(upstream.json(last))}\n\n"); break },
             .Left => return .Left,
-            .Failed(f) => return .Failed(f.clone()),
+            .Failed(f, appeal) => return .Failed(f.clone(), appeal),
         }
         let next = pause_of(part)
         token = next.0.clone()
@@ -1229,6 +1247,7 @@ fn stream(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, 
     let legs: u64 = 1
     // Why a later part didn't come.
     let missing: Option<router.failure.Failure> = .None
+    let missing_appeal: Option<google.errors.Appeal> = .None
     // A chat client can't go on from a pause itself.
     while how is .Over && job.kind is .Chat && flow.broken is .None {
         let rest = std.bytes.Bytes.new()
@@ -1264,7 +1283,7 @@ fn stream(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, 
             if out_of_room(status, body) { feed_end(mut flow, job, headers, send.shown, mut out, plan); break }
             let now = gateway.seam.now_ns()
             let pause = if tries < LEG_TRIES { may_go_on(status, refusal, body, gateway.seam.seconds(now)) } else { Option<i64>.None }
-            let .Some(asked) = pause else { let f = read_refusal(seat.provider, status, refusal, body, now); f.inside = !flow.started(); missing = .Some(f); break }
+            let .Some(asked) = pause else { let f = read_refusal(seat.provider, status, refusal, body, now); f.inside = !flow.started(); missing = .Some(f); missing_appeal = google_appeal(seat.provider, status, body); break }
             if !wait_until(now + std.num.max(asked, leg_pause(tries)), job, mut out, plan) { how = .Left; break }
             tries += 1
         }
@@ -1286,6 +1305,10 @@ fn stream(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, 
     tr.response_model = flow.response_model()
     tr.upstream_service_tier = flow.upstream_service_tier()
     if tr.response_model == "" && made.lane is .Google && flow.started() { tr.response_model = if made.ran_as != "" { made.ran_as.clone() } else { send.model.clone() } }
+    let google_appeal_found: Option<google.errors.Appeal> = if missing is .Some(_) { missing_appeal } else { match flow.broken {
+        .Some(b) => google_appeal(seat.provider, b.status.to_u32(), std.bytes.of_str(b.message)),
+        .None => .None,
+    } }
     let google_failure: Option<router.failure.Failure> = if missing is .Some(_) { missing.clone() } else { match flow.broken {
         // The connection broke before the client got anything. As with the other providers, that says nothing about the account.
         .Some(b) if !flow.started() && b.message == google.response.CUT && broke.is_some() => .Some(router.failure.Failure { text: (broke ?? "").clone(), headers: gateway.seam.to_router(headers), inside: true }),
@@ -1295,10 +1318,10 @@ fn stream(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, 
     if how is .Broke(code) && is_last(code) && google_failure is .Some(_) { google_failure = .Some(went_quiet(flow.started(), code)) }
     if google_failure is .Some(f) { if flow.started() { text.push_str(if job.kind is .Chat { "data: ${upstream.openai_error(f.status.to_u16(), f.text)}\n\n" } else { google.api.error_frame(f.status.to_u16(), f.text, job.alt) }) } }
     let begun = flow.started()
-    let t = outcome(job, seat, made, headers, flow, how, broke, google_failure, legs, now)
+    let t = outcome(job, seat, made, headers, flow, how, broke, google_failure, google_appeal_found, legs, now)
     if begun {
         last.push_bytes(text)
-        t.step = .Some(tell_router(job, mut run, .Some(seat.lean()), t.report, k))
+        t.step = .Some(tell_router(job, mut run, .Some(seat.lean()), t.report, k, t.appeal))
         give_last(job, headers, send.shown, last, mut out, plan)
     } else if last.len() > 0 { if !give(job, headers, send.shown, last, mut out, plan) { return left() } }
     if over && !(flow.lane is .Google) { finish_reading(up) }
@@ -1309,12 +1332,12 @@ fn stream(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, 
 }
 
 /// What a streamed answer that is over says about its account, and what is remembered of it for the next request.
-priv fn outcome(job: Job, seat: Seat, made: Made, headers: Vec<(str, str)>, flow: Flow, how: Ending, broke: Option<str>, google_failure: Option<router.failure.Failure>, legs: u64, now: i64) -> Tried needs { Desk, std.sys.Random } {
+priv fn outcome(job: Job, seat: Seat, made: Made, headers: Vec<(str, str)>, flow: Flow, how: Ending, broke: Option<str>, google_failure: Option<router.failure.Failure>, appeal: Option<google.errors.Appeal>, legs: u64, now: i64) -> Tried needs { Desk, std.sys.Random } {
     let begun = flow.started()
     if flow.lane is .Google { Desk.remember(job.call_scope(), seat.id, flow.signatures(), flow.kept(), gateway.seam.seconds(now)) }
     if flow.continuation() != "" && job.kind is .Gemini { Desk.own_continuation(job.scope, flow.continuation(), seat.id, now) }
     // Go asks for a later part again itself, and never for the ones the client may have seen.
-    if google_failure is .Some(f) { let t = failed(f, begun); t.last = legs > 1; return t }
+    if google_failure is .Some(f) { let t = failed(f, begun, appeal); t.last = legs > 1; return t }
     if how is .Broke(code) && is_last(code) && !begun { return failed(went_quiet(false, code)) }
     if flow.failure() is .Some(f) {
         let r = gateway.seam.from_stream(seat.provider, f, headers, begun, now)
