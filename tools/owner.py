@@ -3,7 +3,7 @@
 from the dashboard. It needs only the binary. Everything is on 127.0.0.1 in folders of its own, and no
 provider is asked anything.
 """
-import concurrent.futures, contextlib, gzip, http.client, http.server, json, os, pathlib, re, signal, socket, subprocess, sys, tempfile, threading, time
+import concurrent.futures, contextlib, gzip, http.client, http.server, json, os, pathlib, platform, re, signal, socket, subprocess, sys, tempfile, threading, time
 
 BIN = pathlib.Path(__file__).resolve().parent.parent / "build/blood-cliproxy"
 HANDS_OFF = (8317, 8318, 18317)
@@ -118,22 +118,20 @@ def which_curl():
         with proxy(env=env) as p: return re.search(r"workers, (libcurl/.*)", p.log() + "\n")[1]
     system = named(BLOOD_PROXY_CURL="")
     check("the Mac's own libcurl can be asked for", "LibreSSL" in system, system)
-    # Homebrew's own program says what its libcurl is and can do. One that is too old or can't do enough is rightly passed over.
-    brew = pathlib.Path("/opt/homebrew/opt/curl/bin/curl")
-    said = subprocess.run([brew, "-V"], capture_output=True, text=True).stdout if brew.exists() else ""
-    number = lambda text: tuple(map(int, re.search(r"libcurl/(\d+)\.(\d+)\.(\d+)", text).groups()))
-    fit = "libcurl/" in said and number(said) >= number(system) and {"HTTP2", "SSL"} <= set(said.split("Features:")[1].split())
-    got = named()
-    check("Homebrew's libcurl is used where there is a fit one" if fit else "no fit libcurl from Homebrew, so it's the Mac's own", (number(got) == number(said) and got != system) if fit else got == system, got)
+    # Whether Homebrew's is there and fit is this Mac's affair, so the default only has to do what naming its place does.
+    brew = f"/{'opt/homebrew' if platform.machine() == 'arm64' else 'usr/local'}/opt/curl/lib/libcurl.4.dylib"
+    check("Homebrew's libcurl is the one tried by itself", (got := named()) == (want := named(BLOOD_PROXY_CURL=brew)), (got, want))
     check("without it, it's the Mac's own", named(BLOOD_PROXY_CURL="/nowhere/libcurl.4.dylib") == system)
     check("a library that isn't libcurl is left alone", named(BLOOD_PROXY_CURL="/usr/lib/libz.1.dylib") == system)
     with tempfile.TemporaryDirectory() as d:
-        for what, version, features in (("is older than the Mac's", "0x070000", "~0"), ("can't do HTTP/2", "0x7f0000", "CURL_VERSION_SSL"), ("can't do TLS", "0x7f0000", "CURL_VERSION_HTTP2")):
-            calls = "easy_cleanup easy_getinfo easy_init easy_pause easy_setopt global_init multi_add_handle multi_cleanup multi_fdset multi_info_read multi_init multi_perform multi_remove_handle multi_timeout slist_append slist_free_all version".split()
-            c = pathlib.Path(d, "fake.c"); c.write_text("#include <curl/curl.h>\n#include <stdlib.h>\n" + "".join(f"#undef curl_{n}\n__attribute__((visibility(\"default\"))) void fake_{n}(void) __asm__(\"_curl_{n}\"); void fake_{n}(void) {{ abort(); }}\n" for n in calls)
+        for what, version, features in (("is newer and can do all of it", "0x7f0000", "~0"), ("is older than the Mac's", "0x070000", "~0"), ("can't do HTTP/2", "0x7f0000", "CURL_VERSION_SSL"), ("can't do TLS", "0x7f0000", "CURL_VERSION_HTTP2")):
+            calls = "easy_cleanup easy_getinfo easy_init easy_pause easy_setopt multi_add_handle multi_cleanup multi_fdset multi_info_read multi_init multi_perform multi_remove_handle multi_timeout slist_append slist_free_all".split()
+            c = pathlib.Path(d, "fake.c"); c.write_text("#include <curl/curl.h>\n#include <stdlib.h>\n" + "".join(f"#undef curl_{n}\nvoid fake_{n}(void) __asm__(\"_curl_{n}\"); void fake_{n}(void) {{ abort(); }}\n" for n in calls)
+                + 'CURLcode curl_global_init(long f) { (void)f; return CURLE_OK; }\nchar *curl_version(void) { return "libcurl/127.0.0 Pretend"; }\n'
                 + f"curl_version_info_data *curl_version_info(CURLversion v) {{ static curl_version_info_data d = {{ .version_num = {version}, .features = (int)({features}) }}; (void)v; return &d; }}\n")
             subprocess.run(["clang", "-dynamiclib", "-o", c.with_suffix(".dylib"), c], check=True)
-            check(f"a libcurl that {what} is left alone", named(BLOOD_PROXY_CURL=str(c.with_suffix(".dylib"))) == system)
+            fit, got = "newer" in what, named(BLOOD_PROXY_CURL=str(c.with_suffix(".dylib")))
+            check(f"a libcurl that {what} is {'used' if fit else 'left alone'}", got == ("libcurl/127.0.0 Pretend" if fit else system), got)
 
 
 def links():
