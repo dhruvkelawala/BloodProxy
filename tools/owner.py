@@ -118,8 +118,13 @@ def which_curl():
         with proxy(env=env) as p: return re.search(r"workers, (libcurl/.*)", p.log() + "\n")[1]
     system = named(BLOOD_PROXY_CURL="")
     check("the Mac's own libcurl can be asked for", "LibreSSL" in system, system)
-    brew = pathlib.Path("/opt/homebrew/opt/curl/lib/libcurl.4.dylib")
-    if brew.exists(): check("Homebrew's libcurl is used where there is one", " OpenSSL/" in (got := named()), got)
+    # Homebrew's own program says what its libcurl is and can do. One that is too old or can't do enough is rightly passed over.
+    brew = pathlib.Path("/opt/homebrew/opt/curl/bin/curl")
+    said = subprocess.run([brew, "-V"], capture_output=True, text=True).stdout if brew.exists() else ""
+    number = lambda text: tuple(map(int, re.search(r"libcurl/(\d+)\.(\d+)\.(\d+)", text).groups()))
+    fit = "libcurl/" in said and number(said) >= number(system) and {"HTTP2", "SSL"} <= set(said.split("Features:")[1].split())
+    got = named()
+    check("Homebrew's libcurl is used where there is a fit one" if fit else "no fit libcurl from Homebrew, so it's the Mac's own", (number(got) == number(said) and got != system) if fit else got == system, got)
     check("without it, it's the Mac's own", named(BLOOD_PROXY_CURL="/nowhere/libcurl.4.dylib") == system)
     check("a library that isn't libcurl is left alone", named(BLOOD_PROXY_CURL="/usr/lib/libz.1.dylib") == system)
     with tempfile.TemporaryDirectory() as d:
