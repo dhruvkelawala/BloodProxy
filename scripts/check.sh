@@ -42,6 +42,7 @@ step "shell scripts" all_scripts
 step "workflows" actionlint
 step "secrets" gitleaks git --no-banner --redact --log-opts HEAD
 if [[ $(uname) == Darwin && -x build/go/go-proxy ]]; then
+    step "long histories" python3 parity/bench/history.py
     step "model catalogues" python3 parity/catalog_tests.py
     step "the judge" python3 parity/judge.py
 else echo "== the judge: skipped, there is no Go proxy here (parity/setup.sh, macOS only)"; fi

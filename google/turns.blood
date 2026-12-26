@@ -152,46 +152,66 @@ priv fn attach(mut result: google.json.J, image: google.json.J) {
     result.set("$key.parts", move list)
 }
 
-/// Takes the results that answer `group` out of `pool`: by id, then by name, then in order.
-priv fn take(mut pool: Vec<google.json.J>, group: Group) -> Vec<google.json.J> {
+/// Results can arrive for several groups together. Index only the surplus case.
+/// Keep the original order too, both for fallback and for an exact-size group.
+priv struct Pool {
+    parts: Vec<google.json.J> = []
+    used: Vec<bool> = []
+    count: u64 = 0
+    next: u64 = 0
+    indexed: u64 = 0
+    ids: google.Positions = google.Positions {}
+    names: google.Positions = google.Positions {}
+}
+
+priv fn Pool.take(mut pool: Pool, group: Group) -> Vec<google.json.J> {
     let need = group.names.len()
-    if pool.len() <= need || !group.ids.any({ i => i != "" }) {
-        let n = if pool.len() < need { pool.len() } else { need }
-        let out = pool.slice(0, n)
-        pool.drop_front(n)
-        return out
-    }
-    let ids = pool.map { p => match result_in(p) { .Some(r) => r.str_at("id"), .None => "" } }
-    let names = pool.map { p => match result_in(p) { .Some(r) => r.str_at("name"), .None => "" } }
-    let used = Vec.filled(pool.len(), false)
-    let chosen: Vec<Option<u64>> = Vec.filled(need, Option<u64>.None)
-    for slot in 0..need {
-        if group.ids[slot] == "" { continue }
-        for i in 0..pool.len() { if chosen[slot] is .None && !used[i] && ids[i] == group.ids[slot] { chosen[slot] = .Some(i); used[i] = true } }
-    }
-    for slot in 0..need {
-        if chosen[slot] is .Some(_) || group.names[slot] == "" { continue }
-        for i in 0..pool.len() { if chosen[slot] is .None && !used[i] && names[i] == group.names[slot] { chosen[slot] = .Some(i); used[i] = true } }
-        for i in 0..pool.len() { if chosen[slot] is .None && !used[i] && names[i] == "" { chosen[slot] = .Some(i); used[i] = true } }
-    }
-    for slot in 0..need {
-        for i in 0..pool.len() { if chosen[slot] is .None && !used[i] { chosen[slot] = .Some(i); used[i] = true } }
+    let chosen = Vec.filled(need, Option<u64>.None)
+    if pool.count > need && group.ids.any({ i => i != "" }) {
+        for i in pool.indexed..pool.parts.len() {
+            if pool.used[i] { continue }
+            if result_in(pool.parts[i]) is .Some(r) {
+                pool.ids.add(r.str_at("id"), i)
+                pool.names.add(r.str_at("name"), i)
+            }
+        }
+        pool.indexed = pool.parts.len()
+        for k in 0..need {
+            if group.ids[k] != "" && pool.ids.first(group.ids[k], pool.used) is .Some(i) {
+                chosen[k] = .Some(i); pool.used[i] = true
+            }
+        }
+        for k in 0..need {
+            if chosen[k] is .Some(_) || group.names[k] == "" { continue }
+            for name in [group.names[k].clone(), ""] {
+                if pool.names.first(name, pool.used) is .Some(i) { chosen[k] = .Some(i); pool.used[i] = true; break }
+            }
+        }
     }
     let out: Vec<google.json.J> = []
-    for c in chosen { if c is .Some(i) { out.push(pool[i].clone()) } }
-    let rest: Vec<google.json.J> = []
-    for i in 0..pool.len() { if !used[i] { rest.push(pool[i].clone()) } }
-    pool = move rest
+    for slot in chosen {
+        if slot is .Some(i) { out.push(pool.parts[i].clone()); continue }
+        while pool.next < pool.parts.len() && pool.used[pool.next] { pool.next += 1 }
+        if pool.next == pool.parts.len() { break }
+        out.push(pool.parts[pool.next].clone())
+        pool.used[pool.next] = true
+        pool.next += 1
+    }
+    pool.count -= out.len()
     out
 }
 
 priv fn answer_turn(results: Vec<google.json.J>, group: Group) -> google.json.J {
     let parts: Vec<google.json.J> = []
+    let names: Map<str, str> = Map.new()
+    for k in 0..group.ids.len() {
+        if group.names[k] != "" && !names.contains(group.ids[k]) { names.insert(group.ids[k].clone(), group.names[k].clone()) }
+    }
     for i in 0..results.len() {
         let one = results[i].clone()
         let name: str = ""
         let id = match result_in(one) { .Some(r) => r.str_at("id"), .None => "" }
-        if id != "" { for k in 0..group.ids.len() { if name == "" && group.ids[k] == id { name = group.names[k].clone() } } }
+        if id != "" { name = names.lookup(id) ?? "" }
         if name == "" && i < group.names.len() { name = group.names[i].clone() }
         let key = result_key(one)
         if name != "" && one.str_at("$key.name").trim() == "" { one.set("$key.name", google.json.text(name)) }
@@ -211,28 +231,30 @@ pub fn group(mut contents: google.json.J) {
     if !any { return }
     let out: Vec<google.json.J> = []
     let waiting: Vec<Group> = []
-    let pool: Vec<google.json.J> = []
+    let pool = Pool {}
+    let head: u64 = 0
     let later: Vec<google.json.J> = []
     for turn in contents.items {
         let parts = parts_of(turn)
         let (results, others) = split_turn(parts)
         if results.len() > 0 {
-            for r in results { pool.push(r.clone()) }
-            while waiting.len() > 0 && pool.len() >= waiting[0].names.len() {
-                let first = waiting.remove(0) catch { NotFound => break }
-                let mine = take(mut pool, first)
+            for r in move results { pool.parts.push(move r); pool.used.push(false); pool.count += 1 }
+            while head < waiting.len() && pool.count >= waiting[head].names.len() {
+                let first = waiting[head]
+                head += 1
+                let mine = pool.take(first)
                 if mine.len() > 0 { out.push(answer_turn(mine, first)) }
-                if waiting.len() == 0 {
+                if head == waiting.len() {
                     for l in later { out.push(l.clone()) }
                     later.clear()
                 }
             }
-            if waiting.len() == 0 { pool.clear() }
+            if head == waiting.len() { pool = Pool {}; waiting.clear(); head = 0 }
             if others.len() > 0 && turn.is_object() {
                 let own = turn.clone()
                 own.put("role", google.json.text("user"))
                 own.put("parts", google.json.list(others.clone()))
-                if waiting.len() > 0 { later.push(move own) } else { out.push(move own) }
+                if head < waiting.len() { later.push(move own) } else { out.push(move own) }
             }
             continue
         }
@@ -252,12 +274,13 @@ pub fn group(mut contents: google.json.J) {
                 waiting.push(move g)
             }
         }
-        else if waiting.len() > 0 { later.push(turn.clone()) }
+        else if head < waiting.len() { later.push(turn.clone()) }
         else { out.push(turn.clone()) }
     }
-    for g in waiting {
-        if pool.len() >= g.names.len() {
-            let mine = take(mut pool, g)
+    for i in head..waiting.len() {
+        let g = waiting[i]
+        if pool.count >= g.names.len() {
+            let mine = pool.take(g)
             if mine.len() > 0 { out.push(answer_turn(mine, g)) }
         }
     }
@@ -265,27 +288,34 @@ pub fn group(mut contents: google.json.J) {
     contents.items = move out
 }
 
+priv fn match_key(round: u64, id: str, name: str) -> str {
+    match round { 0 => "${id.len()}:$id$name", 1 => id.clone(), 2 => name.clone(), _ => "" }
+}
+
 /// The order that lines `pool` up with the calls of `group`, and after it whatever answers no call.
 /// A result goes to the call with its id and name, else its id, else its name, else the next free one.
 priv fn lined_up(pool: Vec<google.json.J>, group: Group) -> Vec<google.json.J> {
     let need = group.names.len()
-    let ids = pool.map { p => match result_in(p) { .Some(r) => r.str_at("id"), .None => "" } }
-    let names = pool.map { p => match result_in(p) { .Some(r) => r.str_at("name").trim().clone(), .None => "" } }
     let used = Vec.filled(pool.len(), false)
-    let chosen: Vec<Option<u64>> = Vec.filled(need, Option<u64>.None)
+    let chosen = Vec.filled(need, Option<u64>.None)
     for round in 0..5 {
+        let by = google.Positions {}
+        for i in 0..pool.len() {
+            if used[i] { continue }
+            let .Some(r) = result_in(pool[i]) else { continue }
+            let id = r.str_at("id")
+            let name = r.str_at("name").trim().clone()
+            if round == 3 && name != "" { continue }
+            by.add(match_key(round, id, name), i)
+        }
         for slot in 0..need {
-            let id = group.ids[slot].clone()
-            let name = group.names[slot].clone()
-            for i in 0..pool.len() {
-                if used[i] || chosen[slot] is .Some(_) { continue }
-                let same_id = id != "" && ids[i] == id
-                let same_name = name != "" && names[i] == name
-                let fits = if round == 0 { same_id && same_name } else if round == 1 { same_id } else if round == 2 { same_name } else if round == 3 { name != "" && names[i] == "" } else { true }
-                if fits {
-                    chosen[slot] = .Some(i)
-                    used[i] = true
-                }
+            if chosen[slot] is .Some(_) { continue }
+            let id = group.ids[slot]
+            let name = group.names[slot]
+            if (round <= 1 && id == "") || (round != 1 && round < 4 && name == "") { continue }
+            if by.first(match_key(round, id, name), used) is .Some(i) {
+                chosen[slot] = .Some(i)
+                used[i] = true
             }
         }
     }
@@ -454,16 +484,14 @@ pub fn results_to_output(mut contents: google.json.J) {
 /// Fills in the name of a result that has only an id, puts results in the order of their calls, and
 /// gives a turn of nothing but results the role this service wants on it.
 pub fn settle_results(mut contents: google.json.J) {
-    let ids: Vec<str> = []
-    let names: Vec<str> = []
+    let names: Map<str, str> = Map.new()
     for turn in contents.items {
         for p in parts_of(turn) {
             if call_in(p) is .Some(c) {
                 let id = c.str_at("id").trim().clone()
                 let name = c.str_at("name").trim().clone()
                 if id != "" && name != "" && name != "unknown" {
-                    ids.push(move id)
-                    names.push(move name)
+                    names.insert(move id, move name)
                 }
             }
         }
@@ -481,8 +509,7 @@ pub fn settle_results(mut contents: google.json.J) {
                 let id = r.str_at("id").trim().clone()
                 let name = r.str_at("name").trim().clone()
                 if id == "" || (name != "" && name != "unknown") { continue }
-                let known: str = ""
-                for k in 0..ids.len() { if ids[k] == id { known = names[k].clone() } }
+                let known = names.lookup(id) ?? ""
                 if known != "" { contents.items[t].items[p].items[n].set("${result_key(part)}.name", google.json.text(known)) }
             }
         }
@@ -504,17 +531,14 @@ pub fn settle_results(mut contents: google.json.J) {
         if waiting.len() > 0 {
             let order: Vec<google.json.J> = []
             let used = Vec.filled(results.len(), false)
+            let ids = google.Positions {}
+            let names = google.Positions {}
+            for i in 0..results.len() {
+                if result_in(results[i]) is .Some(r) { ids.add(r.str_at("id"), i); names.add(r.str_at("name"), i) }
+            }
             for w in waiting {
-                for i in 0..results.len() {
-                    if used[i] { continue }
-                    let id = match result_in(results[i]) { .Some(r) => r.str_at("id"), .None => "" }
-                    let name = match result_in(results[i]) { .Some(r) => r.str_at("name"), .None => "" }
-                    if (w.0 != "" && id == w.0) || (w.0 == "" && w.1 != "" && name == w.1) {
-                        used[i] = true
-                        order.push(results[i].safe())
-                        break
-                    }
-                }
+                let hit: Option<u64> = if w.0 != "" { ids.first(w.0, used) } else if w.1 != "" { names.first(w.1, used) } else { .None }
+                if hit is .Some(i) { used[i] = true; order.push(results[i].safe()) }
             }
             for i in 0..results.len() { if !used[i] { order.push(results[i].safe()) } }
             for o in others { order.push(o.safe()) }
@@ -601,17 +625,26 @@ pub fn mismatch(contents: google.json.J) -> Option<str> {
         if results.len() != waiting.len() { return .Some("$here: functionResponse count ${results.len()} does not match pending functionCall count ${waiting.len()}") }
         let used = Vec.filled(waiting.len(), false)
         let free = waiting.len() <= 1 || waiting.any { w => w.id == "" }
+        let ids = google.Positions {}
+        let pairs = google.Positions {}
+        let first: u64 = 0
+        if !free {
+            for i in 0..waiting.len() {
+                ids.add(waiting[i].id, i)
+                pairs.add(match_key(0, waiting[i].id, waiting[i].name), i)
+            }
+        }
         for i in 0..results.len() {
             let r = results[i]
             let c: u64 = i
             if !free {
                 let beside = i
-                if used[i] { for k in 0..waiting.len() { if !used[k] { beside = k; break } } }
+                if used[i] { while first < waiting.len() && used[first] { first += 1 }; beside = first }
                 if r.id == "" { return .Some("${r.at}: missing functionResponse.id for ${waiting[beside].at}") }
                 let hit: Option<u64> = .None
                 if !used[i] && waiting[i].id == r.id && (waiting[i].name == "" || r.name == "" || waiting[i].name == r.name) { hit = .Some(i) }
-                for k in 0..waiting.len() { if hit is .None && !used[k] && waiting[k].id == r.id && (waiting[k].name == "" || waiting[k].name == r.name) { hit = .Some(k) } }
-                for k in 0..waiting.len() { if hit is .None && !used[k] && waiting[k].id == r.id { hit = .Some(k) } }
+                if hit is .None { hit = pairs.first(match_key(0, r.id, r.name), used) }
+                if hit is .None { hit = ids.first(r.id, used) }
                 let .Some(h) = hit else { return .Some("${r.at}: functionResponse.id $q${r.id}$q does not match functionCall.id $q${waiting[beside].id}$q at ${waiting[beside].at}") }
                 used[h] = true
                 c = h

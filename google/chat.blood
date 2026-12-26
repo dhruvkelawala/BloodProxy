@@ -185,32 +185,33 @@ priv struct Call { given: str, id: str, name: str }
 
 /// Finds each call's result among the tool messages before the next assistant turn: by id first,
 /// then whatever is left over, in order.
-priv fn answers(calls: Vec<Call>, after: Vec<google.json.J>) -> Vec<Option<google.json.J>> {
-    let pool: Vec<google.json.J> = []
-    for m in after {
-        if m.str_at("role") == "assistant" { break }
-        if m.str_at("role") == "tool" { pool.push(m.clone()) }
+priv fn answers(calls: Vec<Call>, messages: Vec<google.json.J>, start: u64) -> Vec<Option<u64>> {
+    let found = Vec.filled(calls.len(), Option<u64>.None)
+    let by_id = google.Positions {}
+    let used = Vec.filled(calls.len(), false)
+    for k in 0..calls.len() { if calls[k].given != "" { by_id.add(calls[k].given, k) } }
+    let known: Set<str> = Set.new()
+    for c in calls { let _ = known.insert(c.given.clone()) }
+    let loose: Vec<u64> = []
+    let strangers: Vec<u64> = []
+    for i in start..messages.len() {
+        let role = messages[i].str_at("role")
+        if role == "assistant" { break }
+        if role != "tool" { continue }
+        let id = messages[i].str_at("tool_call_id")
+        if id.trim() == "" { loose.push(i) }
+        else if by_id.first(id, used) is .Some(k) { found[k] = .Some(i); used[k] = true }
+        else if !known.contains(id) { strangers.push(i) }
     }
-    let used = Vec.filled(pool.len(), false)
-    let ids = pool.map { m => if m.str_at("tool_call_id").trim() == "" { "" } else { m.str_at("tool_call_id") } }
-    let out: Vec<Option<google.json.J>> = []
-    for c in calls {
-        let hit: Option<google.json.J> = .None
-        if c.given != "" { for i in 0..pool.len() { if hit is .None && !used[i] && ids[i] == c.given { hit = .Some(pool[i].clone()); used[i] = true } } }
-        out.push(move hit)
-    }
+    // An anonymous call can take either kind, whichever came first.
+    let (a, b): (u64, u64) = (0, 0)
     for k in 0..calls.len() {
-        if out[k] is .Some(_) { continue }
-        for i in 0..pool.len() {
-            if used[i] || out[k] is .Some(_) { continue }
-            let stranger = ids[i] != "" && !calls.any({ c => c.given == ids[i] })
-            if ids[i] == "" || (calls[k].given == "" && stranger) {
-                out[k] = .Some(pool[i].clone())
-                used[i] = true
-            }
-        }
+        if used[k] { continue }
+        if calls[k].given == "" && b < strangers.len() && (a == loose.len() || strangers[b] < loose[a]) {
+            found[k] = .Some(strangers[b]); b += 1
+        } else if a < loose.len() { found[k] = .Some(loose[a]); a += 1 }
     }
-    out
+    found
 }
 
 /// Letters, digits, `_` and `-` only.
@@ -240,7 +241,7 @@ priv struct Talk {
 
 priv fn read_messages(messages: Vec<google.json.J>, names: google.names.Names) -> Talk {
     let talk = Talk {}
-    let ids: Vec<str> = []
+    let ids: Map<str, u64> = Map.new()
     let started = false
     for at in 0..messages.len() {
         let m = messages[at]
@@ -307,12 +308,13 @@ priv fn read_messages(messages: Vec<google.json.J>, names: google.names.Names) -
                 let given = if tc.str_at("id").trim() == "" { "" } else { tc.str_at("id") }
                 let base = if given == "" { "call_missing" } else { clean_id(given) }
                 let id = base.clone()
-                let n: u64 = 0
-                while ids.contains(id) {
-                    n += 1
+                if ids.lookup(base) is .Some(last) {
+                    let n = last + 1
                     id = "${base}_$n"
+                    while ids.contains(id) { n += 1; id = "${base}_$n" }
+                    ids.insert(base, n)
                 }
-                ids.push(id.clone())
+                ids.insert(id.clone(), 0)
                 let f = google.json.object()
                 f.put("id", google.json.text(id))
                 f.put("name", google.json.text(name))
@@ -332,7 +334,7 @@ priv fn read_messages(messages: Vec<google.json.J>, names: google.names.Names) -
         }
         if parts.len() > 0 { talk.turns.push(turn("model", parts)) }
         if calls.len() == 0 { continue }
-        let found = answers(calls, messages.slice(at + 1, messages.len()))
+        let found = answers(calls, messages, at + 1)
         let results: Vec<google.json.J> = []
         for k in 0..calls.len() {
             let f = google.json.object()
@@ -340,7 +342,7 @@ priv fn read_messages(messages: Vec<google.json.J>, names: google.names.Names) -
             f.put("name", google.json.text(calls[k].name))
             let said: str = "{}"
             let media: Vec<google.json.J> = []
-            if found[k] is .Some(reply) && reply.copy_member("content") is .Some(c) {
+            if found[k] is .Some(reply) && messages[reply].copy_member("content") is .Some(c) {
                 let r = tool_result(c)
                 said = r.0.clone()
                 media = r.1.clone()
