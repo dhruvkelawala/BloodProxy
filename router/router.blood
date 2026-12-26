@@ -329,7 +329,8 @@ pub fn upstream(a: router.account.Account, model: str) -> router.model.Resolved 
     r
 }
 
-priv fn offers(a: router.account.Account, name: str) -> bool { let k = router.text.key(name); k != "" && a.offers.find_index({ o => router.text.key(o) == k }) is .Some(_) }
+/// Names are nearly always spelled as the account spells them, and only another spelling needs every name lowered.
+priv fn offers(a: router.account.Account, name: str) -> bool { let k = router.text.key(name); k != "" && (a.offers.contains(name) || a.offers.find_index({ o => router.text.key(o) == k }) is .Some(_)) }
 
 /// Whether an account can serve a model, by the name asked for or by the one its alias leads to.
 pub fn serves(a: router.account.Account, model: str) -> bool {
@@ -567,16 +568,16 @@ priv fn Router.none_left(mut r: Router, mut run: Run, e: router.refusal.Refusal,
 priv fn Router.send(mut r: Router, mut run: Run, id: str, now: i64) -> Step {
     let i = r.at(id) ?? return r.end_round(mut run, router.refusal.error("auth_not_found", NONE_LEFT, 0), now)
     r.clock += 1
-    let a = r.accounts[i].clone()
-    let to = upstream(a, run.ask.model)
+    let to = upstream(r.accounts[i], run.ask.model)
+    let on = r.accounts[i].runs_on()
     if run.google {
-        if run.holder != "" && run.holder != id && (a.runs_on() == GOOGLE || run.held_by == GOOGLE) && (!run.free || (run.marks.signed && (run.held_by != GOOGLE || a.runs_on() != GOOGLE))) { return r.end_round(mut run, no_replay(), now) }
+        if run.holder != "" && run.holder != id && (on == GOOGLE || run.held_by == GOOGLE) && (!run.free || (run.marks.signed && (run.held_by != GOOGLE || on != GOOGLE))) { return r.end_round(mut run, no_replay(), now) }
         run.holder = id.clone()
-        run.held_by = a.runs_on()
+        run.held_by = on.clone()
     }
-    if run.ask.profile is .Some(p) { if r.breaks(p, run, a, .Some(to.upstream.clone()), now) is .Some(e) { return r.end_round(mut run, e, now) } }
-    run.version = seen(run, a).version
-    run.grant = a.grant
+    if run.ask.profile is .Some(p) { if r.breaks(p, run, r.accounts[i], .Some(to.upstream.clone()), now) is .Some(e) { return r.end_round(mut run, e, now) } }
+    run.version = version_seen(run, r.accounts[i])
+    run.grant = r.accounts[i].grant
     let session = run.thread.canonical.clone()
     let parent = run.thread.parent.clone()
     if session == "" {
@@ -585,16 +586,22 @@ priv fn Router.send(mut r: Router, mut run: Run, id: str, now: i64) -> Step {
         if above is .Some(p) { parent = p.clone() }
     }
     if parent == session { parent = "" }
-    run.send = Send { account: id.clone(), provider: a.runs_on(), model: to.upstream, shown: if to.force { to.shown } else { "" }, session, parent, moved: run.thread.moved, attempt: r.clock }
+    run.send = Send { account: id.clone(), provider: on, model: to.upstream, shown: if to.force { to.shown } else { "" }, session, parent, moved: run.thread.moved, attempt: r.clock }
     .Send { send: run.send.clone() }
 }
 
 /// The last `Send` is about to go out with the newest token the account has, which may be newer than it was
 /// when the account was chosen. What the provider answers is about that token.
-pub fn Router.holds_newest(r: Router, mut run: Run) { if r.at(run.send.account) is .Some(i) { run.version = seen(run, r.accounts[i]).version; run.grant = r.accounts[i].grant } }
+pub fn Router.holds_newest(r: Router, mut run: Run) { if r.at(run.send.account) is .Some(i) { run.version = version_seen(run, r.accounts[i]); run.grant = r.accounts[i].grant } }
 
 /// The account as this request finds it, by the token it would go out with.
 priv fn seen(run: Run, a: router.account.Account) -> router.account.Account { if run.ask.by_main { a.by_main() } else { a.clone() } }
+priv fn version_seen(run: Run, a: router.account.Account) -> u64 { if run.ask.by_main { if a.main is .Some(m) { return m.version } }; a.version }
+priv fn block_seen(run: Run, a: router.account.Account, now: i64) -> router.account.Block {
+    let model = upstream(a, run.ask.model).upstream
+    // Only an account with two sign-ins looks different to some requests, and is worth a copy.
+    if run.ask.by_main && a.main is .Some(_) { a.by_main().block(model, false, now) } else { a.block(model, false, now) }
+}
 
 /// The profile checked once more against the account about to be used, or refreshed when there is no `model`.
 priv fn Router.breaks(r: Router, p: router.profile.Profile, run: Run, a: router.account.Account, model: Option<str>, now: i64) -> Option<router.refusal.Refusal> {
@@ -614,20 +621,20 @@ priv fn Router.breaks(r: Router, p: router.profile.Profile, run: Run, a: router.
 struct Pick { account: str = "", refusal: Option<router.refusal.Refusal> = .None }
 priv fn no(e: router.refusal.Refusal) -> Pick { Pick { refusal: .Some(e.clone()) } }
 
-/// The accounts a request may use, sorted by who is ready.
-struct Field { all: Vec<router.account.Account> = [], fresh: Vec<router.account.Account> = [], peers: Vec<router.account.Account> = [] }
+/// The accounts a request may use, by their places in the router's list, sorted by who is ready.
+struct Field { all: Vec<u64> = [], fresh: Vec<u64> = [], peers: Vec<u64> = [] }
 
 priv fn Router.field(r: Router, run: Run) -> Field {
     let f = Field {}
     let open = run.open()
-    for a in r.accounts {
+    for i in 0..r.accounts.len() {
+        let a = r.accounts[i]
         if a.off() || !open.contains(a.runs_on()) || !serves(a, run.ask.model) || (a.weight == 0 && r.affinity.rotation.strategy is .Weighted) { continue }
         let used = run.tried.contains(a.id)
-        let mine = seen(run, a)
-        if !used && !(run.bound && a.id != run.pin) { f.peers.push(mine.clone()) }
+        if !used && !(run.bound && a.id != run.pin) { f.peers.push(i) }
         if run.pin != "" && a.id != run.pin { continue }
-        f.all.push(mine.clone())
-        if !used { f.fresh.push(mine) }
+        f.all.push(i)
+        if !used { f.fresh.push(i) }
     }
     f
 }
@@ -662,10 +669,19 @@ priv fn Router.look_at(mut r: Router, i: u64, now: i64) {
 
 priv fn seat(a: router.account.Account) -> router.rotation.Seat { router.rotation.Seat { id: a.id.clone(), provider: a.runs_on(), priority: a.priority, weight: a.weight } }
 
-/// The seats ready to serve a model, or why there are none.
-priv fn ready(accounts: Vec<router.account.Account>, model: str, provider: str, now: i64) -> (Vec<router.rotation.Seat>, Option<router.refusal.Refusal>) {
-    if accounts.is_empty() { return ([], .Some(router.refusal.error("auth_not_found", "no auth candidates", 0))) }
+/// The seats among these places that are ready to serve the request, or why there are none.
+priv fn Router.ready(r: Router, places: Vec<u64>, run: Run, provider: str, now: i64) -> (Vec<router.rotation.Seat>, Option<router.refusal.Refusal>) {
     let out: Vec<router.rotation.Seat> = []
+    for i in places { if !block_seen(run, r.accounts[i], now).blocked() { out.push(seat(r.accounts[i])) } }
+    if !out.is_empty() { return (out, .None) }
+    let accounts: Vec<router.account.Account> = []
+    for i in places { accounts.push(seen(run, r.accounts[i])) }
+    ([], .Some(why_none(accounts, run.ask.model, provider, now)))
+}
+
+/// Why none of these accounts can serve a model.
+priv fn why_none(accounts: Vec<router.account.Account>, model: str, provider: str, now: i64) -> router.refusal.Refusal {
+    if accounts.is_empty() { return router.refusal.error("auth_not_found", "no auth candidates", 0) }
     let models: Vec<str> = []
     let reasons: Vec<router.account.Reason> = []
     let cooling: u64 = 0
@@ -675,13 +691,11 @@ priv fn ready(accounts: Vec<router.account.Account>, model: str, provider: str, 
         let m = upstream(a, model).upstream
         models.push(m.clone())
         let b = a.block(m, false, now)
-        if !b.blocked() { out.push(seat(a)); continue }
         if b.why is .Cooldown { cooling += 1 }
         reasons.push(a.reason(m, now))
         if !(b.why is .Disabled) && b.until > now && (soonest == 0 || b.until < soonest) { soonest = b.until }
         if a.signed_out() { gone += 1 }
     }
-    if !out.is_empty() { return (out, .None) }
     let e = router.refusal.Refusal { cause: router.account.latest(accounts, models) }
     if cooling == accounts.len() && soonest != 0 {
         e.kind = .Cooling
@@ -689,7 +703,7 @@ priv fn ready(accounts: Vec<router.account.Account>, model: str, provider: str, 
         e.provider = provider.clone()
         e.wait = soonest - now
         if limits(accounts, models, now) is .Some(s) { e.claude = true; e.signals = s }
-        return ([], .Some(e))
+        return e
     }
     e.fault = router.fault.Fault { code: "auth_unavailable", message: NONE_LEFT }
     if gone == accounts.len() {
@@ -701,11 +715,11 @@ priv fn ready(accounts: Vec<router.account.Account>, model: str, provider: str, 
         let at: i64 = 0
         for a in who { if a.last is .Some(x) { if f is .None || a.updated >= at { f = .Some(x.clone()); at = a.updated } } }
         if f is .Some(_) { e.cause = f }
-        return ([], .Some(e))
+        return e
     }
     e.blocked = router.account.tally(reasons)
     if soonest != 0 { e.fault.status = 503; e.fault.retryable = true; e.wait = soonest - now }
-    ([], .Some(e))
+    e
 }
 
 /// Claude's limit headers of the account that is back first, when all of them rest on Claude limits.
@@ -728,13 +742,13 @@ priv fn Router.choose(mut r: Router, mut run: Run, now: i64) -> Pick {
     let look = stays || warm
     let f = r.field(run)
     if f.fresh.is_empty() && !look { return no(router.refusal.error("auth_not_found", NONE_LEFT, 0)) }
-    let (seats, none) = ready(f.fresh, model, "", now)
+    let (seats, none) = r.ready(f.fresh, run, "", now)
     if f.fresh.is_empty() { none = .None }
     if none is .Some(e) { if !look { return no(e) } }
     let away: Vec<str> = []
-    if stays || r.affinity.quota_only { for a in f.all { if !a.lost(upstream(a, model).upstream, now) { away.push(a.id.clone()) } } }
+    if stays || r.affinity.quota_only { for i in f.all { let a = seen(run, r.accounts[i]); if !a.lost(upstream(a, model).upstream, now) { away.push(a.id.clone()) } } }
     let room = router.affinity.Room { ready: seats.clone(), away, none: if seats.is_empty() { .Some(router.affinity.no_account("no auth candidates")) } else { .None } }
-    if run.pin != "" && r.affinity.rotation.strategy is .Weighted && !seats.is_empty() { room.peers = ready(f.peers, model, "", now).0; room.pinned = run.pin.clone() }
+    if run.pin != "" && r.affinity.rotation.strategy is .Weighted && !seats.is_empty() { room.peers = r.ready(f.peers, run, "", now).0; room.pinned = run.pin.clone() }
     if run.ask.count && !(r.affinity.rotation.strategy is .Weighted) && idle_google(run, seats) { return no(router.refusal.ours(router.affinity.unbound_keepalive())) }
     let c = if !run.ask.count { r.affinity.pick(mut run.thread, run.ask.request, model, room, now) } else if seats.is_empty() { router.affinity.Choice { fault: room.none.clone() } } else { r.affinity.fresh(room, model) }
     let .Some(why) = c.fault else { return Pick { account: c.account } }
@@ -760,13 +774,13 @@ priv fn Router.plain(mut r: Router, run: Run, now: i64) -> Pick {
     if f.fresh.is_empty() { return no(router.refusal.error("auth_not_found", NONE_LEFT, 0)) }
     let open = run.open()
     let aliased = r.accounts.find_index({ a => !a.off() && open.contains(a.runs_on()) && !run.tried.contains(a.id) && !router.model.same(upstream(a, model).upstream, model) }) is .Some(_)
-    let (seats, none) = ready(f.fresh, model, if run.providers.len() == 1 && !aliased { run.providers[0].clone() } else { "" }, now)
+    let (seats, none) = r.ready(f.fresh, run, if run.providers.len() == 1 && !aliased { run.providers[0].clone() } else { "" }, now)
     if none is .Some(e) { return no(e) }
     if aliased && idle_google(run, seats) { return no(router.refusal.ours(router.affinity.unbound_keepalive())) }
     let best = router.rotation.best(seats)
     let key = router.model.key(model)
     if r.affinity.rotation.strategy is .Weighted {
-        let peers = if run.pin == "" { best } else { let p = ready(f.peers, model, "", now).0; let level = best[0].priority; p.retain({ s => s.priority == level }); p }
+        let peers = if run.pin == "" { best } else { let p = r.ready(f.peers, run, "", now).0; let level = best[0].priority; p.retain({ s => s.priority == level }); p }
         return Pick { account: r.affinity.rotation.charge("mixed:$key", peers, run.pin) ?? "" }
     }
     if aliased {
@@ -809,7 +823,7 @@ pub fn Router.report(mut r: Router, mut run: Run, report: Report, now: i64) -> S
         run.held = .Some(f.clone())
         let i = r.still(run) ?? return r.judge(mut run, f, now)
         // Another request already fetched one in place of the token that was refused.
-        if seen(run, r.accounts[i]).version > run.version { return r.again(mut run, now) }
+        if version_seen(run, r.accounts[i]) > run.version { return r.again(mut run, now) }
         return .Refresh { account: run.send.account.clone() }
     }
     r.judge(mut run, f, now)
@@ -826,7 +840,7 @@ priv fn Router.wants_token(mut r: Router, mut run: Run, f: router.failure.Failur
     let i = r.at(run.send.account) ?? return (false, .None)
     if r.still(run) is .None { return (false, if run.ask.profile is .Some(p) { r.breaks(p, run, r.accounts[i], .None, now) } else { .None }) }
     if router.rule.find(r.rules(r.accounts[i]), f.status, f.code, f.shown()) is .Some(_) { return (false, .None) }
-    let known = seen(run, r.accounts[i]).version == run.version
+    let known = version_seen(run, r.accounts[i]) == run.version
     if known { r.accounts[i].reject(run.ask.by_main); r.look_at(i, now) }
     if run.renewed || !r.accounts[i].can_refresh { return (false, .None) }
     let a = r.accounts[i].clone()
@@ -873,7 +887,7 @@ pub fn Router.refreshed(mut r: Router, mut run: Run, token: Token, now: i64) -> 
     }
     if token.failure is .None && !token.quiet {
         // Another request that waited for the same refresh has told already.
-        if seen(run, r.accounts[i]).version > run.version { return r.again(mut run, now) }
+        if version_seen(run, r.accounts[i]) > run.version { return r.again(mut run, now) }
         let main = run.ask.by_main && r.accounts[i].main is .Some(_)
         r.token(run.send.account, router.account.Renewal { until: token.until, next: token.next, rotated: token.rotated, token: !main, main: if main { .Some(token.until) } else { .None } }, now)
         return r.again(mut run, now)
@@ -912,17 +926,18 @@ priv fn refusal(run: Run, f: router.failure.Failure, now: i64) -> router.refusal
 /// Records an outcome on the account and on the conversation.
 priv fn Router.mark(mut r: Router, mut run: Run, fault: Option<router.fault.Fault>, retry_after: Option<i64>, whole: bool, headers: Vec<router.text.Header>, now: i64) {
     if r.at(run.send.account) is .Some(i) {
-        let a = r.accounts[i].clone()
-        if run.version < seen(run, a).version {
+        let on = r.accounts[i].runs_on()
+        if run.version < version_seen(run, r.accounts[i]) {
             // An answer to a token since replaced says nothing, unless Google refused the account itself.
-            let about_account = a.runs_on() == GOOGLE && a.can_refresh && run.grant == a.grant && (match fault { .Some(f) => f.terms() || router.google.validation(f.status, f.code, f.message), .None => false })
+            let about_account = on == GOOGLE && r.accounts[i].can_refresh && run.grant == r.accounts[i].grant && (match fault { .Some(f) => f.terms() || router.google.validation(f.status, f.code, f.message), .None => false })
             if !about_account { return }
         }
-        router.recovery.overtaken(mut r.checks, a.id)
-        let p = r.policy(a)
+        router.recovery.overtaken(mut r.checks, run.send.account)
+        let p = r.policy(r.accounts[i])
+        let was_blocked = !r.config.sticky && r.accounts[i].block("", false, now).blocked()
         let o = router.account.Outcome { model: run.send.model.clone(), fault: fault.clone(), retry_after, whole, seq: run.send.attempt, signals: router.failure.rejected_signals(run.send.provider, headers), main: run.ask.by_main }
         if !r.accounts[i].record_outcome(o, p, r.clock, now) { return }
-        if !r.config.sticky { r.look(a.runs_on(), a.id, if whole || a.block("", false, now).blocked() != r.accounts[i].block("", false, now).blocked() { "" } else { router.model.key(run.send.model) }, now) }
+        if !r.config.sticky { r.look(on, run.send.account, if whole || was_blocked != r.accounts[i].block("", false, now).blocked() { "" } else { router.model.key(run.send.model) }, now) }
     }
     if r.config.sticky && !run.ask.count { r.affinity.settle(mut run.thread, run.ask.request, run.send.account, run.send.provider, fault, now) }
 }
