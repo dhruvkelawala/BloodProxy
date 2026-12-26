@@ -37,7 +37,9 @@ priv fn weight(turn: Vec<str>) -> u64 { let n: u64 = 0; for i in turn { n += i.l
 /// Clients choose parts of a key, so it is kept as a digest: one length, and no way to choose a slot.
 priv fn slot(key: str) -> str { std.enc.hex_str(std.crypto.sha256(key)) }
 
-pub fn Memory.forget_turns(mut m: Memory, key: str) { if m.sessions.remove(slot(key)) is .Some(k) { m.bytes -= k.bytes } }
+pub fn Memory.forget_turns(mut m: Memory, key: str) { m.forget_slot(slot(key)) }
+
+pub fn Memory.forget_slot(mut m: Memory, own: str) { if m.sessions.remove(own) is .Some(k) { m.bytes -= k.bytes } }
 
 priv fn drop_old(mut m: Memory, now: i64) {
     while m.sessions.value_view_at(0) is .Some(k) {
@@ -59,6 +61,8 @@ pub fn Memory.turns(mut m: Memory, key: str, now: i64) -> Vec<str> {
     let out: Vec<str> = []
     let own = slot(key)
     let .Some(k) = m.sessions.remove(own) else { return out }
+    // Workers can finish out of order. The oldest by time may not be first.
+    if now - k.at > m.limits.session_age { m.bytes -= k.bytes; return out }
     for t in k.turns { for i in t { out.push(i.clone()) } }
     k.at = now
     m.sessions.insert(own, k)
@@ -68,17 +72,24 @@ pub fn Memory.turns(mut m: Memory, key: str, now: i64) -> Vec<str> {
 /// Adds a turn, once. The oldest turns go when there are too many.
 pub fn Memory.keep_turn(mut m: Memory, key: str, turn: Vec<str>, now: i64) {
     if key == "" || turn.len() == 0 { return }
-    let own = slot(key)
+    m.keep_at(slot(key), turn, now)
+}
+
+/// A journal holds only digests. An empty turn records use of an existing
+/// conversation, extending its life without having to write all its turns again.
+pub fn Memory.keep_at(mut m: Memory, own: str, turn: Vec<str>, now: i64) {
+    drop_old(mut m, now)
     let k = m.sessions.remove(own) ?? Kept { turns: [], at: now }
     m.bytes -= k.bytes
-    if !k.turns.any({ t => t[0] == turn[0] }) { k.turns.push(turn.clone()); k.bytes += weight(turn) }
+    if now - k.at > m.limits.session_age { k.turns = []; k.bytes = 0 }
+    if turn.len() > 0 && !k.turns.any({ t => t[0] == turn[0] }) { k.turns.push(turn.clone()); k.bytes += weight(turn) }
     let gone: u64 = 0
     while gone < k.turns.len() && (k.turns.len() - gone > m.limits.turns || k.bytes > m.limits.bytes) { k.bytes -= weight(k.turns[gone]); gone += 1 }
     if gone > 0 { k.turns = k.turns.slice(gone, k.turns.len()) }
     if k.turns.len() > 0 {
-        k.at = now
+        k.at = std.num.max(k.at, now)
         m.bytes += k.bytes
-        m.sessions.insert(own, k)
+        m.sessions.insert(own.clone(), k)
     }
     drop_old(mut m, now)
 }
