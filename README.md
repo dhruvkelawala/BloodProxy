@@ -6,11 +6,11 @@ A local AI proxy in [Blood](https://github.com/anomalyco/blood) 0.0.21, built to
 
 ## Run it
 
-For one machine, copy [local.example.yaml](local.example.yaml) to a new file. Pick a free port and put your own random client key inside the empty brackets under `access.api-keys`. Give that key to your clients. Leave `MANAGEMENT_PASSWORD` unset in the shell and the supervisor. Setting it also allows remote management, even with `management.allow-remote: false`.
+For one machine, copy [local.example.yaml](local.example.yaml) to a new file. Pick a free port and put your own random client key inside the empty brackets under `access.api-keys`. Give that key to your clients. Keep `MANAGEMENT_PASSWORD` empty in the shell and the supervisor, and out of a `.env` file in the folder the proxy starts in. Setting it also allows remote management, even with `management.allow-remote: false`.
 
 ```sh
 umask 077
-unset MANAGEMENT_PASSWORD
+export MANAGEMENT_PASSWORD=   # empty, so that one in a .env file here doesn't count either
 mkdir -p "$HOME/.blood-proxy"
 config="$HOME/.blood-proxy/config.yaml"
 cp -n local.example.yaml "$config"   # leaves an existing config alone
