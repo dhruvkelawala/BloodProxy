@@ -163,7 +163,7 @@ pub fn serve_turn(job: Job, offered: Vec<str>, mut out: Out, k: accounts.Keeper,
                 // Its file may have somebody else's login by the time the answer is here.
                 let who = if first is .Some(_) { std.mem.take(mut first) } else { Desk.lean_seat(send.account) }
                 let t = match who { .Some(s) => attempt(job, send, s, mut run, mut out, plan, k, mut note, mut sent), .None => failed(router.failure.Failure { text: "the account was removed", sent: false }) }
-                if t.left { note.why = who_left(); return }
+                if t.left { note.why = who_left(mut out); return }
                 step = match t.step { .Some(s) => s.clone(), .None => tell_router(job, mut run, who, t.report, k) }
                 if t.report.failure is .Some(f) {
                     Log.say("debug", job.id, "try on ${send.account} failed: status ${f.status}")
@@ -179,7 +179,7 @@ pub fn serve_turn(job: Job, offered: Vec<str>, mut out: Out, k: accounts.Keeper,
                 step = Desk.checked(mut run, answers, gateway.seam.now_ns())
             },
             .Wait { until, spread } => {
-                if !wait_until(until + random(std.num.max(spread, 0).to_u64() + 1).to_i64(), job, mut out, plan) { note.why = who_left(); return }
+                if !wait_until(until + random(std.num.max(spread, 0).to_u64() + 1).to_i64(), job, mut out, plan) { note.why = who_left(mut out); return }
                 mind_profile(job, mut run)
                 step = Desk.resume(mut run, gateway.seam.now_ns())
             },
@@ -212,7 +212,17 @@ priv fn mind_profile(job: Job, mut run: router.Run) needs { Desk } {
 }
 
 /// Who gave up on a request that was cut: the proxy, if it's stopping and its time is over.
-priv fn who_left() -> str needs { Front, std.sys.Clock } { if Front.overtime(std.sys.Clock.now()) { "cut off: the proxy stopped" } else { "client left" } }
+priv fn who_left(mut out: Out) -> str needs { ToClient, std.sys.Clock } {
+    if Front.overtime(std.sys.Clock.now()) { return "cut off: the proxy stopped" }
+    // EOF can mean the client only closed its sending side. The provider is already
+    // cancelled. Try the status without waiting or writing into an existing answer.
+    if !out.started {
+        out.status = 499
+        out.started = true
+        let _ = put(out.fd, "HTTP/1.1 499 Client Closed Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 0)
+    }
+    "client left"
+}
 
 /// Waits for a moment while the client is still there.
 priv fn wait_until(at: i64, job: Job, mut out: Out, plan: Plan) -> bool needs { Around } {

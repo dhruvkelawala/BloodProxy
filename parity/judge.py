@@ -305,6 +305,25 @@ def who_may_call(p): return [p.call("POST", path, message(stream=False), {**clau
 def claude_code_stream(p): return [p.call("POST", "/v1/messages?beta=true", message(), claude_code())]
 @scene()
 def claude_code_whole(p): return [p.call("POST", "/v1/messages?beta=true", message(stream=False), claude_code())]
+@scene(logins=(("claude-a", "claude"),), only=("client",))
+def half_closed_upload(p):
+    p.world.push(CLAUDE, ("slow", .5))
+    c = http.client.HTTPConnection("127.0.0.1", p.port, timeout=4)
+    try:
+        c.request("POST", "/v1/messages", json.dumps(message(stream=False)), claude_code())
+        for _ in range(40):
+            if p.world.work(): break
+            time.sleep(.01)
+        saw(p.world.work(), "the provider before the half-close")
+        c.sock.shutdown(socket.SHUT_WR)
+        r = c.getresponse()
+        r.read()
+        saw(r.status == 499, "a cancellation status")
+        return [{"status": r.status}]
+    finally:
+        c.close()
+
+
 @scene()
 def claude_code_count(p): return [p.call("POST", "/v1/messages/count_tokens?beta=true", {k: v for k, v in message().items() if k in ("model", "messages", "system", "tools")}, claude_code())]
 @scene()
