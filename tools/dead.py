@@ -48,6 +48,9 @@ def ask(p, text="hello"):
 
 
 def fine(r): return r[:2] == (200, True)
+def twice(p):
+    """A client has its answer a moment before the connection is free for the next one, on a busy machine a long moment."""
+    first = ask(p); time.sleep(0.5); return [first, ask(p)]
 def can_ping(p):
     """libcurl sends a PING for a request that is under way from 8.10 on. Before that only the kernel's probes find out."""
     major, minor = re.search(r"libcurl/(\d+)\.(\d+)", p.log()).groups(); return (int(major), int(minor)) >= (8, 10)
@@ -61,20 +64,20 @@ def with_proxy(f, *acts, slow=False, rounds=0, env={}):
 def a_healthy_one_is_kept():
     def f(p, v):
         got = []
-        for _ in range(6): got.append(ask(p)); time.sleep(0.1)   # a client has its answer a moment before the connection is free
+        for _ in range(6): got.append(ask(p)); time.sleep(0.3)   # see `twice`
         owner.check("a healthy connection serves one request after the other", all(map(fine, got)) and v.connections == 1, (got, v.connections))
     with_proxy(f)
 def taken_and_silent():
     def f(p, v):
         if not can_ping(p): return print("--    a provider that has the request and is dead: skipped, this libcurl can't ask it")
-        got = [ask(p), ask(p)]; n = len(v.asked); got.append(ask(p))
+        got = twice(p); n = len(v.asked); got.append(ask(p))
         owner.check("a provider that has the request and is dead costs seconds, not minutes", fine(got[0]) and got[1][0] == 504 and got[1][2] < 10, got)
         owner.check("the request isn't sent again, since it may have been served", n == 2, n)
         owner.check("and the account doesn't rest for it", fine(got[2]), got)
     with_proxy(f, None, "mute", rounds=2)
 def long_thought():
     def f(p, v):
-        got = [ask(p), ask(p)]
+        got = twice(p)
         owner.check("a provider that thinks for long is asked, answers, and is waited for", all(map(fine, got)) and got[1][2] >= 12 and v.connections == 1 and len(v.asked) == 2 and v.asked[1]["pings"]() == can_ping(p), (got, v.connections, v.asked[-1]["pings"]()))
     with_proxy(f, None, 12)
 def slow_reader():
@@ -84,7 +87,7 @@ def slow_reader():
     with_proxy(f, slow=True)
 def not_looked_at():
     def f(p, v):
-        got = [ask(p), ask(p)]; asked = [a["act"] for a in v.asked]
+        got = twice(p); asked = [a["act"] for a in v.asked]
         owner.check("a request that the provider says it never looked at is sent again at once", all(map(fine, got)) and asked == ["refuse", None, "goaway", None], (got, asked))
     with_proxy(f, "refuse", None, "goaway")
 def refused_for_good():
@@ -95,14 +98,14 @@ def refused_for_good():
 def looked_at():
     for how in ("closed", "was reset"):
         def f(p, v):
-            got = [ask(p), ask(p)]
+            got = twice(p)
             owner.check(f"one that was taken before the connection {how} isn't", fine(got[0]) and got[1][0] == 500 and len(v.asked) == 2, (got, len(v.asked)))
         with_proxy(f, None, "close" if how == "closed" else "reset")
 def moved(what, line):
     def g():
         says = CERTS / f"says-{line.replace(' ', '-')}"; says.write_text("0 1")
         def f(p, v):
-            got = [ask(p), ask(p)]; before = v.connections
+            got = twice(p); before = v.connections
             says.write_text(line); time.sleep(1.1); got.append(ask(p))   # addresses are read once a second
             owner.check(f"after {what} no kept connection is used", all(map(fine, got)) and (before, v.connections) == (1, 2), (got, before, v.connections))
         with_proxy(f, env={"LD_PRELOAD": str(CERTS / "dead.so"), "DEAD_SAYS": str(says)})
