@@ -795,6 +795,11 @@ def a_new_management_key(p):
     return out
 # Settings that change requests or lists, each seen from outside.
 def rules(kind, protocol, params): return dict(swap=(("requests:", "requests:\n  payload:\n    " + kind + ":\n      - models: [{name: \"*\", protocol: " + protocol + "}]\n        params: " + json.dumps(params)),))
+@scene(**rules("override", "codex", {"service_tier": "priority"}))
+def codex_priority_rule_sets_routing_hint(p):
+    out = [codex(p)]
+    saw(p.world.work() and json.loads(p.world.work()[0]["raw"]).get("service_tier") == "priority", "a priority override")
+    return out
 @scene(**rules("default", "claude", {"max_tokens": 999, "top_k": 7}))
 def defaults_give_way_to_what_was_asked(p): return [p.call("POST", "/v1/chat/completions", {**CHAT, "model": "claude-opus-5-6", "max_completion_tokens": 42}), p.call("POST", "/v1/messages", {"model": "claude-opus-5-6", "max_tokens": 50, "top_k": 3, "messages": [{"role": "user", "content": "hello"}]}, {**KEY, "anthropic-version": "2023-06-01"})]
 @scene(**rules("override", "claude", {"betas": ["made-up-beta"]}))

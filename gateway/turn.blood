@@ -326,7 +326,7 @@ fn make(job: Job, send: router.Send, seat: Seat, token: str, rules: Option<setti
         if seat.base_url != "" { who.base_url = seat.base_url.clone() }
         let session = if job.kind is .Chat { upstream.chat_session(job.cache_name) } else { upstream.codex_session("session", send.session) }
         let shape = upstream.CodexShape { stream: job.stream, compact: job.kind is .Compact, session, agent: AGENT }
-        return match job.kind {
+        let made = match job.kind {
             .Chat => from_sending(upstream.codex_chat(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, .CodexChat),
             .Messages => {
                 let s = upstream.codex_messages(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }
@@ -335,8 +335,16 @@ fn make(job: Job, send: router.Send, seat: Seat, token: str, rules: Option<setti
             },
             _ => from_sending(upstream.codex_native(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, .Codex),
         }
+        if rules is .Some(p) {
+            made.body = apply_rules(p, made.body, seat.provider, job, send.model)
+            // The routing hint must name the tier that actually goes out.
+            made.headers = upstream.codex_headers(job.headers, upstream.json(made.body), who, shape)
+        }
+        return made
     }
-    make_google(job, send, seat, token)?
+    let made = make_google(job, send, seat, token)?
+    if rules is .Some(p) { made.body = apply_rules(p, made.body, seat.provider, job, send.model) }
+    made
 }
 
 priv fn bad_google(e: google.request.BadRequest) -> router.failure.Failure { refused(e.status.to_u32(), e.message) }
@@ -528,7 +536,6 @@ priv fn attempt(job: Job, send: router.Send, seat: Seat, mut run: router.Run, mu
     if job.kind is .Count && seat.provider == "codex" { return count_here(job, send, mut out) }
     if job.kind is .Search { return carry(job, send, mut run, k, seat, search_made(job, send, seat, token), mut out, plan, mut note) }
     let mine = make(job, send, seat, token, if plan.has_payload { .Some(Desk.settings().requests.payload) } else { .None }) catch { e => return failed(e) }
-    if plan.has_payload && seat.provider != "claude" { mine.body = apply_rules(Desk.settings().requests.payload, mine.body, seat.provider, job, send.model) }
     let t: u64 = 0
     loop {
         t += 1
