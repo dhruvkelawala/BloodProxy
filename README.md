@@ -82,7 +82,7 @@ build/blood-cliproxy status --config "$config"
 build/blood-cliproxy --config "$config"
 ```
 
-In a second terminal, confirm it listens only on `127.0.0.1:18421` (`lsof -nP -iTCP:18421 -sTCP:LISTEN` on macOS, `ss -ltn 'sport = :18421'` on Linux) and answers `curl -fsS http://127.0.0.1:18421/healthz`.
+In a second terminal, confirm that it listens only on `127.0.0.1:18421`, or the port you chose (`lsof -nP -iTCP:18421 -sTCP:LISTEN` on macOS, `ss -ltn 'sport = :18421'` on Linux) and answers `curl -fsS http://127.0.0.1:18421/healthz`.
 
 ### Or ask your coding agent
 

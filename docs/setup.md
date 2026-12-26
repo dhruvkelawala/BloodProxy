@@ -29,21 +29,21 @@ Building requires [Blood](https://github.com/anomalyco/blood) 0.0.21 plus a C to
 mkdir -p "$HOME/.blood-proxy/accounts"
 ```
 
-If you also use CLIProxyAPI, compare both configs' account paths before the first login. Substitute the actual paths below. Refresh tokens work once, so sharing a folder or copying a login can sign the other proxy out.
+If you also use CLIProxyAPI, compare the two account folders before the first login. blood-proxy says itself which one it uses: without an `oauth.auth-dir` in the config that's `~/.cli-proxy-api`, CLIProxyAPI's own. Refresh tokens work once, so sharing a folder or copying a login can sign the other proxy out.
 
 ```sh
-previous="$HOME/.go-proxy/accounts"
-blood="$HOME/.blood-proxy/accounts"
-if [ ! -d "$previous" ] || [ ! -d "$blood" ]; then
-  echo "STOP: missing folder or broken link. Check both paths."
-elif [ "$previous" -ef "$blood" ]; then
-  echo "STOP: both paths lead to the same folder."
+theirs="$HOME/.cli-proxy-api"   # CLIProxyAPI's `auth-dir`, from its config if it names another
+said=$(build/blood-cliproxy --config "$config" --check | sed -n 's/.* is fine: port [0-9]*, accounts in //p')
+if [ -z "$said" ] || [ ! -d "$said" ] || [ ! -d "$theirs" ]; then
+  echo "STOP: the config isn't fine, or one of the folders isn't there. Make blood-proxy's with mkdir -p."
+elif [ "$said" -ef "$theirs" ]; then
+  echo "STOP: both proxies would use the same accounts. Give blood-proxy an oauth.auth-dir of its own."
 else
-  echo "Separate folders"
+  echo "Separate folders: blood-proxy uses $said"
 fi
 ```
 
-`-ef` compares the directories themselves through symlinks without opening account files. Continue only after `Separate folders`. Sign in to each proxy separately.
+`-ef` compares the directories themselves through symlinks without opening account files. Continue only after `Separate folders`, and never otherwise. Sign in to each proxy separately.
 
 ```sh
 build/blood-cliproxy login claude --config "$config"   # or codex, or antigravity

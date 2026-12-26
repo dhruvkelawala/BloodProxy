@@ -82,17 +82,17 @@ fi
 build/blood-cliproxy --config "$config" --check
 ```
 
-If CLIProxyAPI is also installed, verify that the two account directories are different before any sign-in (substitute the actual CLIProxyAPI account path):
+If CLIProxyAPI is also installed, make sure before any sign-in that the two use different account folders. Ask blood-proxy which one it uses and don't assume it: a config that was there before may name CLIProxyAPI's, and one without an `oauth.auth-dir` means `~/.cli-proxy-api`, which is CLIProxyAPI's own.
 
 ```sh
-previous="$HOME/.go-proxy/accounts"
-blood="$HOME/.blood-proxy/accounts"
-if [ ! -d "$previous" ] || [ ! -d "$blood" ]; then
-  echo "STOP: missing folder or broken link. Check both paths."
-elif [ "$previous" -ef "$blood" ]; then
-  echo "STOP: both paths lead to the same folder."
+theirs="$HOME/.cli-proxy-api"   # CLIProxyAPI's `auth-dir`, from its config if it names another
+said=$(build/blood-cliproxy --config "$config" --check | sed -n 's/.* is fine: port [0-9]*, accounts in //p')
+if [ -z "$said" ] || [ ! -d "$said" ] || [ ! -d "$theirs" ]; then
+  echo "STOP: the config isn't fine, or one of the folders isn't there. Make blood-proxy's with mkdir -p."
+elif [ "$said" -ef "$theirs" ]; then
+  echo "STOP: both proxies would use the same accounts. Give blood-proxy an oauth.auth-dir of its own."
 else
-  echo "Separate folders"
+  echo "Separate folders: blood-proxy uses $said"
 fi
 ```
 
@@ -117,11 +117,16 @@ export MANAGEMENT_PASSWORD=
 build/blood-cliproxy --config "$HOME/.blood-proxy/config.yaml"
 ```
 
-In a second terminal, confirm it listens only on `127.0.0.1:<port>` and answers `/healthz`:
+In a second terminal, confirm that it listens only on `127.0.0.1` and answers, on the port that its own config names:
 
-- macOS: `lsof -nP -iTCP:18421 -sTCP:LISTEN`
-- Linux: `ss -ltn 'sport = :18421'`
-- Health check: `curl -fsS http://127.0.0.1:18421/healthz`
+```sh
+config="$HOME/.blood-proxy/config.yaml"
+port=$(build/blood-cliproxy --config "$config" --check | sed -n 's/.* is fine: port \([0-9]*\),.*/\1/p')
+if [ "$(uname)" = Darwin ]; then lsof -nP -iTCP:"$port" -sTCP:LISTEN; else ss -ltnp "sport = :$port"; fi
+curl -fsS "http://127.0.0.1:$port/healthz"
+```
+
+The listener's process has to be the `blood-cliproxy` that was just started. Another proxy on that port would answer as well.
 
 Stop immediately if the listener shows `0.0.0.0`, `*`, `::`, or any non-loopback address.
 
@@ -145,10 +150,10 @@ The new binary starts beside the old one, takes over once ready, and lets the ol
 
 ## 5. Point clients and roll back
 
-Give clients the local URL and the key stored in `access.api-keys` (have the user read it from `$HOME/.blood-proxy/config.yaml` directly; do not print it in chat):
+Give clients the local URL, with the port from above in place of `PORT`, and the key stored in `access.api-keys` (have the user read it from `$HOME/.blood-proxy/config.yaml` directly; do not print it in chat):
 
-- **Claude Code:** set `ANTHROPIC_BASE_URL=http://127.0.0.1:18421` (no `/v1` suffix) and `ANTHROPIC_AUTH_TOKEN` (or `ANTHROPIC_API_KEY`) to the client key.
-- **Codex:** in `~/.codex/config.toml`, define a `model_providers.<name>` entry with `base_url = "http://127.0.0.1:18421/v1"`, `wire_api = "responses"`, and `env_key` naming the shell variable holding the client key.
+- **Claude Code:** set `ANTHROPIC_BASE_URL=http://127.0.0.1:PORT` (no `/v1` suffix) and `ANTHROPIC_AUTH_TOKEN` (or `ANTHROPIC_API_KEY`) to the client key.
+- **Codex:** in `~/.codex/config.toml`, define a `model_providers.<name>` entry with `base_url = "http://127.0.0.1:PORT/v1"`, `wire_api = "responses"`, and `env_key` naming the shell variable holding the client key.
 
 To roll back to CLIProxyAPI, start CLIProxyAPI with its own config and restore its URL and key in the clients. Leave both account folders untouched.
 
