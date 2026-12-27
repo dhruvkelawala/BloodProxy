@@ -539,6 +539,15 @@ def wrapped_bodies():
     check("a chunked body is kept once, not as it came and as it is", 85 < took[1] - took[0] < 160, took)
 
 
+def started(p):
+    """Its memory once the start is over, which takes a slow machine a few seconds: when a second adds nothing any more."""
+    now = memory(p)
+    for _ in range(20):
+        time.sleep(1); was, now = now, memory(p)
+        if now <= was: break
+    return now
+
+
 def quiet_after_long_bodies():
     """After very long bodies (60 MB and 180 MB, chunked and with a length, alone, in a row and at once), memory returns."""
     if sys.platform != "linux": return
@@ -558,7 +567,7 @@ def quiet_after_long_bodies():
             return s.recv(4096).split(b"\r\n")[0]
 
     with proxy() as p:
-        before = memory(p)
+        before = started(p)
         for label, size_mb, chunked in (("60 MB chunked", 60, True), ("60 MB with a length", 60, False), ("180 MB chunked", 180, True), ("180 MB with a length", 180, False)):
             got = send(p.port, size_mb, chunked)
             check(f"memory goes back within 5 MB after {label}", got.startswith(b"HTTP/1.1 ") and until(lambda: memory(p) - before <= 5, 10), (got, before, memory(p)))
