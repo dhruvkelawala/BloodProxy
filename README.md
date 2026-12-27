@@ -36,50 +36,65 @@ Raw numbers, machine specs and commands are in [docs/bench/results.json](docs/be
 
 ## Get started
 
-<!-- downloads -->
+### 1. Download it
 
-### Build from source
+For a Mac with Apple Silicon, or Linux on x86-64 (Intel Haswell, AMD Zen or newer) and arm64: Ubuntu 24.04, Debian 12, Fedora 43 or newer, with libcurl installed.
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.21 plus a C compiler and the headers of libcurl and zlib (Xcode Command Line Tools on macOS; `clang`, `libcurl4-openssl-dev` and `zlib1g-dev` on Ubuntu or Debian). On macOS, `brew install curl` is also recommended because it halves large-request CPU cost and brings libcurl 8.10+ for faster dead-connection checks.
+```sh
+v=v0.1.0-beta.1
+case "$(uname -sm)" in
+  "Darwin arm64") n=blood-proxy-macos-arm64 ;;
+  "Linux x86_64") n=blood-proxy-linux-x86_64 ;;
+  "Linux aarch64") n=blood-proxy-linux-arm64 ;;
+  *) n=; echo "No download for this machine. Build it instead." ;;
+esac
+curl -fsSLO "https://github.com/dhruvkelawala/blood-proxy/releases/download/$v/$n.tar.gz"
+curl -fsSLO "https://github.com/dhruvkelawala/blood-proxy/releases/download/$v/SHA256SUMS"
+grep " $n.tar.gz\$" SHA256SUMS | if command -v shasum >/dev/null; then shasum -a 256 -c; else sha256sum -c; fi
+tar -xzf "$n.tar.gz" && cd "$n"
+bin=./blood-cliproxy
+```
 
-Install Blood 0.0.21 if you do not already have it:
+Go on only if the checksum says `OK`. On a Mac, `brew install curl` is worth it: it halves what a large request costs, and a dead connection is noticed in seconds.
+
+<details>
+<summary>Or build it from source</summary>
+
+You need [Blood](https://github.com/anomalyco/blood) 0.0.21, a C compiler and the headers of libcurl and zlib (Xcode Command Line Tools on macOS; `clang`, `libcurl4-openssl-dev` and `zlib1g-dev` on Ubuntu or Debian).
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
 sh install.sh --version 0.0.21
 export PATH="$HOME/.blood/bin:$PATH"
-blood --version
+git clone https://github.com/dhruvkelawala/blood-proxy && cd blood-proxy
+blood pkg fetch
+blood build gateway.main -o build/blood-cliproxy
+bin=build/blood-cliproxy
 ```
 
-Get the source, build the proxy, create a loopback-only config with a random client key and an account folder of its own, and check it:
+</details>
+
+### 2. Set it up
+
+This makes a config that only this machine can reach, with a random client key and an account folder of its own, and checks it. A config that's there already stays as it is.
 
 ```sh
-git clone https://github.com/dhruvkelawala/blood-proxy && cd blood-proxy
 umask 077
 export MANAGEMENT_PASSWORD=
 mkdir -p "$HOME/.blood-proxy/accounts"
 config="$HOME/.blood-proxy/config.yaml"
-if [ ! -e "$config" ]; then
-  python3 -c '
-import pathlib, secrets, sys
-text = pathlib.Path("local.example.yaml").read_text()
-text = text.replace("api-keys: []", f"api-keys: [\"{secrets.token_hex(24)}\"]", 1)
-pathlib.Path(sys.argv[1]).write_text(text)
-' "$config"
-  chmod 600 "$config"
-fi
-blood pkg fetch
-rm -f build/blood-cliproxy
-blood build gateway.main -o build/blood-cliproxy
-build/blood-cliproxy --config "$config" --check
+[ -e "$config" ] || sed "s/api-keys: \[\]/api-keys: [$(openssl rand -hex 24)]/" local.example.yaml > "$config"
+"$bin" --config "$config" --check
 ```
 
-Sign in to at least one provider (always in its own account folder, never CLIProxyAPI's) and start the proxy:
+### 3. Sign in and start
+
+Sign in to at least one provider. The accounts go into the folder that the check has just named, which must never be CLIProxyAPI's.
 
 ```sh
-build/blood-cliproxy login claude --config "$config"   # or codex, or antigravity
-build/blood-cliproxy status --config "$config"
-build/blood-cliproxy --config "$config"
+"$bin" login claude --config "$config"   # or codex, or antigravity
+"$bin" status --config "$config"
+"$bin" --config "$config"
 ```
 
 In a second terminal, confirm that it listens only on `127.0.0.1:18421`, or the port you chose (`lsof -nP -iTCP:18421 -sTCP:LISTEN` on macOS, `ss -ltn 'sport = :18421'` on Linux) and answers `curl -fsS http://127.0.0.1:18421/healthz`.

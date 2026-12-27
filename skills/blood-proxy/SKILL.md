@@ -24,6 +24,8 @@ Prerequisites:
 - **macOS (Apple Silicon):** Xcode Command Line Tools (`xcode-select --install`). Optional but strongly recommended: `brew install curl` (halves large-request CPU cost and brings libcurl 8.10+ for faster dead-connection detection).
 - **Linux (x86_64 or arm64):** `clang`, `libcurl4-openssl-dev`, `zlib1g-dev`, `openssl`, `curl`, `git`.
 
+The README's "Download it" has ready-made binaries, which save the compiler. To use one, clone the repository for its docs, put the binary at `build/blood-cliproxy` in it once its checksum is `OK`, and go on with step 2. Otherwise build it:
+
 Install Blood 0.0.21 if `blood --version` is missing or not `0.0.21`:
 
 ```sh
