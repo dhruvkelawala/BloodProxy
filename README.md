@@ -38,7 +38,7 @@ Raw numbers, machine specs and commands are in [docs/bench/results.json](docs/be
 
 ### 1. Download it
 
-For a Mac with Apple Silicon, or Linux on x86-64 (Intel Haswell, AMD Zen or newer) and arm64: Ubuntu 24.04, Debian 12, Fedora 43 or newer, with libcurl installed.
+For a Mac with Apple Silicon and macOS 15 or newer, or Linux on x86-64 (Intel Haswell, AMD Zen or newer) and arm64: Ubuntu 24.04, Debian 12, Fedora 43 or newer, with libcurl installed.
 
 ```sh
 v=v0.1.0-beta.1
