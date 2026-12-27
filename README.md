@@ -3,7 +3,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/header-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/header-light.svg">
-  <img alt="blood-proxy" src="docs/assets/header-light.svg" width="380">
+  <img alt="BloodProxy" src="docs/assets/header-light.svg" width="380">
 </picture>
 
 **A local AI proxy in Blood, built as a drop-in replacement for CLIProxyAPI.**
@@ -13,7 +13,7 @@
 </div>
 
 > [!WARNING]
-> **Public beta.** `blood-proxy` is written in pre-alpha [Blood](https://github.com/anomalyco/blood) 0.0.21. Keep [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) installed while you try it. This is an independent project and is not affiliated with the authors of Blood or CLIProxyAPI.
+> **Public beta.** BloodProxy is written in pre-alpha [Blood](https://github.com/anomalyco/blood) 0.0.21. Keep [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) installed while you try it. This is an independent project and is not affiliated with the authors of Blood or CLIProxyAPI.
 
 ## What it does
 
@@ -29,7 +29,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/bench/bench-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/bench/bench-light.svg">
-  <img alt="blood-proxy vs CLIProxyAPI benchmarks" src="docs/bench/bench-light.svg" width="840">
+  <img alt="BloodProxy vs CLIProxyAPI benchmarks" src="docs/bench/bench-light.svg" width="840">
 </picture>
 
 Raw numbers, machine specs and commands are in [docs/bench/results.json](docs/bench/results.json), and [docs/bench/draw.py](docs/bench/draw.py) draws both charts from that file. Each measurement is the middle one of three runs of `parity/bench/bench.py`, with both proxies in front of the same pretend Claude on the same machine. In real use each proxy had traffic of its own, so those numbers stand apart.
@@ -43,13 +43,13 @@ For a Mac with Apple Silicon and macOS 15 or newer, or Linux on x86-64 (Intel Ha
 ```sh
 v=v0.1.0-beta.1
 case "$(uname -sm)" in
-  "Darwin arm64") n=blood-proxy-macos-arm64 ;;
-  "Linux x86_64") n=blood-proxy-linux-x86_64 ;;
-  "Linux aarch64") n=blood-proxy-linux-arm64 ;;
+  "Darwin arm64") n=BloodProxy-macos-arm64 ;;
+  "Linux x86_64") n=BloodProxy-linux-x86_64 ;;
+  "Linux aarch64") n=BloodProxy-linux-arm64 ;;
   *) n=; echo "No download for this machine. Build it instead." ;;
 esac
-curl -fsSLO "https://github.com/dhruvkelawala/blood-proxy/releases/download/$v/$n.tar.gz"
-curl -fsSLO "https://github.com/dhruvkelawala/blood-proxy/releases/download/$v/SHA256SUMS"
+curl -fsSLO "https://github.com/dhruvkelawala/BloodProxy/releases/download/$v/$n.tar.gz"
+curl -fsSLO "https://github.com/dhruvkelawala/BloodProxy/releases/download/$v/SHA256SUMS"
 grep " $n.tar.gz\$" SHA256SUMS | if command -v shasum >/dev/null; then shasum -a 256 -c; else sha256sum -c; fi
 tar -xzf "$n.tar.gz" && cd "$n"
 bin=./blood-cliproxy
@@ -66,7 +66,7 @@ You need [Blood](https://github.com/anomalyco/blood) 0.0.21, a C compiler and th
 curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
 sh install.sh --version 0.0.21
 export PATH="$HOME/.blood/bin:$PATH"
-git clone https://github.com/dhruvkelawala/blood-proxy && cd blood-proxy
+git clone https://github.com/dhruvkelawala/BloodProxy && cd BloodProxy
 blood pkg fetch
 blood build gateway.main -o build/blood-cliproxy
 bin=build/blood-cliproxy
@@ -104,7 +104,7 @@ In a second terminal, confirm that it listens only on `127.0.0.1:18421`, or the 
 Paste this into Claude Code, Codex or another coding agent:
 
 ```text
-Set up blood-proxy from https://github.com/dhruvkelawala/blood-proxy for me. Clone it, then read and follow skills/blood-proxy/SKILL.md.
+Set up BloodProxy from https://github.com/dhruvkelawala/BloodProxy for me. Clone it, then read and follow skills/blood-proxy/SKILL.md.
 ```
 
 See [docs/setup.md](docs/setup.md) for model catalogues, `.env` rules, remote browser login and Homebrew libcurl, and [docs/supervision.md](docs/supervision.md) for `launchd`, `systemd`, `--keep` and zero-downtime updates.
@@ -126,13 +126,13 @@ export ANTHROPIC_AUTH_TOKEN="<your-client-key>"
 model_provider = "blood"
 
 [model_providers.blood]
-name = "blood-proxy"
+name = "BloodProxy"
 base_url = "http://127.0.0.1:18421/v1"
 env_key = "BLOOD_PROXY_KEY"
 wire_api = "responses"
 ```
 
-**Moving over from CLIProxyAPI:** Give `blood-proxy` its own `oauth.auth-dir` and verify the folders are separate before signing in (refresh tokens work once, so sharing a folder or copying login files can sign the other proxy out; see [docs/setup.md](docs/setup.md#keep-the-accounts-separate)). Existing CLIProxyAPI configs (v8 or older flat layout) work once `oauth.auth-dir` is separate and `access.api-keys` is non-empty.
+**Moving over from CLIProxyAPI:** Give BloodProxy its own `oauth.auth-dir` and verify the folders are separate before signing in (refresh tokens work once, so sharing a folder or copying login files can sign the other proxy out; see [docs/setup.md](docs/setup.md#keep-the-accounts-separate)). Existing CLIProxyAPI configs (v8 or older flat layout) work once `oauth.auth-dir` is separate and `access.api-keys` is non-empty.
 
 **Going back:** Start CLIProxyAPI with its own config and restore its address and client key in Claude Code and Codex. Leave both account folders untouched.
 

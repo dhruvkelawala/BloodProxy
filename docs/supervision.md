@@ -1,6 +1,6 @@
 # Supervision and zero-downtime updates
 
-Run `blood-proxy` with `--keep` under your OS supervisor so crashes recover quickly and updates do not cut active streams off.
+Run BloodProxy with `--keep` under your OS supervisor so crashes recover quickly and updates do not cut active streams off.
 
 ## Start again after a crash
 

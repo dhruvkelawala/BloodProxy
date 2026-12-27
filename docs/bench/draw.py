@@ -234,20 +234,20 @@ def draw_svg(data, theme_name):
     H = y + pad - gap
 
     out = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-label="blood-proxy vs CLIProxyAPI benchmarks">',
-        f'  <title>blood-proxy vs CLIProxyAPI benchmarks</title>',
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-label="BloodProxy vs CLIProxyAPI benchmarks">',
+        f'  <title>BloodProxy vs CLIProxyAPI benchmarks</title>',
         f'  <rect x="0" y="0" width="{W}" height="{H}" rx="12" fill="{t["bg"]}"/>',
     ]
 
     # Top title + legend
-    out.append(f'  <text x="{pad}" y="{pad + 22}" font-family="{FONT}" font-size="18" font-weight="700" fill="{t["text"]}">blood-proxy vs CLIProxyAPI (Go)</text>')
+    out.append(f'  <text x="{pad}" y="{pad + 22}" font-family="{FONT}" font-size="18" font-weight="700" fill="{t["text"]}">BloodProxy vs CLIProxyAPI (Go)</text>')
     out.append(f'  <text x="{pad}" y="{pad + 42}" font-family="{FONT}" font-size="12" fill="{t["muted"]}">Measured against a local pretend Claude endpoint; Go wins are shown where Go is faster or lower.</text>')
 
     # Legend on top right
     lx = W - pad - 238
     ly = pad + 12
     out.append(f'  <rect x="{lx}" y="{ly}" width="12" height="12" rx="3" fill="{t["blood"]}"/>')
-    out.append(f'  <text x="{lx + 18}" y="{ly + 10}" font-family="{FONT}" font-size="12" font-weight="600" fill="{t["text"]}">blood-proxy</text>')
+    out.append(f'  <text x="{lx + 18}" y="{ly + 10}" font-family="{FONT}" font-size="12" font-weight="600" fill="{t["text"]}">BloodProxy</text>')
     out.append(f'  <rect x="{lx + 110}" y="{ly}" width="12" height="12" rx="3" fill="{t["go"]}"/>')
     out.append(f'  <text x="{lx + 128}" y="{ly + 10}" font-family="{FONT}" font-size="12" fill="{t["muted"]}">CLIProxyAPI (Go)</text>')
 

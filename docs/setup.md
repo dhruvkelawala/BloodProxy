@@ -1,6 +1,6 @@
 # Setup and configuration
 
-This guide covers building `blood-proxy`, configuring it safely on one machine, keeping accounts separate from CLIProxyAPI, model catalogues, and migrating an existing CLIProxyAPI config or `.env` file.
+This guide covers building BloodProxy, configuring it safely on one machine, keeping accounts separate from CLIProxyAPI, model catalogues, and migrating an existing CLIProxyAPI config or `.env` file.
 
 ## Build and check the config
 
@@ -29,17 +29,17 @@ Building requires [Blood](https://github.com/anomalyco/blood) 0.0.21 plus a C to
 mkdir -p "$HOME/.blood-proxy/accounts"
 ```
 
-If you also use CLIProxyAPI, compare the two account folders before the first login. blood-proxy says itself which one it uses: without an `oauth.auth-dir` in the config that's `~/.cli-proxy-api`, CLIProxyAPI's own. Refresh tokens work once, so sharing a folder or copying a login can sign the other proxy out.
+If you also use CLIProxyAPI, compare the two account folders before the first login. BloodProxy says itself which one it uses: without an `oauth.auth-dir` in the config that's `~/.cli-proxy-api`, CLIProxyAPI's own. Refresh tokens work once, so sharing a folder or copying a login can sign the other proxy out.
 
 ```sh
 theirs="$HOME/.cli-proxy-api"   # CLIProxyAPI's `auth-dir`, from its config if it names another
 said=$(build/blood-cliproxy --config "$config" --check | sed -n 's/.* is fine: port [0-9]*, accounts in //p')
 if [ -z "$said" ] || [ ! -d "$said" ] || [ ! -d "$theirs" ]; then
-  echo "STOP: the config isn't fine, or one of the folders isn't there. Make blood-proxy's with mkdir -p."
+  echo "STOP: the config isn't fine, or one of the folders isn't there. Make BloodProxy's with mkdir -p."
 elif [ "$said" -ef "$theirs" ]; then
-  echo "STOP: both proxies would use the same accounts. Give blood-proxy an oauth.auth-dir of its own."
+  echo "STOP: both proxies would use the same accounts. Give BloodProxy an oauth.auth-dir of its own."
 else
-  echo "Separate folders: blood-proxy uses $said"
+  echo "Separate folders: BloodProxy uses $said"
 fi
 ```
 

@@ -1,6 +1,6 @@
 # Differences from CLIProxyAPI
 
-`blood-proxy` is judged against CLIProxyAPI by `parity/judge.py`. Everything below is either not yet built or deliberately different from Go.
+BloodProxy is judged against CLIProxyAPI by `parity/judge.py`. Everything below is either not yet built or deliberately different from Go.
 
 ## What's missing
 

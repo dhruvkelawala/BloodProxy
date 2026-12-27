@@ -1,4 +1,4 @@
-# blood-proxy
+# BloodProxy
 
 A drop-in replacement for the owner's CLIProxyAPI (Go), written in Blood 0.0.21, a pre-alpha language. `docs/architecture.md` says what each folder holds. Load the `blood` skill (`.claude/skills/blood`) before touching `.blood` files.
 
