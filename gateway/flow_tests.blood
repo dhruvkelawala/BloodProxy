@@ -74,3 +74,40 @@ test "Flow with aliases restores Claude tool names across Messages, Chat, and Re
         assert text.contains("\"name\":\"shell\"") && !text.contains(alias) && f.message_id() == "msg_flow_1"
     }
 }
+
+test "Claude continuity chains native turns, rejects stale overlap commits, pins session dates, keeps cloaked prompt IDs stable, and evicts past 1024 entries" {
+    let file = std.bytes.of_str("config-version: 8\n")
+    let s = settings.Settings.parse(file)?
+    provide { std.sys.Clock.Live, gateway.Desk.Live(file, s, "") } {
+        // Native session chaining across prompt and tool turns, plus stale overlapping commit rejection.
+        let c1 = gateway.Desk.begin_claude_continuity("acc-a\0sess-1", "sess-1", true, "pid-1", "det-1", true, "2026-12-20")
+        assert c1.sequence == 1 && c1.prev_message_id == "" && c1.prompt_index == 0 && c1.turn_index == 1 && c1.pinned_date == "2026-12-20"
+        let c2 = gateway.Desk.begin_claude_continuity("acc-a\0sess-1", "sess-1", true, "pid-2", "det-1", true, "2026-12-21")
+        assert c2.sequence == 2 && c2.pinned_date == "2026-12-20"
+        gateway.Desk.commit_claude_continuity(c2, "msg_2", "req_2")
+        // Stale sequence c1 must not overwrite newer committed state from c2.
+        gateway.Desk.commit_claude_continuity(c1, "msg_stale", "req_stale")
+        let c3 = gateway.Desk.begin_claude_continuity("acc-a\0sess-1", "sess-1", false, "pid-3", "det-1", true, "2026-12-22")
+        assert c3.prev_message_id == "msg_2" && c3.prev_req == "req_2" && c3.prompt_index == 0 && c3.turn_index == 2 && c3.pinned_date == "2026-12-20"
+
+        // Date pin survives credential failover on the same session.
+        let failover = gateway.Desk.begin_claude_continuity("acc-b\0sess-1", "sess-1", true, "pid-4", "det-failover", false, "2026-12-25")
+        assert failover.pinned_date == "2026-12-20" && failover.prompt_id == "det-failover"
+
+        // Cloaked session keeps deterministic prompt_id stable across multiple user turns.
+        let k1 = gateway.Desk.begin_claude_continuity("acc-a\0cloaked-1", "cloaked-1", true, "rand-1", "det-cloak", false, "2026-12-20")
+        gateway.Desk.commit_claude_continuity(k1, "msg_k1", "req_k1")
+        let k2 = gateway.Desk.begin_claude_continuity("acc-a\0cloaked-1", "cloaked-1", true, "rand-2", "det-cloak", false, "2026-12-21")
+        assert k1.prompt_id == "det-cloak" && k2.prompt_id == "det-cloak" && k2.prev_message_id == "" && k2.pinned_date == "2026-12-20"
+
+        // Eviction past 1024 entries remains bounded and retains newest conversations without trapping.
+        for i in 0..1030u64 {
+            let e = gateway.Desk.begin_claude_continuity("acc-evict\0s-$i", "s-$i", true, "p-$i", "d-$i", true, "2026-12-28")
+            gateway.Desk.commit_claude_continuity(e, "m-$i", "r-$i")
+        }
+        let newest = gateway.Desk.begin_claude_continuity("acc-evict\0s-1029", "s-1029", false, "p-next", "d-1029", true, "2026-12-29")
+        assert newest.prev_message_id == "m-1029" && newest.pinned_date == "2026-12-28"
+        let evicted = gateway.Desk.begin_claude_continuity("acc-evict\0s-0", "s-0", false, "p-again", "d-0", true, "2026-12-29")
+        assert evicted.prev_message_id == ""
+    }
+}

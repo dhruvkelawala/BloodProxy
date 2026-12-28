@@ -10,7 +10,6 @@ const CLAUDE_CODE_IDENTITY: str = "You are Claude Code, Anthropic's official CLI
 const CLAUDE_CODE_SDK_IDENTITY: str = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
 const CLAUDE_CODE_ALT_SDK_IDENTITY: str = "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."
 const CLAUDE_CONTEXT_MANAGEMENT: str = "{\"edits\":[{\"type\":\"clear_thinking_20251015\",\"keep\":\"all\"}]}"
-const CLAUDE_CURRENT_DATE_PREFIX: str = "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# currentDate\nToday's date is "
 const CLAUDE_FABLE_REPORTING: str = "# Reporting outcomes\n\nReport what actually happened, not what you intended. When you say something is done, sent, saved, fixed, or verified, that claim must rest on a result you observed in this session — tool output, the file as it now reads, the page as it now loads — not on what the step should have produced. If you did not check, say you did not check. If any step failed, was skipped, or came back different from what you expected, say so in the first sentence of your report, before anything else, even when the rest of the work succeeded. Never quietly work around a failure in a way that makes it look resolved; a problem the user can see is recoverable, one your summary hides is not. When you stop before the task is complete, your first line says so plainly and names what is left. Do not describe partial work as done, and do not let a summary read as more certain than the evidence behind it."
 const CLAUDE_CCH_SEED: u64 = 0x4D659218E32A3268
 
@@ -363,7 +362,10 @@ priv fn is_claude_identity_text(text: str) -> bool {
     t == CLAUDE_CODE_IDENTITY || t == CLAUDE_CODE_SDK_IDENTITY || t == CLAUDE_CODE_ALT_SDK_IDENTITY
 }
 
-priv fn is_current_date_reminder(text: str) -> bool { text.starts_with(CLAUDE_CURRENT_DATE_PREFIX) }
+priv fn is_current_date_reminder(text: str) -> bool {
+    let t = trim(text)
+    t.starts_with("<system-reminder>") && t.contains("# currentDate") && t.contains("Today's date is ")
+}
 
 priv fn is_context_reminder(text: str) -> bool { text.starts_with("<system-reminder>") && text.contains("</system-reminder>") }
 
@@ -393,6 +395,66 @@ priv fn billing_fingerprint_message(b: Json) -> str {
             if p.get("type").is("text") {
                 let t = p.get("text").text()
                 if !is_current_date_reminder(t) && !is_context_reminder(t) { return t }
+            }
+        }
+    }
+    ""
+}
+
+/// Extracts the first non-reminder user text from either Messages (`messages`) or Responses (`input`) JSON.
+pub fn claude_first_user_text(b: Json) -> str {
+    let from_msgs = billing_fingerprint_message(b)
+    if from_msgs != "" { return from_msgs }
+    let inp = b.get("input")
+    if inp.is_text() { return inp.text() }
+    if inp.is_array() {
+        for item in inp.items() {
+            if !item.get("role").is("user") { continue }
+            let c = item.get("content")
+            if c.is_text() { return c.text() }
+            if c.is_array() {
+                for p in c.items() {
+                    if p.get("type").is("input_text") || p.get("type").is("text") {
+                        let t = p.get("text").text()
+                        if !is_current_date_reminder(t) && !is_context_reminder(t) { return t }
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn is_iso_date(s: str) -> bool {
+    if s.len() != 10 || s.byte(4) != '-' || s.byte(7) != '-' { return false }
+    for i in 0..10u64 {
+        if i == 4 || i == 7 { continue }
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn extract_date_from_reminder(text: str) -> str {
+    if !is_current_date_reminder(text) { return "" }
+    let needle = "Today's date is "
+    let at = text.find(needle) catch { NotFound => return "" }
+    let start = at + needle.len()
+    if start + 10 > text.len() { return "" }
+    let cand = text[start..start + 10].clone()
+    if is_iso_date(cand) { cand } else { "" }
+}
+
+/// Extracts a valid `YYYY-MM-DD` date from a caller-supplied `# currentDate` reminder in the first user turn.
+pub fn claude_caller_current_date(b: Json) -> str {
+    let .Some(idx) = first_user_index(b) else { return "" }
+    let c = b.get("messages.$idx.content")
+    if c.is_text() { return extract_date_from_reminder(c.text()) }
+    if c.is_array() {
+        for p in c.items() {
+            if p.get("type").is("text") {
+                let d = extract_date_from_reminder(p.get("text").text())
+                if d != "" { return d }
             }
         }
     }
