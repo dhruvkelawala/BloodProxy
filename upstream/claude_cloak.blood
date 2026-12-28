@@ -10,6 +10,7 @@ const CLAUDE_CODE_IDENTITY: str = "You are Claude Code, Anthropic's official CLI
 const CLAUDE_CODE_SDK_IDENTITY: str = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
 const CLAUDE_CODE_ALT_SDK_IDENTITY: str = "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."
 const CLAUDE_CONTEXT_MANAGEMENT: str = "{\"edits\":[{\"type\":\"clear_thinking_20251015\",\"keep\":\"all\"}]}"
+const CLAUDE_CURRENT_DATE_PREFIX: str = "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# currentDate\nToday's date is "
 const CLAUDE_FABLE_REPORTING: str = "# Reporting outcomes\n\nReport what actually happened, not what you intended. When you say something is done, sent, saved, fixed, or verified, that claim must rest on a result you observed in this session — tool output, the file as it now reads, the page as it now loads — not on what the step should have produced. If you did not check, say you did not check. If any step failed, was skipped, or came back different from what you expected, say so in the first sentence of your report, before anything else, even when the rest of the work succeeded. Never quietly work around a failure in a way that makes it look resolved; a problem the user can see is recoverable, one your summary hides is not. When you stop before the task is complete, your first line says so plainly and names what is left. Do not describe partial work as done, and do not let a summary read as more certain than the evidence behind it."
 const CLAUDE_CCH_SEED: u64 = 0x4D659218E32A3268
 
@@ -362,9 +363,17 @@ priv fn is_claude_identity_text(text: str) -> bool {
     t == CLAUDE_CODE_IDENTITY || t == CLAUDE_CODE_SDK_IDENTITY || t == CLAUDE_CODE_ALT_SDK_IDENTITY
 }
 
-priv fn is_current_date_reminder(text: str) -> bool {
-    let t = trim(text)
-    t.starts_with("<system-reminder>") && t.contains("# currentDate") && t.contains("Today's date is ")
+priv fn is_current_date_reminder(text: str) -> bool { text.starts_with(CLAUDE_CURRENT_DATE_PREFIX) }
+
+priv fn is_pure_current_date_reminder(text: str) -> bool {
+    if !is_current_date_reminder(text) { return false }
+    let close = text.find("</system-reminder>") catch { NotFound => return false }
+    let after = close + 18
+    for i in after..text.len() {
+        let b = text.byte(i)
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' { return false }
+    }
+    true
 }
 
 priv fn is_context_reminder(text: str) -> bool { text.starts_with("<system-reminder>") && text.contains("</system-reminder>") }
@@ -425,24 +434,30 @@ pub fn claude_first_user_text(b: Json) -> str {
     ""
 }
 
-priv fn is_iso_date(s: str) -> bool {
-    if s.len() != 10 || s.byte(4) != '-' || s.byte(7) != '-' { return false }
+priv fn is_iso_date_bytes(text: str, start: u64) -> bool {
+    if start + 11 > text.len() || text.byte(start + 10) != '.' { return false }
+    if text.byte(start + 4) != '-' || text.byte(start + 7) != '-' { return false }
     for i in 0..10u64 {
         if i == 4 || i == 7 { continue }
-        let b = s.byte(i)
+        let b = text.byte(start + i)
         if b < '0' || b > '9' { return false }
     }
-    true
+    let month = (text.byte(start + 5) - '0').to_u64() * 10 + (text.byte(start + 6) - '0').to_u64()
+    let day = (text.byte(start + 8) - '0').to_u64() * 10 + (text.byte(start + 9) - '0').to_u64()
+    month >= 1 && month <= 12 && day >= 1 && day <= 31
 }
 
 priv fn extract_date_from_reminder(text: str) -> str {
-    if !is_current_date_reminder(text) { return "" }
-    let needle = "Today's date is "
-    let at = text.find(needle) catch { NotFound => return "" }
-    let start = at + needle.len()
-    if start + 10 > text.len() { return "" }
-    let cand = text[start..start + 10].clone()
-    if is_iso_date(cand) { cand } else { "" }
+    let start: u64 = if text.starts_with(CLAUDE_CURRENT_DATE_PREFIX) {
+        CLAUDE_CURRENT_DATE_PREFIX.len()
+    } else {
+        let t = trim(text)
+        let short_prefix = "<system-reminder>\n# currentDate\nToday's date is "
+        if !t.starts_with(short_prefix) { return "" }
+        let s = short_prefix.len()
+        return if is_iso_date_bytes(t, s) { t[s..s + 10].clone() } else { "" }
+    }
+    if is_iso_date_bytes(text, start) { text[start..start + 10].clone() } else { "" }
 }
 
 /// Extracts a valid `YYYY-MM-DD` date from a caller-supplied `# currentDate` reminder in the first user turn.
@@ -608,7 +623,7 @@ priv fn inject_current_date(mut d: Doc, date: str, explicit: bool) {
     for blk in blocks {
         if blk.get("type").is("text") {
             let t = blk.get("text").text()
-            if is_current_date_reminder(t) { continue }
+            if is_pure_current_date_reminder(t) { continue }
             if !cached && !is_context_reminder(t) && trim(t) != "" && !explicit {
                 kept.push(with_ephemeral_cc(blk.raw))
                 cached = true
