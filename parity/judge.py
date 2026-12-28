@@ -58,7 +58,6 @@ def reachable_menu(at, go, other):
 
 def meant(at, go, other):
     """Why a difference is meant to be there, or "" when it isn't. It looks at the values, not only the field."""
-    if at.startswith("left.files.claude") and at.endswith(".disabled") and go is False and other == "(absent)": return "Go writes disabled: false when saving claude_device_ids; ours preserves existing fields"
     if at.endswith(".headers.user-agent") and at.startswith("provider."):
         if str(go).startswith("codex-tui/"): return OWN_CODEX
         if str(go).startswith("antigravity/"): return OWN_GOOGLE

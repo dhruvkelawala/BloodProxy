@@ -17,7 +17,7 @@ assert list(differences({"a": [1, {"b": 2}]}, {"a": [1, {"b": 3}]})) == [("a[1].
 assert list(differences({"a": True, "b": 0, "c": 1}, {"a": 1, "b": False, "c": 1})) == [("a", True, 1), ("b", 0, False)]
 assert list(differences({"a": 1}, {})) == [("a", 1, "(absent)")]
 
-# Claude disguise differences are no longer excused; only Go's extra `disabled: false` on saved Claude files is.
+# Claude disguise differences are no longer excused, including left.files.claude*.disabled.
 H, B, NONE = "provider.0.headers.", "provider.0.body.", "(absent)"
 for at, a, b, want in [
     (H + "user-agent", "claude-cli/2.1.354 (external, cli)", "blood-proxy/0.1.0", False),
@@ -25,7 +25,7 @@ for at, a, b, want in [
     (H + "anthropic-beta", "claude-code-20250219,oauth-2025-04-20", "oauth-2025-04-20", False),
     (B + "tools[0].name", "mcp__<two words>__<word>_shell", "shell", False),
     ("left.files.claude-a.json.claude_device_ids", ["<hex>"], NONE, False),
-    ("left.files.claude-a.json.disabled", False, NONE, True),
+    ("left.files.claude-a.json.disabled", False, NONE, False),
     ("left.files.claude-a.json.disabled", True, NONE, False),
     ("left.files.claude-a.json.refresh_token", "r", NONE, False),
 ]: assert bool(meant(at, a, b)) is want, (at, a, b)
