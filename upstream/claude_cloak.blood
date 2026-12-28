@@ -29,81 +29,6 @@ pub struct Cloak {
     pub alias_secret: str = ""
 }
 
-const XXH_P1: u64 = 0x9E3779B185EBCA87
-const XXH_P2: u64 = 0xC2B2AE3D27D4EB4F
-const XXH_P3: u64 = 0x165667B19E3779F9
-const XXH_P4: u64 = 0x85EBCA77C2B2AE63
-const XXH_P5: u64 = 0x27D4EB2F165667C5
-
-@overflow(wrap)
-priv fn rotl64(x: u64, r: u64) -> u64 { (x << r) | (x >> (64 - r)) }
-
-@overflow(wrap)
-priv fn read_u32_le(b: [u8], at: u64) -> u64 {
-    b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24)
-}
-
-@overflow(wrap)
-priv fn read_u64_le(b: [u8], at: u64) -> u64 {
-    read_u32_le(b, at) | (read_u32_le(b, at + 4) << 32)
-}
-
-@overflow(wrap)
-priv fn xxh_round(acc: u64, input: u64) -> u64 { rotl64(acc + input * XXH_P2, 31) * XXH_P1 }
-
-@overflow(wrap)
-priv fn xxh_merge_round(acc: u64, val: u64) -> u64 { (acc ^ xxh_round(0, val)) * XXH_P1 + XXH_P4 }
-
-@overflow(wrap)
-priv fn xxhash64(data: [u8], seed: u64) -> u64 {
-    let n = data.len()
-    let i: u64 = 0
-    let h: u64 = 0
-    if n >= 32 {
-        let v1 = seed + XXH_P1 + XXH_P2
-        let v2 = seed + XXH_P2
-        let v3 = seed
-        let v4 = seed - XXH_P1
-        while i + 32 <= n {
-            v1 = xxh_round(v1, read_u64_le(data, i))
-            v2 = xxh_round(v2, read_u64_le(data, i + 8))
-            v3 = xxh_round(v3, read_u64_le(data, i + 16))
-            v4 = xxh_round(v4, read_u64_le(data, i + 24))
-            i += 32
-        }
-        h = rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18)
-        h = xxh_merge_round(h, v1)
-        h = xxh_merge_round(h, v2)
-        h = xxh_merge_round(h, v3)
-        h = xxh_merge_round(h, v4)
-    } else {
-        h = seed + XXH_P5
-    }
-    h += n
-    while i + 8 <= n {
-        let k1 = xxh_round(0, read_u64_le(data, i))
-        h ^= k1
-        h = rotl64(h, 27) * XXH_P1 + XXH_P4
-        i += 8
-    }
-    if i + 4 <= n {
-        h ^= read_u32_le(data, i) * XXH_P1
-        h = rotl64(h, 23) * XXH_P2 + XXH_P3
-        i += 4
-    }
-    while i < n {
-        h ^= data[i].to_u64() * XXH_P5
-        h = rotl64(h, 11) * XXH_P1
-        i += 1
-    }
-    h ^= h >> 33
-    h *= XXH_P2
-    h ^= h >> 29
-    h *= XXH_P3
-    h ^= h >> 32
-    h
-}
-
 /// Computes the 3-character hex build fingerprint Claude Code embeds in `cc_version`:
 /// `SHA256(salt + utf16(message)[4, 7, 20] + version)[:3]`.
 pub fn claude_build_fingerprint(message: str, version: str) -> str {
@@ -400,15 +325,10 @@ priv fn hex5(v: u64) -> [u8; 5] {
     ]
 }
 
-/// Inserts `cch=00000;` after `cc_entrypoint=...;` when `system.0.text` is a billing header without one,
-/// or prepends `fallback_billing` if non-empty and no billing header is present.
-pub fn ensure_claude_cch_placeholder(mut d: Doc, fallback_billing: str) {
+/// Inserts `cch=00000;` after `cc_entrypoint=...;` when `system.0.text` is a billing header without one.
+pub fn ensure_claude_cch_placeholder(mut d: Doc) {
     let billing = d.get("system.0.text")
-    if !billing.is_text() || !billing.text().starts_with("x-anthropic-billing-header:") {
-        if fallback_billing == "" { return }
-        prepend_billing_block(mut d, fallback_billing)
-        billing = d.get("system.0.text")
-    }
+    if !billing.is_text() || !billing.text().starts_with("x-anthropic-billing-header:") { return }
     if claude_billing_cch_offset(d.bytes()) is .Some(_) { return }
     let text = billing.text()
     let ep = text.find("cc_entrypoint=") catch { NotFound => return }
@@ -416,21 +336,6 @@ pub fn ensure_claude_cch_placeholder(mut d: Doc, fallback_billing: str) {
     let at = semi + 1
     let updated = "${text[0..at]} cch=00000;${text[at..text.len()]}"
     let _ = Doc.put(mut d, "system.0.text", updated)
-}
-
-priv fn prepend_billing_block(mut d: Doc, billing_text: str) {
-    let block = built("{\"type\":\"text\",\"text\":\"\"}", [("text", billing_text.clone())])
-    let sys = d.get("system")
-    let out: str = if sys.is_text() {
-        let orig = built("{\"type\":\"text\",\"text\":\"\"}", [("text", sys.text())])
-        "[$block,$orig]"
-    } else if sys.is_array() {
-        let raw = trim(text_of(sys.raw))
-        if raw == "[]" { "[$block]" } else if raw.len() >= 2 { "[$block,${raw[1..raw.len()]}" } else { "[$block]" }
-    } else {
-        "[$block]"
-    }
-    let _ = Doc.put_raw(mut d, "system", out)
 }
 
 /// Signs the 5-hex `cch=` field in `system.0.text` using Claude Code 2.1.220's xxHash64 algorithm,
@@ -442,7 +347,7 @@ pub fn sign_claude_cch(body: [u8]) -> std.bytes.Bytes {
     let slice = out.slice_mut(offset, offset + 5)
     for k in 0..5u64 { slice[k] = '0' }
     let .Some(norm) = normalize_claude_cch_input(out.view_of()) else { return out }
-    let h = xxhash64(norm.view_of(), CLAUDE_CCH_SEED)
+    let h = std.hash.xxh64(norm.view_of(), CLAUDE_CCH_SEED)
     let digits = hex5(h)
     let dst = out.slice_mut(offset, offset + 5)
     for k in 0..5u64 { dst[k] = digits[k] }
@@ -1012,19 +917,14 @@ priv fn has_advanced_tool_use(b: Json) -> bool {
     false
 }
 
-priv fn claude_count_tokens_betas(oauth: bool) -> Vec<str> {
-    let out: Vec<str> = [CODE_BETA.clone()]
-    if oauth { out.push(OAUTH_BETA.clone()) }
-    out.push(INTERLEAVED_BETA.clone())
-    out.push(CONTEXT_MGMT_BETA.clone())
-    out.push(COUNT_BETA.clone())
-    out
+priv fn claude_count_tokens_betas() -> Vec<str> {
+    [CODE_BETA.clone(), OAUTH_BETA.clone(), INTERLEAVED_BETA.clone(), CONTEXT_MGMT_BETA.clone(), COUNT_BETA.clone()]
 }
 
-/// Assembles Claude Code 2.1.354's `Anthropic-Beta` baseline for `/v1/messages` or `count_tokens`.
-pub fn claude_cli_betas(b: Json, requested: Vec<str>, oauth: bool, counting: bool, headers: Vec<(str, str)>) -> Vec<str> {
+/// Assembles Claude Code 2.1.354's `Anthropic-Beta` baseline for Claude OAuth `/v1/messages` or `count_tokens`.
+pub fn claude_cli_betas(b: Json, requested: Vec<str>, counting: bool, headers: Vec<(str, str)>) -> Vec<str> {
     if counting {
-        let out = claude_count_tokens_betas(oauth)
+        let out = claude_count_tokens_betas()
         if requested.contains(ADVISOR_BETA) || has_advisor(b) { return with_advisor(out) }
         return out
     }
@@ -1034,7 +934,7 @@ pub fn claude_cli_betas(b: Json, requested: Vec<str>, oauth: bool, counting: boo
     let model = b.get("model").text()
     let haiku55 = is_haiku55(canonical(model))
     if !quota_probe && !haiku55 { out.push(CODE_BETA.clone()) }
-    if oauth { out.push(OAUTH_BETA.clone()) }
+    out.push(OAUTH_BETA.clone())
     if requested.contains(CONTEXT_1M_BETA) { out.push(CONTEXT_1M_BETA.clone()) }
     let display_set = trim(b.get("thinking.display").text()) != ""
     out.push(INTERLEAVED_BETA.clone())
@@ -1065,7 +965,7 @@ pub fn claude_cli_betas(b: Json, requested: Vec<str>, oauth: bool, counting: boo
     if takes_effort(b) { out.push(EFFORT_BETA.clone()) }
     if requested.contains(DANGEROUS_TOOL_BETA) || b.get("safeguards").exists() { out.push(DANGEROUS_TOOL_BETA.clone()) }
     if !side && (requested.contains(FALLBACK_BETA) || b.get("fallbacks").exists()) { out.push(FALLBACK_BETA.clone()) }
-    if requested.contains(FALLBACK_CREDIT_BETA) || b.get("fallback_credit_token").exists() || (oauth && b.get("fallbacks").exists()) {
+    if requested.contains(FALLBACK_CREDIT_BETA) || b.get("fallback_credit_token").exists() || b.get("fallbacks").exists() {
         out.push(FALLBACK_CREDIT_BETA.clone())
     }
     if requested.contains(STRUCTURED_OUT_BETA) { out.push(STRUCTURED_OUT_BETA.clone()) }
@@ -1081,7 +981,7 @@ pub fn claude_cli_betas(b: Json, requested: Vec<str>, oauth: bool, counting: boo
     if requested.contains(AFK_MODE_BETA) { out.push(AFK_MODE_BETA.clone()) }
     if !side {
         let sub = is_subagent(headers, b)
-        if (oauth && !sub) || requested.contains(HOUR_BETA) || has_hour(b) { out.push(HOUR_BETA.clone()) }
+        if !sub || requested.contains(HOUR_BETA) || has_hour(b) { out.push(HOUR_BETA.clone()) }
     }
     if requested.contains(CACHE_EVICT_BETA) || text_of(b.raw).contains("\"evict_on_complete\"") { out.push(CACHE_EVICT_BETA.clone()) }
     if b.get("diagnostics").is_object() { out.push(CACHE_DIAG_BETA.clone()) }
@@ -1442,40 +1342,13 @@ pub fn ToolRestorer.finish(mut r: ToolRestorer, mut out: std.bytes.Bytes) {
 
 // BIP-39 HMAC-SHA256 MCP tool aliasing for cloaked Claude OAuth requests.
 
-priv fn hmac_sha256(key: [u8], msg: [u8]) -> [u8; 32] {
-    let kblock: [u8; 64] = [0; 64]
-    if key.len() > 64 {
-        let sum = std.crypto.sha256(key)
-        for i in 0..32u64 { kblock[i] = sum[i] }
-    } else {
-        for i in 0..key.len() { kblock[i] = key[i] }
-    }
-    let ipad: [u8; 64] = [0; 64]
-    let opad: [u8; 64] = [0; 64]
-    for i in 0..64u64 {
-        ipad[i] = kblock[i] ^ 0x36
-        opad[i] = kblock[i] ^ 0x5c
-    }
-    let inner_hash = std.crypto.Sha256.new()
-    inner_hash.update(ipad)
-    inner_hash.update(msg)
-    let inner: [u8; 32] = [0; 32]
-    inner_hash.finish_into(mut inner)
-    let outer_hash = std.crypto.Sha256.new()
-    outer_hash.update(opad)
-    outer_hash.update(inner)
-    let out: [u8; 32] = [0; 32]
-    outer_hash.finish_into(mut out)
-    out
-}
-
 priv fn mcp_alias_digest(secret: str, purpose: str, original: str) -> [u8; 32] {
     let msg = std.bytes.Bytes.with_capacity(28 + purpose.len() + original.len())
     msg.push_str("cpa-claude-mcp-alias-v2\0")
     msg.push_str(purpose)
     msg.push_byte(0)
     msg.push_str(original)
-    hmac_sha256(std.bytes.of_str(secret), msg.view_of())
+    std.crypto.hmac_sha256(std.bytes.of_str(secret), msg.view_of())
 }
 
 priv fn be16(d: [u8; 32], at: u64) -> u64 { (d[at].to_u64() << 8) | d[at + 1].to_u64() }
