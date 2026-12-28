@@ -75,39 +75,48 @@ test "Flow with aliases restores Claude tool names across Messages, Chat, and Re
     }
 }
 
-test "Claude continuity chains native turns, rejects stale overlap commits, pins session dates, keeps cloaked prompt IDs stable, and evicts past 1024 entries" {
+test "Claude continuity chains native turns, advances native prompt IDs, handles overlaps/eviction safely, pins dates, and keeps cloaked prompt IDs stable" {
     let file = std.bytes.of_str("config-version: 8\n")
     let s = settings.Settings.parse(file)?
     provide { std.sys.Clock.Live, gateway.Desk.Live(file, s, "") } {
-        // Native session chaining across prompt and tool turns, plus stale overlapping commit rejection.
-        let c1 = gateway.Desk.begin_claude_continuity("acc-a\0sess-1", "sess-1", true, "pid-1", "det-1", true, "2026-12-20")
-        assert c1.sequence == 1 && c1.prev_message_id == "" && c1.prompt_index == 0 && c1.turn_index == 1 && c1.pinned_date == "2026-12-20"
-        let c2 = gateway.Desk.begin_claude_continuity("acc-a\0sess-1", "sess-1", true, "pid-2", "det-1", true, "2026-12-21")
-        assert c2.sequence == 2 && c2.pinned_date == "2026-12-20"
+        // 1. Native session chaining: overlapping earlier request commits if it finishes first,
+        //    later finishing request advances state, stale older commit after newer commit is rejected.
+        let c1 = gateway.Desk.begin_claude_continuity(gateway.ContinuityAsk { key: "acc-a\0sess-1", date_session: "sess-1", new_prompt: true, prompt_id: "pid-1", det_prompt_id: "det-1", has_session: true, candidate_date: "2026-12-20" })
+        let c2 = gateway.Desk.begin_claude_continuity(gateway.ContinuityAsk { key: "acc-a\0sess-1", date_session: "sess-1", new_prompt: true, prompt_id: "pid-2", det_prompt_id: "det-1", has_session: true, candidate_date: "2026-12-21" })
+        assert c1.sequence < c2.sequence && c1.pinned_date == "2026-12-20" && c2.pinned_date == "2026-12-20"
+        // Earlier request c1 finishes first (c2 might still be in flight or fail): c1 MUST commit.
+        gateway.Desk.commit_claude_continuity(c1, "msg_1", "req_1")
+        let after_c1 = gateway.Desk.begin_claude_continuity(gateway.ContinuityAsk { key: "acc-a\0sess-1", date_session: "sess-1", new_prompt: false, prompt_id: "pid-unused", det_prompt_id: "det-1", has_session: true, candidate_date: "2026-12-22" })
+        assert after_c1.prev_message_id == "msg_1" && after_c1.prompt_id == "pid-1" && after_c1.prompt_index == 0 && after_c1.turn_index == 2
+        // Newer request c2 now commits, then a stale pre-c2 request must NOT overwrite c2.
         gateway.Desk.commit_claude_continuity(c2, "msg_2", "req_2")
-        // Stale sequence c1 must not overwrite newer committed state from c2.
         gateway.Desk.commit_claude_continuity(c1, "msg_stale", "req_stale")
-        let c3 = gateway.Desk.begin_claude_continuity("acc-a\0sess-1", "sess-1", false, "pid-3", "det-1", true, "2026-12-22")
-        assert c3.prev_message_id == "msg_2" && c3.prev_req == "req_2" && c3.prompt_index == 0 && c3.turn_index == 2 && c3.pinned_date == "2026-12-20"
+        // Next native NEW prompt turn must advance prompt_index AND mint a fresh prompt_id (not freeze on pid-2).
+        let c3 = gateway.Desk.begin_claude_continuity(gateway.ContinuityAsk { key: "acc-a\0sess-1", date_session: "sess-1", new_prompt: true, prompt_id: "pid-3", det_prompt_id: "det-1", has_session: true, candidate_date: "2026-12-22" })
+        assert c3.prev_message_id == "msg_2" && c3.prev_req == "req_2" && c3.prompt_index == 1 && c3.turn_index == 1 && c3.prompt_id == "pid-3" && c3.pinned_date == "2026-12-20"
 
-        // Date pin survives credential failover on the same session.
-        let failover = gateway.Desk.begin_claude_continuity("acc-b\0sess-1", "sess-1", true, "pid-4", "det-failover", false, "2026-12-25")
+        // 2. Date pin survives credential failover on the same session.
+        let failover = gateway.Desk.begin_claude_continuity(gateway.ContinuityAsk { key: "acc-b\0sess-1", date_session: "sess-1", new_prompt: true, prompt_id: "pid-4", det_prompt_id: "det-failover", has_session: false, candidate_date: "2026-12-25" })
         assert failover.pinned_date == "2026-12-20" && failover.prompt_id == "det-failover"
 
-        // Cloaked session keeps deterministic prompt_id stable across multiple user turns.
-        let k1 = gateway.Desk.begin_claude_continuity("acc-a\0cloaked-1", "cloaked-1", true, "rand-1", "det-cloak", false, "2026-12-20")
+        // 3. Cloaked session keeps deterministic prompt_id stable across multiple user turns.
+        let k1 = gateway.Desk.begin_claude_continuity(gateway.ContinuityAsk { key: "acc-a\0cloaked-1", date_session: "cloaked-1", new_prompt: true, prompt_id: "rand-1", det_prompt_id: "det-cloak", has_session: false, candidate_date: "2026-12-20" })
         gateway.Desk.commit_claude_continuity(k1, "msg_k1", "req_k1")
-        let k2 = gateway.Desk.begin_claude_continuity("acc-a\0cloaked-1", "cloaked-1", true, "rand-2", "det-cloak", false, "2026-12-21")
+        let k2 = gateway.Desk.begin_claude_continuity(gateway.ContinuityAsk { key: "acc-a\0cloaked-1", date_session: "cloaked-1", new_prompt: true, prompt_id: "rand-2", det_prompt_id: "det-cloak", has_session: false, candidate_date: "2026-12-21" })
         assert k1.prompt_id == "det-cloak" && k2.prompt_id == "det-cloak" && k2.prev_message_id == "" && k2.pinned_date == "2026-12-20"
 
-        // Eviction past 1024 entries remains bounded and retains newest conversations without trapping.
+        // 4. Eviction past 1024 entries uses LRU and assigns a higher min_seq on recreate,
+        //    so a pre-eviction stale commit cannot overwrite a recreated entry.
+        let pre_evict = gateway.Desk.begin_claude_continuity(gateway.ContinuityAsk { key: "acc-evict\0victim", date_session: "victim", new_prompt: true, prompt_id: "p-old", has_session: true, candidate_date: "2026-12-28" })
         for i in 0..1030u64 {
-            let e = gateway.Desk.begin_claude_continuity("acc-evict\0s-$i", "s-$i", true, "p-$i", "d-$i", true, "2026-12-28")
+            let e = gateway.Desk.begin_claude_continuity(gateway.ContinuityAsk { key: "acc-evict\0s-$i", date_session: "s-$i", new_prompt: true, prompt_id: "p-$i", has_session: true, candidate_date: "2026-12-28" })
             gateway.Desk.commit_claude_continuity(e, "m-$i", "r-$i")
         }
-        let newest = gateway.Desk.begin_claude_continuity("acc-evict\0s-1029", "s-1029", false, "p-next", "d-1029", true, "2026-12-29")
-        assert newest.prev_message_id == "m-1029" && newest.pinned_date == "2026-12-28"
-        let evicted = gateway.Desk.begin_claude_continuity("acc-evict\0s-0", "s-0", false, "p-again", "d-0", true, "2026-12-29")
-        assert evicted.prev_message_id == ""
+        // Recreate evicted key, commit new state, then try committing pre_evict: pre_evict must be rejected.
+        let recreated = gateway.Desk.begin_claude_continuity(gateway.ContinuityAsk { key: "acc-evict\0victim", date_session: "victim", new_prompt: true, prompt_id: "p-new", has_session: true, candidate_date: "2026-12-29" })
+        gateway.Desk.commit_claude_continuity(recreated, "m-new", "r-new")
+        gateway.Desk.commit_claude_continuity(pre_evict, "m-stale", "r-stale")
+        let check = gateway.Desk.begin_claude_continuity(gateway.ContinuityAsk { key: "acc-evict\0victim", date_session: "victim", new_prompt: false, prompt_id: "p-check", has_session: true, candidate_date: "2026-12-29" })
+        assert check.prev_message_id == "m-new" && check.prev_req == "r-new"
     }
 }
