@@ -276,6 +276,24 @@ def claude_code_non_native_ua(p):
 @scene(lead="sk-ant-api03-", logins=(("claude-a", "claude"),))
 def claude_login_api_token(p):
     return [p.call("POST", "/v1/messages", {"model": "claude-opus-5-6", "max_tokens": 50, "messages": [{"role": "user", "content": "hello"}]}, {**KEY, "user-agent": "pi/1.7.0", "anthropic-version": "2023-06-01"})]
+@scene()
+def claude_code_side_no_billing(p):
+    probe = {"model": "claude-opus-5-6", "max_tokens": 1, "messages": [{"role": "user", "content": "quota"}], "metadata": {"user_id": json.dumps({"device_id": DEVICE, "account_uuid": "", "session_id": SESSION})}}
+    title = {"model": "claude-haiku-4-5-20251001", "max_tokens": 1024, "messages": [{"role": "user", "content": "<session>\nfix bug\n</session>"}], "metadata": probe["metadata"],
+             "system": [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}, {"type": "text", "text": "Return a short title"}],
+             "output_config": {"format": {"type": "json_schema", "schema": {"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]}}}}
+    pi_probe = {"model": "claude-opus-5-6", "max_tokens": 1, "messages": [{"role": "user", "content": "test"}]}
+    return [
+        p.call("POST", "/v1/messages?beta=true", probe, claude_code()),
+        p.call("POST", "/v1/messages?beta=true", title, claude_code()),
+        p.call("POST", "/v1/messages", pi_probe, {**KEY, "user-agent": "pi/1.7.0", "anthropic-version": "2023-06-01"}),
+    ]
+@scene()
+def claude_code_missing_code_beta(p):
+    return [
+        p.call("POST", "/v1/messages?beta=true", message(stream=False), claude_code(**{"anthropic-beta": "interleaved-thinking-2025-05-14"})),
+        p.call("POST", "/v1/messages?beta=true", message(stream=False), claude_code(**{"anthropic-beta": ""})),
+    ]
 @scene(logins=(("claude-a", "claude"),), only=("client",))
 def half_closed_upload(p):
     p.world.push(CLAUDE, ("slow", .5))
