@@ -254,6 +254,33 @@ priv fn overlap(p: accounts.Provider) needs { std.sys.Fs, std.sys.Env, std.sys.C
 test "claude: two files with one sign-in send its token once, however they overlap" { provide { std.sys.Host, std.tasks.PoolTasks, accounts.fakes.Control.Fake(lasting(.Claude)), Slowly, accounts.Power.Always } { overlap(.Claude)? } }
 test "codex: two files with one sign-in send its token once, however they overlap" { provide { std.sys.Host, std.tasks.PoolTasks, accounts.fakes.Control.Fake(lasting(.Codex)), Slowly, accounts.Power.Always } { overlap(.Codex)? } }
 
+/// The folder is read again after an account's first new token is in the file and before its second one is. Then the new
+/// token looks like somebody else's, about which nothing is known, and as due as one that lasts for hours always looks.
+test "codex: the schedule doesn't renew again what a request has just renewed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, accounts.fakes.Control.Fake(accounts.fakes.Provider { live: ["r0", "s0"] }), Slowly, accounts.Power.Always } {
+        let t = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close(move t)?
+        let (dir, id, old) = (t.path().clone(), name(.Codex), "2020-01-01T00:00:00Z")
+        let doc = accounts.parse_doc(accounts.fakes.file(.Codex, "r0", old)) ?? accounts.empty_doc()
+        accounts.put(mut doc, "siwc", std.json.Value.parse("{\"refresh_token\":\"s0\",\"client_id\":\"issued\",\"access_token\":\"siwc-0\",\"expires_at\":\"$old\"}")?)
+        std.sys.write_text("$dir/$id", accounts.render(doc))?
+        let k = accounts.Keeper.open(dir, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        let between = std.sync.Atomic.new(false)
+        std.tasks.for_n_unordered(2, 2) { i =>
+            if i == 0 { let _ = try k.refresh(id); return }
+            while sent().len() == 0 { std.sys.Clock.sleep(std.time.millis(2)) }
+            while !(std.sys.Fs.read_text("$dir/$id") catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }).contains("r0+") { std.sys.Clock.sleep(std.time.millis(2)) }
+            let _ = try k.reload()
+            between.store(sent().len() == 1 && k.due(accounts.now_ms()).len() == 1, .SeqCst)
+            let _ = k.tend(.Some(.Codex))
+        }
+        assert between.load(.SeqCst)
+        assert sent() == ["r0", "s0"]
+        assert k.get(id) is .Some(a) && a.refresh_token() == "r0+" && a.siwc("refresh_token") == "s0+" && k.due(accounts.now_ms()).len() == 0
+    }
+}
+
 test "of two files with one lost sign-in, one gets the last try" {
     for p in BOTH {
         provide { std.sys.Host, std.tasks.PoolTasks, accounts.fakes.Control.Fake(lasting(p)), Slowly, accounts.Power.Always } {

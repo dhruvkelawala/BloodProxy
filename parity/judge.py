@@ -1694,6 +1694,19 @@ def left(p):
     return {"files": files, "refreshes": sorted(p.world.used), "sent twice": sorted({t for t in p.world.used if t and p.world.used.count(t) > 1 and "google" not in t})}
 
 
+def by_who_served(files, served):
+    """Which accounts a crowd's first requests go to is chance in Go, and an account gets its device ID with its first
+    request. So each proxy has to have written one for exactly the accounts that served, instead of for the same ones."""
+    out = {}
+    for name, d in files.items():
+        if isinstance(d, dict) and d.get("type") == "claude":
+            ids = d.get("claude_device_ids", "(absent)")
+            if ids == (["<hex>"] if name.removesuffix(".json") in served else "(absent)"): ids = "(as it served)"
+            d = {**d, "claude_device_ids": ids}
+        out[name] = d
+    return out
+
+
 def client_body(body):
     """Compare CPA capsules by their authenticated contents. Each seal has a
     fresh nonce. Keep the summary out of difference reports, and require the
@@ -1727,6 +1740,7 @@ def client_body(body):
 def view(p, got, crowd, only=()):
     client = {f"{i}": {k: (heads(v.items(), SKIP_IN) if k == "headers" else client_body(v) if k == "body" else v) for k, v in r.items()} for i, r in enumerate(got)}
     all = {"client": client, "provider": seen(p, crowd), "left": left(p), "usage": p.world.asked_usage()}
+    if crowd: all["left"]["files"] = by_who_served(all["left"]["files"], {s["account"] for s in p.world.work()})
     return {k: v for k, v in all.items() if not only or k in only}
 
 

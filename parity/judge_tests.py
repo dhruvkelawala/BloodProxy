@@ -2,7 +2,7 @@
 import pathlib, sys
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import json
-from judge import as_stream, claude_events, differences, meant, near, shape
+from judge import as_stream, by_who_served, claude_events, differences, meant, near, shape
 
 R, S = "client.0.headers.retry-after", "client.0.body.error.message"
 wait = lambda t: f"rate limited (retry after {t})"
@@ -49,3 +49,11 @@ assert not meant(menus, [g, c], [g])
 assert not meant(menus, [g, c], [{**c, "priority": 300, "visibility": "hide"}])
 assert not meant(menus, [g, c], [])
 assert not meant("provider.0.body.models", [g, c], [{**c, "priority": 300}])
+
+# In a crowd a device ID belongs to exactly the accounts that served. One that's missing, too many or not an ID still shows.
+login = lambda **more: {"claude-a.json": {"type": "claude", **more}}
+fine = by_who_served(login(claude_device_ids=["<hex>"]), {"claude-a"})
+assert fine == by_who_served(login(), {"claude-b"})
+for files, served in [(login(), {"claude-a"}), (login(claude_device_ids=["<hex>"]), set()), (login(claude_device_ids=["junk"]), {"claude-a"}), (login(claude_device_ids=["<hex>", "<hex>"]), {"claude-a"}), (login(claude_device_ids=[]), {"claude-a"})]:
+    assert [at for at, *_ in differences(fine, by_who_served(files, served))] == ["claude-a.json.claude_device_ids"], files
+assert by_who_served({"codex-a.json": {"type": "codex"}, "x.json": "not JSON"}, set()) == {"codex-a.json": {"type": "codex"}, "x.json": "not JSON"}
