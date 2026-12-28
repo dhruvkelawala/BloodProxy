@@ -146,41 +146,67 @@ pub struct ClaudeContinuity {
     pub prompt_id: str = ""
     pub prompt_index: i64 = 0
     pub turn_index: i64 = 1
+    pub has_prior: bool = false
 }
 
 const MOST_CONTINUITIES: u64 = 1024
 
-priv fn begin_continuity(mut list: Vec<ClaudeContinuity>, key: str, new_prompt: bool, prompt_id: str) -> ClaudeContinuity {
+priv fn begin_continuity(mut list: Vec<ClaudeContinuity>, key: str, new_prompt: bool, prompt_id: str, has_session: bool) -> ClaudeContinuity {
     if key == "" { return ClaudeContinuity { prompt_id: prompt_id.clone() } }
+    let seq: u64 = 1
+    let prev_msg: str = ""
+    let prev_req: str = ""
+    let active_pid = prompt_id.clone()
+    let p_idx: i64 = 0
+    let t_idx: i64 = 1
+    let has_prior = false
     if list.find_index({ c => c.key == key }) is .Some(i) {
-        let cur = list[i].clone()
-        cur.sequence += 1
-        if new_prompt {
-            cur.prompt_index += 1
-            cur.turn_index = 1
-            cur.prompt_id = prompt_id.clone()
+        let entry = list[i].clone()
+        seq = entry.sequence + 1
+        entry.sequence = seq
+        list[i] = entry.clone()
+        has_prior = entry.has_prior
+        prev_msg = entry.prev_message_id.clone()
+        prev_req = entry.prev_req.clone()
+        if !has_prior {
+            p_idx = 0
+            t_idx = 1
+        } else if new_prompt {
+            p_idx = entry.prompt_index + 1
+            t_idx = 1
         } else {
-            cur.turn_index += 1
-            if cur.prompt_id == "" { cur.prompt_id = prompt_id.clone() }
+            p_idx = entry.prompt_index
+            t_idx = if entry.turn_index + 1 < 2 { 2 } else { entry.turn_index + 1 }
+            if entry.prompt_id != "" { active_pid = entry.prompt_id.clone() }
         }
-        list[i] = cur.clone()
-        return cur
+    } else {
+        if list.len() >= MOST_CONTINUITIES { let _old = try list.remove(0) }
+        list.push(ClaudeContinuity { key: key.clone(), sequence: 1 })
     }
-    let fresh = ClaudeContinuity { key: key.clone(), sequence: 1, prompt_id: prompt_id.clone(), prompt_index: 0, turn_index: 1 }
-    if list.len() >= MOST_CONTINUITIES { let _old = try list.remove(0) }
-    list.push(fresh.clone())
-    fresh
+    if !has_session && (new_prompt || !has_prior) {
+        p_idx = 0
+        t_idx = 1
+    }
+    if !has_session {
+        prev_msg = ""
+        prev_req = ""
+    }
+    ClaudeContinuity {
+        key: key.clone(), sequence: seq, prev_message_id: prev_msg, prev_req,
+        prompt_id: active_pid, prompt_index: p_idx, turn_index: t_idx, has_prior,
+    }
 }
 
 priv fn commit_continuity(mut list: Vec<ClaudeContinuity>, key: str, sequence: u64, message_id: str, request_id: str, prompt_id: str, prompt_index: i64, turn_index: i64) {
-    if key == "" { return }
+    if key == "" || message_id == "" { return }
     if list.find_index({ c => c.key == key }) is .Some(i) {
         if sequence < list[i].sequence { return }
-        if message_id != "" { list[i].prev_message_id = message_id.clone() }
-        if request_id != "" { list[i].prev_req = request_id.clone() }
+        list[i].prev_message_id = message_id.clone()
+        list[i].prev_req = request_id.clone()
         if prompt_id != "" { list[i].prompt_id = prompt_id.clone() }
-        list[i].prompt_index = prompt_index
-        list[i].turn_index = turn_index
+        list[i].prompt_index = if prompt_index < 0 { 0 } else { prompt_index }
+        list[i].turn_index = if turn_index < 1 { 1 } else { turn_index }
+        list[i].has_prior = true
     }
 }
 
@@ -319,7 +345,7 @@ pub shareable service Desk {
     fn asked(p: router.Probe, answer: Told)
     fn told(p: router.Probe, ticket: u64) -> Option<Told>
 
-    fn begin_claude_continuity(key: str, new_prompt: bool, prompt_id: str) -> ClaudeContinuity
+    fn begin_claude_continuity(key: str, new_prompt: bool, prompt_id: str, has_session: bool) -> ClaudeContinuity
     fn commit_claude_continuity(key: str, sequence: u64, message_id: str, request_id: str, prompt_id: str, prompt_index: i64, turn_index: i64)
 
     /// True the first time it's called for an account.
@@ -729,7 +755,7 @@ pub layer Desk.Live(file: Vec<u8>, first: settings.Settings, ca: str): Desk {
     fn asked(p: router.Probe, answer: Told) { rest.with_mutex({ mut r => answered(mut r.questions, p.account, p.number, answer) }) }
     fn told(p: router.Probe, ticket: u64) -> Option<Told> { rest.with_mutex({ mut r => answer_to(r.questions, p.account, p.number, ticket) }) }
 
-    fn begin_claude_continuity(key: str, new_prompt: bool, prompt_id: str) -> ClaudeContinuity { rest.with_mutex({ mut r => begin_continuity(mut r.continuities, key, new_prompt, prompt_id) }) }
+    fn begin_claude_continuity(key: str, new_prompt: bool, prompt_id: str, has_session: bool) -> ClaudeContinuity { rest.with_mutex({ mut r => begin_continuity(mut r.continuities, key, new_prompt, prompt_id, has_session) }) }
     fn commit_claude_continuity(key: str, sequence: u64, message_id: str, request_id: str, prompt_id: str, prompt_index: i64, turn_index: i64) { rest.with_mutex({ mut r => commit_continuity(mut r.continuities, key, sequence, message_id, request_id, prompt_id, prompt_index, turn_index) }) }
 
     fn first_use(id: str) -> bool { rest.with_mutex({ mut r => if r.used.contains(id) { false } else { r.used.push(id.clone()); true } }) }

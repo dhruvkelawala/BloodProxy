@@ -1130,6 +1130,66 @@ priv fn push_header_replace(mut out: Vec<(str, str)>, name: str, value: str) {
     out.push((name.clone(), value.clone()))
 }
 
+priv fn parse_u64_digits(s: str) -> Option<u64> {
+    if s == "" || s.len() > 9 { return .None }
+    let out: u64 = 0
+    for b in std.bytes.of_str(s) {
+        if b < '0' || b > '9' { return .None }
+        out = out * 10 + (b - '0').to_u64()
+    }
+    .Some(out)
+}
+
+priv fn parse_semver3(s: str) -> Option<(u64, u64, u64)> {
+    let parts = s.split(".")
+    if parts.len() != 3 { return .None }
+    let .Some(a) = parse_u64_digits(parts[0]) else { return .None }
+    let .Some(b) = parse_u64_digits(parts[1]) else { return .None }
+    let .Some(c) = parse_u64_digits(parts[2]) else { return .None }
+    .Some((a, b, c))
+}
+
+priv fn semver_ge(a: (u64, u64, u64), b: (u64, u64, u64)) -> bool {
+    if a.0 != b.0 { return a.0 > b.0 }
+    if a.1 != b.1 { return a.1 > b.1 }
+    a.2 >= b.2
+}
+
+priv fn plausible_claude_package_version(raw: str) -> bool {
+    match parse_semver3(trim(raw)) {
+        .Some(v) => semver_ge(v, (0, 128, 0)),
+        .None => false,
+    }
+}
+
+priv fn plausible_claude_runtime_version(raw: str) -> bool {
+    let t = trim(raw)
+    if !t.starts_with("v") { return false }
+    match parse_semver3(t[1..t.len()]) {
+        .Some(v) => semver_ge(v, (26, 12, 1)),
+        .None => false,
+    }
+}
+
+priv fn plausible_claude_code_ua(raw: str) -> bool {
+    for b in std.bytes.of_str(raw) {
+        if (b < 32 && b != 9) || b == 127 { return false }
+    }
+    let ua = trim(raw)
+    let open = ua.find("(") catch { NotFound => return false }
+    if !ua.ends_with(")") { return false }
+    let prefix = ua[0..open]
+    if prefix == trim(prefix) { return false }
+    let product = trim(prefix)
+    if !product.starts_with("claude-cli/") { return false }
+    let .Some(ver) = parse_semver3(product[11..product.len()]) else { return false }
+    if ver.0 != 2 || ver.1 != 1 || ver.2 < 321 { return false }
+    let comment = ua[open + 1..ua.len() - 1].clone()
+    if comment.contains("(") || comment.contains(")") { return false }
+    let fields = comment.split(",")
+    fields.len() >= 2 && std.text.eq_ignore_ascii_case(fields[0], "external") && trim(fields[1]) != ""
+}
+
 priv fn identity_hdr(mut out: Vec<(str, str)>, client: Vec<(str, str)>, native: bool, name: str, fallback: str) {
     let val: str = if native {
         let inc = header(client, name)
@@ -1213,14 +1273,50 @@ pub fn claude_cli_headers(client: Vec<(str, str)>, b: Json, lifted: Vec<str>, wh
         push_header_replace(mut out, "Accept", accept)
         push_header_replace(mut out, "Accept-Encoding", packed)
     }
-    identity_hdr(mut out, client, native, "User-Agent", CLAUDE_CODE_USER_AGENT)
-    identity_hdr(mut out, client, native, "X-Stainless-Package-Version", "0.128.0")
-    identity_hdr(mut out, client, native, "X-Stainless-Runtime-Version", "v26.12.1")
-    identity_hdr(mut out, client, native, "X-Stainless-OS", "MacOS")
-    identity_hdr(mut out, client, native, "X-Stainless-Arch", "arm64")
+    let client_ua = header(client, "User-Agent")
+    if native && plausible_claude_code_ua(client_ua) {
+        let pkg = header(client, "X-Stainless-Package-Version")
+        let rt = header(client, "X-Stainless-Runtime-Version")
+        let os = header(client, "X-Stainless-OS")
+        let arch = header(client, "X-Stainless-Arch")
+        push_header_replace(mut out, "User-Agent", client_ua)
+        push_header_replace(mut out, "X-Stainless-Package-Version", if plausible_claude_package_version(pkg) { pkg } else { "0.128.0" })
+        push_header_replace(mut out, "X-Stainless-Runtime-Version", if plausible_claude_runtime_version(rt) { rt } else { "v26.12.1" })
+        push_header_replace(mut out, "X-Stainless-OS", if os != "" { os } else { "MacOS" })
+        push_header_replace(mut out, "X-Stainless-Arch", if arch != "" { arch } else { "arm64" })
+    } else {
+        push_header_replace(mut out, "User-Agent", CLAUDE_CODE_USER_AGENT)
+        push_header_replace(mut out, "X-Stainless-Package-Version", "0.128.0")
+        push_header_replace(mut out, "X-Stainless-Runtime-Version", "v26.12.1")
+        push_header_replace(mut out, "X-Stainless-OS", "MacOS")
+        push_header_replace(mut out, "X-Stainless-Arch", "arm64")
+    }
     let betas = claude_betas(client, b, lifted, true, shape)
     if betas != "" { push_header_replace(mut out, "anthropic-beta", betas) }
     out
+}
+
+/// Extracts `message.id` from a Claude SSE response body (or `id` from a JSON message body).
+pub fn claude_answer_message_id(body: [u8]) -> str {
+    if is_json(body) {
+        let id = trim(json(body).get("id").text())
+        if id != "" { return id }
+    }
+    let lines = Lines.new()
+    let all = lines.feed(body)
+    if lines.rest() is .Some(l) { all.push(l) }
+    for l in all {
+        let t = bare(l.view_of())
+        if !begins(t, "data:") { continue }
+        let p = bare(t[5..])
+        if p.len() == 0 || p[0] != '{' || !is_json(p) { continue }
+        let e = json(p)
+        if e.get("type").is("message_start") {
+            let id = trim(e.get("message.id").text())
+            if id != "" { return id }
+        }
+    }
+    ""
 }
 
 /// Restores aliased MCP tool names in a complete Claude JSON response body.

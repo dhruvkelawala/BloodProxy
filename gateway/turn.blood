@@ -390,13 +390,34 @@ priv fn claude_session_uuid(job: Job, send: router.Send, seat: Seat, native: boo
 priv fn is_new_prompt_turn(job: Job) -> bool {
     let b = job.index.view(job.body)
     let turns = b.get("messages")
-    if !turns.is_array() || turns.count() == 0 { return true }
-    let last = turns.at(turns.count() - 1)
-    if !last.get("role").is("user") { return false }
-    let c = last.get("content")
-    if !c.is_array() { return true }
-    for blk in c.items() { if blk.get("type").is("tool_result") { return false } }
+    if turns.is_array() && turns.count() > 0 {
+        let last = turns.at(turns.count() - 1)
+        if !last.get("role").is("user") { return false }
+        let c = last.get("content")
+        if !c.is_array() { return true }
+        for blk in c.items() { if blk.get("type").is("tool_result") { return false } }
+        return true
+    }
+    let inp = b.get("input")
+    if inp.is_array() && inp.count() > 0 {
+        let items = inp.items()
+        let k = items.len()
+        while k > 0 {
+            k -= 1
+            let item = items[k]
+            if item.get("type").is("compaction_trigger") { continue }
+            if item.get("type").is("function_call_output") { return false }
+            if item.get("role").exists() && !item.get("role").is("user") { return false }
+            break
+        }
+    }
     true
+}
+
+priv fn has_explicit_native_session(job: Job) -> bool {
+    if value_of(job.headers, "X-Claude-Code-Session-Id").trim() != "" { return true }
+    let raw = job.index.view(job.body).get("metadata.user_id").text()
+    raw != "" && upstream.is_json(raw) && upstream.json(raw).member("session_id").text().trim() != ""
 }
 
 fn make(job: Job, send: router.Send, seat: Seat, token: str, rules: Option<settings.Payload> = .None, device_id: str = "") -> Made needs { Desk, std.sys.Clock, std.sys.Random } fails { router.failure.Failure } {
@@ -413,7 +434,8 @@ fn make(job: Job, send: router.Send, seat: Seat, token: str, rules: Option<setti
             let pid = new_id()
             let date = local_stamp(gateway.seam.now_ns(), false)[0..10].clone()
             if !counting && !caller.helper {
-                cont = Desk.begin_claude_continuity("${seat.id}\0$sid", is_new_prompt_turn(job), pid)
+                let has_session = caller.native && has_explicit_native_session(job)
+                cont = Desk.begin_claude_continuity("${seat.id}\0$sid", is_new_prompt_turn(job), pid, has_session)
                 pid = cont.prompt_id.clone()
             }
             cloak = upstream.Cloak {
@@ -896,8 +918,8 @@ priv fn whole(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keep
     }
     let _ = why
     let recalled = made.recalled.clone()
-    let claude_msg_id: str = if made.lane is .Claude { upstream.json(done).get("id").text() } else { "" }
-    recalled.keep(claude_msg_id, output)
+    let claude_msg_id: str = if made.lane is .Claude | .ClaudeChat | .ClaudeResponses { upstream.claude_answer_message_id(body) } else { "" }
+    recalled.keep(if made.lane is .Claude { claude_msg_id.clone() } else { "" }, output)
     if made.continuity.key != "" && claude_msg_id != "" {
         Desk.commit_claude_continuity(made.continuity.key, made.continuity.sequence, claude_msg_id, value_of(headers, "request-id"), made.continuity.prompt_id, made.continuity.prompt_index, made.continuity.turn_index)
     }
