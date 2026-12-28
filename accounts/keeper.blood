@@ -83,6 +83,8 @@ struct Book {
     turns: Map<str, u64> = Map.new()
     /// The turn in which the folder in force came. What was seen before that was another folder's.
     floor: u64 = 0
+    /// In-memory Claude device IDs for accounts whose disk write failed, retried on later calls.
+    fallback_device_ids: Map<str, str> = Map.new()
     /// Somebody changed an account while somebody else had an older look at it, so the files may say more
     /// than the book.
     behind: bool = false
@@ -1011,14 +1013,20 @@ priv fn first_device_id(doc: std.json.Value) -> str {
 }
 
 /// Returns the account's persisted Claude device ID, creating and saving `claude_device_ids`
-/// through the locked edit path when absent.
+/// through the locked edit path when absent. If saving fails, caches the candidate in memory
+/// and retries persisting it on later calls until disk recovers.
 pub fn Keeper.ensure_claude_device_id(k: Keeper, id: str) -> str needs { std.sys.Fs, std.sys.Random } {
     let .Some((a, seen)) = k.look(id) else { return "" }
     if !(a.provider is .Claude) { return "" }
     let existing = first_device_id(a.doc)
     if existing != "" { return existing }
-    let bytes = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => return "" }
-    let made = std.enc.hex_str(bytes)
+    let cached = k.book.with_mutex({ mut b => b.fallback_device_ids.lookup(id) ?? "" })
+    let made: str = if cached != "" {
+        cached
+    } else {
+        let bytes = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => return "" }
+        std.enc.hex_str(bytes)
+    }
     let val = std.json.Value.parse("[\"$made\"]") catch { std.json.Bad { .. } => return made }
     let path = k.folder().real(id)
     let done: Result<std.json.Value, Trouble> = try {
@@ -1028,13 +1036,13 @@ pub fn Keeper.ensure_claude_device_id(k: Keeper, id: str) -> str needs { std.sys
         .Ok(doc) => {
             canonical_keys(mut doc)
             let chosen = first_device_id(doc)
+            k.book.with_mutex({ mut b => let _ = b.fallback_device_ids.remove(id) })
             a.doc = doc
             k.put(a, mut seen)
             if chosen != "" { chosen } else { made }
         },
         .Err(_) => {
-            put(mut a.doc, "claude_device_ids", val)
-            k.put(a, mut seen)
+            k.book.with_mutex({ mut b => b.fallback_device_ids.insert(id.clone(), made.clone()) })
             made
         },
     }
