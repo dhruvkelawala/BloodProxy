@@ -18,6 +18,7 @@ pub struct Seat {
     pub headers: Vec<(str, str)> = []
     pub plan: str = ""
     pub account_id: str = ""
+    pub account_uuid: str = ""
     pub project: str = ""
     pub unified: bool = false
     /// Requests go out through the account's second Codex sign-in, but for those that need the main one.
@@ -39,7 +40,7 @@ pub struct Seat {
 fn Seat.lean(s: Seat) -> Seat {
     Seat {
         id: s.id.clone(), provider: s.provider.clone(), index: s.index.clone(), key: s.key.clone(), base_url: s.base_url.clone(), proxy: s.proxy.clone(), headers: s.headers.clone(), plan: s.plan.clone(),
-        account_id: s.account_id.clone(), project: s.project.clone(), unified: s.unified, second: s.second, owner: s.owner.clone(), holder: s.holder.clone(), email: s.email.clone(), marks: s.marks.clone(), trouble: s.trouble.clone(),
+        account_id: s.account_id.clone(), account_uuid: s.account_uuid.clone(), project: s.project.clone(), unified: s.unified, second: s.second, owner: s.owner.clone(), holder: s.holder.clone(), email: s.email.clone(), marks: s.marks.clone(), trouble: s.trouble.clone(),
     }
 }
 
@@ -128,10 +129,59 @@ priv struct Rest {
     usage_bytes: u64 = 0
     catalogues: Vec<Catalogue> = []
     questions: Vec<Question> = []
+    continuities: Vec<ClaudeContinuity> = []
     used: Vec<str> = []
     thread_turn: u64 = 0
     accounts_changed: bool = false
     config_changed: bool = false
+}
+
+/// Per-conversation continuity for Claude Code disguise (`diagnostics.previous_message_id` and billing turn tags).
+@derive(Eq)
+pub struct ClaudeContinuity {
+    pub key: str = ""
+    pub sequence: u64 = 0
+    pub prev_message_id: str = ""
+    pub prev_req: str = ""
+    pub prompt_id: str = ""
+    pub prompt_index: i64 = 0
+    pub turn_index: i64 = 1
+}
+
+const MOST_CONTINUITIES: u64 = 1024
+
+priv fn begin_continuity(mut list: Vec<ClaudeContinuity>, key: str, new_prompt: bool, prompt_id: str) -> ClaudeContinuity {
+    if key == "" { return ClaudeContinuity { prompt_id: prompt_id.clone() } }
+    if list.find_index({ c => c.key == key }) is .Some(i) {
+        let cur = list[i].clone()
+        cur.sequence += 1
+        if new_prompt {
+            cur.prompt_index += 1
+            cur.turn_index = 1
+            cur.prompt_id = prompt_id.clone()
+        } else {
+            cur.turn_index += 1
+            if cur.prompt_id == "" { cur.prompt_id = prompt_id.clone() }
+        }
+        list[i] = cur.clone()
+        return cur
+    }
+    let fresh = ClaudeContinuity { key: key.clone(), sequence: 1, prompt_id: prompt_id.clone(), prompt_index: 0, turn_index: 1 }
+    if list.len() >= MOST_CONTINUITIES { let _old = try list.remove(0) }
+    list.push(fresh.clone())
+    fresh
+}
+
+priv fn commit_continuity(mut list: Vec<ClaudeContinuity>, key: str, sequence: u64, message_id: str, request_id: str, prompt_id: str, prompt_index: i64, turn_index: i64) {
+    if key == "" { return }
+    if list.find_index({ c => c.key == key }) is .Some(i) {
+        if sequence < list[i].sequence { return }
+        if message_id != "" { list[i].prev_message_id = message_id.clone() }
+        if request_id != "" { list[i].prev_req = request_id.clone() }
+        if prompt_id != "" { list[i].prompt_id = prompt_id.clone() }
+        list[i].prompt_index = prompt_index
+        list[i].turn_index = turn_index
+    }
 }
 
 /// What a provider said about an account's usage: whether there is some again, or that it couldn't be
@@ -268,6 +318,9 @@ pub shareable service Desk {
     fn ask_first(p: router.Probe) -> u64
     fn asked(p: router.Probe, answer: Told)
     fn told(p: router.Probe, ticket: u64) -> Option<Told>
+
+    fn begin_claude_continuity(key: str, new_prompt: bool, prompt_id: str) -> ClaudeContinuity
+    fn commit_claude_continuity(key: str, sequence: u64, message_id: str, request_id: str, prompt_id: str, prompt_index: i64, turn_index: i64)
 
     /// True the first time it's called for an account.
     fn first_use(id: str) -> bool
@@ -675,6 +728,9 @@ pub layer Desk.Live(file: Vec<u8>, first: settings.Settings, ca: str): Desk {
     fn ask_first(p: router.Probe) -> u64 { rest.with_mutex({ mut r => first_to_ask(mut r.questions, p.account, p.number) }) }
     fn asked(p: router.Probe, answer: Told) { rest.with_mutex({ mut r => answered(mut r.questions, p.account, p.number, answer) }) }
     fn told(p: router.Probe, ticket: u64) -> Option<Told> { rest.with_mutex({ mut r => answer_to(r.questions, p.account, p.number, ticket) }) }
+
+    fn begin_claude_continuity(key: str, new_prompt: bool, prompt_id: str) -> ClaudeContinuity { rest.with_mutex({ mut r => begin_continuity(mut r.continuities, key, new_prompt, prompt_id) }) }
+    fn commit_claude_continuity(key: str, sequence: u64, message_id: str, request_id: str, prompt_id: str, prompt_index: i64, turn_index: i64) { rest.with_mutex({ mut r => commit_continuity(mut r.continuities, key, sequence, message_id, request_id, prompt_id, prompt_index, turn_index) }) }
 
     fn first_use(id: str) -> bool { rest.with_mutex({ mut r => if r.used.contains(id) { false } else { r.used.push(id.clone()); true } }) }
     fn note_accounts() { rest.with_mutex({ mut r => r.accounts_changed = true }) }

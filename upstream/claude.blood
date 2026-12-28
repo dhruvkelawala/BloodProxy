@@ -264,8 +264,8 @@ pub struct Shape {
     pub cloak: Cloak = Cloak {}
 }
 
-/// The `anthropic-beta` header for a body: the client's own list, plus what the account and the body
-/// make necessary, minus what Claude would refuse beside that body.
+/// The `anthropic-beta` header for a body: for Claude OAuth, Claude Code's CLI baseline (or native
+/// passthrough merged with first-party betas); for API keys, the client's own list.
 pub fn claude_betas(headers: Vec<(str, str)>, b: Json, lifted: Vec<str>, oauth: bool, shape: Shape) -> str {
     let sent = beta_list(header_list(headers, "Anthropic-Beta"))
     let native = shape.caller.native
@@ -276,16 +276,37 @@ pub fn claude_betas(headers: Vec<(str, str)>, b: Json, lifted: Vec<str>, oauth: 
     let sub = is_subagent(headers, b)
     let hour = native && !helper && (!sub || wants_hour(headers, b)) && !side
     let effort = takes_effort(b)
+    let requested = unique(sent.clone())
+    for x in lifted { if !requested.contains(x) { requested.push(x.clone()) } }
     let list: Vec<str> = []
-    for s in sent { list.push(s.clone()) }
-    if native && advisor { list = with_advisor(list) }
-    if oauth { list = with_oauth(list, hour && !shape.counting) }
-    if !native && advisor { list = with_advisor(list) }
-    if !effort && !thread { list = without(list, EFFORT_BETA) }
-    if !native {
-        if std.text.eq_ignore_ascii_case(trim(b.get("speed").text()), "fast") && !list.contains(FAST_BETA) { list.push(FAST_BETA.clone()) }
-        for x in lifted { if !list.contains(x) { list.push(x.clone()) } }
+    if oauth && !native {
+        list = claude_cli_betas(b, requested, true, shape.counting, headers)
+        for s in sent {
+            if !is_managed_claude_beta(s) && !list.contains(s) { list.push(s.clone()) }
+        }
+    } else if oauth && native {
+        for s in sent { list.push(s.clone()) }
+        if advisor { list = with_advisor(list) }
+        if shape.counting {
+            list = with_oauth(list, false)
+        } else {
+            let merge_fp = !helper && !side && sent.len() > 0
+            list = with_oauth(list, hour && !merge_fp)
+            if merge_fp {
+                let baseline = claude_cli_betas(b, requested, true, false, headers)
+                list = merge_passthrough_first_party_betas(list, baseline, hour)
+            }
+        }
+    } else {
+        for s in sent { list.push(s.clone()) }
+        if native && advisor { list = with_advisor(list) }
+        if !native && advisor { list = with_advisor(list) }
+        if !native {
+            if std.text.eq_ignore_ascii_case(trim(b.get("speed").text()), "fast") && !list.contains(FAST_BETA) { list.push(FAST_BETA.clone()) }
+            for x in lifted { if !list.contains(x) { list.push(x.clone()) } }
+        }
     }
+    if !effort && !thread { list = without(list, EFFORT_BETA) }
     if thread {
         let all: Vec<str> = []
         for s in sent { all.push(s.clone()) }
@@ -318,6 +339,7 @@ priv fn passes_other(name: str) -> bool {
 
 /// The headers of a request to Claude.
 pub fn claude_headers(client: Vec<(str, str)>, b: Json, lifted: Vec<str>, who: Account, shape: Shape) -> Vec<(str, str)> {
+    if who.oauth { return claude_cli_headers(client, b, lifted, who, shape) }
     let out: Vec<(str, str)> = []
     let ours = is_anthropic(who.base_url)
     if trim(who.token) != "" {
@@ -385,7 +407,10 @@ priv fn claude_body_from(mut d: Doc, source: Json, from: str, model: str, header
         if cli_profile { strip_attribution_system(mut d) }
     } else {
         let side = is_side_request(d.view())
-        if cloaked { apply_claude_cloak_body(mut d, headers, who, shape, explicit)? }
+        if cloaked {
+            apply_claude_cloak_body(mut d, headers, who, shape, explicit)?
+            if !side { apply_claude_cloak_thinking_display(mut d) }
+        }
         let side_after = side || is_side_request(d.view())
         let passthrough_first_party = native && !cloaked && cli_profile && first_party
         if passthrough_first_party && !side_after && !shape.caller.helper { complete_passthrough_billing(mut d, shape) }
@@ -419,6 +444,7 @@ priv fn claude_body_from(mut d: Doc, source: Json, from: str, model: str, header
         if !shape.stream && (!shape.caller.helper || d.get("stream").exists()) && !d.get("stream").is_false() { let _ = Doc.put_bool(mut d, "stream", false) }
         loosen_schemas(mut d)
         clean_history(mut d, base)
+        if cli_profile { apply_claude_cli_identity(mut d, shape) }
     }
     if first_party { drop_empty_text(mut d) }
     let _ = Doc.delete(mut d, "prompt_cache_options")

@@ -343,7 +343,7 @@ pub fn has_usage(u: upstream.Json) -> bool {
 // One try.
 
 /// A request ready for a provider.
-struct Made { url: str, headers: Vec<(str, str)>, body: Vec<u8>, lane: Lane, summary: bool = false, dropped: u64 = 0, gather: bool = false, envelope: Vec<google.request.Envelope> = [], names: google.names.Names = google.names.Names {}, ran_as: str = "", recalled: Recalled = Recalled {} }
+struct Made { url: str, headers: Vec<(str, str)>, body: Vec<u8>, lane: Lane, summary: bool = false, dropped: u64 = 0, gather: bool = false, envelope: Vec<google.request.Envelope> = [], names: google.names.Names = google.names.Names {}, ran_as: str = "", recalled: Recalled = Recalled {}, continuity: ClaudeContinuity = ClaudeContinuity {} }
 
 priv fn from_sending(move s: upstream.Sending, lane: Lane) -> Made {
     let upstream.Sending { url, headers, body, .. } = move s
@@ -360,27 +360,84 @@ pub fn ruled(move s: upstream.Sending, rules: Option<settings.Payload>, job: Job
     upstream.claude_send(upstream.doc(body), job.headers, who, shape)
 }
 
-fn make(job: Job, send: router.Send, seat: Seat, token: str, rules: Option<settings.Payload> = .None) -> Made needs { Desk, std.sys.Clock, std.sys.Random } fails { router.failure.Failure } {
+/// Deterministic RFC 4122 UUIDv4 from a seed string (matches Go's claudeDeterministicUUIDv4).
+priv fn deterministic_uuid_v4(seed: str) -> str {
+    let sum = std.crypto.sha256(seed)
+    let b: [u8; 16] = [0; 16]
+    for i in 0..16u64 { b[i] = sum[i] }
+    b[6] = (b[6] & 0x0F) | 0x40
+    b[8] = (b[8] & 0x3F) | 0x80
+    let h = std.enc.hex_str(b)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+priv fn claude_session_uuid(job: Job, send: router.Send, seat: Seat, native: bool) -> str needs { std.sys.Random } {
+    if native {
+        let h = value_of(job.headers, "X-Claude-Code-Session-Id").trim()
+        if h != "" { return h }
+        let raw = job.index.view(job.body).get("metadata.user_id").text()
+        if raw != "" && upstream.is_json(raw) {
+            let sid = upstream.json(raw).member("session_id").text().trim()
+            if sid != "" { return sid }
+        }
+        return new_id()
+    }
+    if send.session != "" { return deterministic_uuid_v4("blood-proxy\0claude\0${seat.id}\0${send.session}") }
+    new_id()
+}
+
+priv fn is_new_prompt_turn(job: Job) -> bool {
+    let b = job.index.view(job.body)
+    let turns = b.get("messages")
+    if !turns.is_array() || turns.count() == 0 { return true }
+    let last = turns.at(turns.count() - 1)
+    if !last.get("role").is("user") { return false }
+    let c = last.get("content")
+    if !c.is_array() { return true }
+    for blk in c.items() { if blk.get("type").is("tool_result") { return false } }
+    true
+}
+
+fn make(job: Job, send: router.Send, seat: Seat, token: str, rules: Option<settings.Payload> = .None, device_id: str = "") -> Made needs { Desk, std.sys.Clock, std.sys.Random } fails { router.failure.Failure } {
     if seat.provider == "claude" {
         let who = upstream.account(token, seat.base_url)
         who.login = seat.key == ""
         let counting = job.kind is .Count
         let caller = if job.kind is .Messages | .Count { upstream.claude_caller_of(job.headers, job.index.view(job.body), counting) } else { upstream.Caller {} }
-        let shape = upstream.Shape { selection: selection(seat, send.model), caller, counting, stream: job.stream || !(job.kind is .Messages | .Count), agent: AGENT }
+        let cont = ClaudeContinuity {}
+        let cloak = upstream.Cloak {}
+        if who.oauth {
+            let sid = claude_session_uuid(job, send, seat, caller.native)
+            let req_id = new_id()
+            let pid = new_id()
+            let date = local_stamp(gateway.seam.now_ns(), false)[0..10].clone()
+            if !counting && !caller.helper {
+                cont = Desk.begin_claude_continuity("${seat.id}\0$sid", is_new_prompt_turn(job), pid)
+                pid = cont.prompt_id.clone()
+            }
+            cloak = upstream.Cloak {
+                date, session_id: sid, request_id: req_id, prompt_id: pid,
+                prev_req: cont.prev_req.clone(), prev_message_id: cont.prev_message_id.clone(),
+                prompt_index: cont.prompt_index, turn_index: cont.turn_index,
+                device_id: device_id.clone(), account_uuid: seat.account_uuid.clone(),
+                alias_secret: job.scope.clone(),
+            }
+        }
+        let shape = upstream.Shape { selection: selection(seat, send.model), caller, counting, stream: job.stream || !(job.kind is .Messages | .Count), agent: AGENT, cloak }
         return match job.kind {
-            .Chat => from_sending(ruled(upstream.claude_chat(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, rules, job, send.model, who, shape), .ClaudeChat),
+            .Chat => Made { continuity: cont, ..from_sending(ruled(upstream.claude_chat(job.headers, job.body, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, rules, job, send.model, who, shape), .ClaudeChat) },
             .Responses | .Compact => {
                 let (sent, summary, dropped) = upstream.claude_responses_turn(job.headers, job.body, send.model, who, shape, job.kind is .Compact) catch {
                     upstream.Refused { status, message } => fail refused(status.to_u32(), message)
                 }
                 shape.stream = !summary
                 let s = ruled(move sent, rules, job, send.model, who, shape)
-                Made { summary, dropped, ..from_sending(s, .ClaudeResponses) }
+                Made { summary, dropped, continuity: cont, ..from_sending(s, .ClaudeResponses) }
             },
             _ => {
                 let s = ruled(upstream.claude_native_of(job.headers, job.body, job.index, send.model, who, shape) catch { upstream.Refused { status, message } => fail refused(status.to_u32(), message) }, rules, job, send.model, who, shape)
                 let r = if counting { Recalled {} } else { recall_thread(job, seat, shape, mut s)? }
-                Made { recalled: r, ..from_sending(s, .Claude) }
+                Made { recalled: r, continuity: cont, ..from_sending(s, .Claude) }
             },
         }
     }
@@ -643,7 +700,8 @@ fn attempt(job: Job, send: router.Send, seat: Seat, mut run: router.Run, mut out
     out.trace = "${local_stamp(gateway.seam.now_ns(), true)}-${seat.index}-${job.id}"
     if job.kind is .Count && seat.provider == "codex" { return count_here(job, send, seat, mut out) }
     if job.kind is .Search { return carry(job, send, mut run, k, seat, search_made(job, send, seat, token), email, token, mut out, plan, mut note) }
-    let mine = make(job, send, seat, token, if plan.has_payload { .Some(Desk.settings().requests.payload) } else { .None }) catch { e => return failed(e) }
+    let device_id: str = if seat.provider == "claude" && seat.key == "" && token.contains("sk-ant-oat") { k.ensure_claude_device_id(seat.id) } else { "" }
+    let mine = make(job, send, seat, token, if plan.has_payload { .Some(Desk.settings().requests.payload) } else { .None }, device_id) catch { e => return failed(e) }
     if mine.dropped > 0 { Log.say("warn", job.id, "claude compaction: dropped ${mine.dropped} non-CPA compaction item(s)") }
     let t: u64 = 0
     loop {
@@ -829,8 +887,12 @@ priv fn whole(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keep
     }
     let _ = why
     let recalled = made.recalled.clone()
-    recalled.keep(if made.lane is .Claude { upstream.json(done).get("id").text() } else { "" }, output)
-    if job.kind is .Messages && job.thread.is_some() { Desk.own_thread(job.scope, upstream.json(done).get("id").text(), seat.id, now) }
+    let claude_msg_id: str = if made.lane is .Claude { upstream.json(done).get("id").text() } else { "" }
+    recalled.keep(claude_msg_id, output)
+    if made.continuity.key != "" && claude_msg_id != "" {
+        Desk.commit_claude_continuity(made.continuity.key, made.continuity.sequence, claude_msg_id, value_of(headers, "request-id"), made.continuity.prompt_id, made.continuity.prompt_index, made.continuity.turn_index)
+    }
+    if job.kind is .Messages && job.thread.is_some() { Desk.own_thread(job.scope, claude_msg_id, seat.id, now) }
     let t = Tried { report: router.Report { ran_as: ran } }
     t.step = .Some(tell_router(job, mut run, .Some(seat.lean()), t.report, k))
     // A streaming compaction waits for the whole summary before its first event.
@@ -1347,6 +1409,9 @@ priv fn outcome(job: Job, seat: Seat, made: Made, headers: Vec<(str, str)>, flow
         // A connection that broke says nothing about the account, whatever the client was told.
         if broke is .Some(w) { if !begun || made.lane is .Claude | .ClaudeChat | .ClaudeResponses { r = router.failure.Failure { text: w.clone(), headers: gateway.seam.to_router(headers), inside: !begun } } }
         return failed(r, begun)
+    }
+    if made.continuity.key != "" && flow.message_id() != "" {
+        Desk.commit_claude_continuity(made.continuity.key, made.continuity.sequence, flow.message_id(), value_of(headers, "request-id"), made.continuity.prompt_id, made.continuity.prompt_index, made.continuity.turn_index)
     }
     if flow.message_id() != "" && job.thread.is_some() { Desk.own_thread(job.scope, flow.message_id(), seat.id, now) }
     if !begun { if broke is .Some(w) { return failed(router.failure.Failure { text: w.clone(), headers: gateway.seam.to_router(headers), inside: true }) } }

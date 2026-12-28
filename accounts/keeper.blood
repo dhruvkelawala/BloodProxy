@@ -998,3 +998,40 @@ pub fn Keeper.set_disabled(k: Keeper, id: str, off: bool) -> bool needs { std.sy
         .Err(_) => false,
     }
 }
+
+priv fn first_device_id(doc: std.json.Value) -> str {
+    let .Some(arr) = doc.get_view("claude_device_ids") else { return "" }
+    for i in 0..arr.len() {
+        let .Some(v) = arr.at_view(i) else { continue }
+        let .Some(s) = v.as_str() else { continue }
+        let t = std.text.ascii_lower_str(s.trim())
+        if t.len() == 64 && std.enc.is_lower_hex(t) { return t }
+    }
+    ""
+}
+
+/// Returns the account's persisted Claude device ID, creating and saving `claude_device_ids`
+/// through the locked edit path when absent.
+pub fn Keeper.ensure_claude_device_id(k: Keeper, id: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    let .Some((a, seen)) = k.look(id) else { return "" }
+    if !(a.provider is .Claude) { return "" }
+    let existing = first_device_id(a.doc)
+    if existing != "" { return existing }
+    let bytes = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => return "" }
+    let made = std.enc.hex_str(bytes)
+    let val = std.json.Value.parse("[\"$made\"]") catch { std.json.Bad { .. } => return made }
+    let path = k.folder().real(id)
+    let done: Result<std.json.Value, Trouble> = try {
+        with_account(path) { edit_locked(path, [], [("claude_device_ids", val.clone())]) }?
+    } catch { std.sys.IoError { .. } => .Err(.Unreadable) }
+    match done {
+        .Ok(doc) => {
+            canonical_keys(mut doc)
+            let chosen = first_device_id(doc)
+            a.doc = doc
+            k.put(a, mut seen)
+            if chosen != "" { chosen } else { made }
+        },
+        .Err(_) => made,
+    }
+}
