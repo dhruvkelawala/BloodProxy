@@ -83,6 +83,8 @@ struct Book {
     turns: Map<str, u64> = Map.new()
     /// The turn in which the folder in force came. What was seen before that was another folder's.
     floor: u64 = 0
+    /// In-memory Claude device IDs for accounts whose disk write failed, retried on later calls.
+    fallback_device_ids: Map<str, str> = Map.new()
     /// Somebody changed an account while somebody else had an older look at it, so the files may say more
     /// than the book.
     behind: bool = false
@@ -996,5 +998,101 @@ pub fn Keeper.set_disabled(k: Keeper, id: str, off: bool) -> bool needs { std.sy
     match done {
         .Ok(doc) => { canonical_keys(mut doc); a.doc = doc; a.standing = Standing { disabled: off, status: if off { .Disabled } else { .Active } }; k.put(a, mut seen); true },
         .Err(_) => false,
+    }
+}
+
+priv fn first_device_id(doc: std.json.Value) -> str {
+    let .Some(arr) = doc.get_view("claude_device_ids") else { return "" }
+    for i in 0..arr.len() {
+        let .Some(v) = arr.at_view(i) else { continue }
+        let .Some(s) = v.as_str() else { continue }
+        let t = std.text.ascii_lower_str(s.trim())
+        if t.len() == 64 && std.enc.is_lower_hex(t) { return t }
+    }
+    ""
+}
+
+priv fn has_canonical_device_id(doc: std.json.Value) -> bool {
+    let .Some(arr) = doc.get_view("claude_device_ids") else { return false }
+    if arr.len() != 1 { return false }
+    let .Some(v) = arr.at_view(0) else { return false }
+    let .Some(s) = v.as_str() else { return false }
+    s.len() == 64 && std.enc.is_lower_hex(s)
+}
+
+/// Returns the account's persisted Claude device ID, creating, repairing, or canonicalizing
+/// `claude_device_ids` through the locked edit path when absent or non-canonical. If saving fails,
+/// caches the candidate in memory and retries persisting it on later calls until disk recovers.
+pub fn Keeper.ensure_claude_device_id(k: Keeper, id: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    let .Some((a, seen)) = k.look(id) else { return "" }
+    if !(a.provider is .Claude) { return "" }
+    let existing = first_device_id(a.doc)
+    if has_canonical_device_id(a.doc) && existing != "" { return existing }
+    let cached = k.book.with_mutex({ mut b => b.fallback_device_ids.lookup(id) ?? "" })
+    let made: str = if existing != "" {
+        existing
+    } else if cached != "" {
+        cached
+    } else {
+        let bytes = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => return "" }
+        std.enc.hex_str(bytes)
+    }
+    let path = k.folder().real(id)
+    let done: Result<std.json.Value, Trouble> = try {
+        with_account(path) {
+            let cur_doc: Option<std.json.Value> = match read_whole(path) {
+                .Text(.Some(t)) => parse_doc(t),
+                _ => .None,
+            }
+            let canonical = match cur_doc {
+                .Some(cur) => has_canonical_device_id(cur),
+                .None => false,
+            }
+            let changes: Vec<(str, Option<std.json.Value>)> = if !canonical {
+                let keep: str = match cur_doc {
+                    .Some(cur) => {
+                        let found = first_device_id(cur)
+                        if found != "" { found } else { made.clone() }
+                    }
+                    .None => made.clone(),
+                }
+                match try std.json.Value.parse("[\"$keep\"]") {
+                    .Ok(val) => [("claude_device_ids", .Some(val))],
+                    .Err(_) => [],
+                }
+            } else {
+                []
+            }
+            edit_locked(path, changes, [("disabled", flag_value(false))])
+        }?
+    } catch { std.sys.IoError { .. } => .Err(.Unreadable) }
+    match done {
+        .Ok(doc) => {
+            canonical_keys(mut doc)
+            let chosen = first_device_id(doc)
+            k.book.with_mutex({ mut b =>
+                if chosen != "" { let _ = b.fallback_device_ids.remove(id) }
+                if seen >= b.floor {
+                    if b.at(id) is .Some(i) {
+                        if b.turn_of(id) != seen {
+                            b.behind = true
+                            if chosen != "" {
+                                if doc.get_view("claude_device_ids") is .Some(arr) {
+                                    put(mut b.accounts[i].doc, "claude_device_ids", arr.clone())
+                                }
+                            }
+                        } else {
+                            b.accounts[i].doc = doc.clone()
+                        }
+                        let _ = b.count(id)
+                    }
+                }
+            })
+            if chosen != "" { chosen } else { made }
+        },
+        .Err(_) => {
+            k.book.with_mutex({ mut b => b.fallback_device_ids.insert(id.clone(), made.clone()) })
+            made
+        },
     }
 }

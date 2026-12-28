@@ -1,8 +1,9 @@
-/// A request to Claude, from any client dialect, as Go would send it for a genuine Claude Code user.
+/// A request to Claude, from any client dialect, matching CLIProxyAPI's Claude Code wire format.
 ///
-/// Left out on purpose, because they dress one client up as another: Go's system-prompt injection,
-/// billing-header completion and signing, diagnostics injection, device profiles, and the headers and
-/// betas it adds so that a proxied Claude Code looks unproxied.
+/// For Claude OAuth (`sk-ant-oat`) logins, non-Claude-Code callers are cloaked as Claude Code CLI
+/// (billing header + CCH signing, minimal system prompt + caller system relocation, CLI headers and
+/// betas, `metadata.user_id`, `context_management`, `diagnostics`, and BIP-39 MCP tool aliasing).
+/// API-key logins and non-Claude providers are not disguised.
 namespace upstream
 
 /// A login or key to send with. It has no `Show`, so it can't end up in a log by accident.
@@ -22,6 +23,8 @@ pub struct Sending {
     pub body: std.bytes.Bytes
     /// The betas that were in Claude's body and are in the header now, for `claude_again`.
     pub lifted: Vec<str> = []
+    /// Per-request `(alias, original)` pairs for restoring aliased MCP tool names in Claude answers.
+    pub aliases: Vec<(str, str)> = []
 }
 
 /// What a client request turned out to be.
@@ -84,8 +87,8 @@ priv fn version_at(s: str) -> bool {
     true
 }
 
-/// Whether a User-Agent has the exact form Claude Code sends:
-/// `claude-cli/2.1.354 (external, cli, name/value...)`.
+/// Whether a User-Agent has the exact form a supported native Claude Code surface sends:
+/// `claude-cli/2.1.354 (external, cli|sdk-cli|sdk-ts|claude-vscode, name/value...)`, version >= 2.1.321.
 priv fn is_claude_code_agent(raw: str) -> bool {
     for i in 0..raw.len() { let c = raw.byte(i); if (c < 32 && c != 9) || c == 127 { return false } }
     let ua = trim(raw)
@@ -93,11 +96,15 @@ priv fn is_claude_code_agent(raw: str) -> bool {
     if !ua.ends_with(")") { return false }
     let product = ua[..open].clone()
     if product == trim(product) || !trim(product).starts_with("claude-cli/") { return false }
-    if !version_at(trim(product)[11..].clone()) { return false }
+    let ver_str = trim(product)[11..].clone()
+    let .Some(ver) = parse_semver3(ver_str) else { return false }
+    if ver.0 != 2 || ver.1 != 1 || ver.2 < 321 { return false }
     let comment = ua[open + 1..ua.len() - 1].clone()
     if comment.contains("(") || comment.contains(")") { return false }
     let fields = comment.split(",")
-    if fields.len() < 2 || !std.text.eq_ignore_ascii_case(fields[0], "external") || trim(fields[1]) == "" { return false }
+    if fields.len() < 2 || !std.text.eq_ignore_ascii_case(fields[0], "external") { return false }
+    let ep = low(trim(fields[1]))
+    if !(ep == "cli" || ep == "sdk-cli" || ep == "sdk-ts" || ep == "claude-vscode") { return false }
     let seen: Vec<str> = []
     for i in 2..fields.len() {
         let f = trim(fields[i])
@@ -125,6 +132,192 @@ priv fn is_claude_user_id(v: Json) -> bool {
 /// Works out whether a request came from Claude Code itself, so that its own headers can go through.
 pub fn claude_caller(headers: Vec<(str, str)>, body: [u8], counting: bool) -> Caller { claude_caller_of(headers, json(body), counting) }
 
+priv fn json_object_has_keys(v: Json, want: Vec<str>) -> bool {
+    if !v.is_object() || !is_json(v.raw) { return false }
+    let ms = v.members()
+    if ms.len() != want.len() { return false }
+    for i in 0..ms.len() {
+        if ms[i].name() != want[i] { return false }
+    }
+    true
+}
+
+priv fn measured_billing_cch(billing: str) -> bool {
+    let at = billing.find(" cch=") catch { NotFound => return false }
+    let start = at + 5
+    let end = start + 5
+    if end >= billing.len() || billing.byte(end) != ';' { return false }
+    for i in start..end {
+        let c = billing.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn h45_helper_beta_shape(betas: Vec<str>) -> u64 {
+    let joined = std.text.join(betas, ",")
+    let min_r = "oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05"
+    let min_n = "oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05"
+    if joined == min_r || joined == min_n { return 1 }
+    if joined == "$min_r,advisor-tool-2026-03-01,structured-outputs-2025-12-15,cache-diagnosis-2026-04-07"
+        || joined == "$min_r,structured-outputs-2025-12-15,fallback-credit-2026-06-01"
+        || joined == "$min_r,structured-outputs-2025-12-15"
+        || joined == "$min_n,structured-outputs-2025-12-15" { return 2 }
+    if joined == "$min_r,structured-outputs-2025-12-15,server-side-fallback-2026-06-01,fallback-credit-2026-06-01,cache-diagnosis-2026-04-07" { return 3 }
+    0
+}
+
+priv fn helper_common_headers_match(headers: Vec<(str, str)>) -> bool {
+    if header(headers, "Accept") != "application/json" || header(headers, "Content-Type") != "application/json" { return false }
+    if header(headers, "Accept-Encoding") != "gzip, deflate, br, zstd" { return false }
+    if header(headers, "Anthropic-Version") != "2023-06-01" || header(headers, "Anthropic-Dangerous-Direct-Browser-Access") != "true" { return false }
+    if header(headers, "X-Stainless-Lang") != "js" || header(headers, "X-Stainless-Runtime") != "node" { return false }
+    if header(headers, "X-Stainless-Retry-Count") != "0" || header(headers, "X-Stainless-Timeout") != "600" { return false }
+    if header(headers, "X-Stainless-Async") != "" { return false }
+    if header(headers, "X-Stainless-OS") == "" || header(headers, "X-Stainless-Arch") == "" { return false }
+    let req_id = header(headers, "X-Client-Request-Id")
+    if req_id != "" && !is_uuid(req_id) { return false }
+    true
+}
+
+priv fn h45_helper_body_shape(b: Json) -> u64 {
+    let shape: u64 = if json_object_has_keys(b, ["model", "max_tokens", "messages", "metadata"]) { 1 }
+        else if json_object_has_keys(b, ["model", "messages", "system", "tools", "metadata", "max_tokens", "thinking", "temperature", "output_config", "stream"]) { 2 }
+        else if json_object_has_keys(b, ["model", "max_tokens", "messages", "metadata", "output_config"]) { 3 }
+        else { 0 }
+    if shape == 0 { return 0 }
+    let mt = b.get("max_tokens")
+    if !b.get("model").is("claude-haiku-4-5-20251001") || !mt.is_number() { return 0 }
+    let msgs = b.get("messages")
+    if !msgs.is_array() || msgs.count() != 1 { return 0 }
+    let msg = msgs.at(0)
+    if !json_object_has_keys(msg, ["role", "content"]) || !msg.get("role").is("user") { return 0 }
+    if shape == 1 {
+        return if text_of(mt.raw) == "1" && msg.get("content").is_text() { 1 } else { 0 }
+    }
+    if shape == 3 {
+        let oc = b.get("output_config")
+        let fmt = oc.get("format")
+        let sch = fmt.get("schema")
+        if text_of(mt.raw) == "80" && msg.get("content").is_text()
+            && json_object_has_keys(oc, ["format"])
+            && json_object_has_keys(fmt, ["type", "schema"]) && fmt.get("type").is("json_schema")
+            && json_object_has_keys(sch, ["type"]) && sch.get("type").is("object") { return 3 }
+        return 0
+    }
+    let content = msg.get("content")
+    if !content.is_array() || content.count() != 1 { return 0 }
+    let blk = content.at(0)
+    if !json_object_has_keys(blk, ["type", "text"]) || !blk.get("type").is("text") { return 0 }
+    let sys = b.get("system")
+    if !sys.is_array() || sys.count() != 3 { return 0 }
+    for item in sys.items() {
+        if !json_object_has_keys(item, ["type", "text"]) || !item.get("type").is("text") { return 0 }
+    }
+    let bill = sys.at(0).get("text").text()
+    if !bill.starts_with("x-anthropic-billing-header:") || !measured_billing_cch(bill) || !sys.at(1).get("text").text().starts_with("You are Claude Code") { return 0 }
+    let tools = b.get("tools")
+    if !tools.is_array() || tools.count() != 0 { return 0 }
+    let th = b.get("thinking")
+    if !json_object_has_keys(th, ["type"]) || !th.get("type").is("disabled") { return 0 }
+    let oc = b.get("output_config")
+    let fmt = oc.get("format")
+    let sch = fmt.get("schema")
+    let props = sch.get("properties")
+    let title = props.get("title")
+    let req = sch.get("required")
+    if !json_object_has_keys(oc, ["format"])
+        || !json_object_has_keys(fmt, ["type", "schema"]) || !fmt.get("type").is("json_schema")
+        || !json_object_has_keys(sch, ["type", "properties", "required", "additionalProperties"]) || !sch.get("type").is("object")
+        || !json_object_has_keys(props, ["title"])
+        || !json_object_has_keys(title, ["type"]) || !title.get("type").is("string")
+        || !req.is_array() || req.count() != 1 || !req.at(0).is("title")
+        || !sch.get("additionalProperties").is_false() { return 0 }
+    if text_of(mt.raw) == "32000" && text_of(b.get("temperature").raw) == "1" && b.get("stream").is_true() { 2 } else { 0 }
+}
+
+priv fn matches_h45_helper_session(headers: Vec<(str, str)>, b: Json, ep: str) -> bool {
+    let md = b.get("metadata")
+    if !json_object_has_keys(md, ["user_id"]) { return false }
+    let uid = json(md.get("user_id").text())
+    let id_ep = uid.member("cc_entrypoint")
+    if id_ep.exists() && (!id_ep.is_text() || id_ep.text() == "" || id_ep.text() != ep) { return false }
+    let keys_ok = json_object_has_keys(uid, ["device_id", "account_uuid", "session_id"])
+        || json_object_has_keys(uid, ["device_id", "account_uuid", "session_id", "parent_session_id"])
+        || json_object_has_keys(uid, ["device_id", "account_uuid", "session_id", "cc_entrypoint"])
+        || json_object_has_keys(uid, ["device_id", "account_uuid", "session_id", "parent_session_id", "cc_entrypoint"])
+    keys_ok && header(headers, "X-Claude-Code-Session-Id") == uid.member("session_id").text()
+}
+
+priv fn matches_h55_helper(headers: Vec<(str, str)>, betas: Vec<str>, b: Json, ep: str) -> bool {
+    if !b.get("model").is("claude-haiku-5-5") { return false }
+    if !helper_common_headers_match(headers) { return false }
+    if !plausible_claude_package_version(header(headers, "X-Stainless-Package-Version")) { return false }
+    if !plausible_claude_runtime_version(header(headers, "X-Stainless-Runtime-Version")) { return false }
+    let joined = std.text.join(betas, ",")
+    if !joined.contains("interleaved-thinking-2025-05-14")
+        || !joined.contains("thinking-token-count-2026-05-13")
+        || !joined.contains("context-management-2025-06-27") { return false }
+    let md = b.get("metadata")
+    if !json_object_has_keys(md, ["user_id"]) { return false }
+    let uid = json(md.get("user_id").text())
+    if !uid.is_object() || !is_json(uid.raw) { return false }
+    let ms = uid.members()
+    if ms.len() < 3 { return false }
+    for m in ms {
+        let k = m.name()
+        if k == "cc_entrypoint" {
+            if !m.value.is_text() || m.value.text() == "" || m.value.text() != ep { return false }
+        } else if !(k == "device_id" || k == "account_uuid" || k == "session_id" || k == "parent_session_id") {
+            return false
+        }
+    }
+    if header(headers, "X-Claude-Code-Session-Id") != uid.member("session_id").text() { return false }
+    if !b.get("max_tokens").is_number() { return false }
+    let msgs = b.get("messages")
+    if !msgs.is_array() || msgs.count() != 1 || !msgs.at(0).get("role").is("user") { return false }
+    let sys = b.get("system")
+    if !sys.is_array() || sys.count() < 2 { return false }
+    let bill = sys.at(0).get("text").text()
+    if !bill.starts_with("x-anthropic-billing-header:") || !bill.contains("cc_version=") { return false }
+    if ep != "" && !bill.contains("cc_entrypoint=$ep") { return false }
+    if bill.contains(" cch=") && !measured_billing_cch(bill) { return false }
+    let ident = trim(sys.at(1).get("text").text())
+    if !(ident == "You are Claude Code, Anthropic's official CLI for Claude."
+        || ident == "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."
+        || ident == "You are a Claude agent, built on Anthropic's Claude Agent SDK.") { return false }
+    let tools = b.get("tools")
+    if !tools.is_array() { return false }
+    if tools.count() == 0 {
+        let fmt = b.get("output_config.format")
+        let req = fmt.get("schema.required")
+        return fmt.get("type").is("json_schema")
+            && fmt.get("schema.type").is("object")
+            && fmt.get("schema.properties.title.type").is("string")
+            && req.is_array() && req.count() == 1 && req.at(0).is("title")
+            && fmt.get("schema.additionalProperties").is_false()
+    }
+    if tools.count() == 1 {
+        let t0 = tools.at(0)
+        return t0.get("name").is("web_search") && t0.get("type").text().starts_with("web_search_")
+    }
+    false
+}
+
+priv fn matches_measured_helper(headers: Vec<(str, str)>, betas: Vec<str>, b: Json) -> bool {
+    let ep = ua_entrypoint(header(headers, "User-Agent"))
+    if ep == "cli" {
+        let shape = h45_helper_beta_shape(betas)
+        if shape != 0
+            && h45_helper_body_shape(b) == shape
+            && helper_common_headers_match(headers)
+            && header(headers, "X-Stainless-Package-Version") == "0.128.0"
+            && header(headers, "X-Stainless-Runtime-Version") == "v26.12.1"
+            && matches_h45_helper_session(headers, b, ep) { return true }
+    }
+    matches_h55_helper(headers, betas, b, ep)
+}
+
 /// The same for a body that is read already.
 pub fn claude_caller_of(headers: Vec<(str, str)>, b: Json, counting: bool) -> Caller {
     let app = header(headers, "X-App")
@@ -132,7 +325,7 @@ pub fn claude_caller_of(headers: Vec<(str, str)>, b: Json, counting: bool) -> Ca
     let betas = beta_list(header_list(headers, "Anthropic-Beta"))
     let known = is_claude_user_id(b.get("metadata.user_id"))
     if betas.contains(CODE_BETA) { return Caller { native: counting || known } }
-    if counting || !known { Caller {} } else { Caller { native: true, helper: true } }
+    if !counting && known && matches_measured_helper(headers, betas, b) { Caller { native: true, helper: true } } else { Caller {} }
 }
 
 priv fn beta_list(s: str) -> Vec<str> {
@@ -223,7 +416,7 @@ priv fn is_title_request(b: Json) -> bool {
     false
 }
 
-priv fn is_side_request(b: Json) -> bool { is_probe(b) || is_title_request(b) }
+pub fn is_side_request(b: Json) -> bool { is_probe(b) || is_title_request(b) }
 
 priv fn is_subagent(headers: Vec<(str, str)>, b: Json) -> bool {
     if header(headers, "X-Claude-Code-Agent-Id") != "" || header(headers, "X-Claude-Code-Parent-Agent-Id") != "" { return true }
@@ -260,11 +453,13 @@ pub struct Shape {
     /// Betas the operator always removes or adds.
     pub strip: Vec<str> = []
     pub append: Vec<str> = []
+    /// Identity and continuity inputs for Claude OAuth disguise.
+    pub cloak: Cloak = Cloak {}
 }
 
-/// The `anthropic-beta` header for a body: the client's own list, plus what the account and the body
-/// make necessary, minus what Claude would refuse beside that body.
-pub fn claude_betas(headers: Vec<(str, str)>, b: Json, lifted: Vec<str>, oauth: bool, shape: Shape) -> str {
+/// The `anthropic-beta` header for a body: for Claude OAuth, Claude Code's CLI baseline (or native
+/// passthrough merged with first-party betas); for API keys, the client's own list.
+pub fn claude_betas(headers: Vec<(str, str)>, b: Json, lifted: Vec<str>, oauth: bool, shape: Shape, cli_profile: bool = false) -> str {
     let sent = beta_list(header_list(headers, "Anthropic-Beta"))
     let native = shape.caller.native
     let helper = shape.caller.helper
@@ -274,16 +469,39 @@ pub fn claude_betas(headers: Vec<(str, str)>, b: Json, lifted: Vec<str>, oauth: 
     let sub = is_subagent(headers, b)
     let hour = native && !helper && (!sub || wants_hour(headers, b)) && !side
     let effort = takes_effort(b)
+    let requested = unique(sent.clone())
+    for x in lifted { if !requested.contains(x) { requested.push(x.clone()) } }
     let list: Vec<str> = []
-    for s in sent { list.push(s.clone()) }
-    if native && advisor { list = with_advisor(list) }
-    if oauth { list = with_oauth(list, hour && !shape.counting) }
-    if !native && advisor { list = with_advisor(list) }
-    if !effort && !thread { list = without(list, EFFORT_BETA) }
-    if !native {
-        if std.text.eq_ignore_ascii_case(trim(b.get("speed").text()), "fast") && !list.contains(FAST_BETA) { list.push(FAST_BETA.clone()) }
-        for x in lifted { if !list.contains(x) { list.push(x.clone()) } }
+    if cli_profile && !native {
+        list = claude_cli_betas(b, requested, shape.counting, headers)
+        for s in sent {
+            if !is_managed_claude_beta(s) && !list.contains(s) { list.push(s.clone()) }
+        }
+        if !shape.counting && !has_hour(b) { list = without(list, HOUR_BETA) }
+    } else if cli_profile && native {
+        for s in sent { list.push(s.clone()) }
+        if advisor { list = with_advisor(list) }
+        if shape.counting {
+            list = with_oauth(list, false)
+        } else {
+            let merge_fp = !helper && !side && sent.len() > 0
+            list = with_oauth(list, hour && !merge_fp)
+            if merge_fp {
+                let baseline = claude_cli_betas(b, requested, false, headers)
+                list = merge_passthrough_first_party_betas(list, baseline, hour)
+            }
+        }
+    } else {
+        for s in sent { list.push(s.clone()) }
+        if native && advisor { list = with_advisor(list) }
+        if oauth { list = with_oauth(list, hour && !shape.counting) }
+        if !native && advisor { list = with_advisor(list) }
+        if !native {
+            if std.text.eq_ignore_ascii_case(trim(b.get("speed").text()), "fast") && !list.contains(FAST_BETA) { list.push(FAST_BETA.clone()) }
+            for x in lifted { if !list.contains(x) { list.push(x.clone()) } }
+        }
     }
+    if !effort && !thread { list = without(list, EFFORT_BETA) }
     if thread {
         let all: Vec<str> = []
         for s in sent { all.push(s.clone()) }
@@ -316,6 +534,7 @@ priv fn passes_other(name: str) -> bool {
 
 /// The headers of a request to Claude.
 pub fn claude_headers(client: Vec<(str, str)>, b: Json, lifted: Vec<str>, who: Account, shape: Shape) -> Vec<(str, str)> {
+    if who.oauth { return claude_cli_headers(client, b, lifted, who, shape) }
     let out: Vec<(str, str)> = []
     let ours = is_anthropic(who.base_url)
     if trim(who.token) != "" {
@@ -338,7 +557,7 @@ pub fn claude_headers(client: Vec<(str, str)>, b: Json, lifted: Vec<str>, who: A
     if header(out, "Accept") == "" { out.push(("Accept", accept)) }
     if header(out, "Accept-Encoding") == "" { out.push(("Accept-Encoding", packed)) }
     if header(out, "User-Agent") == "" && shape.agent != "" { out.push(("User-Agent", shape.agent.clone())) }
-    let betas = claude_betas(client, b, lifted, who.oauth || who.login, shape)
+    let betas = claude_betas(client, b, lifted, who.login && !who.token.starts_with("sk-ant-api"), shape)
     if betas != "" { out.push(("anthropic-beta", betas)) }
     out
 }
@@ -356,61 +575,85 @@ priv fn lift_betas(mut d: Doc) -> Vec<str> {
 priv fn says_explicit(b: Json) -> bool { low(b.get("prompt_cache_options.mode").text()) == "explicit" }
 
 /// Rewrites a body already in Claude's dialect the way Go does before sending it. `source` is what the
-/// client sent, in the dialect `from`.
-pub fn claude_body(mut d: Doc, source: [u8], from: str, model: str, headers: Vec<(str, str)>, who: Account, shape: Shape) fails { Refused } {
+/// client sent, in the dialect `from`. Returns `(alias, original)` tool pairs for response restoration.
+pub fn claude_body(mut d: Doc, source: [u8], from: str, model: str, headers: Vec<(str, str)>, who: Account, shape: Shape) -> Vec<(str, str)> fails { Refused } {
     claude_body_from(mut d, json(source), from, model, headers, who, shape)?
 }
 
 /// The same for a `source` that is read already.
-priv fn claude_body_from(mut d: Doc, source: Json, from: str, model: str, headers: Vec<(str, str)>, who: Account, shape: Shape, summary: bool = false) fails { Refused } {
+priv fn claude_body_from(mut d: Doc, source: Json, from: str, model: str, headers: Vec<(str, str)>, who: Account, shape: Shape, summary: bool = false) -> Vec<(str, str)> fails { Refused } {
     let base = split_model(model).0
     let native = shape.caller.native
+    let cli_profile = who.oauth
+    let cloaked = cli_profile && !native
+    let first_party = is_anthropic(who.base_url)
+    let aliases: Vec<(str, str)> = []
     put_if_other(mut d, "model", base)
     soften_tool_choice(mut d, base)
     apply_thinking_from(mut d, source, model, from, "claude", shape.selection.info("claude", base))?
     let explicit = says_explicit(d.view()) || says_explicit(source)
     if shape.counting {
+        if cloaked { relocate_system_for_count_tokens(mut d, explicit)? }
         limit_marks(mut d, 4)
         if !explicit { order_ttls(mut d) }
         order_scopes(mut d)
+        if cloaked { aliases = remap_claude_oauth_tools(mut d, shape.cloak.alias_secret) }
         loosen_schemas(mut d)
         clean_history(mut d, base)
         for f in ["metadata", "context_management", "diagnostics"] { let _ = Doc.delete(mut d, f) }
+        if cli_profile { strip_attribution_system(mut d) }
     } else {
         let side = is_side_request(d.view())
+        if cloaked {
+            apply_claude_cloak_body(mut d, headers, who, shape, explicit)?
+            if !side { apply_claude_cloak_thinking_display(mut d) }
+        }
+        let side_after = side || is_side_request(d.view())
+        let passthrough_first_party = native && !cloaked && cli_profile && first_party
+        if passthrough_first_party { complete_passthrough_billing(mut d, headers, shape, side_after || shape.caller.helper) }
+        let cm_eligible = cloaked && first_party
+        let cm_caller_owned = d.get("context_management").exists()
+        let cm_injected = if cm_eligible { inject_context_management(mut d) } else { false }
+        if first_party && cli_profile && !side_after && !shape.caller.helper && (cloaked || (passthrough_first_party && !d.get("diagnostics").exists())) {
+            inject_diagnostics(mut d, shape.cloak.prev_message_id)
+        }
         need_max_tokens(mut d, trim(base), shape.selection)
         no_thinking_when_forced(mut d)
+        reconcile_context_management(mut d, cm_eligible, cm_caller_owned, cm_injected)
         fix_sampling(mut d, native)
         let count: u64 = 0
         for m in marks(d.view()) { if is_mark(m.value) { count += 1 } }
-        let ours = !explicit && !native && count == 0
+        let ours = !explicit && (cloaked || (!native && count == 0))
         if ours && summary && who.oauth { mark_summary_history(mut d) }
         if ours { add_marks(mut d) }
         let (five, hour) = named_ttls(d.view())
         limit_marks(mut d, 4)
         let sub = is_subagent(headers, d.view())
-        if side || (sub && !wants_hour(headers, d.view())) { if !explicit { drop_ttls(mut d) } }
+        if side_after || (sub && !wants_hour(headers, d.view())) { if !explicit { drop_ttls(mut d) } }
         else if ours {
             let (five_now, hour_now) = named_ttls(d.view())
             if !((five || five_now) && !hour_now && !hour) {
-                if who.oauth || who.login { hour_ttls(mut d, true) } else if hour_now { hour_ttls(mut d, false) }
+                if who.oauth || (who.login && !who.token.starts_with("sk-ant-api")) { hour_ttls(mut d, true) } else if hour_now { hour_ttls(mut d, false) }
             }
         }
         if !explicit { order_ttls(mut d) }
         order_scopes(mut d)
         if !shape.stream && (!shape.caller.helper || d.get("stream").exists()) && !d.get("stream").is_false() { let _ = Doc.put_bool(mut d, "stream", false) }
+        if cloaked { aliases = remap_claude_oauth_tools(mut d, shape.cloak.alias_secret) }
         loosen_schemas(mut d)
         clean_history(mut d, base)
+        if cli_profile { apply_claude_cli_identity(mut d, shape) }
     }
-    if is_anthropic(who.base_url) { drop_empty_text(mut d) }
+    if first_party { drop_empty_text(mut d) }
     let _ = Doc.delete(mut d, "prompt_cache_options")
-    if is_anthropic(who.base_url) && !native && lacks_system_turns(d.get("model").text()) {
+    if first_party && !native && lacks_system_turns(d.get("model").text()) {
         for m in d.get("messages").items() {
             if low(m.get("role").text()) != "system" { continue }
             let shown = quoted(d.get("model").text(), false)
             fail Refused { message: "invalid_request_error: role 'system' is not supported on this model. Model $shown predates mid-conversation system turns, so system instructions must stay in the top-level system field for it." }
         }
     }
+    aliases
 }
 
 priv fn clean_history(mut d: Doc, model: str) {
@@ -423,13 +666,16 @@ priv fn clean_history(mut d: Doc, model: str) {
 
 /// The last step: moves the body's betas into the header and addresses the request. Anything that
 /// edits the body on the operator's behalf goes between `claude_body` and this.
-pub fn claude_send(move d: Doc, client: Vec<(str, str)>, who: Account, shape: Shape) -> Sending {
+pub fn claude_send(move d: Doc, client: Vec<(str, str)>, who: Account, shape: Shape, aliases: Vec<(str, str)> = []) -> Sending {
     let lifted = lift_betas(mut d)
     let own = lifted.clone()
     if shape.counting { lifted.push(COUNT_BETA.clone()) }
-    let headers = claude_headers(client, d.view(), lifted, who, shape)
+    if who.oauth && !shape.counting { ensure_claude_cch_placeholder(mut d) }
+    let body = Doc.take(move d)
+    let final_body = if who.oauth && !shape.counting { sign_claude_cch(body.view_of()) } else { move body }
+    let headers = claude_headers(client, json(final_body.view_of()), lifted, who, shape)
     let path: str = if shape.counting { "/v1/messages/count_tokens?beta=true" } else { "/v1/messages?beta=true" }
-    Sending { url: "${who.base_url}$path", headers, body: Doc.take(move d), lifted: own }
+    Sending { url: "${who.base_url}$path", headers, body: move final_body, lifted: own, aliases: aliases.clone() }
 }
 
 /// A request that is ready to send, with its betas back in the body, for the owner's rules to change.
@@ -448,6 +694,6 @@ pub fn claude_native(client: Vec<(str, str)>, body: [u8], model: str, who: Accou
 /// The same for a body whose `index` is made already.
 pub fn claude_native_of(client: Vec<(str, str)>, body: [u8], index: Index, model: str, who: Account, shape: Shape) -> Sending fails { Refused } {
     let d = doc_with_index(body, index)
-    claude_body_from(mut d, index.view(body), "claude", model, client, who, shape)?
-    claude_send(move d, client, who, shape)
+    let aliases = claude_body_from(mut d, index.view(body), "claude", model, client, who, shape)?
+    claude_send(move d, client, who, shape, aliases)
 }

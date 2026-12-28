@@ -1,0 +1,1731 @@
+/// Claude Code wire disguise for Claude OAuth requests: billing header, CCH signing,
+/// system-prompt relocation, currentDate reminder, context_management, diagnostics,
+/// CLI headers/betas, and MCP tool-name aliasing.
+namespace upstream
+
+const FINGERPRINT_SALT: str = "59cf53e54c78"
+const CLAUDE_CODE_VERSION: str = "2.1.354"
+const CLAUDE_CODE_USER_AGENT: str = "claude-cli/2.1.354 (external, cli)"
+const CLAUDE_CODE_IDENTITY: str = "You are Claude Code, Anthropic's official CLI for Claude."
+const CLAUDE_CODE_SDK_IDENTITY: str = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+const CLAUDE_CODE_ALT_SDK_IDENTITY: str = "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."
+const CLAUDE_CONTEXT_MANAGEMENT: str = "{\"edits\":[{\"type\":\"clear_thinking_20251015\",\"keep\":\"all\"}]}"
+const CLAUDE_CURRENT_DATE_PREFIX: str = "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# currentDate\nToday's date is "
+const CLAUDE_FABLE_REPORTING: str = "# Reporting outcomes\n\nReport what actually happened, not what you intended. When you say something is done, sent, saved, fixed, or verified, that claim must rest on a result you observed in this session — tool output, the file as it now reads, the page as it now loads — not on what the step should have produced. If you did not check, say you did not check. If any step failed, was skipped, or came back different from what you expected, say so in the first sentence of your report, before anything else, even when the rest of the work succeeded. Never quietly work around a failure in a way that makes it look resolved; a problem the user can see is recoverable, one your summary hides is not. When you stop before the task is complete, your first line says so plainly and names what is left. Do not describe partial work as done, and do not let a summary read as more certain than the evidence behind it."
+const CLAUDE_CCH_SEED: u64 = 0x4D659218E32A3268
+
+/// Per-request identity and continuity inputs for Claude Code disguise on Claude OAuth logins.
+pub struct Cloak {
+    pub date: str = ""
+    pub session_id: str = ""
+    pub request_id: str = ""
+    pub prompt_id: str = ""
+    pub prev_req: str = ""
+    pub prev_message_id: str = ""
+    pub prompt_index: i64 = 0
+    pub turn_index: i64 = 1
+    pub device_id: str = ""
+    pub account_uuid: str = ""
+    pub alias_secret: str = ""
+}
+
+/// Computes the 3-character hex build fingerprint Claude Code embeds in `cc_version`:
+/// `SHA256(salt + utf16(message)[4, 7, 20] + version)[:3]`.
+pub fn claude_build_fingerprint(message: str, version: str) -> str {
+    let units: Vec<u16> = []
+    for c in message.chars() {
+        if c <= 0xFFFF {
+            units.push(c.to_u16())
+        } else {
+            let u = c - 0x10000
+            units.push((0xD800 + (u >> 10)).to_u16())
+            units.push((0xDC00 + (u & 0x3FF)).to_u16())
+        }
+        if units.len() > 21 { break }
+    }
+    let sampled: [u16; 3] = [48, 48, 48] // '0'
+    let idxs: [u64; 3] = [4, 7, 20]
+    for k in 0..3u64 {
+        if idxs[k] < units.len() { sampled[k] = units[idxs[k]] }
+    }
+    let buf = std.bytes.Bytes.with_capacity(FINGERPRINT_SALT.len() + 12 + version.len())
+    buf.push_str(FINGERPRINT_SALT)
+    let k: u64 = 0
+    while k < 3 {
+        let u = sampled[k].to_u32()
+        if u >= 0xD800 && u <= 0xDBFF && k + 1 < 3 {
+            let lo = sampled[k + 1].to_u32()
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                let cp = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+                push_utf8(mut buf, cp)
+                k += 2
+                continue
+            }
+        }
+        if u >= 0xD800 && u <= 0xDFFF { push_utf8(mut buf, 0xFFFD) } else { push_utf8(mut buf, u) }
+        k += 1
+    }
+    buf.push_str(version)
+    let hex = std.enc.hex_str(std.crypto.sha256(buf))
+    hex[0..3].clone()
+}
+
+priv fn push_utf8(mut buf: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 { buf.push_byte(cp.to_u8()) }
+    else if cp < 0x800 { buf.push_byte((0xC0 | (cp >> 6)).to_u8()); buf.push_byte((0x80 | (cp & 0x3F)).to_u8()) }
+    else if cp < 0x10000 { buf.push_byte((0xE0 | (cp >> 12)).to_u8()); buf.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8()); buf.push_byte((0x80 | (cp & 0x3F)).to_u8()) }
+    else { buf.push_byte((0xF0 | (cp >> 18)).to_u8()); buf.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8()); buf.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8()); buf.push_byte((0x80 | (cp & 0x3F)).to_u8()) }
+}
+
+/// Builds the `x-anthropic-billing-header:` line for a Claude Code request.
+pub fn claude_billing_header(cch_signing: bool, version: str, message: str, entrypoint: str, is_subagent: bool, prev_req: str, prompt_id: str, turn_origin: str, prompt_index: i64, turn_index: i64, include_turn_counters: bool) -> str {
+    let ep: str = if trim(entrypoint) == "" { "cli" } else { trim(entrypoint) }
+    let fp = claude_build_fingerprint(message, version)
+    let out: str = "x-anthropic-billing-header: cc_version=$version.$fp; cc_entrypoint=$ep;"
+    if cch_signing { out.push(" cch=00000;") }
+    if is_subagent { out.push(" cc_is_subagent=true;") }
+    if cch_signing {
+        if prev_req != "" { out.push(" cc_prev_req=$prev_req;") }
+        if prompt_id != "" { out.push(" cc_prompt_id=$prompt_id;") }
+        if turn_origin == "human" || turn_origin == "sdk" {
+            out.push(" cc_turn_origin=$turn_origin;")
+            if include_turn_counters && prompt_id != "" {
+                let pi = if prompt_index < 0 { 0 } else { prompt_index }
+                let ti = if turn_index < 1 { 1 } else { turn_index }
+                out.push(" cc_prompt_index=$pi; cc_turn_index=$ti;")
+            }
+        }
+    }
+    out
+}
+
+priv fn is_hex5(b: [u8]) -> bool {
+    if b.len() != 5 { return false }
+    for i in 0..5u64 {
+        let c = b[i]
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+/// Finds the byte range `(from, to)` of `system.0.text`'s raw JSON string literal in `body`.
+priv fn find_system0_text_span(body: [u8]) -> Option<(u64, u64)> {
+    let i = skip_ws(body, 0)
+    if i >= body.len() || body[i] != '{' { return .None }
+    let pos = i + 1
+    let sys_from = NOWHERE
+    let sys_to = NOWHERE
+    loop {
+        let .Some(sp) = spot_at(body, pos, true) else { break }
+        if unescape_key(body[sp.key_from..sp.key_to]) == "system" { sys_from = sp.from; sys_to = sp.to; break }
+        pos = sp.to
+    }
+    if sys_from == NOWHERE || sys_from >= sys_to || body[sys_from] != '[' { return .None }
+    let .Some(first) = spot_at(body, sys_from + 1, false) else { return .None }
+    if first.from >= first.to || body[first.from] != '{' { return .None }
+    let opos = first.from + 1
+    loop {
+        let .Some(sp) = spot_at(body, opos, true) else { break }
+        if unescape_key(body[sp.key_from..sp.key_to]) == "text" {
+            if sp.from < sp.to && body[sp.from] == '"' { return .Some((sp.from, sp.to)) }
+            return .None
+        }
+        opos = sp.to
+    }
+    .None
+}
+
+priv fn unescape_key(raw: [u8]) -> str {
+    let quoted_key = std.bytes.Bytes.with_capacity(raw.len() + 2)
+    quoted_key.push_byte('"')
+    quoted_key.push_bytes(raw)
+    quoted_key.push_byte('"')
+    json(quoted_key).text()
+}
+
+/// Finds the exact byte offset of the 5 hex digits after `cch=` inside `system.0.text`.
+priv fn claude_billing_cch_offset(body: [u8]) -> Option<u64> {
+    let .Some((from, to)) = find_system0_text_span(body) else { return .None }
+    let text = json(body[from..to]).text()
+    if !text.starts_with("x-anthropic-billing-header:") { return .None }
+    let raw = body[from..to]
+    let i: u64 = 0
+    while i + 10 <= raw.len() {
+        if raw[i] == 'c' && raw[i + 1] == 'c' && raw[i + 2] == 'h' && raw[i + 3] == '=' {
+            if raw[i + 9] == ';' && is_hex5(raw[i + 4..i + 9]) { return .Some(from + i + 4) }
+            i += 4
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct CchEdit { start: u64, end: u64 }
+
+@derive(Copy)
+priv struct CchMember { start: u64, end: u64, comma_before: u64, comma_after: u64, excluded: bool }
+
+priv struct CchScanner {
+    pos: u64 = 0
+    edits: Vec<CchEdit> = []
+}
+
+priv fn CchScanner.skip_ws(mut s: CchScanner, body: [u8]) {
+    while s.pos < body.len() && is_ws(body[s.pos]) { s.pos += 1 }
+}
+
+priv fn CchScanner.consume(mut s: CchScanner, body: [u8], ch: u8) -> bool {
+    if s.pos >= body.len() || body[s.pos] != ch { return false }
+    s.pos += 1
+    true
+}
+
+priv fn CchScanner.parse_string(mut s: CchScanner, body: [u8]) -> Option<(u64, u64)> {
+    if s.pos >= body.len() || body[s.pos] != '"' { return .None }
+    let start = s.pos
+    s.pos += 1
+    while s.pos < body.len() {
+        let c = body[s.pos]
+        if c == '\\' {
+            if s.pos + 2 > body.len() { return .None }
+            s.pos += 2
+        } else if c == '"' {
+            s.pos += 1
+            return .Some((start, s.pos))
+        } else {
+            s.pos += 1
+        }
+    }
+    .None
+}
+
+priv fn is_cch_excluded_key(key: [u8]) -> bool {
+    key.eq("\"max_tokens\"") || key.eq("\"fallbacks\"") || key.eq("\"fallback_credit_token\"")
+}
+
+priv fn CchScanner.add_edit(mut s: CchScanner, start: u64, end: u64) {
+    if start < end { s.edits.push(CchEdit { start, end }) }
+}
+
+priv fn CchScanner.add_excluded_edits(mut s: CchScanner, members: Vec<CchMember>) {
+    let start: u64 = 0
+    while start < members.len() {
+        if !members[start].excluded { start += 1; continue }
+        let end = start
+        while end + 1 < members.len() && members[end + 1].excluded { end += 1 }
+        if end + 1 < members.len() {
+            if members[end].comma_after != NOWHERE { s.add_edit(members[start].start, members[end].comma_after + 1) }
+        } else if start > 0 && end > start {
+            // Matches Claude Code 2.1.220: trailing consecutive dispatch members keep the preceding comma.
+            s.add_edit(members[start].start, members[end].end)
+        } else if start > 0 && members[start].comma_before != NOWHERE {
+            s.add_edit(members[start].comma_before, members[end].end)
+        } else {
+            s.add_edit(members[start].start, members[end].end)
+        }
+        start = end + 1
+    }
+}
+
+priv fn CchScanner.parse_value(mut s: CchScanner, body: [u8], collect: bool, depth: u64) -> bool {
+    if depth > DEEPEST { return false }
+    s.skip_ws(body)
+    if s.pos >= body.len() { return false }
+    let c = body[s.pos]
+    if c == '{' { return s.parse_object(body, collect, depth + 1) }
+    if c == '[' { return s.parse_array(body, collect, depth + 1) }
+    if c == '"' { return s.parse_string(body) is .Some(_) }
+    let start = s.pos
+    while s.pos < body.len() {
+        let b = body[s.pos]
+        if b == ',' || b == '}' || b == ']' || is_ws(b) { break }
+        s.pos += 1
+    }
+    s.pos > start
+}
+
+priv fn CchScanner.parse_object(mut s: CchScanner, body: [u8], collect: bool, depth: u64) -> bool {
+    s.pos += 1
+    s.skip_ws(body)
+    if s.consume(body, '}') { return true }
+    let members: Vec<CchMember> = []
+    let comma_before = NOWHERE
+    loop {
+        s.skip_ws(body)
+        let m_start = s.pos
+        let .Some((k_start, k_end)) = s.parse_string(body) else { return false }
+        s.skip_ws(body)
+        if !s.consume(body, ':') { return false }
+        s.skip_ws(body)
+        let key = body[k_start..k_end]
+        let excluded = collect && is_cch_excluded_key(key)
+        if collect && key.eq("\"model\"") && s.pos < body.len() && body[s.pos] == '"' {
+            let .Some((v_start, v_end)) = s.parse_string(body) else { return false }
+            s.add_edit(v_start + 1, v_end - 1)
+        } else if !s.parse_value(body, collect && !excluded, depth) {
+            return false
+        }
+        let m_end = s.pos
+        s.skip_ws(body)
+        let comma_after = NOWHERE
+        if s.consume(body, ',') { comma_after = s.pos - 1 }
+        members.push(CchMember { start: m_start, end: m_end, comma_before, comma_after, excluded })
+        if comma_after != NOWHERE {
+            comma_before = comma_after
+            continue
+        }
+        if !s.consume(body, '}') { return false }
+        break
+    }
+    if collect { s.add_excluded_edits(members) }
+    true
+}
+
+priv fn CchScanner.parse_array(mut s: CchScanner, body: [u8], collect: bool, depth: u64) -> bool {
+    s.pos += 1
+    s.skip_ws(body)
+    if s.consume(body, ']') { return true }
+    loop {
+        if !s.parse_value(body, collect, depth) { return false }
+        s.skip_ws(body)
+        if s.consume(body, ',') { continue }
+        return s.consume(body, ']')
+    }
+}
+
+priv fn normalize_claude_cch_input(body: [u8]) -> Option<std.bytes.Bytes> {
+    if !is_json(body) { return .None }
+    let s = CchScanner {}
+    if !s.parse_value(body, true, 0) { return .None }
+    s.skip_ws(body)
+    if s.pos != body.len() { return .None }
+    s.edits.sort_by({ (a: CchEdit, b: CchEdit) -> Ordering => if a.start < b.start { Ordering.Less } else if a.start > b.start { Ordering.Greater } else { Ordering.Equal } })
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    let last: u64 = 0
+    for e in s.edits {
+        if e.start < last || e.end > body.len() { return .None }
+        out.push_bytes(body[last..e.start])
+        last = e.end
+    }
+    out.push_bytes(body[last..body.len()])
+    .Some(out)
+}
+
+priv fn hex5(v: u64) -> [u8; 5] {
+    let digits = "0123456789abcdef"
+    let n = v & 0xFFFFF
+    [
+        digits.byte((n >> 16) & 0xF),
+        digits.byte((n >> 12) & 0xF),
+        digits.byte((n >> 8) & 0xF),
+        digits.byte((n >> 4) & 0xF),
+        digits.byte(n & 0xF),
+    ]
+}
+
+/// Inserts `cch=00000;` after `cc_entrypoint=...;` when `system.0.text` is a billing header without one.
+pub fn ensure_claude_cch_placeholder(mut d: Doc) {
+    let billing = d.get("system.0.text")
+    if !billing.is_text() || !billing.text().starts_with("x-anthropic-billing-header:") { return }
+    if claude_billing_cch_offset(d.bytes()) is .Some(_) { return }
+    let text = billing.text()
+    let ep = text.find("cc_entrypoint=") catch { NotFound => return }
+    let semi = text.find_from(";", ep) catch { NotFound => return }
+    let at = semi + 1
+    let updated = "${text[0..at]} cch=00000;${text[at..text.len()]}"
+    let _ = Doc.put(mut d, "system.0.text", updated)
+}
+
+/// Signs the 5-hex `cch=` field in `system.0.text` using Claude Code 2.1.220's xxHash64 algorithm,
+/// changing only those five bytes.
+pub fn sign_claude_cch(body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    out.push_bytes(body)
+    let .Some(offset) = claude_billing_cch_offset(body) else { return out }
+    let slice = out.slice_mut(offset, offset + 5)
+    for k in 0..5u64 { slice[k] = '0' }
+    let .Some(norm) = normalize_claude_cch_input(out.view_of()) else { return out }
+    let h = std.hash.xxh64(norm.view_of(), CLAUDE_CCH_SEED)
+    let digits = hex5(h)
+    let dst = out.slice_mut(offset, offset + 5)
+    for k in 0..5u64 { dst[k] = digits[k] }
+    out
+}
+
+// System prompt relocation, currentDate reminder, context_management, diagnostics, and count_tokens.
+
+priv fn is_billing_text(text: str) -> bool { text.starts_with("x-anthropic-billing-header:") }
+
+priv fn is_claude_identity_text(text: str) -> bool {
+    let t = trim(text)
+    t == CLAUDE_CODE_IDENTITY || t == CLAUDE_CODE_SDK_IDENTITY || t == CLAUDE_CODE_ALT_SDK_IDENTITY
+}
+
+priv fn is_current_date_reminder(text: str) -> bool { text.starts_with(CLAUDE_CURRENT_DATE_PREFIX) }
+
+priv fn is_context_reminder(text: str) -> bool { text.starts_with("<system-reminder>") && text.contains("</system-reminder>") }
+
+priv fn current_date_reminder(date: str) -> str {
+    "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# currentDate\nToday's date is $date.\n\n      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.\n</system-reminder>\n\n"
+}
+
+priv fn caller_system_reminder(text: str) -> str {
+    if text.ends_with("\n") { "<system-reminder>\n$text</system-reminder>" } else { "<system-reminder>\n$text\n</system-reminder>" }
+}
+
+priv fn first_user_index(b: Json) -> Option<u64> {
+    if !b.get("messages").is_array() { return .None }
+    let turns = b.get("messages").items()
+    for i in 0..turns.len() {
+        if turns[i].get("role").is("user") { return .Some(i) }
+    }
+    .None
+}
+
+priv fn billing_fingerprint_message(b: Json) -> str {
+    let .Some(idx) = first_user_index(b) else { return "" }
+    let c = b.get("messages.$idx.content")
+    if c.is_text() { return c.text() }
+    if c.is_array() {
+        for p in c.items() {
+            if p.get("type").is("text") {
+                let t = p.get("text").text()
+                if !is_current_date_reminder(t) && !is_context_reminder(t) { return t }
+            }
+        }
+    }
+    ""
+}
+
+/// Extracts the first non-reminder user text from either Messages (`messages`) or Responses (`input`) JSON.
+pub fn claude_first_user_text(b: Json) -> str {
+    let from_msgs = billing_fingerprint_message(b)
+    if from_msgs != "" { return from_msgs }
+    let inp = b.get("input")
+    if inp.is_text() { return inp.text() }
+    if inp.is_array() {
+        for item in inp.items() {
+            if !item.get("role").is("user") { continue }
+            let c = item.get("content")
+            if c.is_text() { return c.text() }
+            if c.is_array() {
+                for p in c.items() {
+                    if p.get("type").is("input_text") || p.get("type").is("text") {
+                        let t = p.get("text").text()
+                        if !is_current_date_reminder(t) && !is_context_reminder(t) { return t }
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn is_iso_date_bytes(text: str, start: u64) -> bool {
+    if start + 11 > text.len() || text.byte(start + 10) != '.' { return false }
+    if text.byte(start + 4) != '-' || text.byte(start + 7) != '-' { return false }
+    for i in 0..10u64 {
+        if i == 4 || i == 7 { continue }
+        let b = text.byte(start + i)
+        if b < '0' || b > '9' { return false }
+    }
+    let month = (text.byte(start + 5) - '0').to_u64() * 10 + (text.byte(start + 6) - '0').to_u64()
+    let day = (text.byte(start + 8) - '0').to_u64() * 10 + (text.byte(start + 9) - '0').to_u64()
+    month >= 1 && month <= 12 && day >= 1 && day <= 31
+}
+
+priv fn extract_date_from_reminder(text: str) -> str {
+    let start: u64 = if text.starts_with(CLAUDE_CURRENT_DATE_PREFIX) {
+        CLAUDE_CURRENT_DATE_PREFIX.len()
+    } else {
+        let t = trim(text)
+        let short_prefix = "<system-reminder>\n# currentDate\nToday's date is "
+        if !t.starts_with(short_prefix) { return "" }
+        let s = short_prefix.len()
+        return if is_iso_date_bytes(t, s) { t[s..s + 10].clone() } else { "" }
+    }
+    if is_iso_date_bytes(text, start) { text[start..start + 10].clone() } else { "" }
+}
+
+/// Extracts a valid `YYYY-MM-DD` date from a caller-supplied `# currentDate` reminder in the first user turn.
+pub fn claude_caller_current_date(b: Json) -> str {
+    let .Some(idx) = first_user_index(b) else { return "" }
+    let c = b.get("messages.$idx.content")
+    if c.is_text() { return extract_date_from_reminder(c.text()) }
+    if c.is_array() {
+        for p in c.items() {
+            if p.get("type").is("text") {
+                let d = extract_date_from_reminder(p.get("text").text())
+                if d != "" { return d }
+            }
+        }
+    }
+    ""
+}
+
+priv fn build_text_block(text: str, raw_cc: str) -> str {
+    if raw_cc != "" {
+        "{\"type\":\"text\",\"text\":${quoted(text, false)},\"cache_control\":$raw_cc}"
+    } else {
+        "{\"type\":\"text\",\"text\":${quoted(text, false)}}"
+    }
+}
+
+priv fn with_ephemeral_cc(raw_block: [u8]) -> str {
+    let b = json(raw_block)
+    if is_mark(b.get("cache_control")) { return text_of(raw_block) }
+    let d = doc(raw_block)
+    let _ = d.put_raw("cache_control", EPHEMERAL)
+    d.str()
+}
+
+priv fn validate_caller_system(system: Json) fails { Refused } {
+    if !system.is_array() { return }
+    let items = system.items()
+    for i in 0..items.len() {
+        let kind = trim(items[i].get("type").text())
+        if kind != "text" {
+            let shown = if kind == "" { "unknown" } else { kind }
+            fail Refused {
+                status: 400,
+                message: "invalid_request_error: system.$i.type: Input should be 'text'. System instructions support text only, but this block has type \"$shown\". Move non-text content into a user message.",
+            }
+        }
+    }
+}
+
+priv struct ForwardedBlock { text: str, raw_cc: str, ttl: str }
+
+priv fn collect_forwarded_system(system: Json) -> Vec<ForwardedBlock> {
+    let out: Vec<ForwardedBlock> = []
+    if system.is_text() {
+        let t = system.text()
+        if trim(t) != "" && !is_billing_text(t) && !is_claude_identity_text(t) {
+            out.push(ForwardedBlock { text: t, raw_cc: "", ttl: "" })
+        }
+        return out
+    }
+    if !system.is_array() { return out }
+    for item in system.items() {
+        if !item.get("type").is("text") { continue }
+        let t = item.get("text").text()
+        if trim(t) == "" || is_billing_text(t) || is_claude_identity_text(t) { continue }
+        let cc = item.get("cache_control")
+        let raw_cc: str = if is_mark(cc) { text_of(cc.raw) } else { "" }
+        let ttl: str = if is_mark(cc) { trim(cc.get("ttl").text()) } else { "" }
+        out.push(ForwardedBlock { text: t, raw_cc, ttl })
+    }
+    out
+}
+
+priv fn build_forwarded_block(block: ForwardedBlock, explicit: bool) -> str {
+    if block.raw_cc != "" { build_text_block(block.text, block.raw_cc) }
+    else if explicit { build_text_block(block.text, "") }
+    else { build_text_block(block.text, EPHEMERAL) }
+}
+
+priv fn has_advisor_history(b: Json) -> bool {
+    if !b.get("messages").is_array() { return false }
+    for m in b.get("messages").items() {
+        let c = m.get("content")
+        if !c.is_array() { continue }
+        for blk in c.items() {
+            let t = low(blk.get("type").text())
+            if t == "advisor_tool_result" || t == "advisor_redacted_result" { return true }
+            if t == "server_tool_use" && low(blk.get("name").text()) == "advisor" { return true }
+        }
+    }
+    false
+}
+
+priv fn is_system_directive(msg: Json) -> bool {
+    msg.get("role").is("system") && msg.get("output_config").exists() && !msg.get("content").exists()
+}
+
+priv fn leading_user_run_end(turns: Vec<Json>, first: u64) -> u64 {
+    let at = first + 1
+    while at < turns.len() {
+        if !turns[at].get("role").is("user") && !is_system_directive(turns[at]) { break }
+        at += 1
+    }
+    at
+}
+
+priv fn relocation_inverts_ttl(b: Json, blocks: Vec<ForwardedBlock>) -> bool {
+    let starts_1h = false
+    for blk in blocks {
+        if blk.raw_cc == "" { continue }
+        if blk.ttl == "5m" { break }
+        if blk.ttl == "1h" { starts_1h = true; break }
+    }
+    if !starts_1h { return false }
+    let .Some(first) = first_user_index(b) else { return false }
+    let turns = b.get("messages").items()
+    let end = leading_user_run_end(turns, first)
+    for i in 0..end {
+        let c = turns[i].get("content")
+        if !c.is_array() { continue }
+        for item in c.items() {
+            let cc = item.get("cache_control")
+            if is_mark(cc) && trim(cc.get("ttl").text()) == "5m" { return true }
+        }
+    }
+    false
+}
+
+priv fn strip_leading_current_date_str(mut d: Doc) {
+    let .Some(first) = first_user_index(d.view()) else { return }
+    let path = "messages.$first.content"
+    let c = d.get(path)
+    if !c.is_text() { return }
+    let rem = c.text()
+    let stripped = false
+    while is_current_date_reminder(rem) {
+        let close = rem.find("</system-reminder>") catch { NotFound => break }
+        let after = close + 18
+        while after < rem.len() && (rem.byte(after) == '\n' || rem.byte(after) == '\r') { after += 1 }
+        rem = rem[after..rem.len()].clone()
+        stripped = true
+    }
+    if stripped { let _ = Doc.put(mut d, path, rem) }
+}
+
+priv fn inject_current_date(mut d: Doc, date: str, explicit: bool) {
+    if date == "" { return }
+    let .Some(first) = first_user_index(d.view()) else { return }
+    let path = "messages.$first.content"
+    let c = d.get(path)
+    let date_block = build_text_block(current_date_reminder(date), "")
+    if c.is_text() {
+        let txt = c.text()
+        let user_cc: str = if explicit || trim(txt) == "" { "" } else { EPHEMERAL }
+        let user_block = build_text_block(txt, user_cc)
+        let _ = Doc.put_raw(mut d, path, "[$date_block,$user_block]")
+        return
+    }
+    if !c.is_array() { return }
+    let blocks = c.items()
+    let kept: Vec<str> = []
+    let cached = false
+    for blk in blocks {
+        if blk.get("type").is("text") {
+            let t = blk.get("text").text()
+            if is_current_date_reminder(t) { continue }
+            if !cached && !is_context_reminder(t) && trim(t) != "" && !explicit {
+                kept.push(with_ephemeral_cc(blk.raw))
+                cached = true
+                continue
+            }
+        }
+        kept.push(text_of(blk.raw))
+    }
+    let at: u64 = 0
+    while at < kept.len() && json(kept[at]).get("type").is("tool_result") { at += 1 }
+    let out: Vec<str> = []
+    for i in 0..kept.len() {
+        if i == at { out.push(date_block.clone()) }
+        out.push(kept[i].clone())
+    }
+    if at >= kept.len() { out.push(date_block) }
+    let _ = Doc.put_raw(mut d, path, joined(out))
+}
+
+priv fn prepend_system_reminders(mut d: Doc, blocks: Vec<ForwardedBlock>, explicit: bool, after_date: bool) {
+    if blocks.len() == 0 { return }
+    let .Some(first) = first_user_index(d.view()) else { return }
+    let path = "messages.$first.content"
+    let c = d.get(path)
+    let reminders: Vec<str> = []
+    for blk in blocks {
+        let rtext = caller_system_reminder(blk.text)
+        let want_cc = blk.raw_cc != "" && (explicit || blk.ttl != "")
+        reminders.push(build_text_block(rtext, if want_cc { blk.raw_cc } else { "" }))
+    }
+    if c.is_text() {
+        reminders.push(build_text_block(c.text(), ""))
+        let _ = Doc.put_raw(mut d, path, joined(reminders))
+        return
+    }
+    if !c.is_array() { return }
+    let existing = c.items()
+    let at: u64 = 0
+    while at < existing.len() && existing[at].get("type").is("tool_result") { at += 1 }
+    if after_date && at < existing.len() && existing[at].get("type").is("text") && is_current_date_reminder(existing[at].get("text").text()) { at += 1 }
+    let out: Vec<str> = []
+    for i in 0..existing.len() {
+        if i == at { for r in reminders { out.push(r.clone()) } }
+        out.push(text_of(existing[i].raw))
+    }
+    if at >= existing.len() { for r in reminders { out.push(r.clone()) } }
+    let _ = Doc.put_raw(mut d, path, joined(out))
+}
+
+priv fn insert_mid_system_blocks(mut d: Doc, blocks: Vec<ForwardedBlock>, explicit: bool) {
+    if blocks.len() == 0 { return }
+    let .Some(first) = first_user_index(d.view()) else { return }
+    let turns = d.get("messages").items()
+    let at = leading_user_run_end(turns, first)
+    let sys_msgs: Vec<str> = []
+    for blk in blocks {
+        let content = "[${build_forwarded_block(blk, explicit)}]"
+        sys_msgs.push("{\"role\":\"system\",\"content\":$content}")
+    }
+    let out: Vec<str> = []
+    for i in 0..turns.len() {
+        if i == at { for sm in sys_msgs { out.push(sm.clone()) } }
+        out.push(text_of(turns[i].raw))
+    }
+    if at >= turns.len() { for sm in sys_msgs { out.push(sm.clone()) } }
+    let _ = Doc.put_raw(mut d, "messages", joined(out))
+}
+
+/// Removes any `x-anthropic-billing-header:` blocks from `system` (used on native `count_tokens`).
+pub fn strip_attribution_system(mut d: Doc) {
+    let sys = d.get("system")
+    if !sys.exists() { return }
+    if sys.is_text() {
+        if is_billing_text(sys.text()) { let _ = Doc.delete(mut d, "system") }
+        return
+    }
+    if !sys.is_array() { return }
+    let kept: Vec<str> = []
+    let removed = false
+    for blk in sys.items() {
+        if blk.get("type").is("text") && is_billing_text(blk.get("text").text()) {
+            removed = true
+            continue
+        }
+        kept.push(text_of(blk.raw))
+    }
+    if !removed { return }
+    if kept.len() == 0 { let _ = Doc.delete(mut d, "system") }
+    else { let _ = Doc.put_raw(mut d, "system", joined(kept)) }
+}
+
+/// Relocates caller `system` blocks out of top-level `system` for cloaked `count_tokens` requests.
+pub fn relocate_system_for_count_tokens(mut d: Doc, explicit: bool) fails { Refused } {
+    let sys = d.get("system")
+    if !sys.exists() { return }
+    validate_caller_system(sys)?
+    let forwarded = collect_forwarded_system(sys)
+    if forwarded.len() == 0 {
+        let _ = Doc.delete(mut d, "system")
+        return
+    }
+    if has_advisor(d.view()) || has_advisor_history(d.view()) {
+        let blocks: Vec<str> = []
+        for blk in forwarded { blocks.push(build_forwarded_block(blk, explicit)) }
+        let _ = Doc.put_raw(mut d, "system", joined(blocks))
+        return
+    }
+    let _ = Doc.delete(mut d, "system")
+    let model = d.get("model").text()
+    if lacks_system_turns(model) || relocation_inverts_ttl(d.view(), forwarded) {
+        prepend_system_reminders(mut d, forwarded, explicit, false)
+    } else {
+        insert_mid_system_blocks(mut d, forwarded, explicit)
+    }
+}
+
+/// Applies Claude Code's system prompt, billing header, caller-system relocation, and `# currentDate`
+/// to a non-native Claude OAuth `/v1/messages` request.
+pub fn apply_claude_cloak_body(mut d: Doc, headers: Vec<(str, str)>, who: Account, shape: Shape, explicit: bool) fails { Refused } {
+    validate_caller_system(d.get("system"))?
+    let side = is_side_request(d.view())
+    let sub = !side && is_subagent(headers, d.view())
+    if !side { strip_leading_current_date_str(mut d) }
+    let forwarded = collect_forwarded_system(d.get("system"))
+    let first_party = is_anthropic(who.base_url)
+    let turn_origin: str = if !side && !sub { "human" } else { "" }
+    let include_counters = first_party && !side && !sub
+    let msg_text = billing_fingerprint_message(d.view())
+    let billing_text = claude_billing_header(
+        who.oauth, CLAUDE_CODE_VERSION, msg_text, "cli", sub,
+        if side { "" } else { shape.cloak.prev_req },
+        if side { "" } else { shape.cloak.prompt_id },
+        turn_origin, shape.cloak.prompt_index, shape.cloak.turn_index, include_counters,
+    )
+    let billing_block = build_text_block(billing_text, "")
+    let identity_block = build_text_block(CLAUDE_CODE_IDENTITY, if explicit { "" } else { EPHEMERAL })
+    let sys_blocks: Vec<str> = [billing_block, identity_block]
+    let model = d.get("model").text()
+    if is_fable51(canonical(model)) && !side {
+        sys_blocks.push(build_text_block(CLAUDE_FABLE_REPORTING, ""))
+    }
+    if forwarded.len() == 0 {
+        let _ = Doc.put_raw(mut d, "system", joined(sys_blocks))
+        inject_current_date(mut d, shape.cloak.date, explicit)
+        return
+    }
+    if has_advisor(d.view()) || has_advisor_history(d.view()) {
+        for blk in forwarded { sys_blocks.push(build_forwarded_block(blk, explicit)) }
+        let _ = Doc.put_raw(mut d, "system", joined(sys_blocks))
+        inject_current_date(mut d, shape.cloak.date, explicit)
+        return
+    }
+    let _ = Doc.put_raw(mut d, "system", joined(sys_blocks))
+    if lacks_system_turns(model) || relocation_inverts_ttl(d.view(), forwarded) {
+        inject_current_date(mut d, shape.cloak.date, explicit)
+        prepend_system_reminders(mut d, forwarded, explicit, true)
+    } else {
+        insert_mid_system_blocks(mut d, forwarded, explicit)
+        inject_current_date(mut d, shape.cloak.date, explicit)
+    }
+}
+
+priv fn accepts_clear_thinking(b: Json) -> bool {
+    let t = b.get("thinking.type").text()
+    t == "enabled" || t == "adaptive"
+}
+
+pub fn inject_context_management(mut d: Doc) -> bool {
+    if d.get("context_management").exists() || !accepts_clear_thinking(d.view()) { return false }
+    let _ = Doc.put_raw(mut d, "context_management", CLAUDE_CONTEXT_MANAGEMENT)
+    true
+}
+
+pub fn reconcile_context_management(mut d: Doc, eligible: bool, caller_owned: bool, injected: bool) {
+    if !accepts_clear_thinking(d.view()) {
+        if !caller_owned && injected && text_of(d.get("context_management").raw) == CLAUDE_CONTEXT_MANAGEMENT {
+            let _ = Doc.delete(mut d, "context_management")
+        }
+        return
+    }
+    if eligible && !caller_owned && !d.get("context_management").exists() {
+        let _ = Doc.put_raw(mut d, "context_management", CLAUDE_CONTEXT_MANAGEMENT)
+    }
+}
+
+pub fn inject_diagnostics(mut d: Doc, prev_message_id: str) {
+    let raw: str = if prev_message_id == "" { "{\"previous_message_id\":null}" } else { "{\"previous_message_id\":${quoted(prev_message_id, false)}}" }
+    let _ = Doc.put_raw(mut d, "diagnostics", raw)
+}
+
+/// Extracts `cc_prompt_id` from `system.0.text`, if present.
+pub fn extract_billing_prompt_id(b: Json) -> str {
+    let text = b.get("system.0.text").text()
+    if !is_billing_text(text) { return "" }
+    let at = text.find("cc_prompt_id=") catch { NotFound => return "" }
+    let start = at + 13
+    let end = text.find_from(";", start) catch { NotFound => text.len() }
+    trim(text[start..end])
+}
+
+priv fn billing_entrypoint(text: str) -> str {
+    let at = text.find("cc_entrypoint=") catch { NotFound => return "" }
+    let start = at + 14
+    let end = text.find_from(";", start) catch { NotFound => text.len() }
+    low(trim(text[start..end]))
+}
+
+priv fn ua_entrypoint(raw: str) -> str {
+    let ua = trim(raw)
+    let open = ua.find("(") catch { NotFound => return "cli" }
+    if !ua.ends_with(")") || open + 1 >= ua.len() - 1 { return "cli" }
+    let comment = ua[open + 1..ua.len() - 1].clone()
+    let fields = comment.split(",")
+    if fields.len() < 2 { return "cli" }
+    let ep = low(trim(fields[1]))
+    if ep == "" { "cli" } else { ep }
+}
+
+/// Completes missing continuity turn fields on a native Claude Code OAuth billing header,
+/// or prepends a generated billing header when the native request omitted one.
+pub fn complete_passthrough_billing(mut d: Doc, headers: Vec<(str, str)>, shape: Shape, minimal: bool = false) {
+    if shape.caller.helper && !d.get("system").exists() { return }
+    let sys = d.get("system")
+    if !minimal && sys.is_text() && is_billing_text(sys.text()) {
+        let block = build_text_block(sys.text(), "")
+        let _ = Doc.put_raw(mut d, "system", "[$block]")
+    }
+    let billing = d.get("system.0.text")
+    if !billing.is_text() || !is_billing_text(billing.text()) {
+        let sub = !minimal && is_subagent(headers, d.view())
+        let ep = ua_entrypoint(header(headers, "User-Agent"))
+        let origin: str = if minimal || sub { "" } else if ep.starts_with("sdk-") { "sdk" } else { "human" }
+        let hdr = claude_billing_header(
+            true, CLAUDE_CODE_VERSION, claude_first_user_text(d.view()), ep,
+            sub,
+            if minimal { "" } else { shape.cloak.prev_req },
+            if minimal { "" } else { shape.cloak.prompt_id },
+            origin, shape.cloak.prompt_index, shape.cloak.turn_index, !minimal && !sub,
+        )
+        let blk = build_text_block(hdr, "")
+        let cur = d.get("system")
+        if !cur.exists() || (cur.is_array() && cur.count() == 0) {
+            let _ = Doc.put_raw(mut d, "system", "[$blk]")
+        } else if cur.is_text() {
+            let rest = build_text_block(cur.text(), "")
+            let _ = Doc.put_raw(mut d, "system", "[$blk,$rest]")
+        } else if cur.is_array() {
+            let out: Vec<str> = [blk]
+            for item in cur.items() { out.push(text_of(item.raw)) }
+            let _ = Doc.put_raw(mut d, "system", joined(out))
+        } else {
+            let _ = Doc.put_raw(mut d, "system", "[$blk]")
+        }
+        return
+    }
+    if minimal { return }
+    let text = billing.text()
+    let updated = trim(text)
+    let changed = updated != text
+    if updated != "" && !updated.ends_with(";") {
+        updated.push(";")
+        changed = true
+    }
+    if shape.cloak.prev_req != "" && !updated.contains("cc_prev_req=") {
+        updated.push(" cc_prev_req=${shape.cloak.prev_req};")
+        changed = true
+    }
+    if shape.cloak.prompt_id != "" && !updated.contains("cc_prompt_id=") {
+        updated.push(" cc_prompt_id=${shape.cloak.prompt_id};")
+        changed = true
+    }
+    if !is_subagent(headers, d.view()) {
+        if !updated.contains("cc_turn_origin=") {
+            let bep = billing_entrypoint(updated)
+            let ep: str = if bep != "" { bep } else { ua_entrypoint(header(headers, "User-Agent")) }
+            let origin: str = if ep.starts_with("sdk-") { "sdk" } else { "human" }
+            updated.push(" cc_turn_origin=$origin;")
+            changed = true
+        }
+        if shape.cloak.prompt_id != "" && !updated.contains("cc_prompt_index=") {
+            let pi = if shape.cloak.prompt_index < 0 { 0 } else { shape.cloak.prompt_index }
+            updated.push(" cc_prompt_index=$pi;")
+            changed = true
+        }
+        if shape.cloak.prompt_id != "" && !updated.contains("cc_turn_index=") {
+            let ti = if shape.cloak.turn_index < 1 { 1 } else { shape.cloak.turn_index }
+            updated.push(" cc_turn_index=$ti;")
+            changed = true
+        }
+    }
+    if changed { let _ = Doc.put(mut d, "system.0.text", updated) }
+}
+
+// Claude Code CLI identity, betas, and headers for Claude OAuth logins.
+
+const CONTEXT_1M_BETA: str = "context-1m-2025-08-07"
+const INTERLEAVED_BETA: str = "interleaved-thinking-2025-05-14"
+const REDACT_THINKING_BETA: str = "redact-thinking-2026-02-12"
+const CONTEXT_MGMT_BETA: str = "context-management-2025-06-27"
+const CACHE_SCOPE_BETA: str = "prompt-caching-scope-2026-01-05"
+const MID_CONV_SYS_BETA: str = "mid-conversation-system-2026-04-07"
+const PER_TURN_CTRL_BETA: str = "per-turn-control-2026-07-01"
+const PER_TURN_TIME_BETA: str = "timing-2026-09-09"
+const MID_CONV_TOOLS_BETA: str = "mid-conversation-tool-changes-2026-07-01"
+const INLINE_TOOLS_BETA: str = "inline-tools-2026-09-15"
+const TOOL_PROVENANCE_BETA: str = "tool-provenance-2026-10-26"
+const THINKING_COUNT_BETA: str = "thinking-token-count-2026-05-13"
+const ADV_TOOL_USE_BETA: str = "advanced-tool-use-2025-11-20"
+const MID_CONV_CLEAR_BETA: str = "mid-conversation-system-clear-at-2026-08-21"
+const DANGEROUS_TOOL_BETA: str = "dangerous-tool-use-2026-09-03"
+const FALLBACK_CREDIT_BETA: str = "fallback-credit-2026-06-01"
+const STRUCTURED_OUT_BETA: str = "structured-outputs-2025-12-15"
+const THINKING_RESUME_BETA: str = "thinking-resumption-2026-07-17"
+const AFK_MODE_BETA: str = "afk-mode-2026-01-31"
+const CACHE_EVICT_BETA: str = "prompt-caching-evict-2026-05-12"
+const CACHE_DIAG_BETA: str = "cache-diagnosis-2026-04-07"
+const THREADS_BETA: str = "message-threads-2026-08-12"
+
+const MANAGED_CLAUDE_BETAS: str = " token-counting-2024-11-01 fast-mode-2026-02-01 oauth-2025-04-20 claude-code-20250219 context-1m-2025-08-07 mid-conversation-system-2026-04-07 per-turn-control-2026-07-01 timing-2026-09-09 mid-conversation-tool-changes-2026-07-01 inline-tools-2026-09-15 mid-conversation-system-clear-at-2026-08-21 dangerous-tool-use-2026-09-03 advisor-tool-2026-03-01 advanced-tool-use-2025-11-20 tool-provenance-2026-10-26 effort-2025-11-24 server-side-fallback-2026-06-01 fallback-credit-2026-06-01 structured-outputs-2025-12-15 thinking-display-updates-2026-08-18 thinking-binding-controls-2026-08-01 thinking-resumption-2026-07-17 extended-cache-ttl-2025-04-11 prompt-caching-evict-2026-05-12 cache-diagnosis-2026-04-07 redact-thinking-2026-02-12 afk-mode-2026-01-31 thinking-token-count-2026-05-13 message-threads-2026-08-12 interleaved-thinking-2025-05-14 context-management-2025-06-27 prompt-caching-scope-2026-01-05 "
+
+const PASSTHROUGH_FIRST_PARTY_BETAS: str = " prompt-caching-scope-2026-01-05 tool-provenance-2026-10-26 mid-conversation-system-clear-at-2026-08-21 thinking-binding-controls-2026-08-01 cache-diagnosis-2026-04-07 "
+
+priv fn canonical_beta_order() -> Vec<str> {
+    [
+        CODE_BETA.clone(), OAUTH_BETA.clone(), CONTEXT_1M_BETA.clone(), INTERLEAVED_BETA.clone(),
+        REDACT_THINKING_BETA.clone(), CONTEXT_MGMT_BETA.clone(), CACHE_SCOPE_BETA.clone(),
+        MID_CONV_SYS_BETA.clone(), PER_TURN_CTRL_BETA.clone(), PER_TURN_TIME_BETA.clone(),
+        MID_CONV_TOOLS_BETA.clone(), INLINE_TOOLS_BETA.clone(), ADVISOR_BETA.clone(),
+        TOOL_PROVENANCE_BETA.clone(), THINKING_COUNT_BETA.clone(), ADV_TOOL_USE_BETA.clone(),
+        MID_CONV_CLEAR_BETA.clone(), EFFORT_BETA.clone(), DANGEROUS_TOOL_BETA.clone(),
+        FALLBACK_BETA.clone(), FALLBACK_CREDIT_BETA.clone(), STRUCTURED_OUT_BETA.clone(),
+        BINDING_BETA.clone(), UPDATES_BETA.clone(), THINKING_RESUME_BETA.clone(),
+        FAST_BETA.clone(), AFK_MODE_BETA.clone(), HOUR_BETA.clone(),
+        CACHE_EVICT_BETA.clone(), CACHE_DIAG_BETA.clone(), THREADS_BETA.clone(),
+    ]
+}
+
+pub fn is_managed_claude_beta(beta: str) -> bool {
+    let b = trim(beta)
+    b != "" && !b.contains(" ") && MANAGED_CLAUDE_BETAS.contains(" $b ")
+}
+
+priv fn is_fable52(m: str) -> bool { in_family(m, "claude-fable-5-2") || in_family(m, "claude-fable-5.2") }
+priv fn is_sonnet5_only(m: str) -> bool {
+    if in_family(m, "claude-sonnet-5-5") || in_family(m, "claude-sonnet-5-6") { return false }
+    in_family(m, "claude-sonnet-5")
+}
+
+priv fn model_uses_progress_display(model: str) -> bool {
+    let m = canonical(model)
+    is_opus55(m) || in_family(m, "claude-opus-5-6") || is_fable51(m) || is_fable52(m)
+        || is_sonnet5_only(m) || in_family(m, "claude-sonnet-5-5") || in_family(m, "claude-sonnet-5-6")
+        || is_haiku55(m)
+}
+
+priv fn model_has_per_turn_effort(model: str) -> bool {
+    let m = canonical(model)
+    is_opus55(m) || in_family(m, "claude-opus-5-6") || m.starts_with("claude-fable-5-1")
+        || is_fable52(m) || in_family(m, "claude-sonnet-5-5") || in_family(m, "claude-sonnet-5-6")
+        || is_haiku55(m)
+}
+
+priv fn model_has_per_turn_timing(model: str) -> bool {
+    let m = canonical(model)
+    if is_haiku55(m) { return false }
+    model_has_per_turn_effort(model) || m.starts_with("claude-mythos-5-1") || m.starts_with("claude-mythos-5-2") || m.starts_with("claude-mythos-5.2")
+}
+
+/// Fills `thinking.display = "updates"` on cloaked requests for progress-display models when
+/// thinking is `adaptive` or `enabled` and the caller did not choose a display mode.
+pub fn apply_claude_cloak_thinking_display(mut d: Doc) {
+    if d.get("thinking.display").exists() { return }
+    if !model_uses_progress_display(d.get("model").text()) { return }
+    if !accepts_clear_thinking(d.view()) { return }
+    let _ = Doc.put(mut d, "thinking.display", "updates")
+}
+
+/// Sets or updates `metadata.user_id` with the account's `device_id` and `account_uuid`,
+/// the active `session_id`, and `parent_session_id` when present.
+pub fn apply_claude_cli_identity(mut d: Doc, shape: Shape) {
+    let existing = d.get("metadata.user_id").text()
+    let dev = shape.cloak.device_id.clone()
+    let acc = shape.cloak.account_uuid.clone()
+    let sid = shape.cloak.session_id.clone()
+    let parent_raw: str = ""
+    if existing != "" && is_json(existing) {
+        let j = json(existing)
+        if j.is_object() {
+            if shape.caller.native {
+                if dev == "" {
+                    let cur_dev = j.member("device_id").text()
+                    if cur_dev.len() == 64 && std.enc.is_lower_hex(cur_dev) { dev = cur_dev }
+                }
+                if sid == "" {
+                    let cur_sid = j.member("session_id").text()
+                    if is_uuid(cur_sid) { sid = cur_sid }
+                }
+                if acc == "" { acc = j.member("account_uuid").text() }
+            }
+            let p = j.member("parent_session_id")
+            if p.exists() { parent_raw = text_of(p.raw) }
+        }
+    }
+    if dev == "" && acc == "" && sid == "" { return }
+    let tail: str = if parent_raw != "" { ",\"parent_session_id\":$parent_raw" } else { "" }
+    let encoded = "{\"device_id\":${quoted(dev, false)},\"account_uuid\":${quoted(acc, false)},\"session_id\":${quoted(sid, false)}$tail}"
+    let _ = Doc.put(mut d, "metadata.user_id", encoded)
+}
+
+priv fn has_timing_body(b: Json) -> bool {
+    if b.get("output_config.timing").exists() { return true }
+    if b.get("messages").is_array() {
+        for m in b.get("messages").items() { if m.get("output_config.timing").exists() { return true } }
+    }
+    false
+}
+
+priv fn has_inline_tools(b: Json) -> bool {
+    if !b.get("messages").is_array() { return false }
+    for m in b.get("messages").items() {
+        if !m.get("content").is_array() { continue }
+        for blk in m.get("content").items() {
+            if low(blk.get("type").text()) == "tool_addition" && blk.get("tool.definition").exists() { return true }
+        }
+    }
+    false
+}
+
+priv fn has_clear_at(b: Json) -> bool {
+    if !b.get("messages").is_array() { return false }
+    for m in b.get("messages").items() { if m.get("clear_at").exists() { return true } }
+    false
+}
+
+priv fn has_advanced_tool_use(b: Json) -> bool {
+    if !b.get("tools").is_array() { return false }
+    for t in b.get("tools").items() {
+        if low(t.get("type").text()).starts_with("tool_search_tool_") { return true }
+        if t.get("defer_loading").bool() || t.get("input_examples").exists() || t.get("allowed_callers").exists() { return true }
+    }
+    false
+}
+
+priv fn claude_count_tokens_betas() -> Vec<str> {
+    [CODE_BETA.clone(), OAUTH_BETA.clone(), INTERLEAVED_BETA.clone(), CONTEXT_MGMT_BETA.clone(), COUNT_BETA.clone()]
+}
+
+/// Assembles Claude Code 2.1.354's `Anthropic-Beta` baseline for Claude OAuth `/v1/messages` or `count_tokens`.
+pub fn claude_cli_betas(b: Json, requested: Vec<str>, counting: bool, headers: Vec<(str, str)>) -> Vec<str> {
+    if counting {
+        let out = claude_count_tokens_betas()
+        if requested.contains(ADVISOR_BETA) || has_advisor(b) { return with_advisor(out) }
+        return out
+    }
+    let out: Vec<str> = []
+    let side = is_side_request(b)
+    let quota_probe = is_probe(b)
+    let model = b.get("model").text()
+    let haiku55 = is_haiku55(canonical(model))
+    if !quota_probe && !haiku55 { out.push(CODE_BETA.clone()) }
+    out.push(OAUTH_BETA.clone())
+    if requested.contains(CONTEXT_1M_BETA) { out.push(CONTEXT_1M_BETA.clone()) }
+    let display_set = trim(b.get("thinking.display").text()) != ""
+    out.push(INTERLEAVED_BETA.clone())
+    if !display_set { out.push(REDACT_THINKING_BETA.clone()) }
+    out.push(CONTEXT_MGMT_BETA.clone())
+    out.push(CACHE_SCOPE_BETA.clone())
+    if !quota_probe && haiku55 { out.push(CODE_BETA.clone()) }
+    let legacy = lacks_system_turns(model)
+    let per_turn_ctrl = requested.contains(PER_TURN_CTRL_BETA) || model_has_per_turn_effort(model)
+    let per_turn_time = requested.contains(PER_TURN_TIME_BETA) || (model_has_per_turn_timing(model) && has_timing_body(b))
+    if !legacy {
+        if requested.contains(MID_CONV_SYS_BETA) { out.push(MID_CONV_SYS_BETA.clone()) }
+        if per_turn_ctrl { out.push(PER_TURN_CTRL_BETA.clone()) }
+        if per_turn_time { out.push(PER_TURN_TIME_BETA.clone()) }
+        if !is_sonnet5_only(canonical(model)) { out.push(MID_CONV_TOOLS_BETA.clone()) }
+        if requested.contains(INLINE_TOOLS_BETA) || has_inline_tools(b) { out.push(INLINE_TOOLS_BETA.clone()) }
+    } else {
+        if per_turn_ctrl { out.push(PER_TURN_CTRL_BETA.clone()) }
+        if per_turn_time { out.push(PER_TURN_TIME_BETA.clone()) }
+    }
+    if requested.contains(ADVISOR_BETA) || has_advisor(b) { out.push(ADVISOR_BETA.clone()) }
+    if (!quota_probe && !side) || requested.contains(TOOL_PROVENANCE_BETA) { out.push(TOOL_PROVENANCE_BETA.clone()) }
+    if !quota_probe || requested.contains(THINKING_COUNT_BETA) { out.push(THINKING_COUNT_BETA.clone()) }
+    if requested.contains(ADV_TOOL_USE_BETA) || has_advanced_tool_use(b) { out.push(ADV_TOOL_USE_BETA.clone()) }
+    if !legacy && (requested.contains(MID_CONV_CLEAR_BETA) || model_uses_progress_display(model) || has_clear_at(b)) {
+        out.push(MID_CONV_CLEAR_BETA.clone())
+    }
+    if takes_effort(b) { out.push(EFFORT_BETA.clone()) }
+    if requested.contains(DANGEROUS_TOOL_BETA) || b.get("safeguards").exists() { out.push(DANGEROUS_TOOL_BETA.clone()) }
+    if !side && (requested.contains(FALLBACK_BETA) || b.get("fallbacks").exists()) { out.push(FALLBACK_BETA.clone()) }
+    if requested.contains(FALLBACK_CREDIT_BETA) || b.get("fallback_credit_token").exists() || b.get("fallbacks").exists() {
+        out.push(FALLBACK_CREDIT_BETA.clone())
+    }
+    if requested.contains(STRUCTURED_OUT_BETA) { out.push(STRUCTURED_OUT_BETA.clone()) }
+    let ttype = low(b.get("thinking.type").text())
+    if requested.contains(BINDING_BETA) || b.get("thinking.block_binding").exists() || (!side && model_uses_progress_display(model) && ttype != "disabled") {
+        out.push(BINDING_BETA.clone())
+    }
+    if !side && ttype != "disabled" && (requested.contains(UPDATES_BETA) || low(b.get("thinking.display").text()) == "updates") {
+        out.push(UPDATES_BETA.clone())
+    }
+    if requested.contains(THINKING_RESUME_BETA) { out.push(THINKING_RESUME_BETA.clone()) }
+    if requested.contains(FAST_BETA) || low(b.get("speed").text()) == "fast" { out.push(FAST_BETA.clone()) }
+    if requested.contains(AFK_MODE_BETA) { out.push(AFK_MODE_BETA.clone()) }
+    if !side {
+        let sub = is_subagent(headers, b)
+        if !sub || requested.contains(HOUR_BETA) || has_hour(b) { out.push(HOUR_BETA.clone()) }
+    }
+    if requested.contains(CACHE_EVICT_BETA) || text_of(b.raw).contains("\"evict_on_complete\"") { out.push(CACHE_EVICT_BETA.clone()) }
+    if b.get("diagnostics").is_object() { out.push(CACHE_DIAG_BETA.clone()) }
+    if requested.contains(THREADS_BETA) || b.get("thread").is_object() { out.push(THREADS_BETA.clone()) }
+    unique(out)
+}
+
+/// Merges missing first-party betas into a native Claude Code request's `Anthropic-Beta` list
+/// in canonical wire order.
+pub fn merge_passthrough_first_party_betas(incoming: Vec<str>, baseline: Vec<str>, include_hour: bool) -> Vec<str> {
+    let parts = unique(incoming)
+    let order = canonical_beta_order()
+    for i in 0..baseline.len() {
+        let beta = baseline[i].clone()
+        let allowed = PASSTHROUGH_FIRST_PARTY_BETAS.contains(" $beta ") || (include_hour && beta == HOUR_BETA)
+        if !allowed || parts.contains(beta) { continue }
+        let anchor_idx = order.find_index({ x => x == beta })
+        let use_order = if anchor_idx is .Some(_) { order.clone() } else { baseline.clone() }
+        let a_idx = anchor_idx ?? i
+        let pos_at = parts.len()
+        let placed = false
+        let j = a_idx
+        while j > 0 {
+            j -= 1
+            if parts.find_index({ x => x == use_order[j] }) is .Some(pos) {
+                pos_at = pos + 1
+                placed = true
+                break
+            }
+        }
+        if !placed {
+            for k in (a_idx + 1)..use_order.len() {
+                if parts.find_index({ x => x == use_order[k] }) is .Some(pos) {
+                    pos_at = pos
+                    break
+                }
+            }
+        }
+        parts = insert_at(parts, pos_at, beta)
+    }
+    parts
+}
+
+priv fn push_header_replace(mut out: Vec<(str, str)>, name: str, value: str) {
+    out.retain({ h => !std.text.eq_ignore_ascii_case(h.0, name) })
+    out.push((name.clone(), value.clone()))
+}
+
+priv fn parse_u64_digits(s: str) -> Option<u64> {
+    if s == "" || s.len() > 9 { return .None }
+    let out: u64 = 0
+    for b in std.bytes.of_str(s) {
+        if b < '0' || b > '9' { return .None }
+        out = out * 10 + (b - '0').to_u64()
+    }
+    .Some(out)
+}
+
+priv fn parse_semver3(s: str) -> Option<(u64, u64, u64)> {
+    let parts = s.split(".")
+    if parts.len() != 3 { return .None }
+    let .Some(a) = parse_u64_digits(parts[0]) else { return .None }
+    let .Some(b) = parse_u64_digits(parts[1]) else { return .None }
+    let .Some(c) = parse_u64_digits(parts[2]) else { return .None }
+    .Some((a, b, c))
+}
+
+priv fn semver_ge(a: (u64, u64, u64), b: (u64, u64, u64)) -> bool {
+    if a.0 != b.0 { return a.0 > b.0 }
+    if a.1 != b.1 { return a.1 > b.1 }
+    a.2 >= b.2
+}
+
+priv fn plausible_claude_package_version(raw: str) -> bool {
+    match parse_semver3(trim(raw)) {
+        .Some(v) => semver_ge(v, (0, 128, 0)),
+        .None => false,
+    }
+}
+
+priv fn plausible_claude_runtime_version(raw: str) -> bool {
+    let t = trim(raw)
+    if !t.starts_with("v") { return false }
+    match parse_semver3(t[1..t.len()]) {
+        .Some(v) => semver_ge(v, (26, 12, 1)),
+        .None => false,
+    }
+}
+
+priv fn ua_patch_at_least(raw: str, min_patch: u64) -> bool {
+    let ua = trim(raw)
+    let open = ua.find("(") catch { NotFound => return false }
+    let product = trim(ua[0..open])
+    if !product.starts_with("claude-cli/") { return false }
+    let .Some(ver) = parse_semver3(product[11..product.len()]) else { return false }
+    ver.0 == 2 && ver.1 == 1 && ver.2 >= min_patch
+}
+
+priv fn plausible_claude_code_ua(raw: str) -> bool {
+    for b in std.bytes.of_str(raw) {
+        if (b < 32 && b != 9) || b == 127 { return false }
+    }
+    let ua = trim(raw)
+    let open = ua.find("(") catch { NotFound => return false }
+    if !ua.ends_with(")") { return false }
+    let prefix = ua[0..open]
+    if prefix == trim(prefix) { return false }
+    let product = trim(prefix)
+    if !product.starts_with("claude-cli/") { return false }
+    let .Some(ver) = parse_semver3(product[11..product.len()]) else { return false }
+    if ver.0 != 2 || ver.1 != 1 || ver.2 < 321 { return false }
+    let comment = ua[open + 1..ua.len() - 1].clone()
+    if comment.contains("(") || comment.contains(")") { return false }
+    let fields = comment.split(",")
+    fields.len() >= 2 && std.text.eq_ignore_ascii_case(fields[0], "external") && trim(fields[1]) != ""
+}
+
+priv fn identity_hdr(mut out: Vec<(str, str)>, client: Vec<(str, str)>, native: bool, name: str, fallback: str) {
+    let val: str = if native {
+        let inc = header(client, name)
+        if inc != "" { inc } else { fallback.clone() }
+    } else {
+        fallback.clone()
+    }
+    push_header_replace(mut out, name, val)
+}
+
+/// Builds the Claude Code CLI headers for a Claude OAuth request (both cloaked and native passthrough).
+pub fn claude_cli_headers(client: Vec<(str, str)>, b: Json, lifted: Vec<str>, who: Account, shape: Shape) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let ours = is_anthropic(who.base_url)
+    let native = shape.caller.native
+    let helper = shape.caller.helper
+    if trim(who.token) != "" {
+        out.push(("Authorization", "Bearer ${who.token}"))
+    }
+    out.push(("Content-Type", "application/json"))
+    identity_hdr(mut out, client, native, "Anthropic-Version", "2023-06-01")
+    identity_hdr(mut out, client, native, "Anthropic-Dangerous-Direct-Browser-Access", "true")
+    identity_hdr(mut out, client, native, "X-App", "cli")
+    identity_hdr(mut out, client, native, "X-Stainless-Retry-Count", "0")
+    identity_hdr(mut out, client, native, "X-Stainless-Runtime", "node")
+    identity_hdr(mut out, client, native, "X-Stainless-Lang", "js")
+    if native && header(client, "X-Stainless-Async") == "async" {
+        push_header_replace(mut out, "X-Stainless-Async", "async")
+    }
+    if !shape.counting {
+        identity_hdr(mut out, client, native, "X-Stainless-Timeout", "600")
+    } else if native {
+        let t = header(client, "X-Stainless-Timeout")
+        if t != "" { push_header_replace(mut out, "X-Stainless-Timeout", t) }
+    }
+    let sid = shape.cloak.session_id.clone()
+    if sid != "" {
+        push_header_replace(mut out, "X-Claude-Code-Session-Id", sid)
+    } else if native {
+        let inc_sid = header(client, "X-Claude-Code-Session-Id")
+        if inc_sid != "" { push_header_replace(mut out, "X-Claude-Code-Session-Id", inc_sid) }
+    }
+    for name in ["X-Claude-Code-Agent-Id", "X-Claude-Code-Parent-Agent-Id", "X-Claude-Remote-Container-Id", "X-Claude-Remote-Session-Id", "X-Client-App", "X-Anthropic-Additional-Protection"] {
+        let v = header(client, name)
+        if v != "" { push_header_replace(mut out, name, v) }
+    }
+    if native {
+        for name in ["X-Claude-1P-Request-Class", "X-Claude-Code-Request-Class", "X-Claude-Code-Prompt-Id", "X-Claude-Code-Sandy-Plover", "X-Claude-Code-Agent-Type", "X-Claude-Code-Prev-Tool-Durations", "X-Claude-Code-Compaction", "X-Claude-Code-Context-Compacted"] {
+            let v = header(client, name)
+            if v != "" { push_header_replace(mut out, name, v) }
+        }
+    }
+    if ours && !shape.counting && !helper && !is_side_request(b) {
+        if !is_subagent(client, b) {
+            let allow_1p = !native || ua_patch_at_least(header(client, "User-Agent"), 345)
+            if allow_1p && header(out, "X-Claude-1P-Request-Class") == "" { push_header_replace(mut out, "X-Claude-1P-Request-Class", "main") }
+            if header(out, "X-Claude-Code-Request-Class") == "" { push_header_replace(mut out, "X-Claude-Code-Request-Class", "main") }
+        }
+        let pid = extract_billing_prompt_id(b)
+        if pid != "" {
+            push_header_replace(mut out, "X-Claude-Code-Prompt-Id", pid)
+        } else if header(out, "X-Claude-Code-Prompt-Id") == "" && shape.cloak.prompt_id != "" {
+            push_header_replace(mut out, "X-Claude-Code-Prompt-Id", shape.cloak.prompt_id)
+        }
+        if header(out, "X-Claude-Code-Sandy-Plover") == "" {
+            push_header_replace(mut out, "X-Claude-Code-Sandy-Plover", "[]")
+        }
+    }
+    let inc_req_id = header(client, "x-client-request-id")
+    if ours || (helper && inc_req_id != "") {
+        let req_id: str = if native && inc_req_id != "" { inc_req_id } else if shape.cloak.request_id != "" { shape.cloak.request_id.clone() } else { inc_req_id }
+        if req_id != "" { push_header_replace(mut out, "x-client-request-id", req_id) }
+    }
+    push_header_replace(mut out, "Connection", "keep-alive")
+    let quiet = !ours && shape.stream && !helper
+    let accept: str = if quiet { "text/event-stream" } else { "application/json" }
+    let packed: str = if quiet { "identity" } else { "gzip, deflate, br, zstd" }
+    if helper {
+        identity_hdr(mut out, client, native, "Accept", "application/json")
+        identity_hdr(mut out, client, native, "Accept-Encoding", "gzip, deflate, br, zstd")
+    } else {
+        push_header_replace(mut out, "Accept", accept)
+        push_header_replace(mut out, "Accept-Encoding", packed)
+    }
+    let client_ua = header(client, "User-Agent")
+    if native && plausible_claude_code_ua(client_ua) {
+        let pkg = header(client, "X-Stainless-Package-Version")
+        let rt = header(client, "X-Stainless-Runtime-Version")
+        let os = header(client, "X-Stainless-OS")
+        let arch = header(client, "X-Stainless-Arch")
+        push_header_replace(mut out, "User-Agent", client_ua)
+        push_header_replace(mut out, "X-Stainless-Package-Version", if plausible_claude_package_version(pkg) { pkg } else { "0.128.0" })
+        push_header_replace(mut out, "X-Stainless-Runtime-Version", if plausible_claude_runtime_version(rt) { rt } else { "v26.12.1" })
+        push_header_replace(mut out, "X-Stainless-OS", if os != "" { os } else { "MacOS" })
+        push_header_replace(mut out, "X-Stainless-Arch", if arch != "" { arch } else { "arm64" })
+    } else {
+        push_header_replace(mut out, "User-Agent", CLAUDE_CODE_USER_AGENT)
+        push_header_replace(mut out, "X-Stainless-Package-Version", "0.128.0")
+        push_header_replace(mut out, "X-Stainless-Runtime-Version", "v26.12.1")
+        push_header_replace(mut out, "X-Stainless-OS", "MacOS")
+        push_header_replace(mut out, "X-Stainless-Arch", "arm64")
+    }
+    let betas = claude_betas(client, b, lifted, true, shape, true)
+    if betas != "" { push_header_replace(mut out, "anthropic-beta", betas) }
+    out
+}
+
+/// Extracts `message.id` from a Claude SSE response body (or `id` from a JSON message body).
+pub fn claude_answer_message_id(body: [u8]) -> str {
+    if is_json(body) {
+        let id = trim(json(body).get("id").text())
+        if id != "" { return id }
+    }
+    let lines = Lines.new()
+    let all = lines.feed(body)
+    if lines.rest() is .Some(l) { all.push(l) }
+    for l in all {
+        let t = bare(l.view_of())
+        if !begins(t, "data:") { continue }
+        let p = bare(t[5..])
+        if p.len() == 0 || p[0] != '{' || !is_json(p) { continue }
+        let e = json(p)
+        if e.get("type").is("message_start") {
+            let id = trim(e.get("message.id").text())
+            if id != "" { return id }
+        }
+    }
+    ""
+}
+
+/// Restores aliased MCP tool names in a complete Claude JSON response body.
+pub fn claude_restore_response(body: [u8], aliases: Vec<(str, str)>) -> Vec<u8> {
+    if aliases.len() == 0 || !is_json(body) { return body.to_vec() }
+    let map: Map<str, str> = Map.new()
+    for p in aliases { map.insert(p.0.clone(), p.1.clone()) }
+    let d = doc(body)
+    let content = d.get("content")
+    if !content.is_array() { return body.to_vec() }
+    let edits: Vec<(str, str)> = []
+    let items = content.items()
+    for i in 0..items.len() {
+        let part = items[i]
+        let kind = part.get("type").text()
+        if kind == "tool_use" {
+            let name = part.get("name").text()
+            if map.lookup(name) is .Some(orig) { edits.push(("content.$i.name", orig)) }
+        } else if kind == "tool_reference" {
+            let name = part.get("tool_name").text()
+            if map.lookup(name) is .Some(orig) { edits.push(("content.$i.tool_name", orig)) }
+        } else if kind == "tool_result" {
+            let nested = part.get("content")
+            if nested.is_array() {
+                let nitems = nested.items()
+                for j in 0..nitems.len() {
+                    if nitems[j].get("type").is("tool_reference") {
+                        let name = nitems[j].get("tool_name").text()
+                        if map.lookup(name) is .Some(orig) { edits.push(("content.$i.content.$j.tool_name", orig)) }
+                    }
+                }
+            }
+        } else if kind == "tool_search_tool_result" {
+            let refs = part.get("content.tool_references")
+            if refs.is_array() {
+                let ritems = refs.items()
+                for j in 0..ritems.len() {
+                    if ritems[j].get("type").is("tool_reference") {
+                        let name = ritems[j].get("tool_name").text()
+                        if map.lookup(name) is .Some(orig) { edits.push(("content.$i.content.tool_references.$j.tool_name", orig)) }
+                    }
+                }
+            }
+        }
+    }
+    if edits.len() == 0 { return body.to_vec() }
+    Doc.put_each(mut d, edits)
+    std.bytes.Bytes.into_vec(Doc.take(move d))
+}
+
+priv fn restore_sse_line(line: [u8], map: Map<str, str>, mut out: std.bytes.Bytes) {
+    let trimmed = bare(line)
+    let has_data = begins(trimmed, "data:")
+    let payload: [u8] = if has_data { bare(trimmed[5..]) } else { trimmed }
+    if payload.len() == 0 || payload[0] != '{' || !is_json(payload) {
+        out.push_bytes(line)
+        return
+    }
+    let b = json(payload)
+    let cb = b.get("content_block")
+    if !cb.is_object() {
+        out.push_bytes(line)
+        return
+    }
+    let kind = cb.get("type").text()
+    let edits: Vec<(str, str)> = []
+    if kind == "tool_use" {
+        let name = cb.get("name").text()
+        if map.lookup(name) is .Some(orig) { edits.push(("content_block.name", orig)) }
+    } else if kind == "tool_reference" {
+        let name = cb.get("tool_name").text()
+        if map.lookup(name) is .Some(orig) { edits.push(("content_block.tool_name", orig)) }
+    } else if kind == "tool_search_tool_result" {
+        let refs = cb.get("content.tool_references")
+        if refs.is_array() {
+            let ritems = refs.items()
+            for j in 0..ritems.len() {
+                if ritems[j].get("type").is("tool_reference") {
+                    let name = ritems[j].get("tool_name").text()
+                    if map.lookup(name) is .Some(orig) { edits.push(("content_block.content.tool_references.$j.tool_name", orig)) }
+                }
+            }
+        }
+    }
+    if edits.len() == 0 {
+        out.push_bytes(line)
+        return
+    }
+    let d = doc(payload)
+    Doc.put_each(mut d, edits)
+    if has_data { out.push_str("data: ") }
+    out.push_bytes(d.bytes())
+}
+
+/// Line-buffered SSE transformer that restores aliased MCP tool names before downstream stream decoders.
+pub struct ToolRestorer {
+    priv lines: Lines
+    priv map: Map<str, str>
+}
+
+pub fn ToolRestorer.new(aliases: Vec<(str, str)>) -> ToolRestorer {
+    let map: Map<str, str> = Map.new()
+    for p in aliases { map.insert(p.0.clone(), p.1.clone()) }
+    ToolRestorer { lines: Lines.new(), map }
+}
+
+pub fn ToolRestorer.active(r: ToolRestorer) -> bool { r.map.len() > 0 }
+
+pub fn ToolRestorer.feed(mut r: ToolRestorer, chunk: [u8], mut out: std.bytes.Bytes) {
+    if r.map.len() == 0 { out.push_bytes(chunk); return }
+    for line in r.lines.feed(chunk) {
+        restore_sse_line(line.view_of(), r.map, mut out)
+        out.push_byte('\n')
+    }
+}
+
+pub fn ToolRestorer.finish(mut r: ToolRestorer, mut out: std.bytes.Bytes) {
+    if r.map.len() == 0 { return }
+    if r.lines.rest() is .Some(line) {
+        restore_sse_line(line.view_of(), r.map, mut out)
+    }
+}
+
+// BIP-39 HMAC-SHA256 MCP tool aliasing for cloaked Claude OAuth requests.
+
+priv fn mcp_alias_digest(secret: str, purpose: str, original: str) -> [u8; 32] {
+    let msg = std.bytes.Bytes.with_capacity(28 + purpose.len() + original.len())
+    msg.push_str("cpa-claude-mcp-alias-v2\0")
+    msg.push_str(purpose)
+    msg.push_byte(0)
+    msg.push_str(original)
+    std.crypto.hmac_sha256(std.bytes.of_str(secret), msg.view_of())
+}
+
+priv fn be16(d: [u8; 32], at: u64) -> u64 { (d[at].to_u64() << 8) | d[at + 1].to_u64() }
+
+/// Whether `name` already follows Claude Code's `mcp__<server>__<tool>` convention.
+pub fn is_claude_mcp_tool_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 64 || !name.starts_with("mcp__") { return false }
+    let rest = name[5..name.len()].clone()
+    let sep = rest.find("__") catch { NotFound => return false }
+    if sep == 0 || sep + 2 >= rest.len() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+priv fn mcp_semantic_suffix(original: str, max_len: u64) -> str {
+    let out: str = ""
+    let pending_sep = false
+    for c in original.chars() {
+        let valid = c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '_' || c == '-')
+        if !valid {
+            pending_sep = out.len() > 0
+            continue
+        }
+        if pending_sep && out.len() + 1 < max_len { out.push("_") }
+        pending_sep = false
+        if out.len() >= max_len { break }
+        out.push_byte(c.to_u8())
+    }
+    let from: u64 = 0
+    let to = out.len()
+    while from < to && (out.byte(from) == '_' || out.byte(from) == '-') { from += 1 }
+    while to > from && (out.byte(to - 1) == '_' || out.byte(to - 1) == '-') { to -= 1 }
+    if from >= to { "tool" } else { out[from..to].clone() }
+}
+
+priv fn allocate_mcp_alias(secret: str, original: str, words: Vec<str>, mut reserved: Set<str>) -> Option<str> {
+    let total = words.len()
+    if total == 0 { return .None }
+    let sd = mcp_alias_digest(secret, "server", "")
+    let server = "${words[be16(sd, 0) % total]}_${words[be16(sd, 2) % total]}"
+    let td = mcp_alias_digest(secret, "tool", original)
+    let base = be16(td, 0) % total
+    for attempt in 0..total {
+        let prefix = "mcp__${server}__${words[(base + attempt) % total]}_"
+        let max_sem: u64 = if prefix.len() < 64 { 64 - prefix.len() } else { 1 }
+        let alias = "$prefix${mcp_semantic_suffix(original, max_sem)}"
+        if !reserved.contains(alias) {
+            let _ = reserved.insert(alias.clone())
+            return .Some(alias)
+        }
+    }
+    .None
+}
+
+priv fn tool_change_name_path(part: Json) -> str {
+    let tt = part.get("tool.type").text()
+    if tt == "tool_reference" { return "tool.name" }
+    if tt == "tool_definition" && part.get("type").is("tool_addition") && !is_server_tool(part.get("tool.definition.type").text()) {
+        return "tool.definition.name"
+    }
+    ""
+}
+
+/// Aliases declared non-MCP tools to Claude Code's `mcp__<w1>_<w2>__<w3>_<semantic>` convention
+/// across `tools[]`, `tool_choice`, and `messages`, returning `(alias, original)` pairs.
+pub fn remap_claude_oauth_tools(mut d: Doc, alias_secret: str) -> Vec<(str, str)> {
+    let tools = d.get("tools")
+    let messages = d.get("messages")
+    let has_tools = tools.is_array() && tools.count() > 0
+    let has_msgs = messages.is_array() && messages.count() > 0
+    if !has_tools && !has_msgs { return [] }
+
+    let secret: str = if trim(alias_secret) == "" { "cpa-claude-mcp-default-caller" } else { alias_secret.clone() }
+    let reserved: Set<str> = Set.new()
+    for b in ["web_search", "code_execution", "text_editor", "computer"] { let _ = reserved.insert(b.clone()) }
+    let protected: Set<str> = Set.new()
+    let forward: Map<str, str> = Map.new()
+    let reverse: Map<str, str> = Map.new()
+
+    // Reserve inline server & MCP names first.
+    if has_msgs {
+        for msg in messages.items() {
+            if !msg.get("content").is_array() { continue }
+            for part in msg.get("content").items() {
+                if !part.get("type").is("tool_addition") || !part.get("tool.type").is("tool_definition") { continue }
+                let def = part.get("tool.definition")
+                let name = def.get("name").text()
+                if name != "" && (is_server_tool(def.get("type").text()) || is_claude_mcp_tool_name(name)) {
+                    let _ = reserved.insert(name)
+                }
+            }
+        }
+    }
+    let words: Vec<str> = []
+    if has_tools {
+        for tool in tools.items() {
+            let name = tool.get("name").text()
+            if name != "" { let _ = reserved.insert(name.clone()) }
+            if is_server_tool(tool.get("type").text()) && name != "" { let _ = protected.insert(name) }
+        }
+        for tool in tools.items() {
+            if is_server_tool(tool.get("type").text()) { continue }
+            let name = tool.get("name").text()
+            if name == "" || is_claude_mcp_tool_name(name) || forward.contains(name) { continue }
+            if words.len() == 0 { words = BIP39_WORDS.split(" ") }
+            if allocate_mcp_alias(secret, name, words, mut reserved) is .Some(alias) {
+                forward.insert(name.clone(), alias.clone())
+                if !reverse.contains(alias) { reverse.insert(alias, name) }
+            }
+        }
+    }
+    if has_msgs {
+        for msg in messages.items() {
+            if !msg.get("content").is_array() { continue }
+            for part in msg.get("content").items() {
+                if !part.get("type").is("tool_addition") || !part.get("tool.type").is("tool_definition") { continue }
+                let def = part.get("tool.definition")
+                if !def.is_object() || is_server_tool(def.get("type").text()) { continue }
+                let name = def.get("name").text()
+                if name == "" || protected.contains(name) || is_claude_mcp_tool_name(name) || forward.contains(name) { continue }
+                let _ = reserved.insert(name.clone())
+                if words.len() == 0 { words = BIP39_WORDS.split(" ") }
+                if allocate_mcp_alias(secret, name, words, mut reserved) is .Some(alias) {
+                    forward.insert(name.clone(), alias.clone())
+                    if !reverse.contains(alias) { reverse.insert(alias, name) }
+                }
+            }
+        }
+    }
+
+    // Rewrite tools[] (also dropping non-server "type" like "custom").
+    let tools_changed = false
+    if has_tools {
+        let rebuilt: Vec<str> = []
+        for tool in tools.items() {
+            let tt = tool.get("type").text()
+            if is_server_tool(tt) { rebuilt.push(text_of(tool.raw)); continue }
+            let name = tool.get("name").text()
+            let has_type = trim(tt) != ""
+            let mapped: Option<str> = if !protected.contains(name) && !is_claude_mcp_tool_name(name) { forward.lookup(name) } else { .None }
+            if has_type || mapped is .Some(_) {
+                tools_changed = true
+                let td = doc(tool.raw)
+                if has_type { let _ = td.delete("type") }
+                if mapped is .Some(alias) { let _ = td.put("name", alias) }
+                rebuilt.push(td.str())
+            } else {
+                rebuilt.push(text_of(tool.raw))
+            }
+        }
+        if tools_changed { let _ = Doc.put_raw(mut d, "tools", joined(rebuilt)) }
+    }
+
+    // Rewrite tool_choice.name.
+    let edits: Vec<(str, str)> = []
+    if d.get("tool_choice.type").is("tool") {
+        let tc = d.get("tool_choice.name").text()
+        if !protected.contains(tc) && !is_claude_mcp_tool_name(tc) {
+            if forward.lookup(tc) is .Some(alias) { edits.push(("tool_choice.name", alias)) }
+        }
+    }
+
+    // Rewrite message tool references.
+    if d.get("messages").is_array() {
+        let turns = d.get("messages").items()
+        for i in 0..turns.len() {
+            let content = turns[i].get("content")
+            if !content.is_array() { continue }
+            let parts = content.items()
+            for j in 0..parts.len() {
+                let part = parts[j]
+                let kind = part.get("type").text()
+                if kind == "tool_use" {
+                    let name = part.get("name").text()
+                    if !protected.contains(name) && !is_claude_mcp_tool_name(name) {
+                        if forward.lookup(name) is .Some(alias) { edits.push(("messages.$i.content.$j.name", alias)) }
+                    }
+                } else if kind == "tool_reference" {
+                    let name = part.get("tool_name").text()
+                    if !protected.contains(name) && !is_claude_mcp_tool_name(name) {
+                        if forward.lookup(name) is .Some(alias) { edits.push(("messages.$i.content.$j.tool_name", alias)) }
+                    }
+                } else if kind == "tool_result" {
+                    let nested = part.get("content")
+                    if nested.is_array() {
+                        let nitems = nested.items()
+                        for k in 0..nitems.len() {
+                            if nitems[k].get("type").is("tool_reference") {
+                                let name = nitems[k].get("tool_name").text()
+                                if !protected.contains(name) && !is_claude_mcp_tool_name(name) {
+                                    if forward.lookup(name) is .Some(alias) { edits.push(("messages.$i.content.$j.content.$k.tool_name", alias)) }
+                                }
+                            }
+                        }
+                    }
+                } else if kind == "tool_search_tool_result" {
+                    let refs = part.get("content.tool_references")
+                    if refs.is_array() {
+                        let ritems = refs.items()
+                        for k in 0..ritems.len() {
+                            if ritems[k].get("type").is("tool_reference") {
+                                let name = ritems[k].get("tool_name").text()
+                                if !protected.contains(name) && !is_claude_mcp_tool_name(name) {
+                                    if forward.lookup(name) is .Some(alias) { edits.push(("messages.$i.content.$j.content.tool_references.$k.tool_name", alias)) }
+                                }
+                            }
+                        }
+                    }
+                } else if kind == "tool_addition" || kind == "tool_removal" {
+                    let np = tool_change_name_path(part)
+                    if np != "" {
+                        let name = part.get(np).text()
+                        if !protected.contains(name) && !is_claude_mcp_tool_name(name) {
+                            if forward.lookup(name) is .Some(alias) { edits.push(("messages.$i.content.$j.$np", alias)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if edits.len() > 0 { Doc.put_each(mut d, edits) }
+
+    let out: Vec<(str, str)> = []
+    for k in reverse.keys_view() {
+        if reverse.lookup(k) is .Some(v) { out.push((k.clone(), v)) }
+    }
+    out
+}

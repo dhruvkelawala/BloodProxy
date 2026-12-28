@@ -16,99 +16,12 @@ from world import *
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SANDBOX, GO = ROOT / "build/go/nonet.sb", ROOT / "build/go/go-proxy"
 
-# Differences meant to stay. Most are Go passing one client off as another, which this proxy doesn't do.
-OWN_CLAUDE = "Go rewrites Claude Code's own headers to a version it picked, or invents them; ours pass through as the client sent them"
+# Differences meant to stay. Codex and Google stay undisguised; Claude OAuth disguises as Claude Code.
 OWN_CODEX = "Go calls every client codex-tui; ours keeps the client's own name, or says blood-proxy when it gave none"
 OWN_GOOGLE = "Go passes for Google's desktop app: its user agent, labels, ids and field names; ours says blood-proxy"
-CLAUDE_HEADERS = ("x-claude-1p-request-class", "x-claude-code-prompt-id", "x-claude-code-request-class", "x-claude-code-sandy-plover", "x-stainless-package-version", "x-stainless-runtime-version")
-
-
-# On a real Claude login Go goes further: it signs Claude Code's billing line itself, gives the account a device id,
-# and sends every other client's request as if Claude Code had made it. The owner decided on 25 December 2026 that this
-# proxy doesn't, and that a live trial shows whether Claude minds. Each rule below knows the exact disguise, so
-# that something lost from the client's own request still counts as a difference.
-DISGUISE = "Go disguises requests on Claude logins as Claude Code's own; ours go out as the client made them"
-BILLING, IDENTITY, SENT = "x-anthropic-billing-header: ", "You are Claude Code, Anthropic's official CLI for Claude.", "claude-code-20250219"
-GO_BETAS = {"tool-provenance-2026-10-26", "mid-conversation-system-clear-at-2026-08-21", "thinking-binding-controls-2026-08-01", "cache-diagnosis-2026-04-07"}
-OUR_BETAS = {"oauth-2025-04-20", "extended-cache-ttl-2025-04-11"}
-GO_HEADERS = {"anthropic-dangerous-direct-browser-access": "true", "x-app": "cli", "x-claude-code-session-id": "<uuid>", "x-client-request-id": "<uuid>", "x-stainless-arch": "arm64", "x-stainless-lang": "js",
-              "x-stainless-os": "MacOS", "x-stainless-retry-count": "0", "x-stainless-runtime": "node", "x-stainless-timeout": "600"}
 
 
 def said(blocks): return [b.get("text", "") for b in blocks if isinstance(b, dict)] if isinstance(blocks, list) else []
-
-
-def identity(text):
-    """Claude Code's `metadata.user_id` as values, or nothing."""
-    try: d = json.loads(text)
-    except (TypeError, ValueError): return {}
-    return d if isinstance(d, dict) and set(d) == {"device_id", "account_uuid", "session_id"} else {}
-
-
-def undated(blocks): return [b for b in blocks if not (isinstance(b, dict) and b.get("text", "").startswith("<system-reminder>") and "# currentDate" in b.get("text", ""))] if isinstance(blocks, list) else blocks
-
-
-def disguised(at, go, other):
-    if at.startswith("left.files.claude"): return other == "(absent)" and ((at.endswith(".claude_device_ids") and go == ["<hex>"]) or (at.endswith(".disabled") and go is False))
-    if not at.startswith("provider."): return False
-    where, _, name = at.rpartition(".headers.")
-    if where:
-        if name == "anthropic-beta":
-            a, b = str(go).split(","), str(other).split(",")
-            if [x for x in a if x in b] != b: return False
-            return set(a) - set(b) <= GO_BETAS if SENT in b else SENT in a and set(b) == OUR_BETAS
-        if name == "user-agent": return str(go).startswith("claude-cli/") and str(other).startswith(("blood-proxy/", "codex_cli_rs/"))
-        if name == "accept": return (go, other) == ("application/json", "text/event-stream")
-        return other == "(absent)" and GO_HEADERS.get(name) == go
-    field = at.partition(".body.")[2]
-    if field == "diagnostics": return other == "(absent)" and isinstance(go, dict) and set(go) == {"previous_message_id"}
-    if field == "context_management": return other == "(absent)" and go == {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}
-    if field == "metadata": return other == "(absent)" and isinstance(go, dict) and set(go) == {"user_id"} and bool(identity(go["user_id"]))
-    if field == "metadata.user_id":
-        a, b = identity(go), identity(other)
-        return bool(a and b) and b["account_uuid"] == "" and {**a, "account_uuid": ""} == b
-    if field == "system[0].text":
-        own = re.fullmatch(re.escape(BILLING) + r"(cc_version=\S+; cc_entrypoint=\S+; )cch=0+;", str(other))
-        return bool(own) and str(go).startswith(BILLING + own.group(1) + "cch=")
-    if field == "system":
-        if isinstance(other, list) and other and said(other)[0].startswith(BILLING): return go == other[1:]   # Go leaves the line out when it only counts tokens
-        return len(said(go)) == 2 and said(go)[0].startswith(BILLING) and said(go)[1] == IDENTITY and not any(t.startswith(BILLING) or t == IDENTITY for t in said(other))
-    if field == "messages":   # a date up front, and the client's own instructions moved from `system` to a message
-        if not isinstance(go, list) or not isinstance(other, list): return False
-        return [{**m, "content": undated(m.get("content"))} for m in go if m.get("role") != "system"] == other and len(go) - len(other) <= 1
-    if re.fullmatch(r"messages\[0\]\.content", field): return go != other and undated(go) == other
-    if re.fullmatch(r"tools\[\d+\]\.name", field): return str(go) == "mcp__<two words>__<word>_" + str(other)
-    return False
-
-
-def lost_words(go, other):
-    """The client's instructions that Go moved from `system` into a message, wherever ours no longer has them. The
-    rules above look at one field at a time, so without this they would excuse a prompt that got lost."""
-    for i, a in go.get("provider", {}).items():
-        b = other.get("provider", {}).get(i)
-        if not isinstance(a, dict) or not isinstance(b, dict) or not isinstance(a.get("body"), dict) or not isinstance(b.get("body"), dict): continue
-        kept = [t for m in b["body"].get("messages") or [] if isinstance(m, dict) and m.get("role") == "system" for t in said(m.get("content")) or [m.get("content")]]
-        kept += said(b["body"].get("system")) + ([b["body"]["system"]] if isinstance(b["body"].get("system"), str) else [])
-        # What Claude Code itself says about itself is no disguise.
-        if str(b.get("headers", {}).get("user-agent", "")).startswith("claude-cli/"):
-            for t in said(a["body"].get("system")):
-                if not t.startswith(BILLING) and t not in kept: yield f"provider.{i}.body.system (the client's own words)", t, kept or "(absent)"
-        for m in a["body"].get("messages") or []:
-            if isinstance(m, dict) and m.get("role") == "system":
-                for t in said(m.get("content")) or [m.get("content")]:
-                    if t not in kept: yield f"provider.{i}.body.system (the client's own words)", t, kept or "(absent)"
-
-
-def lost_marks(go, other):
-    """What Claude Code said of itself, wherever ours no longer has it. Go makes the same things up for every other
-    client, so the rules above excuse their absence, but a request that calls itself Claude Code brought its own."""
-    for i, a in go.get("provider", {}).items():
-        b = other.get("provider", {}).get(i)
-        if not isinstance(a, dict) or not isinstance(b, dict) or not str(b.get("headers", {}).get("user-agent", "")).startswith("claude-cli/"): continue
-        for name in GO_HEADERS:
-            if name in a.get("headers", {}) and name not in b["headers"]: yield f"provider.{i}.headers.{name} (the client's own)", a["headers"][name], "(absent)"
-        x, y = a.get("body"), b.get("body")
-        if isinstance(x, dict) and isinstance(y, dict) and "metadata" in x and "metadata" not in y: yield f"provider.{i}.body.metadata (the client's own)", x["metadata"], "(absent)"
 
 
 def torn(go, other):
@@ -145,7 +58,6 @@ def reachable_menu(at, go, other):
 
 def meant(at, go, other):
     """Why a difference is meant to be there, or "" when it isn't. It looks at the values, not only the field."""
-    if at.startswith("provider.") and at.rpartition(".headers.")[2] in CLAUDE_HEADERS: return OWN_CLAUDE
     if at.endswith(".headers.user-agent") and at.startswith("provider."):
         if str(go).startswith("codex-tui/"): return OWN_CODEX
         if str(go).startswith("antigravity/"): return OWN_GOOGLE
@@ -162,7 +74,7 @@ def meant(at, go, other):
     if at.startswith("client.") and at.endswith(".body") and torn(go, other): return "Go passes on half an event when Claude's connection breaks, and a client that reads JSON trips over it"
     if at.startswith("client.") and at.endswith(".siwc_bind_supported") and go is True and other is False: return "a second Codex sign-in can't be added here, so the dashboard doesn't offer it"
     if reachable_menu(at, go, other): return "#11, the owner: leave models out of a list whose clients can't use them"
-    return DISGUISE if disguised(at, go, other) else ""
+    return ""
 
 
 SESSION = "11111111-2222-4333-8444-555555555555"
@@ -328,6 +240,158 @@ def header_bytes_and_json_signature(p):
 def claude_code_stream(p): return [p.call("POST", "/v1/messages?beta=true", message(), claude_code())]
 @scene()
 def claude_code_whole(p): return [p.call("POST", "/v1/messages?beta=true", message(stream=False), claude_code())]
+@scene()
+def claude_code_parent_session(p):
+    parent = "77777777-2222-4333-8444-555555555555"
+    body = message(stream=False, metadata={"user_id": json.dumps({"device_id": DEVICE, "account_uuid": "", "session_id": SESSION, "parent_session_id": parent, "custom": "drop"})})
+    return [p.call("POST", "/v1/messages?beta=true", body, claude_code())]
+@scene()
+def claude_code_subagent_interleave(p):
+    more = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"}, {"role": "user", "content": "more"}]
+    return [
+        p.call("POST", "/v1/messages?beta=true", message(stream=False), claude_code()),
+        p.call("POST", "/v1/messages?beta=true", message(text="sub task", stream=False), claude_code(**{"x-claude-code-agent-id": "agent-1"})),
+        p.call("POST", "/v1/messages?beta=true", message(stream=False, messages=more), claude_code()),
+    ]
+@scene()
+def claude_code_sdk_entrypoint(p):
+    body = message(stream=False)
+    body["system"][0]["text"] = "x-anthropic-billing-header: cc_version=2.1.354.abc; cc_entrypoint=sdk-cli; cch=00000;"
+    return [p.call("POST", "/v1/messages?beta=true", body, claude_code())]
+@scene()
+def claude_code_no_billing(p):
+    out = []
+    for sys_val in ("You are Claude Code, Anthropic's official CLI for Claude.", [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude.", "cache_control": {"type": "ephemeral"}}], [], None):
+        body = message(stream=False, system=sys_val)
+        if sys_val is None: body.pop("system")
+        out.append(p.call("POST", "/v1/messages?beta=true", body, claude_code()))
+    return out
+@scene()
+def claude_code_non_native_ua(p):
+    return [
+        p.call("POST", "/v1/messages?beta=true", message(stream=False), claude_code(**{"user-agent": "claude-cli/2.1.354 (external, sdk-py)"})),
+        p.call("POST", "/v1/messages?beta=true", message(stream=False), claude_code(**{"user-agent": "claude-cli/2.1.354 (external, remote)"})),
+        p.call("POST", "/v1/messages?beta=true", message(stream=False), claude_code(**{"user-agent": "claude-cli/2.1.300 (external, cli)"})),
+    ]
+@scene(lead="sk-ant-api03-", logins=(("claude-a", "claude"),))
+def claude_login_api_token(p):
+    return [p.call("POST", "/v1/messages", {"model": "claude-opus-5-6", "max_tokens": 50, "messages": [{"role": "user", "content": "hello"}]}, {**KEY, "user-agent": "pi/1.7.0", "anthropic-version": "2023-06-01"})]
+@scene()
+def claude_code_side_no_billing(p):
+    probe = {"model": "claude-opus-5-6", "max_tokens": 1, "messages": [{"role": "user", "content": "quota"}], "metadata": {"user_id": json.dumps({"device_id": DEVICE, "account_uuid": "", "session_id": SESSION})}}
+    title = {"model": "claude-haiku-4-5-20251001", "max_tokens": 1024, "messages": [{"role": "user", "content": "<session>\nfix bug\n</session>"}], "metadata": probe["metadata"],
+             "system": [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}, {"type": "text", "text": "Return a short title"}],
+             "output_config": {"format": {"type": "json_schema", "schema": {"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]}}}}
+    pi_probe = {"model": "claude-opus-5-6", "max_tokens": 1, "messages": [{"role": "user", "content": "test"}]}
+    return [
+        p.call("POST", "/v1/messages?beta=true", probe, claude_code()),
+        p.call("POST", "/v1/messages?beta=true", title, claude_code()),
+        p.call("POST", "/v1/messages", pi_probe, {**KEY, "user-agent": "pi/1.7.0", "anthropic-version": "2023-06-01"}),
+    ]
+@scene()
+def claude_code_missing_code_beta(p):
+    return [
+        p.call("POST", "/v1/messages?beta=true", message(stream=False), claude_code(**{"anthropic-beta": "interleaved-thinking-2025-05-14"})),
+        p.call("POST", "/v1/messages?beta=true", message(stream=False), claude_code(**{"anthropic-beta": ""})),
+    ]
+@scene()
+def claude_code_h45_helpers(p):
+    core = "oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05"
+    uid = {"user_id": json.dumps({"device_id": DEVICE, "account_uuid": "", "session_id": SESSION}, separators=(",", ":"))}
+    h_base = lambda beta: claude_code(**{
+        "accept": "application/json", "accept-encoding": "gzip, deflate, br, zstd",
+        "anthropic-dangerous-direct-browser-access": "true",
+        "x-stainless-lang": "js", "x-stainless-runtime": "node", "x-stainless-retry-count": "0",
+        "x-stainless-timeout": "600", "x-stainless-package-version": "0.128.0",
+        "x-stainless-runtime-version": "v26.12.1", "x-stainless-os": "MacOS", "x-stainless-arch": "arm64",
+        "anthropic-beta": beta,
+    })
+    minimal = {"model": "claude-haiku-4-5-20251001", "max_tokens": 1, "messages": [{"role": "user", "content": "quota"}], "metadata": uid}
+    title280 = {"model": "claude-haiku-4-5-20251001", "max_tokens": 80, "messages": [{"role": "user", "content": "title"}], "metadata": uid, "output_config": {"format": {"type": "json_schema", "schema": {"type": "object"}}}}
+    return [
+        p.call("POST", "/v1/messages?beta=true", minimal, h_base(core)),
+        p.call("POST", "/v1/messages?beta=true", title280, h_base(core + ",structured-outputs-2025-12-15,server-side-fallback-2026-06-01,fallback-credit-2026-06-01,cache-diagnosis-2026-04-07")),
+    ]
+@scene()
+def claude_code_h55_helpers(p):
+    uid = {"user_id": json.dumps({"device_id": DEVICE, "account_uuid": "", "session_id": SESSION}, separators=(",", ":"))}
+    h55 = lambda beta, ua="claude-cli/2.1.345 (external, sdk-ts, agent-sdk/0.3.276)": claude_code(**{
+        "user-agent": ua, "accept": "application/json", "accept-encoding": "gzip, deflate, br, zstd",
+        "anthropic-dangerous-direct-browser-access": "true",
+        "x-stainless-lang": "js", "x-stainless-runtime": "node", "x-stainless-retry-count": "0",
+        "x-stainless-timeout": "600", "x-stainless-package-version": "0.128.0",
+        "x-stainless-runtime-version": "v26.12.1", "x-stainless-os": "MacOS", "x-stainless-arch": "arm64",
+        "anthropic-beta": beta,
+    })
+    b_title = "interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15,advisor-tool-2026-03-01,structured-outputs-2025-12-15,extended-cache-ttl-2025-04-11"
+    b_search = "interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15,advisor-tool-2026-03-01,effort-2025-11-24,dangerous-tool-use-2026-09-03,extended-cache-ttl-2025-04-11"
+    title = {"model": "claude-haiku-5-5", "max_tokens": 80, "messages": [{"role": "user", "content": [{"type": "text", "text": "name session"}]}],
+             "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.304.c80; cc_entrypoint=sdk-ts"}, {"type": "text", "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."}, {"type": "text", "text": "You are naming a coding session so the user can pick it out of a long list of sessions."}],
+             "tools": [], "metadata": uid, "output_config": {"format": {"type": "json_schema", "schema": {"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"], "additionalProperties": False}}}}
+    search = {"model": "claude-haiku-5-5", "max_tokens": 1024, "messages": [{"role": "user", "content": [{"type": "text", "text": "search query"}]}],
+              "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.304.2e0; cc_entrypoint=sdk-ts"}, {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."}, {"type": "text", "text": "Perform web search."}],
+              "tools": [{"type": "web_search_20250305", "name": "web_search"}], "metadata": uid}
+    return [
+        p.call("POST", "/v1/messages?beta=true", title, h55(b_title)),
+        p.call("POST", "/v1/messages?beta=true", search, h55(b_search)),
+    ]
+@scene()
+def claude_code_helper_near_misses(p):
+    core = "oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05"
+    uid = {"user_id": json.dumps({"device_id": DEVICE, "account_uuid": "", "session_id": SESSION}, separators=(",", ":"))}
+    minimal = {"model": "claude-haiku-4-5-20251001", "max_tokens": 1, "messages": [{"role": "user", "content": "quota"}], "metadata": uid}
+    h = lambda **extra: claude_code(**{
+        "accept": "application/json", "accept-encoding": "gzip, deflate, br, zstd",
+        "anthropic-dangerous-direct-browser-access": "true",
+        "x-stainless-lang": "js", "x-stainless-runtime": "node", "x-stainless-retry-count": "0",
+        "x-stainless-timeout": "600", "x-stainless-package-version": "0.128.0",
+        "x-stainless-runtime-version": "v26.12.1", "x-stainless-os": "MacOS", "x-stainless-arch": "arm64",
+        "anthropic-beta": core, **extra,
+    })
+    return [
+        p.call("POST", "/v1/messages?beta=true", minimal, h(**{"x-stainless-runtime-version": "v27.0.0"})),
+        p.call("POST", "/v1/messages?beta=true", minimal, h(**{"x-client-request-id": "not-a-uuid"})),
+    ]
+@scene()
+def claude_code_side_unterminated_billing(p):
+    uid = {"user_id": json.dumps({"device_id": DEVICE, "account_uuid": "", "session_id": SESSION}, separators=(",", ":"))}
+    title = {"model": "claude-haiku-4-5-20251001", "max_tokens": 1024, "messages": [{"role": "user", "content": "<session>\nfix bug\n</session>"}], "metadata": uid,
+             "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.354.abc; cc_entrypoint=cli"}, {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}, {"type": "text", "text": "Return a short title"}],
+             "output_config": {"format": {"type": "json_schema", "schema": {"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]}}}}
+    probe_str_bill = {"model": "claude-opus-5-6", "max_tokens": 1, "messages": [{"role": "user", "content": "quota"}], "metadata": uid,
+                      "system": "x-anthropic-billing-header: cc_version=2.1.354.abc; cc_entrypoint=cli; cch=00000;"}
+    return [
+        p.call("POST", "/v1/messages?beta=true", title, claude_code()),
+        p.call("POST", "/v1/messages?beta=true", probe_str_bill, claude_code()),
+    ]
+@scene()
+def claude_cloaked_probe_with_system(p):
+    pi = {**KEY, "user-agent": "pi/1.7.0", "anthropic-version": "2023-06-01"}
+    return [
+        p.call("POST", "/v1/messages", {"model": "claude-opus-5-6", "max_tokens": 1, "system": "Be brief.", "messages": [{"role": "user", "content": "test"}]}, pi),
+        p.call("POST", "/v1/messages", {"model": "claude-opus-5-6", "max_tokens": 100, "prompt_cache_options": {"mode": "explicit"}, "messages": [{"role": "user", "content": "hello"}]}, pi),
+    ]
+@scene()
+def claude_code_side_continuity(p):
+    uid = {"user_id": json.dumps({"device_id": DEVICE, "account_uuid": "", "session_id": SESSION}, separators=(",", ":"))}
+    ans = lambda tag: ("status", 200, {"id": f"msg_{tag}", "type": "message", "role": "assistant", "model": "claude-opus-5-6", "content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn", "stop_sequence": None, "usage": {"input_tokens": 9, "output_tokens": 4}}, {"request-id": f"req_{tag}"})
+    probe = {"model": "claude-opus-5-6", "max_tokens": 1, "messages": [{"role": "user", "content": "quota"}], "metadata": uid}
+    title = {"model": "claude-haiku-5-5", "max_tokens": 80, "messages": [{"role": "user", "content": [{"type": "text", "text": "name session"}]}],
+             "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.354.abc; cc_entrypoint=cli; cch=00000;"}, {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}, {"type": "text", "text": "You are naming a coding session so the user can pick it out of a long list of sessions."}],
+             "tools": [], "metadata": uid, "output_config": {"format": {"type": "json_schema", "schema": {"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"], "additionalProperties": False}}}}
+    turn1 = {**message(stream=False, messages=[{"role": "user", "content": "turn 0"}]), "metadata": uid}
+    turn2 = {**message(stream=False, messages=[{"role": "user", "content": "turn 0"}, {"role": "assistant", "content": "hi"}, {"role": "user", "content": "turn 1"}]), "metadata": uid}
+    p.world.push(CLAUDE, ans("side0"), ans("turn1"), ans("side1"), ans("turn2"))
+    return [
+        p.call("POST", "/v1/messages?beta=true", probe, claude_code()),
+        p.call("POST", "/v1/messages?beta=true", turn1, claude_code()),
+        p.call("POST", "/v1/messages?beta=true", title, claude_code()),
+        p.call("POST", "/v1/messages?beta=true", turn2, claude_code()),
+    ]
+@scene()
+def claude_count_tokens_haiku45(p):
+    pi = {**KEY, "user-agent": "pi/1.7.0", "anthropic-version": "2023-06-01"}
+    return [p.call("POST", "/v1/messages/count_tokens", {"model": "claude-haiku-4-5-20251001", "system": "Be brief.", "messages": [{"role": "user", "content": "hello"}]}, pi)]
 @scene(logins=(("claude-a", "claude"),), only=("client",))
 def half_closed_upload(p):
     p.world.push(CLAUDE, ("slow", .5))
@@ -1582,6 +1646,7 @@ KNOWN = (SESSION, "22222222-2222-4333-8444-555555555555", "33333333-2222-4333-84
 
 
 def plain(b):
+    b = b.replace(DEVICE.encode(), b"<caller device>")
     for i, s in enumerate(KNOWN): b = b.replace(s.encode(), b"<session %d>" % i)
     for pat, to in IDS: b = pat.sub(to, b)
     return b
@@ -1707,8 +1772,7 @@ def run(cmd, name):
 
 
 def compare(name, go, it):
-    out = [(at, x, y, meant(at, x, y)) for at, x, y in differences(go, it, "", SCENES[name][1].get("claude_limits", False))]
-    return out + [(at, x, y, "") for at, x, y in [*lost_words(go, it), *lost_marks(go, it)]]
+    return [(at, x, y, meant(at, x, y)) for at, x, y in differences(go, it, "", SCENES[name][1].get("claude_limits", False))]
 
 
 def judge(name, other):
