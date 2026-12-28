@@ -20,7 +20,7 @@
 - **Drop-in for CLIProxyAPI.** Uses the same config file (v8 or older flat layout), account format, client keys and dashboard. Spreads requests across multiple Claude, Codex, Antigravity and Gemini API key logins.
 - **Checked against Go.** `parity/judge.py` runs both proxies through 175 scenes in a pretend internet and compares what clients received, what providers saw and what stayed on disk.
 - **Safer token refreshes.** Sends a one-time refresh token once unless nothing left the machine or the provider proves it unused, with one guarded last try when the access token has run out and no successor exists.
-- **No client disguise.** Passes each client's own headers through and identifies itself as `blood-proxy` instead of posing as Claude Code, `codex-tui` or Google's desktop app.
+- **Claude Code compatibility, no Codex/Google disguise.** Claude OAuth logins match CLIProxyAPI's Claude Code wire format so third-party clients work alongside Claude Code. Codex, Antigravity, API-key logins and TLS fingerprints are not disguised: they pass each client's own headers through and identify themselves as `blood-proxy`.
 - **Zero-downtime updates and fast crash recovery.** With `--keep`, a small keeper process holds the listening port. After a crash the proxy is back in about a tenth of a second, and `SIGHUP` starts a new version beside the old one while active streams finish.
 - **Lower CPU and memory use.** Compiles to a native binary with no garbage collector.
 
@@ -139,7 +139,7 @@ wire_api = "responses"
 ## What's missing and where it differs from Go
 
 - **Not built yet:** Plugins, images, audio, video, live sessions, Responses over WebSocket, and providers outside Claude, Codex, Antigravity and Gemini API keys. Gemini API key models are served only at `/v1beta`.
-- **No client disguise:** Claude and ChatGPT accept it, but Google refuses new Antigravity personal-plan sign-ins (`UNSUPPORTED_CLIENT`). Use a Gemini API key or keep Gemini OAuth on CLIProxyAPI.
+- **No Codex or Antigravity disguise:** Claude OAuth matches CLIProxyAPI's Claude Code format and ChatGPT accepts undisguised headers, but Google refuses new Antigravity personal-plan sign-ins (`UNSUPPORTED_CLIENT`). Use a Gemini API key or keep Gemini OAuth on CLIProxyAPI.
 - **Process and scale limits:** A crash ends the whole process (run with `--keep`), about 230 requests can run at once (more queue), JSON deeper than 500 levels returns 400, and only HTTP/2 provider connections are pooled.
 - **Deliberate differences from Go:** Refuses to start with empty `api-keys`, protects one-time refresh tokens on ambiguous errors, recovers faster after waking offline, redacts keys and bodies from request logs and usage records, adds `Cache-Control: no-store` to sensitive management responses, and does not count missing dashboard keys toward lockout.
 

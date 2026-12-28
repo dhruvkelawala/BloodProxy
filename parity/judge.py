@@ -16,99 +16,12 @@ from world import *
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SANDBOX, GO = ROOT / "build/go/nonet.sb", ROOT / "build/go/go-proxy"
 
-# Differences meant to stay. Most are Go passing one client off as another, which this proxy doesn't do.
-OWN_CLAUDE = "Go rewrites Claude Code's own headers to a version it picked, or invents them; ours pass through as the client sent them"
+# Differences meant to stay. Codex and Google stay undisguised; Claude OAuth disguises as Claude Code.
 OWN_CODEX = "Go calls every client codex-tui; ours keeps the client's own name, or says blood-proxy when it gave none"
 OWN_GOOGLE = "Go passes for Google's desktop app: its user agent, labels, ids and field names; ours says blood-proxy"
-CLAUDE_HEADERS = ("x-claude-1p-request-class", "x-claude-code-prompt-id", "x-claude-code-request-class", "x-claude-code-sandy-plover", "x-stainless-package-version", "x-stainless-runtime-version")
-
-
-# On a real Claude login Go goes further: it signs Claude Code's billing line itself, gives the account a device id,
-# and sends every other client's request as if Claude Code had made it. The owner decided on 25 December 2026 that this
-# proxy doesn't, and that a live trial shows whether Claude minds. Each rule below knows the exact disguise, so
-# that something lost from the client's own request still counts as a difference.
-DISGUISE = "Go disguises requests on Claude logins as Claude Code's own; ours go out as the client made them"
-BILLING, IDENTITY, SENT = "x-anthropic-billing-header: ", "You are Claude Code, Anthropic's official CLI for Claude.", "claude-code-20250219"
-GO_BETAS = {"tool-provenance-2026-10-26", "mid-conversation-system-clear-at-2026-08-21", "thinking-binding-controls-2026-08-01", "cache-diagnosis-2026-04-07"}
-OUR_BETAS = {"oauth-2025-04-20", "extended-cache-ttl-2025-04-11"}
-GO_HEADERS = {"anthropic-dangerous-direct-browser-access": "true", "x-app": "cli", "x-claude-code-session-id": "<uuid>", "x-client-request-id": "<uuid>", "x-stainless-arch": "arm64", "x-stainless-lang": "js",
-              "x-stainless-os": "MacOS", "x-stainless-retry-count": "0", "x-stainless-runtime": "node", "x-stainless-timeout": "600"}
 
 
 def said(blocks): return [b.get("text", "") for b in blocks if isinstance(b, dict)] if isinstance(blocks, list) else []
-
-
-def identity(text):
-    """Claude Code's `metadata.user_id` as values, or nothing."""
-    try: d = json.loads(text)
-    except (TypeError, ValueError): return {}
-    return d if isinstance(d, dict) and set(d) == {"device_id", "account_uuid", "session_id"} else {}
-
-
-def undated(blocks): return [b for b in blocks if not (isinstance(b, dict) and b.get("text", "").startswith("<system-reminder>") and "# currentDate" in b.get("text", ""))] if isinstance(blocks, list) else blocks
-
-
-def disguised(at, go, other):
-    if at.startswith("left.files.claude"): return other == "(absent)" and ((at.endswith(".claude_device_ids") and go == ["<hex>"]) or (at.endswith(".disabled") and go is False))
-    if not at.startswith("provider."): return False
-    where, _, name = at.rpartition(".headers.")
-    if where:
-        if name == "anthropic-beta":
-            a, b = str(go).split(","), str(other).split(",")
-            if [x for x in a if x in b] != b: return False
-            return set(a) - set(b) <= GO_BETAS if SENT in b else SENT in a and set(b) == OUR_BETAS
-        if name == "user-agent": return str(go).startswith("claude-cli/") and str(other).startswith(("blood-proxy/", "codex_cli_rs/"))
-        if name == "accept": return (go, other) == ("application/json", "text/event-stream")
-        return other == "(absent)" and GO_HEADERS.get(name) == go
-    field = at.partition(".body.")[2]
-    if field == "diagnostics": return other == "(absent)" and isinstance(go, dict) and set(go) == {"previous_message_id"}
-    if field == "context_management": return other == "(absent)" and go == {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}
-    if field == "metadata": return other == "(absent)" and isinstance(go, dict) and set(go) == {"user_id"} and bool(identity(go["user_id"]))
-    if field == "metadata.user_id":
-        a, b = identity(go), identity(other)
-        return bool(a and b) and b["account_uuid"] == "" and {**a, "account_uuid": ""} == b
-    if field == "system[0].text":
-        own = re.fullmatch(re.escape(BILLING) + r"(cc_version=\S+; cc_entrypoint=\S+; )cch=0+;", str(other))
-        return bool(own) and str(go).startswith(BILLING + own.group(1) + "cch=")
-    if field == "system":
-        if isinstance(other, list) and other and said(other)[0].startswith(BILLING): return go == other[1:]   # Go leaves the line out when it only counts tokens
-        return len(said(go)) == 2 and said(go)[0].startswith(BILLING) and said(go)[1] == IDENTITY and not any(t.startswith(BILLING) or t == IDENTITY for t in said(other))
-    if field == "messages":   # a date up front, and the client's own instructions moved from `system` to a message
-        if not isinstance(go, list) or not isinstance(other, list): return False
-        return [{**m, "content": undated(m.get("content"))} for m in go if m.get("role") != "system"] == other and len(go) - len(other) <= 1
-    if re.fullmatch(r"messages\[0\]\.content", field): return go != other and undated(go) == other
-    if re.fullmatch(r"tools\[\d+\]\.name", field): return str(go) == "mcp__<two words>__<word>_" + str(other)
-    return False
-
-
-def lost_words(go, other):
-    """The client's instructions that Go moved from `system` into a message, wherever ours no longer has them. The
-    rules above look at one field at a time, so without this they would excuse a prompt that got lost."""
-    for i, a in go.get("provider", {}).items():
-        b = other.get("provider", {}).get(i)
-        if not isinstance(a, dict) or not isinstance(b, dict) or not isinstance(a.get("body"), dict) or not isinstance(b.get("body"), dict): continue
-        kept = [t for m in b["body"].get("messages") or [] if isinstance(m, dict) and m.get("role") == "system" for t in said(m.get("content")) or [m.get("content")]]
-        kept += said(b["body"].get("system")) + ([b["body"]["system"]] if isinstance(b["body"].get("system"), str) else [])
-        # What Claude Code itself says about itself is no disguise.
-        if str(b.get("headers", {}).get("user-agent", "")).startswith("claude-cli/"):
-            for t in said(a["body"].get("system")):
-                if not t.startswith(BILLING) and t not in kept: yield f"provider.{i}.body.system (the client's own words)", t, kept or "(absent)"
-        for m in a["body"].get("messages") or []:
-            if isinstance(m, dict) and m.get("role") == "system":
-                for t in said(m.get("content")) or [m.get("content")]:
-                    if t not in kept: yield f"provider.{i}.body.system (the client's own words)", t, kept or "(absent)"
-
-
-def lost_marks(go, other):
-    """What Claude Code said of itself, wherever ours no longer has it. Go makes the same things up for every other
-    client, so the rules above excuse their absence, but a request that calls itself Claude Code brought its own."""
-    for i, a in go.get("provider", {}).items():
-        b = other.get("provider", {}).get(i)
-        if not isinstance(a, dict) or not isinstance(b, dict) or not str(b.get("headers", {}).get("user-agent", "")).startswith("claude-cli/"): continue
-        for name in GO_HEADERS:
-            if name in a.get("headers", {}) and name not in b["headers"]: yield f"provider.{i}.headers.{name} (the client's own)", a["headers"][name], "(absent)"
-        x, y = a.get("body"), b.get("body")
-        if isinstance(x, dict) and isinstance(y, dict) and "metadata" in x and "metadata" not in y: yield f"provider.{i}.body.metadata (the client's own)", x["metadata"], "(absent)"
 
 
 def torn(go, other):
@@ -145,7 +58,7 @@ def reachable_menu(at, go, other):
 
 def meant(at, go, other):
     """Why a difference is meant to be there, or "" when it isn't. It looks at the values, not only the field."""
-    if at.startswith("provider.") and at.rpartition(".headers.")[2] in CLAUDE_HEADERS: return OWN_CLAUDE
+    if at.startswith("left.files.claude") and at.endswith(".disabled") and go is False and other == "(absent)": return "Go writes disabled: false when saving claude_device_ids; ours preserves existing fields"
     if at.endswith(".headers.user-agent") and at.startswith("provider."):
         if str(go).startswith("codex-tui/"): return OWN_CODEX
         if str(go).startswith("antigravity/"): return OWN_GOOGLE
@@ -162,7 +75,7 @@ def meant(at, go, other):
     if at.startswith("client.") and at.endswith(".body") and torn(go, other): return "Go passes on half an event when Claude's connection breaks, and a client that reads JSON trips over it"
     if at.startswith("client.") and at.endswith(".siwc_bind_supported") and go is True and other is False: return "a second Codex sign-in can't be added here, so the dashboard doesn't offer it"
     if reachable_menu(at, go, other): return "#11, the owner: leave models out of a list whose clients can't use them"
-    return DISGUISE if disguised(at, go, other) else ""
+    return ""
 
 
 SESSION = "11111111-2222-4333-8444-555555555555"
@@ -1707,8 +1620,7 @@ def run(cmd, name):
 
 
 def compare(name, go, it):
-    out = [(at, x, y, meant(at, x, y)) for at, x, y in differences(go, it, "", SCENES[name][1].get("claude_limits", False))]
-    return out + [(at, x, y, "") for at, x, y in [*lost_words(go, it), *lost_marks(go, it)]]
+    return [(at, x, y, meant(at, x, y)) for at, x, y in differences(go, it, "", SCENES[name][1].get("claude_limits", False))]
 
 
 def judge(name, other):

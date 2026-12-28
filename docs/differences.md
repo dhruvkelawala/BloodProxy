@@ -15,7 +15,7 @@ BloodProxy is judged against CLIProxyAPI by `parity/judge.py`. Everything below 
 - A connection that has died without a word is found out within seconds: the provider is asked for a sign of life while it thinks. That takes libcurl 8.10 or newer, which macOS does not come with, so there `brew install curl` helps with this too. Without it, it can take a minute. A request that the provider had taken by then ends with a 504 and is not sent again, because it may have been served.
 - `requests.payload` rules cannot change a request's model. In Go they can, except for Antigravity.
 - Only HTTP/2 connections to providers are kept for the next request, so a provider or proxy that speaks HTTP/1.1 costs a new connection each time.
-- It does not disguise clients, as the Go proxy does. Claude and ChatGPT accept that. Google does not: a new Antigravity sign-in is refused its personal plan (`UNSUPPORTED_CLIENT`), so use a Gemini API key or keep Gemini on the Go proxy.
+- It does not disguise Codex or Antigravity clients, or copy browser TLS fingerprints, as the Go proxy does. Claude OAuth logins disguise non-Claude-Code callers as Claude Code to match Go; ChatGPT accepts undisguised headers; Google does not: a new Antigravity sign-in is refused its personal plan (`UNSUPPORTED_CLIENT`), so use a Gemini API key or keep Gemini on the Go proxy.
 
 ## Where it means to differ from Go
 
