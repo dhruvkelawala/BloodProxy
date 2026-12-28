@@ -243,7 +243,20 @@ def claude_code_whole(p): return [p.call("POST", "/v1/messages?beta=true", messa
 @scene()
 def claude_code_parent_session(p):
     parent = "77777777-2222-4333-8444-555555555555"
-    body = message(stream=False, metadata={"user_id": json.dumps({"device_id": DEVICE, "account_uuid": "", "session_id": SESSION, "parent_session_id": parent})})
+    body = message(stream=False, metadata={"user_id": json.dumps({"device_id": DEVICE, "account_uuid": "", "session_id": SESSION, "parent_session_id": parent, "custom": "drop"})})
+    return [p.call("POST", "/v1/messages?beta=true", body, claude_code())]
+@scene()
+def claude_code_subagent_interleave(p):
+    more = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"}, {"role": "user", "content": "more"}]
+    return [
+        p.call("POST", "/v1/messages?beta=true", message(stream=False), claude_code()),
+        p.call("POST", "/v1/messages?beta=true", message(text="sub task", stream=False), claude_code(**{"x-claude-code-agent-id": "agent-1"})),
+        p.call("POST", "/v1/messages?beta=true", message(stream=False, messages=more), claude_code()),
+    ]
+@scene()
+def claude_code_sdk_entrypoint(p):
+    body = message(stream=False)
+    body["system"][0]["text"] = "x-anthropic-billing-header: cc_version=2.1.354.abc; cc_entrypoint=sdk-cli; cch=00000;"
     return [p.call("POST", "/v1/messages?beta=true", body, claude_code())]
 @scene(logins=(("claude-a", "claude"),), only=("client",))
 def half_closed_upload(p):
