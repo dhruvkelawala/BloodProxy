@@ -36,3 +36,4 @@ BloodProxy is judged against CLIProxyAPI by `parity/judge.py`. Everything below 
 - **A summary that Claude cuts short.** When Codex compacts a conversation on a Claude model and Claude stops at its limit, Go hands on the half summary, and the rest of the conversation is lost. Here Codex gets an error and keeps the conversation.
 - **Request logs.** With `observability.logs.request-log` on, Go writes full request and response bodies and headers. This proxy keeps only a redacted summary per request, never a body, header, key or token.
 - **Dates** in account files and in answers of the management API are written in UTC. Go writes local time with its offset. It's the same moment, and each proxy reads the other's. Log lines have local time in both.
+- **A Codex search that fails.** When the provider says how long to wait, the client gets a `Retry-After`. Go passes on the status and the body and drops it (#32).

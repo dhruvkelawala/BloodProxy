@@ -1,0 +1,79 @@
+/// A Codex search that fails, from the provider's answer to the client's, on real connections to this machine.
+namespace gateway.searches
+
+const MODEL: str = "gpt-6.1-sol"
+
+/// The provider: fails every search in the same way until `over`, and counts them.
+priv fn refuse_all(listener: i32, answer: str, asked: std.sync.Atomic<u64>, over: std.sync.Atomic<u64>) needs { pipe.Bridge, gateway.ToClient } {
+    let open: Vec<i32> = []
+    while over.load(.SeqCst) == 0 {
+        let fd = pipe.Bridge.accept(listener)
+        if fd < 0 { let _ = pipe.sockets.wait_readable(listener, 10); continue }
+        open.push(fd)
+        let _n = asked.fetch_add(1, .SeqCst)
+        let _p = gateway.put(fd, answer, 1_000)
+    }
+    for fd in open { pipe.sockets.hang_up(fd) }
+}
+
+/// Everything the client got for one search, and how often the provider was asked for it.
+priv fn search(k: accounts.Keeper, listener: i32, answer: str) -> (str, u64) needs { gateway.Around, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let hall = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move hall)
+    std.sys.Net.set_nonblocking(hall, true)?
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(hall)?), .None)?
+    defer std.sys.Net.close_quiet(move client)
+    let fd = -1i32
+    while fd < 0 { fd = pipe.Bridge.accept(hall.borrow().raw_fd()) }
+    let (asked, over) = (std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0))
+    std.tasks.for_n_unordered(2, 2) { i =>
+        if i == 0 { refuse_all(listener, answer, asked, over) } else {
+            let job = gateway.Job { id: "", kind: .Search, model: MODEL, body: std.bytes.of_str("{\"model\":\"$MODEL\",\"query\":\"example\"}"), headers: [] }
+            let (out, note) = (gateway.Out.to(fd), gateway.Note {})
+            gateway.serve_turn(job, ["codex"], mut out, k, mut note)
+            over.store(1, .SeqCst)
+        }
+    }
+    pipe.sockets.hang_up(fd)
+    let (got, buf): (str, [u8; 4_096]) = ("", [0; 4_096])
+    loop {
+        let n = pipe.sockets.take(client.borrow().raw_fd(), mut buf)
+        if n == -1 { let _ = pipe.sockets.wait_readable(client.borrow().raw_fd(), 1_000); continue }
+        if n <= 0 { break }
+        got.push(std.text.from_utf8_lossy(buf[0..n.to_u64()]))
+    }
+    (got, asked.load(.SeqCst))
+}
+
+test "a failed search tells the client when to try again if the provider said so, and leaves the account and the model in service" {
+    let file = std.bytes.of_str("config-version: 8\n")
+    let s = settings.Settings.parse(file)?
+    provide { std.sys.Net.Live, pipe.Bridge, std.os.Libc, pipe.sockets.Socket, gateway.Front.Live, std.sys.Clock.Live, std.sys.MemFs, std.sys.Random.Live, std.tasks.PoolTasks, accounts.Power.Always, gateway.silence.NoWire, gateway.silence.NoLog, gateway.Zlib, gateway.Desk.Live(file, s, "") } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move door)
+        std.sys.Net.set_nonblocking(door, true)?
+        std.sys.Fs.make_dir_all("/auth")?
+        std.sys.write_text("/auth/a.json", "{\"type\":\"codex\",\"email\":\"a@example.com\",\"access_token\":\"t\",\"refresh_token\":\"r\",\"expired\":\"2099-01-01T00:00:00Z\",\"account_id\":\"acct\",\"base_url\":\"http://127.0.0.1:${std.sys.Net.local_port(door)?}\"}")?
+        let k = accounts.Keeper.open("/auth", accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+        gateway.seat_everyone(k)
+        let oops = "{\"error\":{\"message\":\"oops\"}}"
+        let spent = "{\"error\":{\"type\":\"usage_limit_reached\",\"message\":\"spent\",\"resets_in_seconds\":3600}}"
+        for (status, header, body, wait) in [
+            ("500 Internal Server Error", "Retry-After: 60\r\n", oops.clone(), "60"),
+            ("404 Not Found", "Retry-After: 60\r\n", oops.clone(), "60"),
+            ("429 Too Many Requests", "", spent, "3600"),
+            ("500 Internal Server Error", "", oops, ""),
+        ] {
+            let (got, asked) = search(k, door.borrow().raw_fd(), "HTTP/1.1 $status\r\n${header}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")?
+            assert got.starts_with("HTTP/1.1 $status\r\n") && got.ends_with(body)
+            assert if wait == "" { !got.contains("Retry-After:") } else { got.contains("\r\nRetry-After: $wait\r\n") }
+            assert asked == 1
+            let live = gateway.Desk.live("a.json")
+            assert !live.unavailable && !live.failing && live.failed == 0 && live.models.is_empty()
+            let ask = router.Ask { request: router.session.Request { body: [], format: "openai-response" }, model: MODEL, providers: ["codex"] }
+            let (_run, step, _who) = gateway.Desk.begin(move ask, false, gateway.seam.now_ns())
+            assert step is .Send { send } && send.account == "a.json"
+        }
+    }
+}

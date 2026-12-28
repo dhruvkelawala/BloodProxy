@@ -213,7 +213,9 @@ priv fn tell_router(job: Job, mut run: router.Run, who: Option<Seat>, r: router.
     // so neither retry the search nor record its result as a generation.
     if job.kind is .Search {
         let .Some(f) = r.failure else { return .Done }
-        return .Fail { refusal: router.refusal.Refusal { kind: .Provider, failure: f.clone() } }
+        let refusal = router.refusal.Refusal { kind: .Provider, failure: f.clone() }
+        if f.retry_after is .Some(d) { if d > 0 { refusal.until = router.account.plus(gateway.seam.now_ns(), d) } }
+        return .Fail { refusal }
     }
     mind_profile(job, mut run)
     let step = Desk.report(mut run, r, who, !(job.kind is .Count && who is .Some(w) && w.provider == "codex"), gateway.seam.now_ns())
@@ -710,6 +712,14 @@ fn read_refusal(provider: str, status: u32, headers: Vec<(str, str)>, body: Vec<
     }
 }
 
+/// How long Codex wants the client to wait after a failed search. The router looks for a wait only where it would
+/// rest an account, but a search rests none, so here `Retry-After` counts whatever the status.
+priv fn search_wait(status: u32, headers: Vec<(str, str)>, body: Vec<u8>, now: i64) -> Option<i64> {
+    let h = gateway.seam.to_router(headers)
+    let known = router.failure.codex(status, h, upstream.text_of(body), now).retry_after
+    if known is .Some(_) { known } else { router.failure.retry_after(h, now) }
+}
+
 /// Another login is in the account's file by now, and nothing meant for this one may go there.
 priv fn other_login() -> Tried { failed(router.failure.Failure { text: "the account was replaced", sent: false }) }
 
@@ -826,7 +836,7 @@ priv fn carry_once(job: Job, send: router.Send, mut run: router.Run, k: accounts
     if status < 200 || status > 299 {
         let body = match read_all(up, job, mut out, plan, mut told, value_of(headers, "Content-Encoding")) { .All(b) => b.clone(), .Gone => { out.cut(); return left() }, .Cut { code: QUIET, .. } => return failed(went_quiet(false)), .Cut { had, .. } => had.clone() }
         tr.fail_body = upstream.without_secrets(upstream.text_of(body))
-        if job.kind is .Search { return failed(router.failure.Failure { status, text: upstream.without_secrets(upstream.text_of(body)) }) }
+        if job.kind is .Search { return failed(router.failure.Failure { status, text: upstream.without_secrets(upstream.text_of(body)), retry_after: search_wait(status, headers, body, gateway.seam.now_ns()) }) }
         made.recalled.refused(status, upstream.text_of(body))
         return failed(read_refusal(seat.provider, status, headers, body, gateway.seam.now_ns()), false, google_appeal(seat.provider, status, body))
     }
