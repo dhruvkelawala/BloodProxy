@@ -258,6 +258,24 @@ def claude_code_sdk_entrypoint(p):
     body = message(stream=False)
     body["system"][0]["text"] = "x-anthropic-billing-header: cc_version=2.1.354.abc; cc_entrypoint=sdk-cli; cch=00000;"
     return [p.call("POST", "/v1/messages?beta=true", body, claude_code())]
+@scene()
+def claude_code_no_billing(p):
+    out = []
+    for sys_val in ("You are Claude Code, Anthropic's official CLI for Claude.", [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude.", "cache_control": {"type": "ephemeral"}}], [], None):
+        body = message(stream=False, system=sys_val)
+        if sys_val is None: body.pop("system")
+        out.append(p.call("POST", "/v1/messages?beta=true", body, claude_code()))
+    return out
+@scene()
+def claude_code_non_native_ua(p):
+    return [
+        p.call("POST", "/v1/messages?beta=true", message(stream=False), claude_code(**{"user-agent": "claude-cli/2.1.354 (external, sdk-py)"})),
+        p.call("POST", "/v1/messages?beta=true", message(stream=False), claude_code(**{"user-agent": "claude-cli/2.1.354 (external, remote)"})),
+        p.call("POST", "/v1/messages?beta=true", message(stream=False), claude_code(**{"user-agent": "claude-cli/2.1.300 (external, cli)"})),
+    ]
+@scene(lead="sk-ant-api03-", logins=(("claude-a", "claude"),))
+def claude_login_api_token(p):
+    return [p.call("POST", "/v1/messages", {"model": "claude-opus-5-6", "max_tokens": 50, "messages": [{"role": "user", "content": "hello"}]}, {**KEY, "user-agent": "pi/1.7.0", "anthropic-version": "2023-06-01"})]
 @scene(logins=(("claude-a", "claude"),), only=("client",))
 def half_closed_upload(p):
     p.world.push(CLAUDE, ("slow", .5))

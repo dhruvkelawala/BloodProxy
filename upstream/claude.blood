@@ -87,8 +87,8 @@ priv fn version_at(s: str) -> bool {
     true
 }
 
-/// Whether a User-Agent has the exact form Claude Code sends:
-/// `claude-cli/2.1.354 (external, cli, name/value...)`.
+/// Whether a User-Agent has the exact form a supported native Claude Code surface sends:
+/// `claude-cli/2.1.354 (external, cli|sdk-cli|sdk-ts|claude-vscode, name/value...)`, version >= 2.1.321.
 priv fn is_claude_code_agent(raw: str) -> bool {
     for i in 0..raw.len() { let c = raw.byte(i); if (c < 32 && c != 9) || c == 127 { return false } }
     let ua = trim(raw)
@@ -96,11 +96,15 @@ priv fn is_claude_code_agent(raw: str) -> bool {
     if !ua.ends_with(")") { return false }
     let product = ua[..open].clone()
     if product == trim(product) || !trim(product).starts_with("claude-cli/") { return false }
-    if !version_at(trim(product)[11..].clone()) { return false }
+    let ver_str = trim(product)[11..].clone()
+    let .Some(ver) = parse_semver3(ver_str) else { return false }
+    if !semver_ge(ver, (2, 1, 321)) { return false }
     let comment = ua[open + 1..ua.len() - 1].clone()
     if comment.contains("(") || comment.contains(")") { return false }
     let fields = comment.split(",")
-    if fields.len() < 2 || !std.text.eq_ignore_ascii_case(fields[0], "external") || trim(fields[1]) == "" { return false }
+    if fields.len() < 2 || !std.text.eq_ignore_ascii_case(fields[0], "external") { return false }
+    let ep = low(trim(fields[1]))
+    if !(ep == "cli" || ep == "sdk-cli" || ep == "sdk-ts" || ep == "claude-vscode") { return false }
     let seen: Vec<str> = []
     for i in 2..fields.len() {
         let f = trim(fields[i])
@@ -269,7 +273,7 @@ pub struct Shape {
 
 /// The `anthropic-beta` header for a body: for Claude OAuth, Claude Code's CLI baseline (or native
 /// passthrough merged with first-party betas); for API keys, the client's own list.
-pub fn claude_betas(headers: Vec<(str, str)>, b: Json, lifted: Vec<str>, oauth: bool, shape: Shape) -> str {
+pub fn claude_betas(headers: Vec<(str, str)>, b: Json, lifted: Vec<str>, oauth: bool, shape: Shape, cli_profile: bool = false) -> str {
     let sent = beta_list(header_list(headers, "Anthropic-Beta"))
     let native = shape.caller.native
     let helper = shape.caller.helper
@@ -282,12 +286,12 @@ pub fn claude_betas(headers: Vec<(str, str)>, b: Json, lifted: Vec<str>, oauth: 
     let requested = unique(sent.clone())
     for x in lifted { if !requested.contains(x) { requested.push(x.clone()) } }
     let list: Vec<str> = []
-    if oauth && !native {
+    if cli_profile && !native {
         list = claude_cli_betas(b, requested, shape.counting, headers)
         for s in sent {
             if !is_managed_claude_beta(s) && !list.contains(s) { list.push(s.clone()) }
         }
-    } else if oauth && native {
+    } else if cli_profile && native {
         for s in sent { list.push(s.clone()) }
         if advisor { list = with_advisor(list) }
         if shape.counting {
@@ -303,6 +307,7 @@ pub fn claude_betas(headers: Vec<(str, str)>, b: Json, lifted: Vec<str>, oauth: 
     } else {
         for s in sent { list.push(s.clone()) }
         if native && advisor { list = with_advisor(list) }
+        if oauth { list = with_oauth(list, hour && !shape.counting) }
         if !native && advisor { list = with_advisor(list) }
         if !native {
             if std.text.eq_ignore_ascii_case(trim(b.get("speed").text()), "fast") && !list.contains(FAST_BETA) { list.push(FAST_BETA.clone()) }
@@ -365,7 +370,7 @@ pub fn claude_headers(client: Vec<(str, str)>, b: Json, lifted: Vec<str>, who: A
     if header(out, "Accept") == "" { out.push(("Accept", accept)) }
     if header(out, "Accept-Encoding") == "" { out.push(("Accept-Encoding", packed)) }
     if header(out, "User-Agent") == "" && shape.agent != "" { out.push(("User-Agent", shape.agent.clone())) }
-    let betas = claude_betas(client, b, lifted, who.oauth || who.login, shape)
+    let betas = claude_betas(client, b, lifted, who.login && !who.token.starts_with("sk-ant-api"), shape)
     if betas != "" { out.push(("anthropic-beta", betas)) }
     out
 }
@@ -441,7 +446,7 @@ priv fn claude_body_from(mut d: Doc, source: Json, from: str, model: str, header
         else if ours {
             let (five_now, hour_now) = named_ttls(d.view())
             if !((five || five_now) && !hour_now && !hour) {
-                if who.oauth || who.login { hour_ttls(mut d, true) } else if hour_now { hour_ttls(mut d, false) }
+                if who.oauth || (who.login && !who.token.starts_with("sk-ant-api")) { hour_ttls(mut d, true) } else if hour_now { hour_ttls(mut d, false) }
             }
         }
         if !explicit { order_ttls(mut d) }

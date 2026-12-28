@@ -821,7 +821,19 @@ priv fn billing_entrypoint(text: str) -> str {
     low(trim(text[start..end]))
 }
 
-/// Completes missing continuity turn fields on a native Claude Code OAuth billing header.
+priv fn ua_entrypoint(raw: str) -> str {
+    let ua = trim(raw)
+    let open = ua.find("(") catch { NotFound => return "cli" }
+    if !ua.ends_with(")") || open + 1 >= ua.len() - 1 { return "cli" }
+    let comment = ua[open + 1..ua.len() - 1].clone()
+    let fields = comment.split(",")
+    if fields.len() < 2 { return "cli" }
+    let ep = low(trim(fields[1]))
+    if ep == "" { "cli" } else { ep }
+}
+
+/// Completes missing continuity turn fields on a native Claude Code OAuth billing header,
+/// or prepends a generated billing header when the native request omitted one.
 pub fn complete_passthrough_billing(mut d: Doc, headers: Vec<(str, str)>, shape: Shape) {
     let sys = d.get("system")
     if sys.is_text() && is_billing_text(sys.text()) {
@@ -829,7 +841,31 @@ pub fn complete_passthrough_billing(mut d: Doc, headers: Vec<(str, str)>, shape:
         let _ = Doc.put_raw(mut d, "system", "[$block]")
     }
     let billing = d.get("system.0.text")
-    if !billing.is_text() || !is_billing_text(billing.text()) { return }
+    if !billing.is_text() || !is_billing_text(billing.text()) {
+        let sub = is_subagent(headers, d.view())
+        let ep = ua_entrypoint(header(headers, "User-Agent"))
+        let origin: str = if sub { "" } else if ep.starts_with("sdk-") { "sdk" } else { "human" }
+        let hdr = claude_billing_header(
+            true, CLAUDE_CODE_VERSION, claude_first_user_text(d.view()), ep,
+            sub, shape.cloak.prev_req, shape.cloak.prompt_id, origin,
+            shape.cloak.prompt_index, shape.cloak.turn_index, !sub,
+        )
+        let blk = build_text_block(hdr, "")
+        let cur = d.get("system")
+        if !cur.exists() || (cur.is_array() && cur.count() == 0) {
+            let _ = Doc.put_raw(mut d, "system", "[$blk]")
+        } else if cur.is_text() {
+            let rest = build_text_block(cur.text(), "")
+            let _ = Doc.put_raw(mut d, "system", "[$blk,$rest]")
+        } else if cur.is_array() {
+            let out: Vec<str> = [blk]
+            for item in cur.items() { out.push(text_of(item.raw)) }
+            let _ = Doc.put_raw(mut d, "system", joined(out))
+        } else {
+            let _ = Doc.put_raw(mut d, "system", "[$blk]")
+        }
+        return
+    }
     let text = billing.text()
     let updated = trim(text)
     let changed = updated != text
@@ -951,31 +987,33 @@ pub fn apply_claude_cloak_thinking_display(mut d: Doc) {
 }
 
 /// Sets or updates `metadata.user_id` with the account's `device_id` and `account_uuid`,
-/// the active `session_id`, and `parent_session_id` when present on native requests.
+/// the active `session_id`, and `parent_session_id` when present.
 pub fn apply_claude_cli_identity(mut d: Doc, shape: Shape) {
     let existing = d.get("metadata.user_id").text()
     let dev = shape.cloak.device_id.clone()
     let acc = shape.cloak.account_uuid.clone()
     let sid = shape.cloak.session_id.clone()
-    let parent: str = ""
-    if shape.caller.native && existing != "" && is_json(existing) {
+    let parent_raw: str = ""
+    if existing != "" && is_json(existing) {
         let j = json(existing)
         if j.is_object() {
-            if dev == "" {
-                let cur_dev = j.member("device_id").text()
-                if cur_dev.len() == 64 && std.enc.is_lower_hex(cur_dev) { dev = cur_dev }
+            if shape.caller.native {
+                if dev == "" {
+                    let cur_dev = j.member("device_id").text()
+                    if cur_dev.len() == 64 && std.enc.is_lower_hex(cur_dev) { dev = cur_dev }
+                }
+                if sid == "" {
+                    let cur_sid = j.member("session_id").text()
+                    if is_uuid(cur_sid) { sid = cur_sid }
+                }
+                if acc == "" { acc = j.member("account_uuid").text() }
             }
-            if sid == "" {
-                let cur_sid = j.member("session_id").text()
-                if is_uuid(cur_sid) { sid = cur_sid }
-            }
-            if acc == "" { acc = j.member("account_uuid").text() }
             let p = j.member("parent_session_id")
-            if p.is_text() && trim(p.text()) != "" { parent = p.text() }
+            if p.exists() { parent_raw = text_of(p.raw) }
         }
     }
     if dev == "" && acc == "" && sid == "" { return }
-    let tail: str = if parent != "" { ",\"parent_session_id\":${quoted(parent, false)}" } else { "" }
+    let tail: str = if parent_raw != "" { ",\"parent_session_id\":$parent_raw" } else { "" }
     let encoded = "{\"device_id\":${quoted(dev, false)},\"account_uuid\":${quoted(acc, false)},\"session_id\":${quoted(sid, false)}$tail}"
     let _ = Doc.put(mut d, "metadata.user_id", encoded)
 }
@@ -1180,7 +1218,7 @@ priv fn plausible_claude_code_ua(raw: str) -> bool {
     let product = trim(prefix)
     if !product.starts_with("claude-cli/") { return false }
     let .Some(ver) = parse_semver3(product[11..product.len()]) else { return false }
-    if ver.0 != 2 || ver.1 != 1 || ver.2 < 321 { return false }
+    if !semver_ge(ver, (2, 1, 321)) { return false }
     let comment = ua[open + 1..ua.len() - 1].clone()
     if comment.contains("(") || comment.contains(")") { return false }
     let fields = comment.split(",")
@@ -1288,7 +1326,7 @@ pub fn claude_cli_headers(client: Vec<(str, str)>, b: Json, lifted: Vec<str>, wh
         push_header_replace(mut out, "X-Stainless-OS", "MacOS")
         push_header_replace(mut out, "X-Stainless-Arch", "arm64")
     }
-    let betas = claude_betas(client, b, lifted, true, shape)
+    let betas = claude_betas(client, b, lifted, true, shape, true)
     if betas != "" { push_header_replace(mut out, "anthropic-beta", betas) }
     out
 }

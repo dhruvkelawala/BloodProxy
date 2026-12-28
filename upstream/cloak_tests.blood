@@ -210,6 +210,31 @@ test "cloaked and native OAuth requests emit Claude Code CLI headers, betas, and
     let str_bill = json(str_sys_sent.body).get("system.0.text").text()
     assert str_bill.contains("cc_turn_origin=human;") && !str_bill.contains("cch=00000;") && str_bill.contains("cch=")
 
+    // Native request without a billing header (missing, [], string, or identity-only array) prepends and signs one.
+    for no_bill_b in [
+        "{\"model\":\"claude-opus-5-6\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":100,\"stream\":false}",
+        "{\"model\":\"claude-opus-5-6\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"system\":[],\"max_tokens\":100,\"stream\":false}",
+        "{\"model\":\"claude-opus-5-6\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"system\":\"You are Claude Code, Anthropic's official CLI for Claude.\",\"max_tokens\":100,\"stream\":false}",
+        "{\"model\":\"claude-opus-5-6\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"system\":[{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"}],\"max_tokens\":100,\"stream\":false}",
+    ] {
+        let nb_sent = claude_native(native_h, no_bill_b, "claude-opus-5-6", account("sk-ant-oat01-secret", ""), Shape { stream: false, caller: Caller { native: true }, cloak: cloak.clone() }) catch { Refused { .. } => { assert false; return } }
+        let nb_bill = json(nb_sent.body).get("system.0.text").text()
+        assert nb_bill.starts_with("x-anthropic-billing-header: cc_version=2.1.354.7b7;") && !nb_bill.contains("cch=00000;") && nb_bill.contains("cch=")
+    }
+
+    // Non-whitelisted entrypoints (sdk-py, remote) and old versions (< 2.1.321) are not native; sdk-ts >= 2.1.321 is native.
+    for bad_ua in ["claude-cli/2.1.354 (external, sdk-py)", "claude-cli/2.1.354 (external, remote)", "claude-cli/2.1.300 (external, cli)"] {
+        let h: Vec<(str, str)> = [("User-Agent", bad_ua.clone()), ("X-App", "cli"), ("Anthropic-Beta", "claude-code-20250219")]
+        assert !claude_caller(h, native_b, false).native
+    }
+    assert claude_caller([("User-Agent", "claude-cli/2.1.354 (external, sdk-ts, agent-sdk/0.3.1)"), ("X-App", "cli"), ("Anthropic-Beta", "claude-code-20250219")], native_b, false).native
+
+    // A login account whose token is not sk-ant-oat (e.g. sk-ant-api03-) does not get Claude Code betas.
+    let login_api = account("sk-ant-api03-secret", "")
+    login_api.login = true
+    let login_api_sent = claude_native([("User-Agent", "pi/1.7.0"), ("Anthropic-Version", "2023-06-01")], body, "claude-opus-5-6", login_api, Shape { stream: false, cloak: cloak.clone() }) catch { Refused { .. } => { assert false; return } }
+    assert header(login_api_sent.headers, "anthropic-beta") == ""
+
     let newer_h: Vec<(str, str)> = [
         ("User-Agent", "claude-cli/2.1.360 (external, cli)"), ("X-App", "cli"), ("Anthropic-Version", "2023-06-01"),
         ("X-Stainless-Package-Version", "0.130.0"), ("X-Stainless-Runtime-Version", "v27.0.0"),
