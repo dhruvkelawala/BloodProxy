@@ -254,6 +254,33 @@ priv fn overlap(p: accounts.Provider) needs { std.sys.Fs, std.sys.Env, std.sys.C
 test "claude: two files with one sign-in send its token once, however they overlap" { provide { std.sys.Host, std.tasks.PoolTasks, accounts.fakes.Control.Fake(lasting(.Claude)), Slowly, accounts.Power.Always } { overlap(.Claude)? } }
 test "codex: two files with one sign-in send its token once, however they overlap" { provide { std.sys.Host, std.tasks.PoolTasks, accounts.fakes.Control.Fake(lasting(.Codex)), Slowly, accounts.Power.Always } { overlap(.Codex)? } }
 
+test "of two that claim a token at once, one waits until the other is done" {
+    let s = accounts.Senders {}
+    assert s.claims(1, "a", 0) == .Some(true) && s.claims(2, "a", 0) is .None && s.claims(2, "b", 0) == .Some(true)
+    // In another folder nobody waits for it.
+    assert s.claims(3, "a", 1) == .Some(false)
+    s.end(1)
+    assert s.claims(2, "a", 0) == .Some(true)
+}
+/// A dozen files with one sign-in, all refreshed in the same moment.
+test "files with one sign-in that are refreshed in the same moment all get the new token" {
+    for p in BOTH {
+        provide { std.sys.Host, std.tasks.PoolTasks, accounts.fakes.Control.Fake(lasting(p)), Slowly, accounts.Power.Always } {
+            for _go in 0..5 {
+                accounts.fakes.Control.set(lasting(p))
+                let t = std.r#test.TempDir.with_prefix("accounts")?
+                defer { let _ = try std.r#test.TempDir.close(move t) }
+                for i in 0..12u64 { std.sys.write_text("${t.path()}/$i.json", accounts.fakes.file(p, "r0", "2020-01-01T00:00:00Z"))? }
+                let k = accounts.Keeper.open(t.path(), accounts.Policy {})?
+                defer accounts.Keeper.close(move k)
+                std.tasks.for_n_unordered(12, 12) { i => let _ = try k.refresh("$i.json") }
+                assert sent() == ["r0"]
+                for a in k.all() { assert a.refresh_token() == "r0+" && a.standing.refresh_error is .None }
+            }
+        }
+    }
+}
+
 /// The folder is read again after an account's first new token is in the file and before its second one is. Then the new
 /// token looks like somebody else's, about which nothing is known, and as due as one that lasts for hours always looks.
 test "codex: the schedule doesn't renew again what a request has just renewed" {

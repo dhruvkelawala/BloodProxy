@@ -590,7 +590,7 @@ priv fn Keeper.carry_out(k: Keeper, f: Folder, path: str, id: str, me: u64, mut 
     while !(r.step is .Stop) {
         let key: str = match r.step { .Claim { key } | .Mark { key } | .Last { key } => key.clone(), _ => "" }
         let free = match r.step {
-            .Claim { .. } => { k.wait_for_twin(me, key, f.place); k.may_claim(f, r.grant, me, key) },
+            .Claim { .. } => k.may_claim(f, r.grant, me, key),
             .Mark { .. } => k.book.with_mutex({ mut b => b.folder.place == f.place && b.senders.marks(me, key, f.place) }),
             .Last { .. } => k.may_send(f, id, r.grant, me, key),
             _ => true,
@@ -603,20 +603,22 @@ priv fn Keeper.carry_out(k: Keeper, f: Folder, path: str, id: str, me: u64, mut 
         r.hear(heard, at)
     }
 }
-/// Two files can hold one sign-in: an account and its backup, or a file that got another name while it was renewed. The
-/// answer to the first one's request is the second one's as well, and it's as long away as any request to the provider.
-priv fn Keeper.wait_for_twin(k: Keeper, me: u64, key: str, place: u64) needs { std.sys.Clock } {
-    k.stops(me)
-    while k.book.with_mutex({ mut b => b.senders.is_busy(me, key, place) }) { std.sys.Clock.sleep(std.time.millis(20)) }
-}
 /// It has no claim under way just now.
 priv fn Keeper.stops(k: Keeper, me: u64) { k.book.with_mutex({ mut b => b.senders.end(me) }) }
 /// It's over.
 priv fn Keeper.sent(k: Keeper, me: u64) { k.book.with_mutex({ mut b => b.senders.end(me); b.visits.retain({ v => v.0 != me }) }) }
 /// Makes `me` the one with this claim, unless somebody has its token in another folder, or the accounts have moved to one.
 /// What the token led to before is in this folder's journal afterwards, where the claim is then found taken.
+///
+/// Two files can hold one sign-in: an account and its backup, or a file that got another name while it was renewed. The
+/// answer to the first one's request is the second one's as well, and it's as long away as any request to the provider.
 priv fn Keeper.may_claim(k: Keeper, f: Folder, g: Grant, me: u64, key: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    k.book.with_mutex({ mut b => b.folder.place == f.place && b.senders.claims(me, key, f.place) }) && k.tell(f, g, key)
+    k.stops(me)
+    loop {
+        let turn = k.book.with_mutex({ mut b => if b.folder.place == f.place { b.senders.claims(me, key, f.place) } else { Option<bool>.Some(false) } })
+        if turn is .Some(mine) { return mine && k.tell(f, g, key) }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
 }
 /// Brings into a folder's journal what became of a token, and of those that came after it, in the others that this process
 /// has had. False if the disk wouldn't have it.
