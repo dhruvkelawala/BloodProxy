@@ -120,3 +120,67 @@ test "Claude continuity chains native turns, advances native prompt IDs, handles
         assert check.prev_message_id == "m-new" && check.prev_req == "r-new"
     }
 }
+
+const SHARED_SESSION: str = "11111111-2222-4333-8444-555555555555"
+
+/// What Claude is sent for the client whose key is `scope`, on `account`.
+priv fn sent_for(scope: str, account: str, headers: Vec<(str, str)>, body: str) -> gateway.Made needs { gateway.Desk, std.sys.Clock, std.sys.Random } fails { router.failure.Failure } {
+    let raw = std.bytes.of_str(body)
+    let index = upstream.build_index(raw)
+    let job = gateway.Job { id: "job", kind: .Messages, model: "claude-opus-5-6", body: raw, index, headers: headers.clone(), scope: scope.clone() }
+    let send = router.Send { account: account.clone(), provider: "claude", model: "claude-opus-5-6", session: "claude:$SHARED_SESSION" }
+    gateway.make(job, send, gateway.Seat { id: account.clone(), provider: "claude", index: account.clone() }, "sk-ant-oat01-test")?
+}
+priv fn billed(m: gateway.Made, tag: str) -> str {
+    let text = upstream.json(m.body).get("system.0.text").text()
+    let from = (text.find("$tag=") catch { NotFound => return "" }) + tag.len() + 1
+    let to = text.find_from(";", from) catch { NotFound => return "" }
+    text[from..to].clone()
+}
+
+/// A client that isn't Claude Code, whose own reminder says it is `date`.
+priv fn dated(scope: str, account: str, date: str) -> gateway.Made needs { gateway.Desk, std.sys.Clock, std.sys.Random } fails { router.failure.Failure } {
+    sent_for(scope, account, [], "{\"model\":\"claude-opus-5-6\",\"max_tokens\":9,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"<system-reminder>\\n# currentDate\\nToday's date is $date.\\n</system-reminder>\"},{\"type\":\"text\",\"text\":\"hi\"}]}]}")?
+}
+priv fn date_in(m: gateway.Made) -> str { upstream.claude_caller_current_date(upstream.json(m.body)) }
+
+test "clients that send the same session ID each keep their own date, also when they move to another account" {
+    let file = std.bytes.of_str("config-version: 8\n")
+    let s = settings.Settings.parse(file)?
+    provide { std.sys.Host, gateway.Desk.Live(file, s, "") } {
+        assert date_in(dated("ann", "acc-a", "2026-12-20")?) == "2026-12-20"
+        assert date_in(dated("bob", "acc-a", "2026-12-21")?) == "2026-12-21"
+        assert date_in(dated("cat", "acc-b", "2026-12-22")?) == "2026-12-22"
+        assert date_in(dated("ann", "acc-b", "2026-12-25")?) == "2026-12-20"
+        assert date_in(dated("bob", "acc-b", "2026-12-25")?) == "2026-12-21"
+    }
+}
+
+test "clients that send the same session ID on one account never get each other's message, request and prompt IDs or counters" {
+    let file = std.bytes.of_str("config-version: 8\n")
+    let s = settings.Settings.parse(file)?
+    let headers: Vec<(str, str)> = [("User-Agent", "claude-cli/2.1.354 (external, cli)"), ("X-App", "cli"), ("Anthropic-Beta", "claude-code-20250219"), ("X-Claude-Code-Session-Id", SHARED_SESSION.clone())]
+    let device: str = ""
+    for _ in 0..64 { device.push("a") }
+    let body = "{\"model\":\"claude-opus-5-6\",\"max_tokens\":9,\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.354.abc; cc_entrypoint=cli; cch=00000;\"}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"$device\\\",\\\"account_uuid\\\":\\\"\\\",\\\"session_id\\\":\\\"$SHARED_SESSION\\\"}\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+    let previous = "diagnostics.previous_message_id"
+    provide { std.sys.Host, gateway.Desk.Live(file, s, "") } {
+        let ann = sent_for("ann", "acc-a", headers, body)?
+        gateway.Desk.commit_claude_continuity(ann.continuity, "msg_ann", "req_ann")
+
+        let bob = sent_for("bob", "acc-a", headers, body)?
+        assert upstream.json(bob.body).get(previous).is_null()
+        assert billed(bob, "cc_prev_req") == "" && billed(bob, "cc_prompt_index") == "0" && billed(bob, "cc_turn_index") == "1"
+        assert billed(bob, "cc_prompt_id") != "" && billed(bob, "cc_prompt_id") != billed(ann, "cc_prompt_id")
+        gateway.Desk.commit_claude_continuity(bob.continuity, "msg_bob", "req_bob")
+
+        let again = sent_for("ann", "acc-a", headers, body)?
+        assert upstream.json(again.body).get(previous).is("msg_ann")
+        assert billed(again, "cc_prev_req") == "req_ann" && billed(again, "cc_prompt_index") == "1"
+
+        // One that isn't Claude Code gets a prompt ID made from the session and its first words, which may be the same too.
+        let (dan, eve) = (dated("dan", "acc-a", "2026-12-20")?, dated("eve", "acc-a", "2026-12-20")?)
+        assert billed(dan, "cc_prompt_id") != "" && billed(dan, "cc_prompt_id") != billed(eve, "cc_prompt_id")
+        assert billed(dated("dan", "acc-a", "2026-12-20")?, "cc_prompt_id") == billed(dan, "cc_prompt_id")
+    }
+}
