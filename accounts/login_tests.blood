@@ -178,6 +178,92 @@ test "ensure_claude_device_id persists claude_device_ids via locked edit without
     }
 }
 
+/// Holds the first `wait_for` write locks on `target` together, then fails every write lock on it.
+layer BlockWrite(target: str, wait_for: u64): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    let arrived: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let p = path.to_str_lossy()
+        if p == "$target.lock" {
+            let count = arrived.with_mutex({ mut n => n += 1; n })
+            if count <= wait_for {
+                for _i in 0..2000u64 {
+                    if arrived.with_mutex({ mut n => n >= wait_for }) { break }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                }
+            }
+            fail std.sys.io_of(std.os.EACCES, p)
+        }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
+test "concurrent first ensure_claude_device_id calls share one fallback ID while writes fail" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("claude-device-id-race")?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let dir = t.path().clone()
+        std.sys.write_text("$dir/race.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-race\",\"refresh_token\":\"ref-1\"}")?
+        std.sys.write_text("$dir/win.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-win\",\"refresh_token\":\"ref-2\"}")?
+        std.sys.write_text("$dir/file_ro.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-fro\",\"refresh_token\":\"ref-3\",\"claude_device_ids\":[\"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\"]}")?
+        let k = accounts.Keeper.open(dir, accounts.Policy {})?
+        defer accounts.Keeper.close(move k)
+
+        // Two first calls arriving together while writes fail must return the same device ID.
+        let ids: Vec<str> = provide { BlockWrite("$dir/race.json", 2) } {
+            let both = std.tasks.par_map([0u64, 1u64]) { _ => k.ensure_claude_device_id("race.json") }
+            let third = k.ensure_claude_device_id("race.json")
+            [both[0].clone(), both[1].clone(), third]
+        }
+        assert ids[0].len() == 64 && std.enc.is_lower_hex(ids[0])
+        assert ids[0] == ids[1] && ids[0] == ids[2]
+
+        // Once the file can be written again, that same ID is persisted to disk.
+        let saved = k.ensure_claude_device_id("race.json")
+        assert saved == ids[0]
+        let .Some(race_doc) = accounts.parse_doc(std.sys.Fs.read_text("$dir/race.json")?) else { assert false; return }
+        assert race_doc.get_view("claude_device_ids") is .Some(rarr) && rarr.len() == 1 && rarr.at_view(0) is .Some(rv) && rv.as_str() == .Some(saved)
+
+        // If the file already holds an ID, that file ID wins both while writes fail and after recovery.
+        let win_ids: Vec<str> = provide { BlockWrite("$dir/win.json", 2) } {
+            std.tasks.par_map([0u64, 1u64]) { _ => k.ensure_claude_device_id("win.json") }
+        }
+        assert win_ids[0].len() == 64 && win_ids[0] == win_ids[1]
+        let file_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        std.sys.write_text("$dir/win.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-win\",\"refresh_token\":\"ref-2\",\"claude_device_ids\":[\"$file_id\"]}")?
+        let while_ro = provide { BlockWrite("$dir/win.json", 1) } { k.ensure_claude_device_id("win.json") }
+        assert while_ro == file_id
+        assert k.ensure_claude_device_id("win.json") == file_id
+        let .Some(win_doc) = accounts.parse_doc(std.sys.Fs.read_text("$dir/win.json")?) else { assert false; return }
+        assert win_doc.get_view("claude_device_ids") is .Some(warr) && warr.len() == 1 && warr.at_view(0) is .Some(wv) && wv.as_str() == .Some(file_id)
+
+        // An existing non-canonical ID in the file still wins under concurrent failing writes and canonicalizes on recovery.
+        let want_ro = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        let fro_ids: Vec<str> = provide { BlockWrite("$dir/file_ro.json", 2) } {
+            std.tasks.par_map([0u64, 1u64]) { _ => k.ensure_claude_device_id("file_ro.json") }
+        }
+        assert fro_ids[0] == want_ro && fro_ids[1] == want_ro
+        assert k.ensure_claude_device_id("file_ro.json") == want_ro
+        let .Some(fro_doc) = accounts.parse_doc(std.sys.Fs.read_text("$dir/file_ro.json")?) else { assert false; return }
+        assert fro_doc.get_view("claude_device_ids") is .Some(farr) && farr.len() == 1 && farr.at_view(0) is .Some(fv) && fv.as_str() == .Some(want_ro)
+
+        // Moving to another folder and back keeps this folder's fallback ID without leaking it to the other folder.
+        let other = std.r#test.TempDir.with_prefix("claude-device-id-other")?
+        defer { let _ = try std.r#test.TempDir.close(move other) }
+        let other_dir = other.path().clone()
+        std.sys.write_text("$dir/move.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-mv\",\"refresh_token\":\"ref-4\"}")?
+        std.sys.write_text("$other_dir/move.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-mv2\",\"refresh_token\":\"ref-5\"}")?
+        k.reload()?
+        let mv_a = provide { BlockWrite("$dir/move.json", 1) } { k.ensure_claude_device_id("move.json") }
+        assert mv_a.len() == 64
+        let _ = k.move_to(other_dir)?
+        let mv_b = provide { BlockWrite("$other_dir/move.json", 1) } { k.ensure_claude_device_id("move.json") }
+        assert mv_b.len() == 64 && mv_b != mv_a
+        let _ = k.move_to(dir)?
+        assert k.ensure_claude_device_id("move.json") == mv_a
+    }
+}
+
 test "an old Antigravity file is reused only once its own token proves whose it is" {
     provide { std.sys.MemFs, std.sys.Random.Live, accounts.fakes.Control.Fake(accounts.fakes.Provider {}), accounts.fakes.Wired, accounts.keeper_tests.Dial.At(NOON), accounts.keeper_tests.Dialled } {
         std.sys.Fs.make_dir_all(DIR)?

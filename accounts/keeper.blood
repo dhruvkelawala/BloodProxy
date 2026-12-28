@@ -83,7 +83,7 @@ struct Book {
     turns: Map<str, u64> = Map.new()
     /// The turn in which the folder in force came. What was seen before that was another folder's.
     floor: u64 = 0
-    /// In-memory Claude device IDs for accounts whose disk write failed, retried on later calls.
+    /// In-memory Claude device ID candidates keyed by folder place and account ID until saved.
     fallback_device_ids: Map<str, str> = Map.new()
     /// Somebody changed an account while somebody else had an older look at it, so the files may say more
     /// than the book.
@@ -313,6 +313,7 @@ priv fn Book.take(mut b: Book, found: Scan, began: u64, last: bool) -> bool {
     }
     // Of these the folder says nothing now, so they go on as they are. One whose file is gone doesn't.
     for old in b.accounts { if !next.any({ a => a.id == old.id }) && found.bad.any({ f => f.hides(old.id) }) { next.push(old.clone()) } }
+    for old in b.accounts { if !next.any({ a => a.id == old.id }) { let _ = b.fallback_device_ids.remove(fallback_key(b.folder.place, old.id)) } }
     b.accounts = next
     b.carry_suspensions(false)
     b.bad = found.bad.clone()
@@ -1033,41 +1034,29 @@ priv fn has_canonical_device_id(doc: std.json.Value) -> bool {
 }
 
 /// Returns the account's persisted Claude device ID, creating, repairing, or canonicalizing
-/// `claude_device_ids` through the locked edit path when absent or non-canonical. If saving fails,
-/// caches the candidate in memory and retries persisting it on later calls until disk recovers.
+/// `claude_device_ids` under lock, and sharing one in-memory fallback candidate while writes fail.
 pub fn Keeper.ensure_claude_device_id(k: Keeper, id: str) -> str needs { std.sys.Fs, std.sys.Random } {
-    let .Some((a, seen)) = k.look(id) else { return "" }
-    if !(a.provider is .Claude) { return "" }
-    let existing = first_device_id(a.doc)
-    if has_canonical_device_id(a.doc) && existing != "" { return existing }
-    let cached = k.book.with_mutex({ mut b => b.fallback_device_ids.lookup(id) ?? "" })
-    let made: str = if existing != "" {
-        existing
-    } else if cached != "" {
-        cached
-    } else {
-        let bytes = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => return "" }
-        std.enc.hex_str(bytes)
+    let (made, seen, folder) = match k.book.with_mutex({ mut b => b.claim_claude_device_id(id) }) {
+        .Done(s) => return s,
+        .Save(m, s, f) => (m, s, f),
     }
-    let path = k.folder().real(id)
-    let done: Result<std.json.Value, Trouble> = try {
+    let path = folder.real(id)
+    let (done, from_disk): (Result<std.json.Value, Trouble>, str) = try {
         with_account(path) {
             let cur_doc: Option<std.json.Value> = match read_whole(path) {
                 .Text(.Some(t)) => parse_doc(t),
                 _ => .None,
+            }
+            let found: str = match cur_doc {
+                .Some(cur) => first_device_id(cur),
+                .None => "",
             }
             let canonical = match cur_doc {
                 .Some(cur) => has_canonical_device_id(cur),
                 .None => false,
             }
             let changes: Vec<(str, Option<std.json.Value>)> = if !canonical {
-                let keep: str = match cur_doc {
-                    .Some(cur) => {
-                        let found = first_device_id(cur)
-                        if found != "" { found } else { made.clone() }
-                    }
-                    .None => made.clone(),
-                }
+                let keep: str = if found != "" { found.clone() } else { made.clone() }
                 match try std.json.Value.parse("[\"$keep\"]") {
                     .Ok(val) => [("claude_device_ids", .Some(val))],
                     .Err(_) => [],
@@ -1075,15 +1064,15 @@ pub fn Keeper.ensure_claude_device_id(k: Keeper, id: str) -> str needs { std.sys
             } else {
                 []
             }
-            edit_locked(path, changes, [("disabled", flag_value(false))])
+            (edit_locked(path, changes, [("disabled", flag_value(false))]), found)
         }?
-    } catch { std.sys.IoError { .. } => .Err(.Unreadable) }
+    } catch { std.sys.IoError { .. } => (.Err(.Unreadable), device_id_on_disk(path)) }
     match done {
         .Ok(doc) => {
             canonical_keys(mut doc)
             let chosen = first_device_id(doc)
             k.book.with_mutex({ mut b =>
-                if chosen != "" { let _ = b.fallback_device_ids.remove(id) }
+                if chosen != "" { let _ = b.fallback_device_ids.remove(fallback_key(folder.place, id)) }
                 if seen >= b.floor {
                     if b.at(id) is .Some(i) {
                         if b.turn_of(id) != seen {
@@ -1102,9 +1091,67 @@ pub fn Keeper.ensure_claude_device_id(k: Keeper, id: str) -> str needs { std.sys
             })
             if chosen != "" { chosen } else { made }
         },
-        .Err(_) => {
-            k.book.with_mutex({ mut b => b.fallback_device_ids.insert(id.clone(), made.clone()) })
-            made
-        },
+        .Err(_) => k.book.with_mutex({ mut b => b.resolve_device_id_after_error(id, seen, folder.place, made, from_disk) }),
     }
+}
+
+priv enum DeviceLookup {
+    Done(str),
+    Save(str, u64, Folder),
+}
+
+priv fn fallback_key(place: u64, id: str) -> str { "$place/$id" }
+
+priv fn device_id_on_disk(path: str) -> str needs { std.sys.Fs } {
+    match read_whole(path) {
+        .Text(.Some(t)) => match parse_doc(t) { .Some(cur) => first_device_id(cur), .None => "" },
+        _ => "",
+    }
+}
+
+priv fn Book.claim_claude_device_id(mut b: Book, id: str) -> DeviceLookup needs { std.sys.Random } {
+    let .Some(i) = b.at(id) else { return .Done("") }
+    if !(b.accounts[i].provider is .Claude) { return .Done("") }
+    let key = fallback_key(b.folder.place, id)
+    let existing = first_device_id(b.accounts[i].doc)
+    if has_canonical_device_id(b.accounts[i].doc) && existing != "" {
+        let _ = b.fallback_device_ids.remove(key)
+        return .Done(existing)
+    }
+    let made: str = if existing != "" {
+        let _ = b.fallback_device_ids.remove(key)
+        existing
+    } else if b.fallback_device_ids.lookup(key) is .Some(cached) && cached != "" {
+        cached
+    } else {
+        let bytes = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => return .Done("") }
+        let fresh = std.enc.hex_str(bytes)
+        b.fallback_device_ids.insert(key, fresh.clone())
+        fresh
+    }
+    .Save(made, b.turn_of(id), b.folder.clone())
+}
+
+priv fn Book.resolve_device_id_after_error(mut b: Book, id: str, seen: u64, place: u64, made: str, from_disk: str) -> str {
+    let key = fallback_key(place, id)
+    if seen >= b.floor {
+        if b.at(id) is .Some(i) {
+            let same_turn = b.turn_of(id) == seen
+            let current = first_device_id(b.accounts[i].doc)
+            if from_disk != "" && same_turn {
+                b.fallback_device_ids.insert(key, from_disk.clone())
+                return from_disk.clone()
+            }
+            if current != "" {
+                let _ = b.fallback_device_ids.remove(key)
+                return current
+            }
+            if from_disk != "" {
+                b.fallback_device_ids.insert(key, from_disk.clone())
+                return from_disk.clone()
+            }
+        }
+        if b.fallback_device_ids.lookup(key) is .Some(cached) && cached != "" { return cached }
+    }
+    made.clone()
 }
