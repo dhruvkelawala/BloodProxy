@@ -68,3 +68,65 @@ test "billing header and 3-char build fingerprint match Claude Code and sign nat
     let api_sent = claude_native(native_headers, native_body, "claude-opus-5-6", account("sk-ant-api03-secret", ""), Shape { stream: true, caller: Caller { native: true } }) catch { Refused { .. } => { assert false; return } }
     assert cch_of(api_sent.body) == "00000"
 }
+
+test "cloaked OAuth request injects Claude Code system, relocates caller system, adds currentDate, context_management, and diagnostics" {
+    let shape = Shape {
+        stream: true,
+        cloak: Cloak {
+            date: "2026-12-28",
+            session_id: "11111111-2222-4333-8444-555555555555",
+            request_id: "22222222-2222-4333-8444-555555555555",
+            prompt_id: "33333333-2222-4333-8444-555555555555",
+            device_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            account_uuid: "44444444-2222-4333-8444-555555555555",
+        },
+    }
+    let body = "{\"model\":\"claude-opus-5-6\",\"system\":\"Be brief.\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"thinking\":{\"type\":\"adaptive\"},\"max_tokens\":100}"
+    let sent = claude_native([], body, "claude-opus-5-6", account("sk-ant-oat01-secret", ""), shape) catch { Refused { .. } => { assert false; return } }
+    let b = json(sent.body)
+    assert b.get("system").count() == 2
+    assert b.get("system.0.text").text().starts_with("x-anthropic-billing-header: cc_version=2.1.354.")
+    assert b.get("system.1.text").is("You are Claude Code, Anthropic's official CLI for Claude.")
+    // Caller system prompt moved to mid-conversation role=system after first user turn.
+    assert b.get("messages").count() == 2
+    assert b.get("messages.0.role").is("user")
+    assert b.get("messages.0.content.0.text").text().contains("# currentDate\nToday's date is 2026-12-28.")
+    assert b.get("messages.0.content.1.text").is("hello")
+    assert b.get("messages.1.role").is("system")
+    assert b.get("messages.1.content.0.text").is("Be brief.")
+    // context_management and diagnostics injected.
+    assert b.get("context_management.edits.0.type").is("clear_thinking_20251015")
+    assert b.get("context_management.edits.0.keep").is("all")
+    assert b.get("diagnostics.previous_message_id").is_null()
+    // Signed CCH is non-zero.
+    let cch = cch_of(sent.body)
+    assert cch.len() == 5 && std.enc.is_lower_hex(cch) && cch != "00000"
+}
+
+test "cloaked OAuth respects legacy models, advisor tools, 1h-to-5m TTL ordering, and count_tokens" {
+    let cloak = Cloak { date: "2026-12-28", prompt_id: "33333333-2222-4333-8444-555555555555" }
+    let who = account("sk-ant-oat01-secret", "")
+    // Legacy model without mid-conversation system turns puts caller system in <system-reminder>.
+    let legacy = claude_native([], "{\"model\":\"claude-opus-4-6\",\"system\":\"Keep calm.\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":50}", "claude-opus-4-6", who, Shape { stream: false, cloak: cloak.clone() }) catch { Refused { .. } => { assert false; return } }
+    let lb = json(legacy.body)
+    assert lb.get("messages").count() == 1
+    assert lb.get("messages.0.content.0.text").text().contains("# currentDate")
+    assert lb.get("messages.0.content.1.text").is("<system-reminder>\nKeep calm.\n</system-reminder>")
+    assert lb.get("messages.0.content.2.text").is("hi")
+    // Advisor tool keeps caller system blocks at top-level system.
+    let adv_body = "{\"model\":\"claude-opus-5-6\",\"system\":\"Use advisor.\",\"tools\":[{\"type\":\"advisor_20260301\",\"name\":\"advisor\",\"model\":\"claude-opus-5-6\"}],\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":50}"
+    let adv = claude_native([], adv_body, "claude-opus-5-6", who, Shape { stream: false, cloak: cloak.clone() }) catch { Refused { .. } => { assert false; return } }
+    let ab = json(adv.body)
+    assert ab.get("system").count() == 3 && ab.get("system.2.text").is("Use advisor.") && ab.get("messages").count() == 1
+    // Explicit 1h system + 5m user message avoids TTL inversion by using <system-reminder> ahead of the user block.
+    let ttl_body = "{\"model\":\"claude-opus-5-6\",\"system\":[{\"type\":\"text\",\"text\":\"Long rules.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}],\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"5m\"}}]}],\"max_tokens\":50}"
+    let ttl = claude_native([], ttl_body, "claude-opus-5-6", who, Shape { stream: false, cloak: cloak.clone() }) catch { Refused { .. } => { assert false; return } }
+    let tb = json(ttl.body)
+    assert tb.get("messages").count() == 1
+    assert tb.get("messages.0.content.1.text").is("<system-reminder>\nLong rules.\n</system-reminder>")
+    // count_tokens relocates caller system out of top-level system and strips billing/diagnostics.
+    let cnt = claude_native([], "{\"model\":\"claude-opus-5-6\",\"system\":\"Be brief.\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}", "claude-opus-5-6", who, Shape { counting: true, cloak }) catch { Refused { .. } => { assert false; return } }
+    let cb = json(cnt.body)
+    assert !cb.get("system").exists() && !cb.get("diagnostics").exists()
+    assert cb.get("messages").count() == 2 && cb.get("messages.1.role").is("system") && cb.get("messages.1.content.0.text").is("Be brief.")
+}

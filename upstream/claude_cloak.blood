@@ -7,7 +7,27 @@ const FINGERPRINT_SALT: str = "59cf53e54c78"
 const CLAUDE_CODE_VERSION: str = "2.1.354"
 const CLAUDE_CODE_USER_AGENT: str = "claude-cli/2.1.354 (external, cli)"
 const CLAUDE_CODE_IDENTITY: str = "You are Claude Code, Anthropic's official CLI for Claude."
+const CLAUDE_CODE_SDK_IDENTITY: str = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+const CLAUDE_CODE_ALT_SDK_IDENTITY: str = "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."
+const CLAUDE_CONTEXT_MANAGEMENT: str = "{\"edits\":[{\"type\":\"clear_thinking_20251015\",\"keep\":\"all\"}]}"
+const CLAUDE_CURRENT_DATE_PREFIX: str = "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# currentDate\nToday's date is "
+const CLAUDE_FABLE_REPORTING: str = "# Reporting outcomes\n\nReport what actually happened, not what you intended. When you say something is done, sent, saved, fixed, or verified, that claim must rest on a result you observed in this session — tool output, the file as it now reads, the page as it now loads — not on what the step should have produced. If you did not check, say you did not check. If any step failed, was skipped, or came back different from what you expected, say so in the first sentence of your report, before anything else, even when the rest of the work succeeded. Never quietly work around a failure in a way that makes it look resolved; a problem the user can see is recoverable, one your summary hides is not. When you stop before the task is complete, your first line says so plainly and names what is left. Do not describe partial work as done, and do not let a summary read as more certain than the evidence behind it."
 const CLAUDE_CCH_SEED: u64 = 0x4D659218E32A3268
+
+/// Per-request identity and continuity inputs for Claude Code disguise on Claude OAuth logins.
+pub struct Cloak {
+    pub date: str = ""
+    pub session_id: str = ""
+    pub request_id: str = ""
+    pub prompt_id: str = ""
+    pub prev_req: str = ""
+    pub prev_message_id: str = ""
+    pub prompt_index: i64 = 0
+    pub turn_index: i64 = 1
+    pub device_id: str = ""
+    pub account_uuid: str = ""
+    pub alias_secret: str = ""
+}
 
 const XXH_P1: u64 = 0x9E3779B185EBCA87
 const XXH_P2: u64 = 0xC2B2AE3D27D4EB4F
@@ -427,4 +447,430 @@ pub fn sign_claude_cch(body: [u8]) -> std.bytes.Bytes {
     let dst = out.slice_mut(offset, offset + 5)
     for k in 0..5u64 { dst[k] = digits[k] }
     out
+}
+
+// System prompt relocation, currentDate reminder, context_management, diagnostics, and count_tokens.
+
+priv fn is_billing_text(text: str) -> bool { trim(text).starts_with("x-anthropic-billing-header:") }
+
+priv fn is_claude_identity_text(text: str) -> bool {
+    let t = trim(text)
+    t == CLAUDE_CODE_IDENTITY || t == CLAUDE_CODE_SDK_IDENTITY || t == CLAUDE_CODE_ALT_SDK_IDENTITY
+}
+
+priv fn is_current_date_reminder(text: str) -> bool { text.starts_with(CLAUDE_CURRENT_DATE_PREFIX) }
+
+priv fn is_context_reminder(text: str) -> bool { text.starts_with("<system-reminder>") && text.contains("</system-reminder>") }
+
+priv fn current_date_reminder(date: str) -> str {
+    "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# currentDate\nToday's date is $date.\n\n      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.\n</system-reminder>\n\n"
+}
+
+priv fn caller_system_reminder(text: str) -> str {
+    if text.ends_with("\n") { "<system-reminder>\n$text</system-reminder>" } else { "<system-reminder>\n$text\n</system-reminder>" }
+}
+
+priv fn first_user_index(b: Json) -> Option<u64> {
+    if !b.get("messages").is_array() { return .None }
+    let turns = b.get("messages").items()
+    for i in 0..turns.len() {
+        if turns[i].get("role").is("user") { return .Some(i) }
+    }
+    .None
+}
+
+priv fn billing_fingerprint_message(b: Json) -> str {
+    let .Some(idx) = first_user_index(b) else { return "" }
+    let c = b.get("messages.$idx.content")
+    if c.is_text() { return c.text() }
+    if c.is_array() {
+        for p in c.items() {
+            if p.get("type").is("text") {
+                let t = p.get("text").text()
+                if !is_current_date_reminder(t) && !is_context_reminder(t) { return t }
+            }
+        }
+    }
+    ""
+}
+
+priv fn build_text_block(text: str, raw_cc: str) -> str {
+    if raw_cc != "" {
+        "{\"type\":\"text\",\"text\":${quoted(text, false)},\"cache_control\":$raw_cc}"
+    } else {
+        "{\"type\":\"text\",\"text\":${quoted(text, false)}}"
+    }
+}
+
+priv fn with_ephemeral_cc(raw_block: [u8]) -> str {
+    let b = json(raw_block)
+    if is_mark(b.get("cache_control")) { return text_of(raw_block) }
+    let d = doc(raw_block)
+    let _ = d.put_raw("cache_control", EPHEMERAL)
+    d.str()
+}
+
+priv fn validate_caller_system(system: Json) fails { Refused } {
+    if !system.is_array() { return }
+    let items = system.items()
+    for i in 0..items.len() {
+        let kind = trim(items[i].get("type").text())
+        if kind != "text" {
+            let shown = if kind == "" { "unknown" } else { kind }
+            fail Refused {
+                status: 400,
+                message: "invalid_request_error: system.$i.type: Input should be 'text'. System instructions support text only, but this block has type \"$shown\". Move non-text content into a user message.",
+            }
+        }
+    }
+}
+
+priv struct ForwardedBlock { text: str, raw_cc: str, ttl: str }
+
+priv fn collect_forwarded_system(system: Json) -> Vec<ForwardedBlock> {
+    let out: Vec<ForwardedBlock> = []
+    if system.is_text() {
+        let t = system.text()
+        if trim(t) != "" && !is_billing_text(t) && !is_claude_identity_text(t) {
+            out.push(ForwardedBlock { text: t, raw_cc: "", ttl: "" })
+        }
+        return out
+    }
+    if !system.is_array() { return out }
+    for item in system.items() {
+        if !item.get("type").is("text") { continue }
+        let t = item.get("text").text()
+        if trim(t) == "" || is_billing_text(t) || is_claude_identity_text(t) { continue }
+        let cc = item.get("cache_control")
+        let raw_cc: str = if is_mark(cc) { text_of(cc.raw) } else { "" }
+        let ttl: str = if is_mark(cc) { trim(cc.get("ttl").text()) } else { "" }
+        out.push(ForwardedBlock { text: t, raw_cc, ttl })
+    }
+    out
+}
+
+priv fn build_forwarded_block(block: ForwardedBlock, explicit: bool) -> str {
+    if block.raw_cc != "" { build_text_block(block.text, block.raw_cc) }
+    else if explicit { build_text_block(block.text, "") }
+    else { build_text_block(block.text, EPHEMERAL) }
+}
+
+priv fn has_advisor_history(b: Json) -> bool {
+    if !b.get("messages").is_array() { return false }
+    for m in b.get("messages").items() {
+        let c = m.get("content")
+        if !c.is_array() { continue }
+        for blk in c.items() {
+            let t = low(blk.get("type").text())
+            if t == "advisor_tool_result" || t == "advisor_redacted_result" { return true }
+            if t == "server_tool_use" && low(blk.get("name").text()) == "advisor" { return true }
+        }
+    }
+    false
+}
+
+priv fn is_system_directive(msg: Json) -> bool {
+    msg.get("role").is("system") && msg.get("output_config").exists() && !msg.get("content").exists()
+}
+
+priv fn leading_user_run_end(turns: Vec<Json>, first: u64) -> u64 {
+    let at = first + 1
+    while at < turns.len() {
+        if !turns[at].get("role").is("user") && !is_system_directive(turns[at]) { break }
+        at += 1
+    }
+    at
+}
+
+priv fn relocation_inverts_ttl(b: Json, blocks: Vec<ForwardedBlock>) -> bool {
+    let starts_1h = false
+    for blk in blocks {
+        if blk.raw_cc == "" { continue }
+        if blk.ttl == "5m" { break }
+        if blk.ttl == "1h" { starts_1h = true; break }
+    }
+    if !starts_1h { return false }
+    let .Some(first) = first_user_index(b) else { return false }
+    let turns = b.get("messages").items()
+    let end = leading_user_run_end(turns, first)
+    for i in 0..end {
+        let c = turns[i].get("content")
+        if !c.is_array() { continue }
+        for item in c.items() {
+            let cc = item.get("cache_control")
+            if is_mark(cc) && trim(cc.get("ttl").text()) == "5m" { return true }
+        }
+    }
+    false
+}
+
+priv fn strip_leading_current_date_str(mut d: Doc) {
+    let .Some(first) = first_user_index(d.view()) else { return }
+    let path = "messages.$first.content"
+    let c = d.get(path)
+    if !c.is_text() { return }
+    let rem = c.text()
+    let stripped = false
+    while is_current_date_reminder(rem) {
+        let close = rem.find("</system-reminder>") catch { NotFound => break }
+        let after = close + 18
+        while after < rem.len() && (rem.byte(after) == '\n' || rem.byte(after) == '\r') { after += 1 }
+        rem = rem[after..rem.len()].clone()
+        stripped = true
+    }
+    if stripped { let _ = Doc.put(mut d, path, rem) }
+}
+
+priv fn inject_current_date(mut d: Doc, date: str, explicit: bool) {
+    if date == "" { return }
+    let .Some(first) = first_user_index(d.view()) else { return }
+    let path = "messages.$first.content"
+    let c = d.get(path)
+    let date_block = build_text_block(current_date_reminder(date), "")
+    if c.is_text() {
+        let txt = c.text()
+        let user_cc: str = if explicit || trim(txt) == "" { "" } else { EPHEMERAL }
+        let user_block = build_text_block(txt, user_cc)
+        let _ = Doc.put_raw(mut d, path, "[$date_block,$user_block]")
+        return
+    }
+    if !c.is_array() { return }
+    let blocks = c.items()
+    let kept: Vec<str> = []
+    let cached = false
+    for blk in blocks {
+        if blk.get("type").is("text") {
+            let t = blk.get("text").text()
+            if is_current_date_reminder(t) { continue }
+            if !cached && !is_context_reminder(t) && trim(t) != "" && !explicit {
+                kept.push(with_ephemeral_cc(blk.raw))
+                cached = true
+                continue
+            }
+        }
+        kept.push(text_of(blk.raw))
+    }
+    let at: u64 = 0
+    while at < kept.len() && json(kept[at]).get("type").is("tool_result") { at += 1 }
+    let out: Vec<str> = []
+    for i in 0..kept.len() {
+        if i == at { out.push(date_block.clone()) }
+        out.push(kept[i].clone())
+    }
+    if at >= kept.len() { out.push(date_block) }
+    let _ = Doc.put_raw(mut d, path, joined(out))
+}
+
+priv fn prepend_system_reminders(mut d: Doc, blocks: Vec<ForwardedBlock>, explicit: bool, after_date: bool) {
+    if blocks.len() == 0 { return }
+    let .Some(first) = first_user_index(d.view()) else { return }
+    let path = "messages.$first.content"
+    let c = d.get(path)
+    let reminders: Vec<str> = []
+    for blk in blocks {
+        let rtext = caller_system_reminder(blk.text)
+        let want_cc = blk.raw_cc != "" && (explicit || blk.ttl != "")
+        reminders.push(build_text_block(rtext, if want_cc { blk.raw_cc } else { "" }))
+    }
+    if c.is_text() {
+        let txt = c.text()
+        let user_cc: str = if explicit || trim(txt) == "" { "" } else { EPHEMERAL }
+        reminders.push(build_text_block(txt, user_cc))
+        let _ = Doc.put_raw(mut d, path, joined(reminders))
+        return
+    }
+    if !c.is_array() { return }
+    let existing = c.items()
+    let at: u64 = 0
+    while at < existing.len() && existing[at].get("type").is("tool_result") { at += 1 }
+    if after_date && at < existing.len() && existing[at].get("type").is("text") && is_current_date_reminder(existing[at].get("text").text()) { at += 1 }
+    let out: Vec<str> = []
+    for i in 0..existing.len() {
+        if i == at { for r in reminders { out.push(r.clone()) } }
+        out.push(text_of(existing[i].raw))
+    }
+    if at >= existing.len() { for r in reminders { out.push(r.clone()) } }
+    let _ = Doc.put_raw(mut d, path, joined(out))
+}
+
+priv fn insert_mid_system_blocks(mut d: Doc, blocks: Vec<ForwardedBlock>, explicit: bool) {
+    if blocks.len() == 0 { return }
+    let .Some(first) = first_user_index(d.view()) else { return }
+    let turns = d.get("messages").items()
+    let at = leading_user_run_end(turns, first)
+    let sys_msgs: Vec<str> = []
+    for blk in blocks {
+        let content = "[${build_forwarded_block(blk, explicit)}]"
+        sys_msgs.push("{\"role\":\"system\",\"content\":$content}")
+    }
+    let out: Vec<str> = []
+    for i in 0..turns.len() {
+        if i == at { for sm in sys_msgs { out.push(sm.clone()) } }
+        out.push(text_of(turns[i].raw))
+    }
+    if at >= turns.len() { for sm in sys_msgs { out.push(sm.clone()) } }
+    let _ = Doc.put_raw(mut d, "messages", joined(out))
+}
+
+/// Removes any `x-anthropic-billing-header:` blocks from `system` (used on native `count_tokens`).
+pub fn strip_attribution_system(mut d: Doc) {
+    let sys = d.get("system")
+    if !sys.exists() { return }
+    if sys.is_text() {
+        if is_billing_text(sys.text()) { let _ = Doc.delete(mut d, "system") }
+        return
+    }
+    if !sys.is_array() { return }
+    let kept: Vec<str> = []
+    let removed = false
+    for blk in sys.items() {
+        if blk.get("type").is("text") && is_billing_text(blk.get("text").text()) {
+            removed = true
+            continue
+        }
+        kept.push(text_of(blk.raw))
+    }
+    if !removed { return }
+    if kept.len() == 0 { let _ = Doc.delete(mut d, "system") }
+    else { let _ = Doc.put_raw(mut d, "system", joined(kept)) }
+}
+
+/// Relocates caller `system` blocks out of top-level `system` for cloaked `count_tokens` requests.
+pub fn relocate_system_for_count_tokens(mut d: Doc, explicit: bool) fails { Refused } {
+    let sys = d.get("system")
+    if !sys.exists() { return }
+    validate_caller_system(sys)?
+    let forwarded = collect_forwarded_system(sys)
+    if forwarded.len() == 0 {
+        let _ = Doc.delete(mut d, "system")
+        return
+    }
+    if has_advisor(d.view()) || has_advisor_history(d.view()) {
+        let blocks: Vec<str> = []
+        for blk in forwarded { blocks.push(build_forwarded_block(blk, explicit)) }
+        let _ = Doc.put_raw(mut d, "system", joined(blocks))
+        return
+    }
+    let _ = Doc.delete(mut d, "system")
+    let model = d.get("model").text()
+    if lacks_system_turns(model) || relocation_inverts_ttl(d.view(), forwarded) {
+        prepend_system_reminders(mut d, forwarded, explicit, false)
+    } else {
+        insert_mid_system_blocks(mut d, forwarded, explicit)
+    }
+}
+
+/// Applies Claude Code's system prompt, billing header, caller-system relocation, and `# currentDate`
+/// to a non-native Claude OAuth `/v1/messages` request.
+pub fn apply_claude_cloak_body(mut d: Doc, headers: Vec<(str, str)>, who: Account, shape: Shape, explicit: bool) fails { Refused } {
+    validate_caller_system(d.get("system"))?
+    let side = is_side_request(d.view())
+    let sub = !side && is_subagent(headers, d.view())
+    if !side { strip_leading_current_date_str(mut d) }
+    let forwarded = collect_forwarded_system(d.get("system"))
+    let first_party = is_anthropic(who.base_url)
+    let turn_origin: str = if !side && !sub { "human" } else { "" }
+    let include_counters = first_party && !side && !sub
+    let msg_text = billing_fingerprint_message(d.view())
+    let billing_text = claude_billing_header(
+        who.oauth, CLAUDE_CODE_VERSION, msg_text, "cli", sub,
+        shape.cloak.prev_req, shape.cloak.prompt_id, turn_origin,
+        shape.cloak.prompt_index, shape.cloak.turn_index, include_counters,
+    )
+    let billing_block = build_text_block(billing_text, "")
+    let identity_block = build_text_block(CLAUDE_CODE_IDENTITY, if explicit { "" } else { EPHEMERAL })
+    let sys_blocks: Vec<str> = [billing_block, identity_block]
+    let model = d.get("model").text()
+    if is_fable51(canonical(model)) && !side {
+        sys_blocks.push(build_text_block(CLAUDE_FABLE_REPORTING, ""))
+    }
+    if forwarded.len() == 0 {
+        let _ = Doc.put_raw(mut d, "system", joined(sys_blocks))
+        inject_current_date(mut d, shape.cloak.date, explicit)
+        return
+    }
+    if has_advisor(d.view()) || has_advisor_history(d.view()) {
+        for blk in forwarded { sys_blocks.push(build_forwarded_block(blk, explicit)) }
+        let _ = Doc.put_raw(mut d, "system", joined(sys_blocks))
+        inject_current_date(mut d, shape.cloak.date, explicit)
+        return
+    }
+    let _ = Doc.put_raw(mut d, "system", joined(sys_blocks))
+    if lacks_system_turns(model) || relocation_inverts_ttl(d.view(), forwarded) {
+        inject_current_date(mut d, shape.cloak.date, explicit)
+        prepend_system_reminders(mut d, forwarded, explicit, true)
+    } else {
+        insert_mid_system_blocks(mut d, forwarded, explicit)
+        inject_current_date(mut d, shape.cloak.date, explicit)
+    }
+}
+
+priv fn accepts_clear_thinking(b: Json) -> bool {
+    let t = b.get("thinking.type").text()
+    t == "enabled" || t == "adaptive"
+}
+
+pub fn inject_context_management(mut d: Doc) -> bool {
+    if d.get("context_management").exists() || !accepts_clear_thinking(d.view()) { return false }
+    let _ = Doc.put_raw(mut d, "context_management", CLAUDE_CONTEXT_MANAGEMENT)
+    true
+}
+
+pub fn reconcile_context_management(mut d: Doc, eligible: bool, caller_owned: bool, injected: bool) {
+    if !accepts_clear_thinking(d.view()) {
+        if !caller_owned && injected && text_of(d.get("context_management").raw) == CLAUDE_CONTEXT_MANAGEMENT {
+            let _ = Doc.delete(mut d, "context_management")
+        }
+        return
+    }
+    if eligible && !caller_owned && !d.get("context_management").exists() {
+        let _ = Doc.put_raw(mut d, "context_management", CLAUDE_CONTEXT_MANAGEMENT)
+    }
+}
+
+pub fn inject_diagnostics(mut d: Doc, prev_message_id: str) {
+    let raw: str = if prev_message_id == "" { "{\"previous_message_id\":null}" } else { "{\"previous_message_id\":${quoted(prev_message_id, false)}}" }
+    let _ = Doc.put_raw(mut d, "diagnostics", raw)
+}
+
+/// Extracts `cc_prompt_id` from `system.0.text`, if present.
+pub fn extract_billing_prompt_id(b: Json) -> str {
+    let text = b.get("system.0.text").text()
+    if !is_billing_text(text) { return "" }
+    let at = text.find("cc_prompt_id=") catch { NotFound => return "" }
+    let start = at + 13
+    let end = text.find_from(";", start) catch { NotFound => text.len() }
+    trim(text[start..end])
+}
+
+/// Completes missing continuity turn fields on a native Claude Code OAuth billing header.
+pub fn complete_passthrough_billing(mut d: Doc, shape: Shape) {
+    let billing = d.get("system.0.text")
+    if !billing.is_text() || !is_billing_text(billing.text()) { return }
+    let text = billing.text()
+    let updated = text.clone()
+    let changed = false
+    if shape.cloak.prev_req != "" && !updated.contains("cc_prev_req=") {
+        updated.push(" cc_prev_req=${shape.cloak.prev_req};")
+        changed = true
+    }
+    if shape.cloak.prompt_id != "" && !updated.contains("cc_prompt_id=") {
+        updated.push(" cc_prompt_id=${shape.cloak.prompt_id};")
+        changed = true
+    }
+    if !updated.contains("cc_turn_origin=") {
+        updated.push(" cc_turn_origin=human;")
+        changed = true
+    }
+    if shape.cloak.prompt_id != "" && !updated.contains("cc_prompt_index=") {
+        let pi = if shape.cloak.prompt_index < 0 { 0 } else { shape.cloak.prompt_index }
+        updated.push(" cc_prompt_index=$pi;")
+        changed = true
+    }
+    if shape.cloak.prompt_id != "" && !updated.contains("cc_turn_index=") {
+        let ti = if shape.cloak.turn_index < 1 { 1 } else { shape.cloak.turn_index }
+        updated.push(" cc_turn_index=$ti;")
+        changed = true
+    }
+    if changed { let _ = Doc.put(mut d, "system.0.text", updated) }
 }
