@@ -473,14 +473,6 @@ priv fn build_text_block(text: str, raw_cc: str) -> str {
     }
 }
 
-priv fn with_ephemeral_cc(raw_block: [u8]) -> str {
-    let b = json(raw_block)
-    if is_mark(b.get("cache_control")) { return text_of(raw_block) }
-    let d = doc(raw_block)
-    let _ = d.put_raw("cache_control", EPHEMERAL)
-    d.str()
-}
-
 priv fn validate_caller_system(system: Json) fails { Refused } {
     if !system.is_array() { return }
     let items = system.items()
@@ -575,21 +567,25 @@ priv fn relocation_inverts_ttl(b: Json, blocks: Vec<ForwardedBlock>) -> bool {
     false
 }
 
+priv fn after_current_dates(text: str) -> u64 {
+    let end = "</system-reminder>"
+    let at: u64 = 0
+    while is_current_date_reminder(text[at..text.len()]) {
+        let close = text.find_from(end, at) catch { NotFound => break }
+        at = close + end.len()
+        while at < text.len() && (text.byte(at) == '\n' || text.byte(at) == '\r') { at += 1 }
+    }
+    at
+}
+
 priv fn strip_leading_current_date_str(mut d: Doc) {
     let .Some(first) = first_user_index(d.view()) else { return }
     let path = "messages.$first.content"
     let c = d.get(path)
     if !c.is_text() { return }
-    let rem = c.text()
-    let stripped = false
-    while is_current_date_reminder(rem) {
-        let close = rem.find("</system-reminder>") catch { NotFound => break }
-        let after = close + 18
-        while after < rem.len() && (rem.byte(after) == '\n' || rem.byte(after) == '\r') { after += 1 }
-        rem = rem[after..rem.len()].clone()
-        stripped = true
-    }
-    if stripped { let _ = Doc.put(mut d, path, rem) }
+    let text = c.text()
+    let at = after_current_dates(text)
+    if at > 0 { let _ = Doc.put(mut d, path, text[at..text.len()]) }
 }
 
 priv fn inject_current_date(mut d: Doc, date: str, explicit: bool) {
@@ -611,11 +607,18 @@ priv fn inject_current_date(mut d: Doc, date: str, explicit: bool) {
     let cached = false
     for blk in blocks {
         if blk.get("type").is("text") {
-            let t = blk.get("text").text()
-            if is_current_date_reminder(t) { continue }
-            if !cached && !is_context_reminder(t) && trim(t) != "" && !explicit {
-                kept.push(with_ephemeral_cc(blk.raw))
-                cached = true
+            let text = blk.get("text").text()
+            let start = after_current_dates(text)
+            if start > 0 && start == text.len() { continue }
+            let rest = text[start..text.len()]
+            let cache = !cached && !explicit && !is_context_reminder(rest) && trim(rest) != ""
+            if cache { cached = true }
+            let add_mark = cache && !is_mark(blk.get("cache_control"))
+            if start > 0 || add_mark {
+                let block = doc(blk.raw)
+                if start > 0 { let _ = block.put("text", rest) }
+                if add_mark { let _ = block.put_raw("cache_control", EPHEMERAL) }
+                kept.push(block.str())
                 continue
             }
         }
