@@ -261,6 +261,34 @@ test "concurrent first ensure_claude_device_id calls share one fallback ID while
         assert mv_b.len() == 64 && mv_b != mv_a
         let _ = k.move_to(dir)?
         assert k.ensure_claude_device_id("move.json") == mv_a
+
+        // A disk ID learned while the lock fails must not be displaced by a stale non-canonical ID in memory
+        // if the file then becomes unreadable before reload, and must be what persists if the file returns empty.
+        let stale_upper = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        let newer_disk = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        std.sys.write_text("$dir/stale.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-st\",\"refresh_token\":\"ref-6\",\"claude_device_ids\":[\"$stale_upper\"]}")?
+        k.reload()?
+        std.sys.write_text("$dir/stale.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-st\",\"refresh_token\":\"ref-6\",\"claude_device_ids\":[\"$newer_disk\"]}")?
+        let learned = provide { BlockWrite("$dir/stale.json", 1) } { k.ensure_claude_device_id("stale.json") }
+        assert learned == newer_disk
+        std.sys.Fs.remove("$dir/stale.json")?
+        assert k.ensure_claude_device_id("stale.json") == newer_disk
+        std.sys.write_text("$dir/stale.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-st\",\"refresh_token\":\"ref-6\"}")?
+        assert k.ensure_claude_device_id("stale.json") == newer_disk
+        let .Some(stale_doc) = accounts.parse_doc(std.sys.Fs.read_text("$dir/stale.json")?) else { assert false; return }
+        assert stale_doc.get_view("claude_device_ids") is .Some(sarr) && sarr.len() == 1 && sarr.at_view(0) is .Some(sv) && sv.as_str() == .Some(newer_disk)
+
+        // A reload that reads a new non-canonical ID from disk clears any older random fallback.
+        let reloaded_upper = "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE"
+        let reloaded_lower = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        std.sys.write_text("$dir/reloaded.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-rl\",\"refresh_token\":\"ref-7\"}")?
+        k.reload()?
+        let rand_fb = provide { BlockWrite("$dir/reloaded.json", 1) } { k.ensure_claude_device_id("reloaded.json") }
+        assert rand_fb.len() == 64 && rand_fb != reloaded_lower
+        std.sys.write_text("$dir/reloaded.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-rl\",\"refresh_token\":\"ref-7\",\"claude_device_ids\":[\"$reloaded_upper\"]}")?
+        k.reload()?
+        std.sys.Fs.remove("$dir/reloaded.json")?
+        assert k.ensure_claude_device_id("reloaded.json") == reloaded_lower
     }
 }
 
