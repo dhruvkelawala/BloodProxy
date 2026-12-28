@@ -112,15 +112,17 @@ test "an earlier Claude file of the same account is replaced, and one that isn't
 }
 
 test "ensure_claude_device_id persists claude_device_ids via locked edit without disturbing tokens" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.tasks.PoolTasks, accounts.fakes.Control.Fake(accounts.fakes.Provider { live: ["ref-1"] }), accounts.fakes.Wired, accounts.keeper_tests.Dial.At(NOON), accounts.keeper_tests.Dialled, accounts.Power.Always } {
-        std.sys.Fs.make_dir_all(DIR)?
-        std.sys.write_text("$DIR/c.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-tok\",\"refresh_token\":\"ref-1\",\"account_uuid\":\"acc-1\"}")?
-        std.sys.write_text("$DIR/off.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-off\",\"refresh_token\":\"ref-2\",\"disabled\":true}")?
-        std.sys.write_text("$DIR/ro.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-ro\",\"refresh_token\":\"ref-3\"}")?
-        let k = accounts.Keeper.open(DIR, accounts.Policy {})?
+    provide { std.sys.Host, std.tasks.PoolTasks, accounts.fakes.Control.Fake(accounts.fakes.Provider { live: ["ref-1"] }), accounts.fakes.Wired, accounts.Power.Always } {
+        let t = std.r#test.TempDir.with_prefix("claude-device-id")?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let dir = t.path().clone()
+        std.sys.write_text("$dir/c.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-tok\",\"refresh_token\":\"ref-1\",\"account_uuid\":\"acc-1\"}")?
+        std.sys.write_text("$dir/off.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-off\",\"refresh_token\":\"ref-2\",\"disabled\":true}")?
+        std.sys.write_text("$dir/ro.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-ro\",\"refresh_token\":\"ref-3\"}")?
+        let k = accounts.Keeper.open(dir, accounts.Policy {})?
         defer accounts.Keeper.close(move k)
 
-        // Concurrent refresh and ensure_claude_device_id must both succeed without losing rotated tokens or device IDs.
+        // Concurrent refresh and ensure_claude_device_id serialize via flock without losing rotated tokens or device IDs.
         let results = std.tasks.par_map([0u64, 1u64]) { i =>
             if i == 0 { (try k.refresh("c.json", "sk-ant-oat01-tok", false, false)) is .Ok(_) }
             else { k.ensure_claude_device_id("c.json").len() == 64 }
@@ -129,7 +131,7 @@ test "ensure_claude_device_id persists claude_device_ids via locked edit without
         let first = k.ensure_claude_device_id("c.json")
         let second = k.ensure_claude_device_id("c.json")
         assert first.len() == 64 && std.enc.is_lower_hex(first) && first == second
-        let raw = std.sys.Fs.read_text("$DIR/c.json")?
+        let raw = std.sys.Fs.read_text("$dir/c.json")?
         let .Some(doc) = accounts.parse_doc(raw) else { assert false; return }
         assert accounts.field(doc, "access_token") == "access-1" && accounts.field(doc, "refresh_token") == "ref-1+"
         assert doc.get_view("disabled") is .Some(d) && d.as_bool() == .Some(false)
@@ -138,18 +140,18 @@ test "ensure_claude_device_id persists claude_device_ids via locked edit without
         // Existing disabled: true must not be overwritten.
         let off_id = k.ensure_claude_device_id("off.json")
         assert off_id.len() == 64
-        let .Some(off_doc) = accounts.parse_doc(std.sys.Fs.read_text("$DIR/off.json")?) else { assert false; return }
+        let .Some(off_doc) = accounts.parse_doc(std.sys.Fs.read_text("$dir/off.json")?) else { assert false; return }
         assert off_doc.get_view("disabled") is .Some(od) && od.as_bool() == .Some(true)
 
         // When saving fails, the candidate stays stable in memory and persists once the file returns.
-        std.sys.Fs.remove("$DIR/ro.json")?
+        std.sys.Fs.remove("$dir/ro.json")?
         let ro1 = k.ensure_claude_device_id("ro.json")
         let ro2 = k.ensure_claude_device_id("ro.json")
         assert ro1.len() == 64 && ro1 == ro2
-        std.sys.write_text("$DIR/ro.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-ro\",\"refresh_token\":\"ref-3\"}")?
+        std.sys.write_text("$dir/ro.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-ro\",\"refresh_token\":\"ref-3\"}")?
         let ro3 = k.ensure_claude_device_id("ro.json")
         assert ro3 == ro1
-        let .Some(ro_doc) = accounts.parse_doc(std.sys.Fs.read_text("$DIR/ro.json")?) else { assert false; return }
+        let .Some(ro_doc) = accounts.parse_doc(std.sys.Fs.read_text("$dir/ro.json")?) else { assert false; return }
         assert ro_doc.get_view("claude_device_ids") is .Some(rarr) && rarr.len() == 1 && rarr.at_view(0) is .Some(rv) && rv.as_str() == .Some(ro1)
     }
 }
