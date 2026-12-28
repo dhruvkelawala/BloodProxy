@@ -57,6 +57,11 @@ class Proxy:
     def get(self, path): return json.loads(self.call("GET", "/v8/management/config/" + path)[1] or b"null")
     def put(self, path, value): return self.call("PUT", "/v8/management/config/" + path, value)[0]
     def log(self): return (self.dir / "out").read_text(errors="replace")
+    def began(self):
+        """How many workers it has, and its libcurl. It says so in its log, perhaps a moment after it first answers."""
+        line = lambda: re.search(r"(\d+) workers, (libcurl/.*)\n", self.log())
+        if not until(line): raise RuntimeError(f"the proxy never said that it started: {self.log()[:300]}")
+        return int(line()[1]), line()[2]
 
     def stop(self):
         if self.proc.poll() is None:
@@ -129,15 +134,15 @@ def many_at_once():
     """Each worker is busy with one answer until it ends, so a proxy with a few of them makes everybody wait.
     A system that gives a program one thread per processor, as Linux does, mustn't decide how many there are."""
     with proxy() as p:
-        n = re.search(r"(\d+) workers", p.log())
-        check("there are workers enough for a hundred streams, however few processors there are", n and int(n[1]) >= 100, p.log()[:300])
+        n, _ = p.began()
+        check("there are workers enough for a hundred streams, however few processors there are", n >= 100, n)
 
 
 def which_curl():
     """A Mac's own libcurl is the slower one, so Homebrew's goes first. Whatever is wrong with that, the proxy starts all the same."""
     if sys.platform != "darwin": return
     def named(**env):
-        with proxy(env=env) as p: return re.search(r"workers, (libcurl/.*)", p.log() + "\n")[1]
+        with proxy(env=env) as p: return p.began()[1]
     system = named(BLOOD_PROXY_CURL="")
     check("the Mac's own libcurl can be asked for", "LibreSSL" in system, system)
     # Whether Homebrew's is there and fit is this Mac's affair, so the default only has to do what naming its place does.

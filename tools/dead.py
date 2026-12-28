@@ -53,7 +53,7 @@ def twice(p):
     first = ask(p); time.sleep(0.5); return [first, ask(p)]
 def can_ping(p):
     """libcurl sends a PING for a request that is under way from 8.10 on. Before that only the kernel's probes find out."""
-    major, minor = re.search(r"libcurl/(\d+)\.(\d+)", p.log()).groups(); return (int(major), int(minor)) >= (8, 10)
+    major, minor = re.match(r"libcurl/(\d+)\.(\d+)", p.began()[1]).groups(); return (int(major), int(minor)) >= (8, 10)
 def with_proxy(f, *acts, slow=False, rounds=0, env={}):
     v = Provider(CERTS, acts, slow)
     # Without `rounds` nothing is tried again after a failure, so that only what the connection does by itself is seen.
