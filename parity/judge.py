@@ -240,6 +240,11 @@ def header_bytes_and_json_signature(p):
 def claude_code_stream(p): return [p.call("POST", "/v1/messages?beta=true", message(), claude_code())]
 @scene()
 def claude_code_whole(p): return [p.call("POST", "/v1/messages?beta=true", message(stream=False), claude_code())]
+@scene()
+def claude_code_parent_session(p):
+    parent = "77777777-2222-4333-8444-555555555555"
+    body = message(stream=False, metadata={"user_id": json.dumps({"device_id": DEVICE, "account_uuid": "", "session_id": SESSION, "parent_session_id": parent})})
+    return [p.call("POST", "/v1/messages?beta=true", body, claude_code())]
 @scene(logins=(("claude-a", "claude"),), only=("client",))
 def half_closed_upload(p):
     p.world.push(CLAUDE, ("slow", .5))
@@ -1494,6 +1499,7 @@ KNOWN = (SESSION, "22222222-2222-4333-8444-555555555555", "33333333-2222-4333-84
 
 
 def plain(b):
+    b = b.replace(DEVICE.encode(), b"<caller device>")
     for i, s in enumerate(KNOWN): b = b.replace(s.encode(), b"<session %d>" % i)
     for pat, to in IDS: b = pat.sub(to, b)
     return b

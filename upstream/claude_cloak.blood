@@ -815,7 +815,7 @@ pub fn extract_billing_prompt_id(b: Json) -> str {
 }
 
 /// Completes missing continuity turn fields on a native Claude Code OAuth billing header.
-pub fn complete_passthrough_billing(mut d: Doc, shape: Shape) {
+pub fn complete_passthrough_billing(mut d: Doc, headers: Vec<(str, str)>, shape: Shape) {
     let billing = d.get("system.0.text")
     if !billing.is_text() || !is_billing_text(billing.text()) { return }
     let text = billing.text()
@@ -829,19 +829,21 @@ pub fn complete_passthrough_billing(mut d: Doc, shape: Shape) {
         updated.push(" cc_prompt_id=${shape.cloak.prompt_id};")
         changed = true
     }
-    if !updated.contains("cc_turn_origin=") {
-        updated.push(" cc_turn_origin=human;")
-        changed = true
-    }
-    if shape.cloak.prompt_id != "" && !updated.contains("cc_prompt_index=") {
-        let pi = if shape.cloak.prompt_index < 0 { 0 } else { shape.cloak.prompt_index }
-        updated.push(" cc_prompt_index=$pi;")
-        changed = true
-    }
-    if shape.cloak.prompt_id != "" && !updated.contains("cc_turn_index=") {
-        let ti = if shape.cloak.turn_index < 1 { 1 } else { shape.cloak.turn_index }
-        updated.push(" cc_turn_index=$ti;")
-        changed = true
+    if !is_subagent(headers, d.view()) {
+        if !updated.contains("cc_turn_origin=") {
+            updated.push(" cc_turn_origin=human;")
+            changed = true
+        }
+        if shape.cloak.prompt_id != "" && !updated.contains("cc_prompt_index=") {
+            let pi = if shape.cloak.prompt_index < 0 { 0 } else { shape.cloak.prompt_index }
+            updated.push(" cc_prompt_index=$pi;")
+            changed = true
+        }
+        if shape.cloak.prompt_id != "" && !updated.contains("cc_turn_index=") {
+            let ti = if shape.cloak.turn_index < 1 { 1 } else { shape.cloak.turn_index }
+            updated.push(" cc_turn_index=$ti;")
+            changed = true
+        }
     }
     if changed { let _ = Doc.put(mut d, "system.0.text", updated) }
 }
@@ -930,23 +932,42 @@ pub fn apply_claude_cloak_thinking_display(mut d: Doc) {
     let _ = Doc.put(mut d, "thinking.display", "updates")
 }
 
-/// Sets or updates `metadata.user_id` with `device_id`, `account_uuid`, and `session_id`.
+/// Sets or updates `metadata.user_id` with the account's `device_id` and `account_uuid`,
+/// the active `session_id`, and any extra caller fields (such as `parent_session_id`).
 pub fn apply_claude_cli_identity(mut d: Doc, shape: Shape) {
     let existing = d.get("metadata.user_id").text()
     let dev = shape.cloak.device_id.clone()
     let acc = shape.cloak.account_uuid.clone()
     let sid = shape.cloak.session_id.clone()
-    if shape.caller.native && existing != "" && is_json(existing) {
+    let extras = std.bytes.Bytes.new()
+    if existing != "" && is_json(existing) {
         let j = json(existing)
-        let cur_dev = j.member("device_id").text()
-        if cur_dev.len() == 64 && std.enc.is_lower_hex(cur_dev) { dev = cur_dev }
-        let cur_sid = j.member("session_id").text()
-        if is_uuid(cur_sid) { sid = cur_sid }
-        if acc == "" { acc = j.member("account_uuid").text() }
+        if j.is_object() {
+            if shape.caller.native {
+                if dev == "" {
+                    let cur_dev = j.member("device_id").text()
+                    if cur_dev.len() == 64 && std.enc.is_lower_hex(cur_dev) { dev = cur_dev }
+                }
+                let cur_sid = j.member("session_id").text()
+                if is_uuid(cur_sid) { sid = cur_sid }
+                if acc == "" { acc = j.member("account_uuid").text() }
+            }
+            let seen_keys: Vec<str> = []
+            for m in j.members() {
+                let k = m.name()
+                if k == "device_id" || k == "account_uuid" || k == "session_id" || seen_keys.contains(k) { continue }
+                seen_keys.push(k.clone())
+                extras.push_str(",${quoted(k, false)}:")
+                extras.push_bytes(m.value.raw)
+            }
+        }
     }
     if dev == "" && acc == "" && sid == "" { return }
-    let encoded = "{\"device_id\":${quoted(dev, false)},\"account_uuid\":${quoted(acc, false)},\"session_id\":${quoted(sid, false)}}"
-    let _ = Doc.put(mut d, "metadata.user_id", encoded)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"device_id\":${quoted(dev, false)},\"account_uuid\":${quoted(acc, false)},\"session_id\":${quoted(sid, false)}")
+    out.push_bytes(extras.view_of())
+    out.push_byte('}')
+    let _ = Doc.put(mut d, "metadata.user_id", text_of(out.view_of()))
 }
 
 priv fn has_timing_body(b: Json) -> bool {
