@@ -22,6 +22,8 @@ pub struct Sending {
     pub body: std.bytes.Bytes
     /// The betas that were in Claude's body and are in the header now, for `claude_again`.
     pub lifted: Vec<str> = []
+    /// Per-request `(alias, original)` pairs for restoring aliased MCP tool names in Claude answers.
+    pub aliases: Vec<(str, str)> = []
 }
 
 /// What a client request turned out to be.
@@ -380,18 +382,19 @@ priv fn lift_betas(mut d: Doc) -> Vec<str> {
 priv fn says_explicit(b: Json) -> bool { low(b.get("prompt_cache_options.mode").text()) == "explicit" }
 
 /// Rewrites a body already in Claude's dialect the way Go does before sending it. `source` is what the
-/// client sent, in the dialect `from`.
-pub fn claude_body(mut d: Doc, source: [u8], from: str, model: str, headers: Vec<(str, str)>, who: Account, shape: Shape) fails { Refused } {
+/// client sent, in the dialect `from`. Returns `(alias, original)` tool pairs for response restoration.
+pub fn claude_body(mut d: Doc, source: [u8], from: str, model: str, headers: Vec<(str, str)>, who: Account, shape: Shape) -> Vec<(str, str)> fails { Refused } {
     claude_body_from(mut d, json(source), from, model, headers, who, shape)?
 }
 
 /// The same for a `source` that is read already.
-priv fn claude_body_from(mut d: Doc, source: Json, from: str, model: str, headers: Vec<(str, str)>, who: Account, shape: Shape, summary: bool = false) fails { Refused } {
+priv fn claude_body_from(mut d: Doc, source: Json, from: str, model: str, headers: Vec<(str, str)>, who: Account, shape: Shape, summary: bool = false) -> Vec<(str, str)> fails { Refused } {
     let base = split_model(model).0
     let native = shape.caller.native
     let cli_profile = who.oauth
     let cloaked = cli_profile && !native
     let first_party = is_anthropic(who.base_url)
+    let aliases: Vec<(str, str)> = []
     put_if_other(mut d, "model", base)
     soften_tool_choice(mut d, base)
     apply_thinking_from(mut d, source, model, from, "claude", shape.selection.info("claude", base))?
@@ -401,6 +404,7 @@ priv fn claude_body_from(mut d: Doc, source: Json, from: str, model: str, header
         limit_marks(mut d, 4)
         if !explicit { order_ttls(mut d) }
         order_scopes(mut d)
+        if cloaked { aliases = remap_claude_oauth_tools(mut d, shape.cloak.alias_secret) }
         loosen_schemas(mut d)
         clean_history(mut d, base)
         for f in ["metadata", "context_management", "diagnostics"] { let _ = Doc.delete(mut d, f) }
@@ -442,6 +446,7 @@ priv fn claude_body_from(mut d: Doc, source: Json, from: str, model: str, header
         if !explicit { order_ttls(mut d) }
         order_scopes(mut d)
         if !shape.stream && (!shape.caller.helper || d.get("stream").exists()) && !d.get("stream").is_false() { let _ = Doc.put_bool(mut d, "stream", false) }
+        if cloaked { aliases = remap_claude_oauth_tools(mut d, shape.cloak.alias_secret) }
         loosen_schemas(mut d)
         clean_history(mut d, base)
         if cli_profile { apply_claude_cli_identity(mut d, shape) }
@@ -455,6 +460,7 @@ priv fn claude_body_from(mut d: Doc, source: Json, from: str, model: str, header
             fail Refused { message: "invalid_request_error: role 'system' is not supported on this model. Model $shown predates mid-conversation system turns, so system instructions must stay in the top-level system field for it." }
         }
     }
+    aliases
 }
 
 priv fn clean_history(mut d: Doc, model: str) {
@@ -467,7 +473,7 @@ priv fn clean_history(mut d: Doc, model: str) {
 
 /// The last step: moves the body's betas into the header and addresses the request. Anything that
 /// edits the body on the operator's behalf goes between `claude_body` and this.
-pub fn claude_send(move d: Doc, client: Vec<(str, str)>, who: Account, shape: Shape) -> Sending {
+pub fn claude_send(move d: Doc, client: Vec<(str, str)>, who: Account, shape: Shape, aliases: Vec<(str, str)> = []) -> Sending {
     let lifted = lift_betas(mut d)
     let own = lifted.clone()
     if shape.counting { lifted.push(COUNT_BETA.clone()) }
@@ -476,7 +482,7 @@ pub fn claude_send(move d: Doc, client: Vec<(str, str)>, who: Account, shape: Sh
     let final_body = if who.oauth && !shape.counting { sign_claude_cch(body.view_of()) } else { move body }
     let headers = claude_headers(client, json(final_body.view_of()), lifted, who, shape)
     let path: str = if shape.counting { "/v1/messages/count_tokens?beta=true" } else { "/v1/messages?beta=true" }
-    Sending { url: "${who.base_url}$path", headers, body: move final_body, lifted: own }
+    Sending { url: "${who.base_url}$path", headers, body: move final_body, lifted: own, aliases: aliases.clone() }
 }
 
 /// A request that is ready to send, with its betas back in the body, for the owner's rules to change.
@@ -495,6 +501,6 @@ pub fn claude_native(client: Vec<(str, str)>, body: [u8], model: str, who: Accou
 /// The same for a body whose `index` is made already.
 pub fn claude_native_of(client: Vec<(str, str)>, body: [u8], index: Index, model: str, who: Account, shape: Shape) -> Sending fails { Refused } {
     let d = doc_with_index(body, index)
-    claude_body_from(mut d, index.view(body), "claude", model, client, who, shape)?
-    claude_send(move d, client, who, shape)
+    let aliases = claude_body_from(mut d, index.view(body), "claude", model, client, who, shape)?
+    claude_send(move d, client, who, shape, aliases)
 }

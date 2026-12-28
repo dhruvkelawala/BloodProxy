@@ -343,11 +343,11 @@ pub fn has_usage(u: upstream.Json) -> bool {
 // One try.
 
 /// A request ready for a provider.
-struct Made { url: str, headers: Vec<(str, str)>, body: Vec<u8>, lane: Lane, summary: bool = false, dropped: u64 = 0, gather: bool = false, envelope: Vec<google.request.Envelope> = [], names: google.names.Names = google.names.Names {}, ran_as: str = "", recalled: Recalled = Recalled {}, continuity: ClaudeContinuity = ClaudeContinuity {} }
+struct Made { url: str, headers: Vec<(str, str)>, body: Vec<u8>, lane: Lane, summary: bool = false, dropped: u64 = 0, gather: bool = false, envelope: Vec<google.request.Envelope> = [], names: google.names.Names = google.names.Names {}, ran_as: str = "", recalled: Recalled = Recalled {}, continuity: ClaudeContinuity = ClaudeContinuity {}, aliases: Vec<(str, str)> = [] }
 
 priv fn from_sending(move s: upstream.Sending, lane: Lane) -> Made {
-    let upstream.Sending { url, headers, body, .. } = move s
-    Made { url, headers, body: std.bytes.Bytes.into_vec(move body), lane }
+    let upstream.Sending { url, headers, body, aliases, .. } = move s
+    Made { url, headers, body: std.bytes.Bytes.into_vec(move body), lane, aliases }
 }
 
 priv fn refused(status: u32, message: str) -> router.failure.Failure { router.failure.Failure { status, text: message.clone(), request: true, sent: false } }
@@ -356,8 +356,9 @@ priv fn refused(status: u32, message: str) -> router.failure.Failure { router.fa
 /// that a rule can ask for one, and one that a rule makes necessary is there.
 pub fn ruled(move s: upstream.Sending, rules: Option<settings.Payload>, job: Job, model: str, who: upstream.Account, shape: upstream.Shape) -> upstream.Sending {
     let .Some(p) = rules else { return s }
+    let aliases = s.aliases.clone()
     let body = apply_rules(p, upstream.claude_open(s).view_of().to_vec(), "claude", job, model)
-    upstream.claude_send(upstream.doc(body), job.headers, who, shape)
+    upstream.claude_send(upstream.doc(body), job.headers, who, shape, aliases)
 }
 
 /// Deterministic RFC 4122 UUIDv4 from a seed string (matches Go's claudeDeterministicUUIDv4).
@@ -809,7 +810,15 @@ priv fn carry_once(job: Job, send: router.Send, mut run: router.Run, k: accounts
 priv fn whole(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, seat: Seat, made: Made, headers: Vec<(str, str)>, given: Vec<u8>, mut out: Out, plan: Plan, mut note: Note, mut tr: TryNote, mut told: u64) -> Tried needs { Around } {
     let now = gateway.seam.now_ns()
     let s = gateway.seam.seconds(now)
-    let body = given.clone()
+    let body = if made.aliases.len() > 0 && made.lane is .Claude | .ClaudeChat | .ClaudeResponses {
+        if made.lane is .Claude { upstream.claude_restore_response(given, made.aliases) } else {
+            let r = upstream.ToolRestorer.new(made.aliases)
+            let restored = std.bytes.Bytes.new()
+            r.feed(given, mut restored)
+            r.finish(mut restored)
+            std.bytes.Bytes.into_vec(move restored)
+        }
+    } else { given.clone() }
     let done: Vec<u8> = []
     let ran = made.ran_as.clone()
     let why: Option<upstream.Failure> = .None
@@ -1303,6 +1312,7 @@ fn stream(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, 
     } else if made.lane is .Claude { Flow.of_claude(job.thread.is_some()) }
     else { Flow.new(made.lane, job.headers, job.body, job.model) }
     flow.recalled = made.recalled.clone()
+    if made.aliases.len() > 0 { flow.with_aliases(made.aliases) }
     let last = std.bytes.Bytes.new()
     let how = pump(up, mut flow, job, headers, send.shown, mut out, plan, mut told, mut last, value_of(headers, "Content-Encoding"))
     // The client has what there is of this part, or gets it now; then its connection is made ready for the next request.

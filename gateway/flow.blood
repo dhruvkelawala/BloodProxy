@@ -22,7 +22,10 @@ pub struct Flow {
     priv before: Spent = Spent {}
     priv count: str = ""
     pub recalled: Recalled = Recalled {}
+    priv restorer: upstream.ToolRestorer = upstream.ToolRestorer.new([])
 }
+
+pub fn Flow.with_aliases(mut f: Flow, aliases: Vec<(str, str)>) { f.restorer = upstream.ToolRestorer.new(aliases) }
 
 /// For Claude's own format, when it is known already whether the request has a thread.
 pub fn Flow.of_claude(thread: bool) -> Flow {
@@ -89,10 +92,16 @@ pub fn as_sent(bytes: [u8], error: str) -> str {
 
 /// Adds bytes from the provider and appends what the client gets. False once nothing more needs reading.
 pub fn Flow.feed(mut f: Flow, chunk: [u8], now_s: i64, mut out: std.bytes.Bytes) -> bool {
+    let restored = std.bytes.Bytes.new()
+    let data: [u8] = if f.restorer.active() && f.lane is .Claude | .ClaudeChat | .ClaudeResponses {
+        f.restorer.feed(chunk, mut restored)
+        if restored.len() == 0 { return true }
+        restored.view_of()
+    } else { chunk }
     match f.lane {
-        .Claude => f.claude[0].feed(chunk, mut out),
-        .ClaudeChat => f.claude_chat[0].feed(chunk, now_s, mut out),
-        .ClaudeResponses => f.claude_responses[0].feed(chunk, now_s, mut out),
+        .Claude => f.claude[0].feed(data, mut out),
+        .ClaudeChat => f.claude_chat[0].feed(data, now_s, mut out),
+        .ClaudeResponses => f.claude_responses[0].feed(data, now_s, mut out),
         .Codex => f.codex[0].feed(chunk, now_s, mut out),
         .CodexChat => f.codex_chat[0].feed(chunk, now_s, mut out),
         .CodexMessages => f.codex_messages[0].feed(chunk, now_s, mut out),
@@ -106,6 +115,18 @@ pub fn Flow.feed(mut f: Flow, chunk: [u8], now_s: i64, mut out: std.bytes.Bytes)
 
 /// The provider is done, or its connection broke with `broken`.
 pub fn Flow.finish(mut f: Flow, broken: Option<str>, now_s: i64, mut out: std.bytes.Bytes) {
+    if f.restorer.active() && f.lane is .Claude | .ClaudeChat | .ClaudeResponses {
+        let tail = std.bytes.Bytes.new()
+        f.restorer.finish(mut tail)
+        if tail.len() > 0 {
+            match f.lane {
+                .Claude => { let _ = f.claude[0].feed(tail.view_of(), mut out) },
+                .ClaudeChat => { let _ = f.claude_chat[0].feed(tail.view_of(), now_s, mut out) },
+                .ClaudeResponses => { let _ = f.claude_responses[0].feed(tail.view_of(), now_s, mut out) },
+                _ => {},
+            }
+        }
+    }
     match f.lane {
         .Claude => f.claude[0].finish(broken, mut out),
         .ClaudeChat => f.claude_chat[0].finish(now_s, mut out),
