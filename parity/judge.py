@@ -367,7 +367,27 @@ def claude_code_side_unterminated_billing(p):
 @scene()
 def claude_cloaked_probe_with_system(p):
     pi = {**KEY, "user-agent": "pi/1.7.0", "anthropic-version": "2023-06-01"}
-    return [p.call("POST", "/v1/messages", {"model": "claude-opus-5-6", "max_tokens": 1, "system": "Be brief.", "messages": [{"role": "user", "content": "test"}]}, pi)]
+    return [
+        p.call("POST", "/v1/messages", {"model": "claude-opus-5-6", "max_tokens": 1, "system": "Be brief.", "messages": [{"role": "user", "content": "test"}]}, pi),
+        p.call("POST", "/v1/messages", {"model": "claude-opus-5-6", "max_tokens": 100, "prompt_cache_options": {"mode": "explicit"}, "messages": [{"role": "user", "content": "hello"}]}, pi),
+    ]
+@scene()
+def claude_code_side_continuity(p):
+    uid = {"user_id": json.dumps({"device_id": DEVICE, "account_uuid": "", "session_id": SESSION}, separators=(",", ":"))}
+    ans = lambda tag: ("status", 200, {"id": f"msg_{tag}", "type": "message", "role": "assistant", "model": "claude-opus-5-6", "content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn", "stop_sequence": None, "usage": {"input_tokens": 9, "output_tokens": 4}}, {"request-id": f"req_{tag}"})
+    probe = {"model": "claude-opus-5-6", "max_tokens": 1, "messages": [{"role": "user", "content": "quota"}], "metadata": uid}
+    title = {"model": "claude-haiku-5-5", "max_tokens": 80, "messages": [{"role": "user", "content": [{"type": "text", "text": "name session"}]}],
+             "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.354.abc; cc_entrypoint=cli; cch=00000;"}, {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}, {"type": "text", "text": "You are naming a coding session so the user can pick it out of a long list of sessions."}],
+             "tools": [], "metadata": uid, "output_config": {"format": {"type": "json_schema", "schema": {"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"], "additionalProperties": False}}}}
+    turn1 = {**message(stream=False, messages=[{"role": "user", "content": "turn 0"}]), "metadata": uid}
+    turn2 = {**message(stream=False, messages=[{"role": "user", "content": "turn 0"}, {"role": "assistant", "content": "hi"}, {"role": "user", "content": "turn 1"}]), "metadata": uid}
+    p.world.push(CLAUDE, ans("side0"), ans("turn1"), ans("side1"), ans("turn2"))
+    return [
+        p.call("POST", "/v1/messages?beta=true", probe, claude_code()),
+        p.call("POST", "/v1/messages?beta=true", turn1, claude_code()),
+        p.call("POST", "/v1/messages?beta=true", title, claude_code()),
+        p.call("POST", "/v1/messages?beta=true", turn2, claude_code()),
+    ]
 @scene()
 def claude_count_tokens_haiku45(p):
     pi = {**KEY, "user-agent": "pi/1.7.0", "anthropic-version": "2023-06-01"}
