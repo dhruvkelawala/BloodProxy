@@ -294,6 +294,84 @@ def claude_code_missing_code_beta(p):
         p.call("POST", "/v1/messages?beta=true", message(stream=False), claude_code(**{"anthropic-beta": "interleaved-thinking-2025-05-14"})),
         p.call("POST", "/v1/messages?beta=true", message(stream=False), claude_code(**{"anthropic-beta": ""})),
     ]
+@scene()
+def claude_code_h45_helpers(p):
+    core = "oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05"
+    uid = {"user_id": json.dumps({"device_id": DEVICE, "account_uuid": "", "session_id": SESSION}, separators=(",", ":"))}
+    h_base = lambda beta: claude_code(**{
+        "accept": "application/json", "accept-encoding": "gzip, deflate, br, zstd",
+        "anthropic-dangerous-direct-browser-access": "true",
+        "x-stainless-lang": "js", "x-stainless-runtime": "node", "x-stainless-retry-count": "0",
+        "x-stainless-timeout": "600", "x-stainless-package-version": "0.128.0",
+        "x-stainless-runtime-version": "v26.12.1", "x-stainless-os": "MacOS", "x-stainless-arch": "arm64",
+        "anthropic-beta": beta,
+    })
+    minimal = {"model": "claude-haiku-4-5-20251001", "max_tokens": 1, "messages": [{"role": "user", "content": "quota"}], "metadata": uid}
+    title280 = {"model": "claude-haiku-4-5-20251001", "max_tokens": 80, "messages": [{"role": "user", "content": "title"}], "metadata": uid, "output_config": {"format": {"type": "json_schema", "schema": {"type": "object"}}}}
+    return [
+        p.call("POST", "/v1/messages?beta=true", minimal, h_base(core)),
+        p.call("POST", "/v1/messages?beta=true", title280, h_base(core + ",structured-outputs-2025-12-15,server-side-fallback-2026-06-01,fallback-credit-2026-06-01,cache-diagnosis-2026-04-07")),
+    ]
+@scene()
+def claude_code_h55_helpers(p):
+    uid = {"user_id": json.dumps({"device_id": DEVICE, "account_uuid": "", "session_id": SESSION}, separators=(",", ":"))}
+    h55 = lambda beta, ua="claude-cli/2.1.345 (external, sdk-ts, agent-sdk/0.3.276)": claude_code(**{
+        "user-agent": ua, "accept": "application/json", "accept-encoding": "gzip, deflate, br, zstd",
+        "anthropic-dangerous-direct-browser-access": "true",
+        "x-stainless-lang": "js", "x-stainless-runtime": "node", "x-stainless-retry-count": "0",
+        "x-stainless-timeout": "600", "x-stainless-package-version": "0.128.0",
+        "x-stainless-runtime-version": "v26.12.1", "x-stainless-os": "MacOS", "x-stainless-arch": "arm64",
+        "anthropic-beta": beta,
+    })
+    b_title = "interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15,advisor-tool-2026-03-01,structured-outputs-2025-12-15,extended-cache-ttl-2025-04-11"
+    b_search = "interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15,advisor-tool-2026-03-01,effort-2025-11-24,dangerous-tool-use-2026-09-03,extended-cache-ttl-2025-04-11"
+    title = {"model": "claude-haiku-5-5", "max_tokens": 80, "messages": [{"role": "user", "content": [{"type": "text", "text": "name session"}]}],
+             "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.304.c80; cc_entrypoint=sdk-ts"}, {"type": "text", "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."}, {"type": "text", "text": "You are naming a coding session so the user can pick it out of a long list of sessions."}],
+             "tools": [], "metadata": uid, "output_config": {"format": {"type": "json_schema", "schema": {"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"], "additionalProperties": False}}}}
+    search = {"model": "claude-haiku-5-5", "max_tokens": 1024, "messages": [{"role": "user", "content": [{"type": "text", "text": "search query"}]}],
+              "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.304.2e0; cc_entrypoint=sdk-ts"}, {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."}, {"type": "text", "text": "Perform web search."}],
+              "tools": [{"type": "web_search_20250305", "name": "web_search"}], "metadata": uid}
+    return [
+        p.call("POST", "/v1/messages?beta=true", title, h55(b_title)),
+        p.call("POST", "/v1/messages?beta=true", search, h55(b_search)),
+    ]
+@scene()
+def claude_code_helper_near_misses(p):
+    core = "oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05"
+    uid = {"user_id": json.dumps({"device_id": DEVICE, "account_uuid": "", "session_id": SESSION}, separators=(",", ":"))}
+    minimal = {"model": "claude-haiku-4-5-20251001", "max_tokens": 1, "messages": [{"role": "user", "content": "quota"}], "metadata": uid}
+    h = lambda **extra: claude_code(**{
+        "accept": "application/json", "accept-encoding": "gzip, deflate, br, zstd",
+        "anthropic-dangerous-direct-browser-access": "true",
+        "x-stainless-lang": "js", "x-stainless-runtime": "node", "x-stainless-retry-count": "0",
+        "x-stainless-timeout": "600", "x-stainless-package-version": "0.128.0",
+        "x-stainless-runtime-version": "v26.12.1", "x-stainless-os": "MacOS", "x-stainless-arch": "arm64",
+        "anthropic-beta": core, **extra,
+    })
+    return [
+        p.call("POST", "/v1/messages?beta=true", minimal, h(**{"x-stainless-runtime-version": "v27.0.0"})),
+        p.call("POST", "/v1/messages?beta=true", minimal, h(**{"x-client-request-id": "not-a-uuid"})),
+    ]
+@scene()
+def claude_code_side_unterminated_billing(p):
+    uid = {"user_id": json.dumps({"device_id": DEVICE, "account_uuid": "", "session_id": SESSION}, separators=(",", ":"))}
+    title = {"model": "claude-haiku-4-5-20251001", "max_tokens": 1024, "messages": [{"role": "user", "content": "<session>\nfix bug\n</session>"}], "metadata": uid,
+             "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.354.abc; cc_entrypoint=cli"}, {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}, {"type": "text", "text": "Return a short title"}],
+             "output_config": {"format": {"type": "json_schema", "schema": {"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]}}}}
+    probe_str_bill = {"model": "claude-opus-5-6", "max_tokens": 1, "messages": [{"role": "user", "content": "quota"}], "metadata": uid,
+                      "system": "x-anthropic-billing-header: cc_version=2.1.354.abc; cc_entrypoint=cli; cch=00000;"}
+    return [
+        p.call("POST", "/v1/messages?beta=true", title, claude_code()),
+        p.call("POST", "/v1/messages?beta=true", probe_str_bill, claude_code()),
+    ]
+@scene()
+def claude_cloaked_probe_with_system(p):
+    pi = {**KEY, "user-agent": "pi/1.7.0", "anthropic-version": "2023-06-01"}
+    return [p.call("POST", "/v1/messages", {"model": "claude-opus-5-6", "max_tokens": 1, "system": "Be brief.", "messages": [{"role": "user", "content": "test"}]}, pi)]
+@scene()
+def claude_count_tokens_haiku45(p):
+    pi = {**KEY, "user-agent": "pi/1.7.0", "anthropic-version": "2023-06-01"}
+    return [p.call("POST", "/v1/messages/count_tokens", {"model": "claude-haiku-4-5-20251001", "system": "Be brief.", "messages": [{"role": "user", "content": "hello"}]}, pi)]
 @scene(logins=(("claude-a", "claude"),), only=("client",))
 def half_closed_upload(p):
     p.world.push(CLAUDE, ("slow", .5))

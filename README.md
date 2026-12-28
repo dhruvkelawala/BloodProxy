@@ -18,7 +18,7 @@
 ## What it does
 
 - **Drop-in for CLIProxyAPI.** Uses the same config file (v8 or older flat layout), account format, client keys and dashboard. Spreads requests across multiple Claude, Codex, Antigravity and Gemini API key logins.
-- **Checked against Go.** `parity/judge.py` runs both proxies through 175 scenes in a pretend internet and compares what clients received, what providers saw and what stayed on disk.
+- **Checked against Go.** `parity/judge.py` runs both proxies through 189 scenes in a pretend internet and compares what clients received, what providers saw and what stayed on disk.
 - **Safer token refreshes.** Sends a one-time refresh token once unless nothing left the machine or the provider proves it unused, with one guarded last try when the access token has run out and no successor exists.
 - **Claude Code compatibility, no Codex/Google disguise.** Claude OAuth logins match CLIProxyAPI's Claude Code wire format so third-party clients work alongside Claude Code. Codex, Antigravity, API-key logins and TLS fingerprints are not disguised: they pass each client's own headers through and identify themselves as `blood-proxy`.
 - **Zero-downtime updates and fast crash recovery.** With `--keep`, a small keeper process holds the listening port. After a crash the proxy is back in about a tenth of a second, and `SIGHUP` starts a new version beside the old one while active streams finish.
