@@ -362,6 +362,31 @@ test "concurrent first ensure_claude_device_id calls share one fallback ID while
         }
         std.sys.Fs.remove("$dir/inflight.json")?
         assert k.ensure_claude_device_id("inflight.json") == new_upper
+
+        // Saving an unrelated account B while A's failed-lock read is in flight must not invalidate A's disk ID.
+        let a_disk = "3333333333333333333333333333333333333333333333333333333333333333"
+        std.sys.write_text("$dir/acct_a.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-aa\",\"refresh_token\":\"ref-10\"}")?
+        std.sys.write_text("$dir/acct_b.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-bb\",\"refresh_token\":\"ref-11\"}")?
+        k.reload()?
+        let a_fb = provide { BlockWrite("$dir/acct_a.json", 1) } { k.ensure_claude_device_id("acct_a.json") }
+        assert a_fb.len() == 64 && a_fb != a_disk
+        std.sys.write_text("$dir/acct_a.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-aa\",\"refresh_token\":\"ref-10\",\"claude_device_ids\":[\"$a_disk\"]}")?
+        let acct_a_path = "$dir/acct_a.json"
+        provide { ReadGate.Hold } {
+            let res: Vec<str> = std.tasks.par_map([0u64, 1u64]) { i =>
+                if i == 0 {
+                    provide { PauseAfterRead(acct_a_path.clone()) } { k.ensure_claude_device_id("acct_a.json") }
+                } else {
+                    let waited = wait_read_done()
+                    let b_saved = k.ensure_claude_device_id("acct_b.json")
+                    ReadGate.release()
+                    if waited && b_saved.len() == 64 { "ok" } else { "bad" }
+                }
+            }
+            assert res[1] == "ok" && res[0] == a_disk
+        }
+        std.sys.Fs.remove("$dir/acct_a.json")?
+        assert k.ensure_claude_device_id("acct_a.json") == a_disk
     }
 }
 
