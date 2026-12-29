@@ -198,6 +198,42 @@ layer BlockWrite(target: str, wait_for: u64): std.sys.Fs needs { std.sys.Fs, std
     ..
 }
 
+shareable service ReadGate { fn read_done() -> bool; fn mark_read(); fn release(); fn released() -> bool }
+priv fn new_read_gate() -> std.sync.Shared<std.sync.Mutex<(bool, bool)>> { std.sync.Shared.new_mutex<(bool, bool)>((false, false)) }
+layer ReadGate.Hold: ReadGate {
+    let state: std.sync.Shared<std.sync.Mutex<(bool, bool)>> = new_read_gate()
+    fn read_done() -> bool { state.with_mutex({ mut g => g.0 }) }
+    fn mark_read() { state.with_mutex({ mut g => g.0 = true }) }
+    fn release() { state.with_mutex({ mut g => g.1 = true }) }
+    fn released() -> bool { state.with_mutex({ mut g => g.1 }) }
+}
+priv fn wait_read_done() -> bool needs { ReadGate, std.sys.Clock } {
+    for _i in 0..2000u64 {
+        if ReadGate.read_done() { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    ReadGate.read_done()
+}
+layer PauseAfterRead(target: str): std.sys.Fs needs { std.sys.Fs, std.sys.Clock, ReadGate } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let p = path.to_str_lossy()
+        if p == "$target.lock" { fail std.sys.io_of(std.os.EACCES, p) }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        let out = std.sys.Fs.read_text(path)?
+        if path == target {
+            ReadGate.mark_read()
+            for _i in 0..2000u64 {
+                if ReadGate.released() { break }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+        out
+    }
+    ..
+}
+
 test "concurrent first ensure_claude_device_id calls share one fallback ID while writes fail" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.with_prefix("claude-device-id-race")?
@@ -289,6 +325,43 @@ test "concurrent first ensure_claude_device_id calls share one fallback ID while
         k.reload()?
         std.sys.Fs.remove("$dir/reloaded.json")?
         assert k.ensure_claude_device_id("reloaded.json") == reloaded_lower
+
+        // Returning to a folder where an account gained a non-canonical ID while away clears its old fallback.
+        let away_upper = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
+        let away_lower = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        std.sys.write_text("$dir/move_id.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-mi\",\"refresh_token\":\"ref-8\"}")?
+        k.reload()?
+        let mv_id_a = provide { BlockWrite("$dir/move_id.json", 1) } { k.ensure_claude_device_id("move_id.json") }
+        assert mv_id_a.len() == 64 && mv_id_a != away_lower
+        let _ = k.move_to(other_dir)?
+        std.sys.write_text("$dir/move_id.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-mi\",\"refresh_token\":\"ref-8\",\"claude_device_ids\":[\"$away_upper\"]}")?
+        let _ = k.move_to(dir)?
+        std.sys.Fs.remove("$dir/move_id.json")?
+        assert k.ensure_claude_device_id("move_id.json") == away_lower
+
+        // An in-flight failed lookup whose disk read raced with a reload cannot overwrite the reloaded ID.
+        let old_disk = "1111111111111111111111111111111111111111111111111111111111111111"
+        let new_upper = "2222222222222222222222222222222222222222222222222222222222222222"
+        std.sys.write_text("$dir/inflight.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-if\",\"refresh_token\":\"ref-9\"}")?
+        k.reload()?
+        std.sys.write_text("$dir/inflight.json", "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-if\",\"refresh_token\":\"ref-9\",\"claude_device_ids\":[\"$old_disk\"]}")?
+        let inflight_path = "$dir/inflight.json"
+        provide { ReadGate.Hold } {
+            let res: Vec<str> = std.tasks.par_map([0u64, 1u64]) { i =>
+                if i == 0 {
+                    provide { PauseAfterRead(inflight_path.clone()) } { k.ensure_claude_device_id("inflight.json") }
+                } else {
+                    let waited = wait_read_done()
+                    let wrote = (try std.sys.write_text(inflight_path.clone(), "{\"type\":\"claude\",\"access_token\":\"sk-ant-oat01-if\",\"refresh_token\":\"ref-9\",\"claude_device_ids\":[\"junk\",\"$new_upper\"]}")) is .Ok(_)
+                    let reloaded = (try k.reload()) is .Ok(_)
+                    ReadGate.release()
+                    if waited && wrote && reloaded { "ok" } else { "bad" }
+                }
+            }
+            assert res[1] == "ok" && res[0] == new_upper
+        }
+        std.sys.Fs.remove("$dir/inflight.json")?
+        assert k.ensure_claude_device_id("inflight.json") == new_upper
     }
 }
 

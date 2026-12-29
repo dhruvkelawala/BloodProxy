@@ -85,6 +85,8 @@ struct Book {
     floor: u64 = 0
     /// In-memory Claude device ID candidates keyed by folder place and account ID until saved.
     fallback_device_ids: Map<str, str> = Map.new()
+    /// Advances when a reload, folder switch, or saved edit changes an account's device ID.
+    device_rev: u64 = 0
     /// Somebody changed an account while somebody else had an older look at it, so the files may say more
     /// than the book.
     behind: bool = false
@@ -199,6 +201,16 @@ priv fn Book.settle_in(mut b: Book, next: Folder, found: Scan) {
     b.newsroom.failing = []
     b.turns = Map.new()
     for a in b.accounts { let _ = b.count(a.id) }
+    let prefix = "${next.place}/"
+    let drop_keys: Vec<str> = []
+    for k in b.fallback_device_ids.keys_view() {
+        if !k.starts_with(prefix) { continue }
+        let name = k[prefix.len()..k.len()].clone()
+        let keep = b.accounts.any({ a => a.id == name && first_device_id(a.doc) == "" }) || b.bad.any({ f => f.hides(name) })
+        if !keep { drop_keys.push(k.clone()) }
+    }
+    for k in drop_keys { let _ = b.fallback_device_ids.remove(k) }
+    b.device_rev += 1
     // One that the journal has is found there by whoever uses that folder next.
     b.unsaved.retain({ u => u.place == next.place || is_only_here(u) })
     // What there was in the other folder says little about this one.
@@ -258,6 +270,7 @@ fn Keeper.put(k: Keeper, a: Account, mut seen: u64) {
             let new_dev = first_device_id(mine.doc)
             if new_dev != "" && (has_canonical_device_id(mine.doc) || new_dev != first_device_id(b.accounts[i].doc)) {
                 let _ = b.fallback_device_ids.remove(fallback_key(b.folder.place, a.id))
+                b.device_rev += 1
             }
             b.accounts[i] = mine
             turn = b.count(a.id)
@@ -308,18 +321,33 @@ priv fn Book.take(mut b: Book, found: Scan, began: u64, last: bool) -> bool {
     for a in found.accounts {
         let mine = a.clone()
         let fresh = true
+        let old_dev = ""
         if b.at(a.id) is .Some(i) {
+            old_dev = first_device_id(b.accounts[i].doc)
             if b.turn_of(a.id) > began { mine = b.accounts[i].clone(); fresh = false } else {
                 mine.standing = carry_over(b.accounts[i], a)
                 if tokens_differ(b.accounts[i], a) { changed.push(a.id.clone()) }
             }
         }
-        if fresh && first_device_id(mine.doc) != "" { let _ = b.fallback_device_ids.remove(fallback_key(b.folder.place, a.id)) }
+        if fresh {
+            let new_dev = first_device_id(mine.doc)
+            if new_dev != "" {
+                let _ = b.fallback_device_ids.remove(fallback_key(b.folder.place, a.id))
+                b.device_rev += 1
+            } else if old_dev != "" {
+                b.device_rev += 1
+            }
+        }
         next.push(mine)
     }
     // Of these the folder says nothing now, so they go on as they are. One whose file is gone doesn't.
     for old in b.accounts { if !next.any({ a => a.id == old.id }) && found.bad.any({ f => f.hides(old.id) }) { next.push(old.clone()) } }
-    for old in b.accounts { if !next.any({ a => a.id == old.id }) { let _ = b.fallback_device_ids.remove(fallback_key(b.folder.place, old.id)) } }
+    for old in b.accounts {
+        if !next.any({ a => a.id == old.id }) {
+            let _ = b.fallback_device_ids.remove(fallback_key(b.folder.place, old.id))
+            b.device_rev += 1
+        }
+    }
     b.accounts = next
     b.carry_suspensions(false)
     b.bad = found.bad.clone()
@@ -1042,9 +1070,9 @@ priv fn has_canonical_device_id(doc: std.json.Value) -> bool {
 /// Returns the account's persisted Claude device ID, creating, repairing, or canonicalizing
 /// `claude_device_ids` under lock, and sharing one in-memory fallback candidate while writes fail.
 pub fn Keeper.ensure_claude_device_id(k: Keeper, id: str) -> str needs { std.sys.Fs, std.sys.Random } {
-    let (made, seen, folder) = match k.book.with_mutex({ mut b => b.claim_claude_device_id(id) }) {
+    let (made, seen, rev, folder) = match k.book.with_mutex({ mut b => b.claim_claude_device_id(id) }) {
         .Done(s) => return s,
-        .Save(m, s, f) => (m, s, f),
+        .Save(m, s, r, f) => (m, s, r, f),
     }
     let path = folder.real(id)
     let (done, from_disk): (Result<std.json.Value, Trouble>, str) = try {
@@ -1078,7 +1106,10 @@ pub fn Keeper.ensure_claude_device_id(k: Keeper, id: str) -> str needs { std.sys
             canonical_keys(mut doc)
             let chosen = first_device_id(doc)
             k.book.with_mutex({ mut b =>
-                if chosen != "" { let _ = b.fallback_device_ids.remove(fallback_key(folder.place, id)) }
+                if chosen != "" {
+                    let _ = b.fallback_device_ids.remove(fallback_key(folder.place, id))
+                    b.device_rev += 1
+                }
                 if seen >= b.floor {
                     if b.at(id) is .Some(i) {
                         if b.turn_of(id) != seen {
@@ -1097,13 +1128,13 @@ pub fn Keeper.ensure_claude_device_id(k: Keeper, id: str) -> str needs { std.sys
             })
             if chosen != "" { chosen } else { made }
         },
-        .Err(_) => k.book.with_mutex({ mut b => b.resolve_device_id_after_error(id, seen, folder.place, made, from_disk) }),
+        .Err(_) => k.book.with_mutex({ mut b => b.resolve_device_id_after_error(id, seen, rev, folder.place, made, from_disk) }),
     }
 }
 
 priv enum DeviceLookup {
     Done(str),
-    Save(str, u64, Folder),
+    Save(str, u64, u64, Folder),
 }
 
 priv fn fallback_key(place: u64, id: str) -> str { "$place/$id" }
@@ -1134,16 +1165,16 @@ priv fn Book.claim_claude_device_id(mut b: Book, id: str) -> DeviceLookup needs 
         b.fallback_device_ids.insert(key, fresh.clone())
         fresh
     }
-    .Save(made, b.turn_of(id), b.folder.clone())
+    .Save(made, b.turn_of(id), b.device_rev, b.folder.clone())
 }
 
-priv fn Book.resolve_device_id_after_error(mut b: Book, id: str, seen: u64, place: u64, made: str, from_disk: str) -> str {
+priv fn Book.resolve_device_id_after_error(mut b: Book, id: str, seen: u64, rev: u64, place: u64, made: str, from_disk: str) -> str {
     let key = fallback_key(place, id)
     if seen >= b.floor {
         if b.at(id) is .Some(i) {
-            let same_turn = b.turn_of(id) == seen
+            let same_rev = b.device_rev == rev
             let current = first_device_id(b.accounts[i].doc)
-            if from_disk != "" && same_turn {
+            if from_disk != "" && b.turn_of(id) == seen && same_rev {
                 b.fallback_device_ids.insert(key, from_disk.clone())
                 return from_disk.clone()
             }
@@ -1153,7 +1184,7 @@ priv fn Book.resolve_device_id_after_error(mut b: Book, id: str, seen: u64, plac
             }
             if b.fallback_device_ids.lookup(key) is .Some(cached) && cached != "" { return cached }
             if current != "" { return current }
-            if from_disk != "" {
+            if from_disk != "" && same_rev {
                 b.fallback_device_ids.insert(key, from_disk.clone())
                 return from_disk.clone()
             }
