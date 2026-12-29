@@ -112,6 +112,64 @@ test "replacing a date reminder keeps the question and cache settings in its tex
     }
 }
 
+test "stripping leading date reminders from string user content handles none, one, several, and unclosed reminders" {
+    let prefix = "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# currentDate\nToday's date is "
+    let old_19 = "${prefix}2026-12-19.\n</system-reminder>\n\n"
+    let old_18_crlf = "${prefix}2026-12-18.\n</system-reminder>\r\n\r\n"
+    let unclosed = "${prefix}2026-12-19.\nkeep me"
+    let who = account("", "")
+    who.oauth = true
+    let shape = Shape { stream: true, cloak: Cloak { date: "2026-12-20" } }
+    for (text, want) in [
+        ("plain question", "plain question"),
+        ("${old_19}one question", "one question"),
+        ("${old_19}${old_18_crlf}${old_19}many questions", "many questions"),
+        (unclosed.clone(), unclosed),
+    ] {
+        let body = "{\"messages\":[{\"role\":\"user\",\"content\":${quoted(text, false)}}]}"
+        let sent = claude_native([], body, "claude-opus-5-6", who, shape) catch { Refused { .. } => { assert false; return } }
+        let content = json(sent.body).get("messages.0.content")
+        assert content.count() == 2
+        let date_text = content.get("0.text").text()
+        assert date_text.contains("# currentDate\nToday's date is 2026-12-20.")
+        assert !date_text.contains("2026-12-19") && !date_text.contains("2026-12-18")
+        assert content.get("1.text").is(want)
+    }
+}
+
+test "stripping 1,000 leading date reminders before a 5 MiB string user prompt keeps only the fresh reminder and prompt" {
+    let five_mib: u64 = 5 * 1024 * 1024
+    let head = "start:"
+    let tail = ":end"
+    let chunk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let prompt_buf = std.bytes.Bytes.with_capacity(five_mib)
+    prompt_buf.push_str(head)
+    let mid = five_mib - head.len() - tail.len()
+    for _ in 0..mid / chunk.len() { prompt_buf.push_str(chunk) }
+    prompt_buf.push_str(chunk[0..mid % chunk.len()])
+    prompt_buf.push_str(tail)
+    let prompt = prompt_buf.to_str() catch { Malformed { .. } => { assert false; return } }
+    assert prompt.len() == five_mib
+
+    let old = "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# currentDate\nToday's date is 2026-12-19.\n</system-reminder>\n\n"
+    let msg_buf = std.bytes.Bytes.with_capacity(old.len() * 1000 + prompt.len())
+    for _ in 0..1000u64 { msg_buf.push_str(old) }
+    msg_buf.push_str(prompt)
+    let msg = msg_buf.to_str() catch { Malformed { .. } => { assert false; return } }
+
+    let who = account("", "")
+    who.oauth = true
+    let body = "{\"messages\":[{\"role\":\"user\",\"content\":${quoted(msg, false)}}]}"
+    let sent = claude_native([], body, "claude-opus-5-6", who, Shape { stream: true, cloak: Cloak { date: "2026-12-20" } }) catch { Refused { .. } => { assert false; return } }
+    let content = json(sent.body).get("messages.0.content")
+    assert content.count() == 2
+    let date_text = content.get("0.text").text()
+    assert date_text.contains("# currentDate\nToday's date is 2026-12-20.")
+    assert !date_text.contains("2026-12-19")
+    let got = content.get("1.text").text()
+    assert got.len() == five_mib && got == prompt
+}
+
 test "cloaked OAuth request injects Claude Code system, relocates caller system, adds currentDate, context_management, and diagnostics" {
     let shape = Shape {
         stream: true,
