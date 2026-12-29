@@ -2,7 +2,7 @@
 import pathlib, sys
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import json
-from judge import as_stream, by_who_served, claude_events, differences, meant, near, shape
+from judge import SCENES, as_stream, by_who_served, claude_events, compare, differences, meant, near, shape
 
 R, S = "client.0.headers.retry-after", "client.0.body.error.message"
 wait = lambda t: f"rate limited (retry after {t})"
@@ -57,3 +57,16 @@ assert fine == by_who_served(login(), {"claude-b"})
 for files, served in [(login(), {"claude-a"}), (login(claude_device_ids=["<hex>"]), set()), (login(claude_device_ids=["junk"]), {"claude-a"}), (login(claude_device_ids=["<hex>", "<hex>"]), {"claude-a"}), (login(claude_device_ids=[]), {"claude-a"})]:
     assert [at for at, *_ in differences(fine, by_who_served(files, served))] == ["claude-a.json.claude_device_ids"], files
 assert by_who_served({"codex-a.json": {"type": "codex"}, "x.json": "not JSON"}, set()) == {"codex-a.json": {"type": "codex"}, "x.json": "not JSON"}
+
+# Go may renew a refused login twice in one scene. Ours may not, whatever Go does, and nothing else is let through with it.
+def renewed(times, used=None, saved=None, **more):
+    n = times + 1
+    return {"client": {}, "provider": {"0": {"headers": {"authorization": f"Bearer sk-ant-oat01-access-claude-a-{used or n}"}}}, "usage": [], **more,
+            "left": {"files": {"claude-a.json": {"access_token": f"sk-ant-oat01-access-claude-a-{n}", "refresh_token": f"refresh-claude-a-{saved or n}"}}, "refreshes": [f"refresh-claude-a-{i}" for i in range(1, n)] + ["refresh-codex-a-1"], "sent twice": []}}
+unexcused = lambda go, it, scene="signed out token": [at for at, _, _, why in compare(scene, go, it) if not why]
+assert [n for n, (_, setup) in SCENES.items() if setup.get("go_renews_again")] == ["signed out token"]
+for go, it, same in [(renewed(1), renewed(1), True), (renewed(2), renewed(1), True), (renewed(2, used=2), renewed(1), True),
+                     (renewed(1), renewed(2), False), (renewed(2), renewed(2), False), (renewed(3), renewed(1), False), (renewed(2), renewed(0), False),
+                     (renewed(2, saved=2), renewed(1), False), (renewed(2, usage=["more"]), renewed(1), False)]:
+    assert (not unexcused(go, it)) is same, (go, it)
+assert unexcused(renewed(2), renewed(1), "expired tokens")

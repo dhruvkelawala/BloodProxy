@@ -6,8 +6,9 @@ what each client got, what each provider was sent, and what is left in the accou
 
 Compaction scenes use Python cryptography to authenticate and compare the sealed summaries.
 CMD starts the other proxy; {config} stands for the config file. The default is build/blood-cliproxy.
-`--other go` judges Go against itself, which has to come out all the same, or the judge is wrong.
-Exits 0 when every scene matches, apart from the differences `meant` gives a reason for.
+`--other go` judges Go against itself, which has to come out all the same, or the judge is wrong. Only "signed out
+token" may differ then: Go sometimes renews twice there, which the other proxy may not.
+Exits 0 when every scene matches, apart from the differences `meant` or `compare` gives a reason for.
 """
 import argparse, base64, concurrent.futures as cf, fcntl, fnmatch, gzip, hashlib, http.client, json, os, pathlib, random, re, signal, socket, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
@@ -665,7 +666,7 @@ def codex_failure_in_stream(p):
     p.world.push(CODEX, ("events", codex_events("gpt-6.1-sol")[:3] + [("response.failed", {"response": {"id": "resp_01", "status": "failed", "error": {"code": "server_error", "message": "it broke"}}})])); return [codex(p), codex(p)]
 @scene()
 def a_conversation_stays(p): return [claude(p, s, text=f"turn {i}") for i in range(4) for s in (SESSION, "22222222-2222-4333-8444-555555555555", "33333333-2222-4333-8444-555555555555")]
-@scene()
+@scene(go_renews_again=True)
 def signed_out_token(p):
     for t in list(p.world.tokens): p.world.tokens.pop(t) if "claude-a" in t else None
     return [claude(p), claude(p, "22222222-2222-4333-8444-555555555555"), claude(p)]
@@ -1779,14 +1780,32 @@ def differences(a, b, at="", claude_limits=False):
 def run(cmd, name):
     f, setup = SCENES[name]
     crowd = setup.get("crowd", False)
-    p = Under(cmd, **{k: v for k, v in setup.items() if k not in ("crowd", "only", "claude_limits")})
+    p = Under(cmd, **{k: v for k, v in setup.items() if k not in ("crowd", "only", "claude_limits", "go_renews_again")})
     try: return view(p, f(p), crowd, setup.get("only", ())), p.dir
     finally:
         p.stop(); p.world.server.shutdown(); PORTS.pop(p.port).close()
 
 
+def renewed_once(go):
+    """What Go's run looks like without the second renewal it sometimes sends for claude-a's refused login. Anything but
+    that one renewal, saved and used, stays as it is."""
+    old, new, sent = "sk-ant-oat01-access-claude-a-2", "sk-ant-oat01-access-claude-a-3", "refresh-claude-a-2"
+    files, refreshes = go["left"]["files"], go["left"]["refreshes"]
+    login = files.get("claude-a.json")
+    if refreshes.count(sent) != 1 or not isinstance(login, dict) or (login.get("access_token"), login.get("refresh_token")) != (new, "refresh-claude-a-3"): return go
+    turn = lambda s: {**s, "headers": {**s["headers"], "authorization": f"Bearer {old}"}} if s["headers"].get("authorization") == f"Bearer {new}" else s
+    return {**go, "provider": {i: turn(s) for i, s in go["provider"].items()},
+            "left": {**go["left"], "files": {**files, "claude-a.json": {**login, "access_token": old, "refresh_token": sent}}, "refreshes": [t for t in refreshes if t != sent]}}
+
+
 def compare(name, go, it):
-    return [(at, x, y, meant(at, x, y)) for at, x, y in differences(go, it, "", SCENES[name][1].get("claude_limits", False))]
+    setup, again = SCENES[name][1], []
+    # The owner, 2026-12-29: Go may renew twice in this scene. Ours may not, even when Go does.
+    if setup.get("go_renews_again"):
+        once = renewed_once(go)
+        again = [(at, x, y, "Go sometimes renews a refused login a second time; ours renews it once") for at, x, y in differences(go, once)]
+        go = once
+    return again + [(at, x, y, meant(at, x, y)) for at, x, y in differences(go, it, "", setup.get("claude_limits", False))]
 
 
 def judge(name, other):
