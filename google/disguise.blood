@@ -1,0 +1,245 @@
+/// How a request passes for Google's desktop app, as it does in the Go proxy: the app's name, and the ids
+/// that tie the requests of one conversation together.
+///
+/// The app gives every conversation a cascade and a trajectory. They belong to one account: when a client
+/// brings its own, as the app itself does, and they were seen on another account, this one gets ids made
+/// from them.
+namespace google.disguise
+
+/// What the app calls itself. The number behind `cl` belongs to this version, so the two change together.
+/// Go falls back to the newest pair that it knows, which for the Go proxy this one is judged by is this one.
+pub const AGENT: str = "antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=1042482837)"
+/// The app is written in Go, and its sign-in leaves the name to Go's library.
+pub const SIGN_IN_AGENT: str = "Go-http-client/1.1"
+
+/// As many conversations as Go remembers.
+const MOST_SESSIONS: u64 = 4096
+const MOST_OWNED: u64 = 8192
+
+@derive(Copy, Eq)
+priv enum Kind { Cascade, Prompt, Trajectory }
+
+priv struct Session {
+    cascade: str
+    trajectory: str
+    last_ms: i64 = 0
+    claude: bool = false
+    conservative: bool = false
+    conservative_known: bool = false
+    foreign_model: bool = false
+    used: u64 = 0
+}
+
+priv struct Owner { account: str, used: u64 }
+
+/// What is remembered of all conversations. Nothing here is written down: after a restart they get new ids, as in Go.
+pub struct Book {
+    priv sessions: Map<str, Session> = Map.new()
+    /// The account that a client's own id was first seen on.
+    priv owners: Map<str, Owner> = Map.new()
+    priv clock: u64 = 0
+}
+
+/// What a request says of its conversation.
+pub struct Ask {
+    pub account: str
+    /// The conversation's name. Two callers that may not share one have to differ in it.
+    pub session: str
+    /// It went to another account before.
+    pub moved: bool = false
+    pub now_ms: i64
+    /// Two fresh UUIDs, for a conversation that is new.
+    pub cascade: str
+    pub trajectory: str
+    /// The ids the client brought, trimmed.
+    pub own_cascade: str = ""
+    pub own_root: str = ""
+    pub own_parent: str = ""
+    pub own_trajectory: str = ""
+    pub own_prompt: str = ""
+    pub claude: bool = false
+    /// Whether the client said if Claude may have had a part in the conversation, and what.
+    pub conservative: Option<bool> = .None
+    pub foreign_model: bool = false
+    /// The model has answered in it before.
+    pub answered: bool = false
+}
+
+/// The ids one request goes out with.
+pub struct Stamp {
+    pub cascade: str = ""
+    pub root: str = ""
+    pub parent: str = ""
+    pub trajectory: str = ""
+    pub prompt: str = ""
+    /// When it was sent. No two requests of a conversation have the same.
+    pub ms: i64 = 0
+    pub claude: bool = false
+    pub conservative: bool = false
+    pub foreign_model: bool = false
+    /// Some of the client's ids were another account's, so none of its request ids may stay.
+    pub changed: bool = false
+}
+
+pub fn Book.empty() -> Book { Book {} }
+
+/// An id of this account's own for one that isn't: always the same one, and no way back from it.
+priv fn stand_in(account: str, kind: Kind, id: str) -> str {
+    let n: str = match kind { .Cascade => "0", .Prompt => "1", .Trajectory => "2" }
+    let h = std.enc.hex_32(std.crypto.sha256("antigravity-remap\0$n\0$account\0$id"))
+    let variant: str = match h.byte(16) { '0' | '4' | '8' | 'c' => "8", '1' | '5' | '9' | 'd' => "9", '2' | '6' | 'a' | 'e' => "a", _ => "b" }
+    "${h[0..8]}-${h[8..12]}-5${h[13..16]}-$variant${h[17..20]}-${h[20..32]}"
+}
+
+priv fn Book.owner(b: Book, id: str) -> str { match b.owners.get_view(id) { .Some(o) => o.account.clone(), .None => "" } }
+
+priv fn Book.own(mut b: Book, id: str, account: str) {
+    if id == "" || b.owners.contains(id) { return }
+    if b.owners.len() >= MOST_OWNED {
+        let oldest: str = ""
+        let at = std.u64.MAX
+        for k in b.owners.keys_view() { if b.owners.get_view(k) is .Some(o) && o.used < at { at = o.used; oldest = k.clone() } }
+        let _ = b.owners.remove(oldest)
+    }
+    b.owners.insert(id.clone(), Owner { account: account.clone(), used: b.clock })
+}
+
+priv fn Book.make_room(mut b: Book) {
+    if b.sessions.len() < MOST_SESSIONS { return }
+    let oldest: str = ""
+    let at = std.u64.MAX
+    for k in b.sessions.keys_view() { if b.sessions.get_view(k) is .Some(s) && s.used < at { at = s.used; oldest = k.clone() } }
+    let _ = b.sessions.remove(oldest)
+}
+
+/// The id itself where the account may use it, and its stand-in where it may not.
+priv fn Book.mine(b: Book, account: str, kind: Kind, id: str, changed: bool) -> str {
+    let o = b.owner(id)
+    if id == "" || o == account || (!changed && o == "") { id.clone() } else { stand_in(account, kind, id) }
+}
+
+/// Google's labels may hold no colon.
+priv fn plain(id: str) -> str { id.trim().replace(":", "-") }
+
+/// Gives a request its ids, and remembers them for the conversation's next one.
+pub fn Book.stamp(mut b: Book, a: Ask) -> Stamp {
+    b.clock = b.clock.saturating_add(1)
+    let key = "${a.account}\0${a.session}"
+    let s = match b.sessions.lookup(key) {
+        .Some(s) => s,
+        .None => Session { cascade: a.cascade.clone(), trajectory: a.trajectory.clone() },
+    }
+    let (cascade, root, parent, trajectory, prompt) = (plain(a.own_cascade), plain(a.own_root), plain(a.own_parent), plain(a.own_trajectory), plain(a.own_prompt))
+    let brought = [cascade.clone(), root.clone(), parent.clone(), trajectory.clone()]
+    let (foreign, strange, any) = (false, false, false)
+    for id in brought {
+        if id == "" { continue }
+        any = true
+        let o = b.owner(id)
+        if o != "" && o != a.account { foreign = true }
+        if o != a.account { strange = true }
+    }
+    let changed = any && (foreign || (a.moved && strange))
+    // The account keeps what is its own, and gets a stand-in for the rest.
+    let out = Stamp { changed }
+    out.root = b.mine(a.account, .Cascade, root, changed)
+    out.parent = b.mine(a.account, .Cascade, parent, changed)
+    out.cascade = if cascade != "" { b.mine(a.account, .Cascade, cascade, changed) } else { s.cascade.clone() }
+    // A subagent that names its parent alone is not its parent.
+    if cascade == "" && (out.cascade == out.root || out.cascade == out.parent) { out.cascade = stand_in(a.account, .Cascade, "own\0$key") }
+    if out.root == "" { out.root = out.cascade.clone() }
+    out.trajectory = if trajectory != "" { b.mine(a.account, .Trajectory, trajectory, changed) } else { s.trajectory.clone() }
+    out.prompt = b.mine(a.account, .Prompt, prompt, changed)
+    s.cascade = out.cascade.clone()
+    s.trajectory = out.trajectory.clone()
+    s.last_ms = std.num.max(a.now_ms, s.last_ms.saturating_add(1))
+    if a.claude { s.claude = true }
+    if a.foreign_model { s.foreign_model = true }
+    // A conversation that was under way when it came, and doesn't say, may have had Claude in it.
+    if s.claude || a.conservative == .Some(true) || (!s.conservative_known && a.conservative is .None && a.answered) { s.conservative = true }
+    s.conservative_known = true
+    s.used = b.clock
+    out.ms = s.last_ms
+    out.claude = s.claude
+    out.conservative = s.conservative
+    out.foreign_model = s.foreign_model
+    for id in [out.cascade.clone(), out.root.clone(), out.parent.clone(), out.trajectory.clone(), out.prompt.clone()] {
+        // Only an id that a client brought can turn up on another account.
+        if (id != "" && id == prompt) || brought.any({ x => x == id }) { b.own(id, a.account) }
+    }
+    if !b.sessions.contains(key) { b.make_room() }
+    b.sessions.insert(key, s)
+    out
+}
+
+/// How many answers of the model and how many results of tools a conversation has.
+pub fn progress(contents: google.json.J) -> (u64, u64) {
+    let (turns, results): (u64, u64) = (0, 0)
+    if !contents.is_list() { return (0, 0) }
+    for turn in contents.items {
+        let role = std.text.lower(turn.str_at("role").trim())
+        let by_model = role == "model" || role == "assistant"
+        let said = false
+        if turn.member("parts") is .Some(parts) && parts.is_list() {
+            for p in parts.items { if p.object_at("functionResponse") || p.object_at("function_response") { results += 1 } else if by_model { said = true } }
+        }
+        if said { turns += 1 }
+    }
+    (turns, results)
+}
+
+priv fn label(env: google.json.J, name: str) -> str { env.str_at("request.labels.$name").trim().clone() }
+
+/// Reads from an envelope what the book has to know of it. `session` is the conversation's name if it has one.
+pub fn ask(env: google.json.J, account: str, session: str, moved: bool, now_ms: i64, cascade: str, trajectory: str) -> Ask {
+    let answered = match env.get("request.contents") { .Some(c) => c.is_list() && c.items.any({ t => let r = std.text.lower(t.str_at("role").trim()); r == "model" || r == "assistant" }), .None => false }
+    let conservative = label(env, "used_claude_conservative")
+    Ask {
+        account: account.clone(), session: session.clone(), moved, now_ms, cascade: cascade.clone(), trajectory: trajectory.clone(),
+        own_cascade: label(env, "cascade_id"), own_root: label(env, "root_cascade_id"), own_parent: label(env, "parent_cascade_id"), own_trajectory: label(env, "trajectory_id"), own_prompt: label(env, "prompt_id"),
+        claude: std.text.eq_ignore_ascii_case(label(env, "used_claude"), "true"), foreign_model: std.text.eq_ignore_ascii_case(label(env, "used_non_gemini_model"), "true"),
+        conservative: if conservative == "" { .None } else { .Some(std.text.eq_ignore_ascii_case(conservative, "true")) }, answered,
+    }
+}
+
+/// A conversation that is told apart from others only by being asked about once.
+pub fn alone(env: google.json.J, account: str, seed: str) -> Stamp {
+    let b = Book {}
+    b.stamp(ask(env, account, seed, false, 0, stand_in(account, .Cascade, "alone\0$seed"), stand_in(account, .Trajectory, "alone\0$seed")))
+}
+
+/// A subagent's requests have a type of their own.
+pub fn is_subagent(env: google.json.J) -> bool {
+    let (cascade, root, parent) = (env.str_at("request.labels.cascade_id").trim(), env.str_at("request.labels.root_cascade_id").trim(), env.str_at("request.labels.parent_cascade_id").trim())
+    (root != "" && root != cascade) || (parent != "" && parent != cascade)
+}
+
+/// Writes the ids into an agent's envelope. `model` is what Google's catalogue calls the model in numbers, or empty.
+pub fn apply(mut env: google.json.J, s: Stamp, kind: str, model: str) {
+    let (turns, results): (u64, u64) = match env.get("request.contents") { .Some(c) => progress(c), .None => (0, 0) }
+    let steps = turns.saturating_add(results)
+    let labels = match env.copy_at("request.labels") { .Some(l) => if l.is_object() { l } else { google.json.object() }, .None => google.json.object() }
+    let kept = google.json.object()
+    for i in 0..labels.items.len() {
+        let name = labels.keys[i].name.clone()
+        if name.contains(":") || kept.find(name) is .Some(_) { continue }
+        let v = labels.items[i].show()
+        kept.put(name, if v.contains(":") { google.json.text(v.replace(":", if name == "subagent_type" { "_" } else { "-" })) } else { labels.items[i].clone() })
+    }
+    let old = kept.str_at("request_id")
+    let request = if s.changed && old.contains("-keepalive-") { "${s.trajectory}-keepalive-${old.split("-keepalive-")[1]}" } else if s.changed || old.trim() == "" { "${s.trajectory}-$turns" } else { old }
+    if s.changed { for name in ["X-Aicode-Request-Id", "X-Aicode-Prompt-Id"] { let _ = kept.drop_all(name) } }
+    kept.put("cascade_id", google.json.text(s.cascade))
+    kept.put("root_cascade_id", google.json.text(s.root))
+    if s.parent != "" { kept.put("parent_cascade_id", google.json.text(s.parent)) }
+    kept.put("trajectory_id", google.json.text(s.trajectory))
+    if plain(kept.str_at("prompt_id")) != s.prompt { kept.put("prompt_id", google.json.text(s.prompt)) }
+    kept.put("request_id", google.json.text(request))
+    if kept.str_at("last_step_index").trim() == "" { kept.put("last_step_index", google.json.text("$steps")) }
+    let _ = kept.drop_all("model_enum")
+    if model != "" { kept.put("model_enum", google.json.text(model)) }
+    for (name, yes) in [("used_claude", s.claude), ("used_claude_conservative", s.conservative), ("used_non_gemini_model", s.foreign_model)] { kept.put(name, google.json.text(if yes { "true" } else { "false" })) }
+    env.set("request.labels", kept)
+    env.put("requestId", google.json.text("$kind/${s.cascade}/${s.ms}/${s.trajectory}/${steps.saturating_add(1)}"))
+    env.set("request.sessionId", google.json.text(google.request.session_hash(s.cascade)))
+}

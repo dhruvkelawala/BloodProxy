@@ -1,0 +1,81 @@
+/// The ids of conversations. How they look on the wire is held against the Go proxy in `parity/`.
+namespace google.disguise_tests
+
+priv fn ask(account: str, session: str, at: i64, n: str) -> google.disguise.Ask {
+    google.disguise.Ask { account: account.clone(), session: session.clone(), now_ms: at, cascade: "cascade-$n", trajectory: "trajectory-$n" }
+}
+
+test "a conversation keeps its ids, and no two of its requests have the same time" {
+    let b = google.disguise.Book.empty()
+    let one = b.stamp(ask("a", "s", 100, "1"))
+    let two = b.stamp(ask("a", "s", 100, "2"))
+    let back = b.stamp(ask("a", "s", 50, "3"))
+    assert one.cascade == "cascade-1" && one.root == "cascade-1" && one.trajectory == "trajectory-1" && one.parent == "" && !one.changed
+    assert two.cascade == one.cascade && two.trajectory == one.trajectory && back.cascade == one.cascade
+    assert one.ms == 100 && two.ms == 101 && back.ms == 102
+}
+
+test "another conversation and another account get ids of their own" {
+    let b = google.disguise.Book.empty()
+    let all = [b.stamp(ask("a", "s", 1, "1")).cascade, b.stamp(ask("a", "t", 1, "2")).cascade, b.stamp(ask("b", "s", 1, "3")).cascade]
+    assert all[0] == "cascade-1" && all[1] == "cascade-2" && all[2] == "cascade-3"
+}
+
+test "ids a client brought stay with the account they were first seen on" {
+    let b = google.disguise.Book.empty()
+    let q = ask("a", "s", 1, "1")
+    q.own_cascade = "c:1"; q.own_root = "r"; q.own_parent = "p"; q.own_trajectory = "t"; q.own_prompt = "q"
+    let first = b.stamp(q)
+    assert first.cascade == "c-1" && first.root == "r" && first.parent == "p" && first.trajectory == "t" && first.prompt == "q" && !first.changed
+    q.account = "b"
+    let other = b.stamp(q)
+    assert other.changed
+    for id in [other.cascade.clone(), other.root.clone(), other.parent.clone(), other.trajectory.clone(), other.prompt.clone()] { assert id.len() == 36 && id.byte(14) == '5' }
+    for id in ["c-1", "r", "p", "t", "q"] { assert other.cascade != id && other.root != id && other.parent != id && other.trajectory != id && other.prompt != id }
+    // The stand-ins are the same next time, and the first account goes on with its own.
+    let again = b.stamp(q)
+    assert again.cascade == other.cascade && again.root == other.root && again.parent == other.parent && again.trajectory == other.trajectory && again.prompt == other.prompt
+    q.account = "a"
+    let home = b.stamp(q)
+    assert home.cascade == "c-1" && home.trajectory == "t" && !home.changed
+}
+
+test "ids that come with a request another account failed are not taken over" {
+    let b = google.disguise.Book.empty()
+    let q = ask("b", "s", 1, "1")
+    q.own_cascade = "c"; q.moved = true
+    let s = b.stamp(q)
+    assert s.changed && s.cascade != "c" && s.root == s.cascade
+}
+
+test "a subagent that names only its parent isn't its parent" {
+    let b = google.disguise.Book.empty()
+    let _ = b.stamp(ask("a", "s", 1, "1"))
+    let q = ask("a", "s", 2, "2")
+    q.own_parent = "cascade-1"
+    let s = b.stamp(q)
+    assert s.parent == "cascade-1" && s.cascade != "cascade-1"
+}
+
+test "a conversation that came under way may have had Claude in it, and a new one hasn't" {
+    let b = google.disguise.Book.empty()
+    let q = ask("a", "old", 1, "1")
+    q.answered = true
+    assert b.stamp(q).conservative && b.stamp(ask("a", "old", 2, "2")).conservative
+    let _ = b.stamp(ask("a", "new", 1, "3"))
+    q.session = "new"
+    assert !b.stamp(q).conservative
+    q.session = "says"; q.conservative = .Some(false)
+    assert !b.stamp(q).conservative
+}
+
+test "the book forgets the conversation that was quiet the longest" {
+    let b = google.disguise.Book.empty()
+    let _ = b.stamp(ask("a", "first", 1, "first"))
+    let _ = b.stamp(ask("a", "second", 1, "second"))
+    for i in 0..4094u64 { let _ = b.stamp(ask("a", "s$i", 1, "$i")) }
+    assert b.stamp(ask("a", "first", 1, "x")).cascade == "cascade-first"
+    let _ = b.stamp(ask("a", "one more", 1, "y"))
+    assert b.stamp(ask("a", "first", 1, "x")).cascade == "cascade-first"
+    assert b.stamp(ask("a", "second", 1, "z")).cascade == "cascade-z"
+}

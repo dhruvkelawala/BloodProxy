@@ -450,11 +450,12 @@ static bool same_word(const char *a, const char *b) { return !strcasecmp(a, b); 
 
 // Starts an ordinary request, on a kept connection when there is one. `line` holds four lines: the
 // method, the address, a CA bundle or nothing, and a proxy's address or nothing for a direct connection.
-// With `unpack` the answer may come compressed and is given out plain. Returns 0 on failure.
+// `how` adds up: 1, the answer may come compressed and is given out plain; 2, as Google's desktop app:
+// HTTP/1.1, no ALPN in the handshake, and gzip alone. Returns 0 on failure.
 // With `lent`, `body` isn't copied: libcurl sends from the caller's own bytes, which have to stay where
 // they are and as they are until `bp_close` has returned. That is as long as the copy is kept.
 // This builds the libcurl slist and sets typed options on the easy handle.
-static uint64_t ask(const uint8_t *line, size_t line_n, const uint8_t *headers, size_t headers_n, const uint8_t *body, size_t body_n, uint32_t unpack, uint32_t connect_ms, bool lent) {
+static uint64_t ask(const uint8_t *line, size_t line_n, const uint8_t *headers, size_t headers_n, const uint8_t *body, size_t body_n, uint32_t how, uint32_t connect_ms, bool lent) {
     pthread_once(&once, init_curl);
     char *all = copy(line, line_n), *rest = all, *lines = copy(headers, headers_n), *more_lines = lines, *one;
     const char *method = all ? strsep(&rest, "\n") : NULL, *url = rest ? strsep(&rest, "\n") : NULL, *ca = rest ? strsep(&rest, "\n") : NULL, *proxy = rest ? strsep(&rest, "\n") : NULL;
@@ -467,9 +468,9 @@ static uint64_t ask(const uint8_t *line, size_t line_n, const uint8_t *headers, 
         // Scheme and authority: what comes before the path.
         const char *host = strstr(url, "://");
         size_t place = host ? (size_t)(host + 3 - url) + strcspn(host + 3, "/?#") : strlen(url);
-        size_t room = place + strlen(ca) + strlen(proxy) + 3;
+        size_t room = place + strlen(ca) + strlen(proxy) + 5;
         u->key = malloc(room);
-        if (u->key) snprintf(u->key, room, "%.*s\n%s\n%s", (int)place, url, ca, proxy);
+        if (u->key) snprintf(u->key, room, "%.*s\n%s\n%s\n%c", (int)place, url, ca, proxy, how & 2 ? '1' : '2');
         u->easy = curl_easy_init();
         if (u->key) { u->multi = take_idle(u->key, u->from); if (!u->multi) u->multi = curl_multi_init(); }
         ok = u->url && (lent || u->body) && u->key && u->easy && u->multi;
@@ -492,7 +493,8 @@ static uint64_t ask(const uint8_t *line, size_t line_n, const uint8_t *headers, 
     SET(CURLOPT_SSL_VERIFYPEER, 1L);
     SET(CURLOPT_SSL_VERIFYHOST, 2L);
     SET(CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
-    SET(CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS);
+    SET(CURLOPT_HTTP_VERSION, how & 2 ? (long)CURL_HTTP_VERSION_1_1 : (long)CURL_HTTP_VERSION_2TLS);
+    if (how & 2) SET(CURLOPT_SSL_ENABLE_ALPN, 0L);
     SET(CURLOPT_CONNECTTIMEOUT_MS, (long)connect_ms);
     SET(CURLOPT_MAXAGE_CONN, (long)IDLE_SECONDS);
     SET(CURLOPT_TCP_KEEPALIVE, 1L);
@@ -511,7 +513,7 @@ static uint64_t ask(const uint8_t *line, size_t line_n, const uint8_t *headers, 
     SET(CURLOPT_PREREQFUNCTION, on_ready);
     SET(CURLOPT_PREREQDATA, u);
     if (ok && *ca) SET(CURLOPT_CAINFO, ca);
-    if (unpack) SET(CURLOPT_ACCEPT_ENCODING, "gzip, deflate");
+    if (how & 1) SET(CURLOPT_ACCEPT_ENCODING, how & 2 ? "gzip" : "gzip, deflate");
     bool bodied = ok && (body_n || same_word(method, "POST") || same_word(method, "PUT") || same_word(method, "PATCH"));
     if (ok && same_word(method, "HEAD")) SET(CURLOPT_NOBODY, 1L);
     if (bodied) {
@@ -528,27 +530,29 @@ static uint64_t ask(const uint8_t *line, size_t line_n, const uint8_t *headers, 
 }
 
 // This libcurl entry point owns its copy of the upload past the call.
-uint64_t bp_ask(const uint8_t *line, size_t line_n, const uint8_t *headers, size_t headers_n, const uint8_t *body, size_t body_n, uint32_t unpack, uint32_t connect_ms) {
-    return ask(line, line_n, headers, headers_n, body, body_n, unpack, connect_ms, false);
+uint64_t bp_ask(const uint8_t *line, size_t line_n, const uint8_t *headers, size_t headers_n, const uint8_t *body, size_t body_n, uint32_t how, uint32_t connect_ms) {
+    return ask(line, line_n, headers, headers_n, body, body_n, how, connect_ms, false);
 }
 
 // This libcurl entry point lends the original pointer to CURLOPT_POSTFIELDS.
-uint64_t bp_ask_lent(const uint8_t *line, size_t line_n, const uint8_t *headers, size_t headers_n, const uint8_t *body, size_t body_n, uint32_t unpack, uint32_t connect_ms) {
-    return ask(line, line_n, headers, headers_n, body, body_n, unpack, connect_ms, true);
+uint64_t bp_ask_lent(const uint8_t *line, size_t line_n, const uint8_t *headers, size_t headers_n, const uint8_t *body, size_t body_n, uint32_t how, uint32_t connect_ms) {
+    return ask(line, line_n, headers, headers_n, body, body_n, how, connect_ms, true);
 }
 
 // Turns a request that hasn't started into one that is sent once, on its own connection, with `method`,
 // and whose compressed answer is decoded. Sign-in and refresh use it: their tokens work only once, so
-// libcurl must never repeat a request on a second connection by itself. Returns 0 on failure.
+// libcurl must never repeat a request on a second connection by itself. With `as_app` it goes out as from
+// Google's desktop app: no ALPN in the handshake, and gzip alone. Returns 0 on failure.
 // Configures the libcurl connection and retry options through variadic setopt.
-int32_t bp_once(uint64_t h, const uint8_t *method, size_t n) {
+int32_t bp_once(uint64_t h, const uint8_t *method, size_t n, uint32_t as_app) {
     upstream *u = (upstream *)(uintptr_t)h;
     char *m = copy(method, n);
     bool ok = m != NULL;
     SET(CURLOPT_CUSTOMREQUEST, m);   // libcurl keeps its own copy
     SET(CURLOPT_FRESH_CONNECT, 1L);
     SET(CURLOPT_FORBID_REUSE, 1L);
-    SET(CURLOPT_ACCEPT_ENCODING, "");
+    if (as_app) SET(CURLOPT_SSL_ENABLE_ALPN, 0L);
+    SET(CURLOPT_ACCEPT_ENCODING, as_app ? "gzip" : "");
     free(m);
     return ok;
 }

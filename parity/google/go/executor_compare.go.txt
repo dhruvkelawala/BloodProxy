@@ -15,10 +15,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	blood "github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitycatalog"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -147,6 +149,25 @@ func (r soup) geminiBody() string {
 	return `{` + strings.Join(fields, ",") + `}`
 }
 
+// A client may bring ids of its own, as the desktop app does.
+func (r soup) labelled(body string) string {
+	if r.one(4) {
+		ids := []string{`"team":` + r.pick(`"a"`, `"a:b"`)}
+		for _, name := range []string{"cascade_id", "root_cascade_id", "parent_cascade_id", "trajectory_id", "prompt_id", "request_id", "subagent_type", "used_claude", "used_claude_conservative", "used_non_gemini_model", "last_step_index", "model_enum", "client_event_time_ms", "a:b"} {
+			if r.one(4) {
+				value := r.pick(`"one"`, `"two"`, `"true"`, `"false"`, `" x:y "`, `""`)
+				if name == "used_non_gemini_model" {
+					value = r.pick(`"true"`, `"false"`)
+				}
+				ids = append(ids, strconv.Quote(name)+`:`+value)
+			}
+		}
+		r.Shuffle(len(ids), func(i, j int) { ids[i], ids[j] = ids[j], ids[i] })
+		return `{"labels":{` + strings.Join(ids, ",") + `},` + body[1:]
+	}
+	return body
+}
+
 func (r soup) chatBody() string {
 	var ms []string
 	id := 0
@@ -206,22 +227,59 @@ func (r soup) chatBody() string {
 	return `{` + strings.Join(fields, ",") + `}`
 }
 
-// What Go sends to look like the desktop app, and ids that are different every time.
-func bloodPlain(raw []byte) string {
+var (
+	bloodID   = regexp.MustCompile(`[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
+	bloodTime = regexp.MustCompile(`("requestId":"(?:[a-z_]+/[^/"]+|image_gen))/\d+/`)
+)
+
+// The body whatever the order of its members, for requests the desktop app has no order for.
+func bloodLoose(raw []byte) string {
 	var v map[string]any
 	d := json.NewDecoder(strings.NewReader(string(raw)))
 	d.UseNumber()
 	if d.Decode(&v) != nil {
 		return "not json: " + string(raw)
 	}
-	delete(v, "userAgent")
-	delete(v, "requestId")
 	if q, ok := v["request"].(map[string]any); ok {
-		delete(q, "labels")
-		delete(q, "sessionId")
+		if labels, ok := q["labels"].(map[string]any); ok {
+			// Go passes on a client's own number for another model here. Blood lets nobody name one.
+			delete(labels, "model_enum")
+		}
+	}
+	if id, _ := v["requestId"].(string); strings.HasPrefix(id, "image_gen/") {
+		v["requestId"] = bloodTime.ReplaceAllString(`"requestId":"`+bloodID.ReplaceAllString(id, "<id 1>"), "$1/<time>/")
 	}
 	out, _ := json.Marshal(v)
 	return string(out)
+}
+
+// The body byte for byte, but for what is different every time: each new id becomes the number of the one it
+// was in this body, so ids that belong together have to be the same on both sides, and the time is left out. An
+// agent's session has to be made from its cascade.
+func bloodPlain(raw []byte) string {
+	cascade, session := ojson.GetBytes(raw, "request.labels.cascade_id").Str, ojson.GetBytes(raw, "request.sessionId").Str
+	kind := ojson.GetBytes(raw, "requestType").Str
+	if kind != "agent" && kind != "custom_agent" {
+		// Go passes on a client's own number for another model here. Blood lets nobody name one.
+		doc := ojson.NewDoc(raw)
+		_ = doc.Delete("request.labels.model_enum")
+		raw = doc.Bytes()
+	}
+	text := string(raw)
+	if kind == "agent" || kind == "custom_agent" {
+		if helps.HashAntigravitySessionID([]byte(cascade)) != session {
+			return "the session isn't the cascade's: " + text
+		}
+		text = strings.Replace(text, `"sessionId":"`+session+`"`, `"sessionId":"<the cascade's>"`, 1)
+	}
+	seen := map[string]string{}
+	text = bloodID.ReplaceAllStringFunc(text, func(id string) string {
+		if seen[id] == "" {
+			seen[id] = fmt.Sprintf("<id %d>", len(seen)+1)
+		}
+		return seen[id]
+	})
+	return bloodTime.ReplaceAllString(text, "$1/<time>/")
 }
 
 func bloodAuth(url string) *cliproxyauth.Auth {
@@ -272,11 +330,11 @@ func TestBloodCompareRequests(t *testing.T) {
 		if r.one(2) {
 			format, dialect, in = sdktranslator.FormatOpenAI, "openai", r.chatBody()
 		} else {
-			in = r.geminiBody()
+			in = r.labelled(r.geminiBody())
 		}
 		path, body = "", ""
 		req := cliproxyexecutor.Request{Model: model, Payload: []byte(in)}
-		opts := cliproxyexecutor.Options{SourceFormat: format, ResponseFormat: format, OriginalRequest: []byte(in), Stream: verb == "stream"}
+		opts := cliproxyexecutor.Options{SourceFormat: format, ResponseFormat: format, OriginalRequest: []byte(in), Stream: verb == "stream", Metadata: map[string]any{cliproxyexecutor.CanonicalSessionIDMetadataKey: fmt.Sprintf("session-%d", i)}}
 		var err error
 		switch verb {
 		case "count":
@@ -314,7 +372,11 @@ func TestBloodCompareRequests(t *testing.T) {
 		if lines[0] != "http://test.invalid"+path {
 			note("url", path, lines[0])
 		}
-		if a, b := bloodPlain([]byte(body)), bloodPlain([]byte(lines[2])); a != b {
+		plain := bloodPlain
+		if verb == "count" || strings.Contains(model, "image") {
+			plain = bloodLoose
+		}
+		if a, b := plain([]byte(body)), plain([]byte(lines[2])); a != b {
 			note("body", a, b)
 		}
 	}

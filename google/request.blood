@@ -1,33 +1,14 @@
 /// Requests to Google: through Antigravity's `v1internal` service with an account's OAuth token, or
 /// straight to the Gemini API with a key.
 ///
-/// Nothing here pretends to be Google's desktop app. [[google.request.LEFT_OUT]] lists what the Go
-/// proxy sends only to look like it.
+/// Through Antigravity a request passes for Google's desktop app, as in the Go proxy ([[google.disguise]]). To the
+/// Gemini API it says who it is.
 namespace google.request
 
 pub const DAILY: str = "https://daily-cloudcode-pa.googleapis.com"
 pub const PUBLIC_API: str = "https://generativelanguage.googleapis.com"
+/// What this proxy calls itself to the Gemini API.
 pub const AGENT: str = "blood-proxy"
-
-/// Fields the Go proxy adds to pass as the desktop app. A live trial has to say whether the service
-/// insists on any of them.
-pub const LEFT_OUT: [str; 15] = [
-    "header User-Agent: antigravity/<version> <os>/<arch>",
-    "body userAgent: \"antigravity\"",
-    "body request.labels.cascade_id",
-    "body request.labels.root_cascade_id",
-    "body request.labels.parent_cascade_id",
-    "body request.labels.trajectory_id",
-    "body request.labels.request_id",
-    "body request.labels.last_step_index",
-    "body request.labels.model_enum",
-    "body request.labels.used_claude, used_claude_conservative, used_non_gemini_model",
-    "body request.labels.prompt_id",
-    "body requestId as agent/<cascade>/<ms>/<trajectory>/<step>",
-    "body request.sessionId hashed from an invented cascade id",
-    "body member order copied from the desktop app",
-    "HTTP/1.1 only, without a Connection header",
-]
 
 pub struct BadRequest {
     pub status: u16 = 400
@@ -51,10 +32,11 @@ pub struct Account {
 pub struct Ids {
     /// A fresh UUID.
     pub request: str
-    /// Keeps a conversation on Google's prompt cache. Empty to derive it from the first question.
-    pub session: str = ""
-    /// Tells accounts apart when the session is derived.
+    /// Tells accounts apart where an id is made from what the client sent.
     pub account: str = ""
+    /// The ids of an agent's conversation, from [[google.disguise.Book]]. Without them the request stands alone.
+    pub stamp: google.disguise.Stamp = google.disguise.Stamp {}
+    pub now_ms: i64 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -75,6 +57,8 @@ pub struct Envelope {
     pub model: google.Model
     pub verb: Verb
     pub json: google.json.J
+    /// What the catalogue calls the model in numbers. Empty when it doesn't say.
+    pub number: str = ""
     /// Tool names as the client wrote them, to put back into the answer.
     pub names: google.names.Names
 }
@@ -382,7 +366,7 @@ pub fn build(choice: google.Choice, body: google.json.J, dialect: google.think.D
     }
     clean_schemas(mut env, model)
     plain_level(mut env)
-    Envelope { model, verb, json: move env, names: google.names.of_request(body) }
+    Envelope { model, verb, number: choice.number.clone(), json: move env, names: google.names.of_request(body) }
 }
 
 /// The signatures an envelope replays, for the router to look up which account gave them out.
@@ -409,7 +393,9 @@ priv fn unname(mut j: google.json.J, inside: str = "") {
         let .Some(key) = keys.try_pop() else { break }
         let name = google.think.plain_key(key.name)
         // `routingConfig` does nothing else than choose a model.
-        if name.contains("model") || name == "routingconfig" || !seen.insert(key.name.clone()) { continue }
+        // This label says yes or no, and names nobody.
+        let answer = inside == "labels" && key.name == "used_non_gemini_model" && (item.show() == "true" || item.show() == "false")
+        if (name.contains("model") && !answer) || name == "routingconfig" || !seen.insert(key.name.clone()) { continue }
         if !clients_own(name, inside) { unname(mut item, name) }
         j.keys.push(move key)
         j.items.push(move item)
@@ -512,6 +498,17 @@ priv fn header(from: Vec<(str, str)>, name: str) -> str {
     ""
 }
 
+priv fn draws(e: Envelope) -> bool { std.text.ascii_lower_str(e.model.name()).contains("image") }
+
+/// What kind of request the desktop app would call this.
+priv fn kind_of(e: Envelope) -> str {
+    let kind = e.json.str_at("requestType")
+    if kind != "" { kind } else if draws(e) { "image_gen" } else if google.disguise.is_subagent(e.json) { "custom_agent" } else { "agent" }
+}
+
+/// Whether a request is one of an agent's conversation, and goes out with a stamp from [[google.disguise.Book]].
+pub fn is_agent(e: Envelope) -> bool { let kind = kind_of(e); e.verb != .Count && !draws(e) && (kind == "agent" || kind == "custom_agent") }
+
 /// Ties an envelope to an account and an attempt. `alt` is the client's query parameter, and
 /// `client` its headers, of which the service understands two.
 pub fn seal(e: Envelope, a: Account, ids: Ids, alt: str, client: Vec<(str, str)>) -> Sent fails { BadRequest } {
@@ -528,18 +525,27 @@ pub fn seal(e: Envelope, a: Account, ids: Ids, alt: str, client: Vec<(str, str)>
     if e.verb == .Count { let _ = env.drop_all("project") } else {
         env.put("model", google.json.text(name))
         if a.project.trim() == "" { let _ = env.drop_all("project") } else { env.put("project", google.json.text(a.project.trim())) }
-        let kind = env.str_at("requestType")
-        if kind == "" { kind = if low.contains("image") { "image_gen" } else { "agent" } }
+        let kind = kind_of(e)
+        // The app names a search before itself.
+        let _ = env.drop_all("requestType")
+        if kind == "web_search" { env.put("requestType", google.json.text(kind)) }
+        env.put("userAgent", google.json.text("antigravity"))
         env.put("requestType", google.json.text(kind))
-        env.put("requestId", google.json.text("$kind/${ids.request}"))
-        let session = if ids.session.trim() != "" { ids.session.trim().clone() } else { match env.get("request.contents") { .Some(c) => session_of(c, ids.account), .None => "" } }
-        if session != "" { env.set("request.sessionId", google.json.text(session)) }
+        if is_agent(e) {
+            let stamp = if ids.stamp.cascade == "" { google.disguise.alone(env, ids.account, ids.request) } else { ids.stamp.clone() }
+            google.disguise.apply(mut env, stamp, kind, e.number)
+            google.order.arrange(mut env)
+        } else {
+            if draws(e) { env.put("requestId", google.json.text("image_gen/${ids.now_ms}/${ids.request}/0")) }
+            let own = env.str_at("request.sessionId").trim().clone()
+            if own != "" { env.set("request.sessionId", google.json.text(session_hash("$own\0${ids.account}\0explicit-session\0antigravity\0cli-proxy-api"))) }
+        }
     }
     let gather = e.verb == .Generate && (low.contains("gemini-3-pro") || low.contains("gemini-3.1-flash-image"))
     let streams = e.verb == .Stream || gather
     let path = if e.verb == .Count { "countTokens" } else if streams { "streamGenerateContent" } else { "generateContent" }
     let query = if alt != "" { "?$$alt=${escape_query(alt)}" } else if streams { "?alt=sse" } else { "" }
-    let headers: Vec<(str, str)> = [("Content-Type", "application/json"), ("Authorization", "Bearer ${a.token.trim()}"), ("User-Agent", AGENT.clone())]
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json"), ("Authorization", "Bearer ${a.token.trim()}"), ("User-Agent", google.disguise.AGENT.clone())]
     if a.unified { headers.push(("X-Aicode-Account-Track", "consumer")) }
     for h in ["X-Goog-Request-Reason", "X-Vertex-AI-LLM-Shared-Request-Type"] {
         let v = header(client, h)
@@ -552,7 +558,7 @@ pub fn seal(e: Envelope, a: Account, ids: Ids, alt: str, client: Vec<(str, str)>
 pub fn ask_catalog(a: Account) -> Sent {
     let body = google.json.object()
     if a.project.trim() != "" { body.put("project", google.json.text(a.project.trim())) }
-    let headers: Vec<(str, str)> = [("Content-Type", "application/json"), ("Authorization", "Bearer ${a.token.trim()}"), ("User-Agent", AGENT.clone())]
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json"), ("Authorization", "Bearer ${a.token.trim()}"), ("User-Agent", google.disguise.AGENT.clone())]
     if a.unified { headers.push(("X-Aicode-Account-Track", "consumer")) }
     Sent { url: "${address(a)}/v1internal:fetchAvailableModels", headers: move headers, body: body.encode() }
 }

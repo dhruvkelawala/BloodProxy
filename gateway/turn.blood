@@ -545,9 +545,21 @@ priv fn make_google(job: Job, send: router.Send, seat: Seat, token: str) -> Made
     let strange = Desk.foreign(seat.id, google.request.replays(e), now)
     if strange.len() > 0 { google.request.disown(mut e, strange) }
     let who = google.request.Account { token: token.clone(), project: seat.project.clone(), base_url: seat.base_url.clone(), unified: seat.unified }
-    let s = google.request.seal(e, who, google.request.Ids { request: new_id(), account: seat.id.clone() }, job.alt, job.headers) catch { google.request.BadRequest { status, message } => fail bad_google(google.request.BadRequest { status, message }) }
+    let s = google.request.seal(e, who, ids_of(job, send, seat, e), job.alt, job.headers) catch { google.request.BadRequest { status, message } => fail bad_google(google.request.BadRequest { status, message }) }
     let ran = e.model.name()
     Made { url: s.url.clone(), headers: s.headers.clone(), body: std.bytes.of_str(s.body), lane: .Google, gather: s.gather, names: e.names.clone(), envelope: [e.clone()], ran_as: if ran == send.model { "" } else { ran } }
+}
+
+/// The ids this request goes to Google with. Two clients may send the same session's name, and neither gets the other's ids.
+priv fn ids_of(job: Job, send: router.Send, seat: Seat, e: google.request.Envelope) -> google.request.Ids needs { Desk, std.sys.Clock, std.sys.Random } {
+    let out = google.request.Ids { request: new_id(), account: seat.id.clone(), now_ms: accounts.now_ms() }
+    if !google.request.is_agent(e) { return out }
+    let session = send.session.clone()
+    for path in ["request.sessionId", "request.labels.cascade_id"] { if session == "" { session = e.json.str_at(path).trim().clone() } }
+    if session == "" && e.json.get("request.contents") is .Some(c) { session = google.request.session_of(c, seat.id) }
+    if session == "" { session = out.request.clone() }
+    out.stamp = Desk.stamp(google.disguise.ask(e.json, seat.id, "${job.scope}\0$session", send.moved, out.now_ms, new_id(), new_id()))
+    out
 }
 
 /// The ids of the tool calls a chat request brings back.
@@ -689,14 +701,15 @@ fn for_wire(h: Vec<(str, str)>, own: Vec<(str, str)>) -> Vec<(str, str)> {
 
 /// libcurl stops after one gzip member. Keep advertising the same encodings,
 /// but let Blood read the complete answer. Other uses of the pipe keep libcurl's decoder.
-priv fn model_way(proxy: str) -> pipe.Way needs { Desk } {
-    let way = way_for(proxy)
+priv fn model_way(seat: Seat) -> pipe.Way needs { Desk } {
+    let way = way_for(seat.proxy)
     way.unpack = false
+    way.as_app = seat.provider == "antigravity"
     way
 }
-priv fn model_headers(h: Vec<(str, str)>, own: Vec<(str, str)>) -> Vec<(str, str)> {
-    let headers = for_wire(h, own)
-    headers.push(("Accept-Encoding", "gzip, deflate"))
+priv fn model_headers(h: Vec<(str, str)>, seat: Seat) -> Vec<(str, str)> {
+    let headers = for_wire(h, seat.headers)
+    headers.push(("Accept-Encoding", if seat.provider == "antigravity" { "gzip" } else { "gzip, deflate" }))
     headers
 }
 
@@ -819,7 +832,7 @@ priv fn carry_once(job: Job, send: router.Send, mut run: router.Run, k: accounts
     let told = std.sys.Clock.now()
     // The body is sent from where it lies. `made` is only lent to this function, so nobody can change or take its
     // body before `up` is closed, which is at every way out of here.
-    let .Some(up) = pipe.Upstream.ask_lent("POST", made.url, model_headers(made.headers, seat.headers), made.body, model_way(seat.proxy)) else { return failed(router.failure.Failure { text: "the request couldn't be made", sent: false }) }
+    let .Some(up) = pipe.Upstream.ask_lent("POST", made.url, model_headers(made.headers, seat), made.body, model_way(seat)) else { return failed(router.failure.Failure { text: "the request couldn't be made", sent: false }) }
     defer pipe.Upstream.close(move up)
     tr.asked = true
     let status: u32 = 0
@@ -1005,13 +1018,17 @@ const MOST_LEGS: u64 = 32
 const LEG_TRIES: u64 = 3
 const LEG_PATIENCE: i64 = 60_000_000_000
 
-/// The same request, going on from where Google paused.
-priv fn next_leg(made: Made, token: str) -> Vec<u8> needs { std.sys.Random } {
+/// The same request, going on from where Google paused. Its id keeps the conversation and counts on.
+priv fn next_leg(made: Made, token: str) -> Vec<u8> needs { Desk, std.sys.Random } {
     let d = upstream.doc(made.body)
     let _ = d.delete("request.continuation_token")
     let _ = d.put("request.continuationToken", token)
-    let kind = d.get("requestType").text()
-    let _ = d.put("requestId", "${if kind == "" { "agent" } else { kind }}/${new_id()}")
+    let parts = d.get("requestId").text().split("/")
+    if parts.len() == 4 || parts.len() == 5 {
+        let step = std.num.parse_i64(parts[parts.len() - 1]) catch { Malformed => 0, std.Overflow => 0 }
+        parts[parts.len() - 1] = "${step.saturating_add(Desk.google_part())}"
+        let _ = d.put("requestId", std.text.join(parts, "/"))
+    }
     d.bytes().to_vec()
 }
 
@@ -1051,7 +1068,7 @@ priv fn one_leg(job: Job, seat: Seat, made: Made, token: str, mut out: Out, plan
     let body = next_leg(made, token)
     let tries: u64 = 0
     loop {
-        let .Some(up) = pipe.Upstream.ask("POST", made.url, model_headers(made.headers, seat.headers), body, model_way(seat.proxy)) else { return .Failed(router.failure.Failure { text: "the request couldn't be made", sent: false }, .None) }
+        let .Some(up) = pipe.Upstream.ask("POST", made.url, model_headers(made.headers, seat), body, model_way(seat)) else { return .Failed(router.failure.Failure { text: "the request couldn't be made", sent: false }, .None) }
         defer pipe.Upstream.close(move up)
         let status: u32 = 0
         match await_head(up, job, mut out, plan, mut told) {
@@ -1388,7 +1405,7 @@ fn stream(job: Job, send: router.Send, mut run: router.Run, k: accounts.Keeper, 
         if legs > MOST_LEGS { feed_end(mut flow, job, headers, send.shown, mut out, plan); break }
         let tries: u64 = 0
         loop {
-            let .Some(more) = pipe.Upstream.ask("POST", made.url, model_headers(made.headers, seat.headers), next_leg(made, token), model_way(seat.proxy)) else { missing = .Some(router.failure.Failure { text: "the request couldn't be made", sent: false }); break }
+            let .Some(more) = pipe.Upstream.ask("POST", made.url, model_headers(made.headers, seat), next_leg(made, token), model_way(seat)) else { missing = .Some(router.failure.Failure { text: "the request couldn't be made", sent: false }); break }
             defer pipe.Upstream.close(move more)
             let status: u32 = 0
             match await_head(more, job, mut out, plan, mut told) {

@@ -30,6 +30,13 @@ for at, a, b, want in [
     ("left.files.claude-a.json.refresh_token", "r", NONE, False),
 ]: assert bool(meant(at, a, b)) is want, (at, a, b)
 
+# Nor is anything by which Google could tell us from its desktop app.
+for at, a, b in [
+    (H + "user-agent", "antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=1042482837)", "blood-proxy"),
+    (B + "userAgent", "antigravity", NONE), (B + "request.labels", {"cascade_id": "<uuid>"}, NONE),
+    (B + "requestId", "agent/<uuid>/<time>/<uuid>/1", "agent/<uuid>"),
+]: assert not meant(at, a, b), (at, a, b)
+
 # Half an event, and right beside it what isn't one.
 ev = lambda kind, data: {"event": kind, "data": data}
 whole = shape(as_stream(claude_events("claude-opus-5-6")))
@@ -38,7 +45,7 @@ for a, b, want in [([begin, word, half, err], [begin, word, err], True), ([begin
                    ([ev("message_start", "{"), err], whole, True), ([ev("message_start", "{"), err], [e for e in whole if e["event"] != "content_block_delta"], False), ([ev("message_start", "{"), err], [begin, word, stop], False), ([ev("message_start", "{"), err], [begin, word], False), ([ev("message_start", "{"), err], [], False), ([begin, half, err], whole, False)]:
     assert bool(meant("client.0.body", a, b)) is want, (a, b)
 assert meant("client.1.body.files[0].siwc_bind_supported", True, False) and not meant("client.1.body.files[0].siwc_bind_supported", False, True) and not meant("client.1.body.files[0].disabled", True, False)
-print("the judge tells waits apart, and does not excuse Claude disguise diffs")
+print("the judge tells waits apart, and does not excuse disguise diffs")
 
 # Only omissions that follow from the client protocol, including Codex's consecutive extra priorities.
 menus = "client.2.body.models"

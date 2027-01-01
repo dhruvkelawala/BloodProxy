@@ -224,7 +224,8 @@ class World:
         low = {k.lower(): v for k, v in head}
         token = low.get("authorization", "").removeprefix("Bearer ") or low.get("x-api-key", "")
         with self.lock:
-            self.seen.append({"host": host, "method": h.command, "path": path, "query": query, "account": self.tokens.get(token, ""), "headers": head, "raw": raw, "at": time.time()})
+            self.seen.append({"host": host, "method": h.command, "path": path, "query": query, "account": self.tokens.get(token, ""), "headers": head, "raw": raw, "at": time.time(),
+                              "spoke": [h.request_version, getattr(h.connection, "selected_alpn_protocol", lambda: "no TLS")()]})
             work = self.is_work(host, path)
             wait = next((s for part, s in self.hangs.items() if part in host + path), 0)
             act = self.script[host].popleft() if self.script[host] and (work or "login" in str(self.script[host][0])) else None
@@ -267,7 +268,8 @@ class World:
             if "streamGenerateContent" in path: return self.reply(h, 200, f"data: {json.dumps({'response': r})}\n\n".encode(), "text/event-stream")
             if "generateContent" in path: return self.reply(h, 200, json.dumps({"response": r}).encode())
             if "countTokens" in path: return self.reply(h, 200, b'{"totalTokens":42}')
-            if "fetchAvailableModels" in path: return self.reply(h, 200, json.dumps({"models": {m: {"displayName": m, "modelProvider": "MODEL_PROVIDER_GOOGLE", "quotaInfo": {"remainingFraction": 1}} for m in ("gemini-4-neon", "gemini-helium-high", "gemini-3.8-flash", "gemini-3.1-flash-lite")}}).encode())
+            if "fetchAvailableModels" in path: return self.reply(h, 200, json.dumps({"models": {m: {"displayName": m, "modelProvider": "MODEL_PROVIDER_GOOGLE", "quotaInfo": {"remainingFraction": 1}, **number} for m, number in
+                                                                                            (("gemini-4-neon", {"model": "MODEL_PLACEHOLDER_M9"}), ("gemini-helium-high", {"model": "MODEL_GOOGLE_HELIUM"}), ("gemini-3.8-flash", {}), ("gemini-3.1-flash-lite", {}))}}).encode())
             if "loadCodeAssist" in path: return self.reply(h, 200, b'{"currentTier":{"id":"standard-tier"},"paidTier":{"id":"g1-pro-tier"},"cloudaicompanionProject":"project-google"}')
         self.reply(h, 404, b'{"error":"the pretend internet has no such page"}')
 

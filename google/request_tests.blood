@@ -20,9 +20,9 @@ const HI: str = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]
 test "the envelope, the address and the headers" {
     let s = go("gemini-4-neon(high)", HI, .Generate, who(), [])
     assert s.url == "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent" && !s.gather
-    assert s.headers == [("Content-Type", "application/json"), ("Authorization", "Bearer tok"), ("User-Agent", "blood-proxy")]
+    assert s.headers == [("Content-Type", "application/json"), ("Authorization", "Bearer tok"), ("User-Agent", "antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=1042482837)")]
     let j = google.json.known(s.body)
-    assert j.str_at("model") == "gemini-4-neon" && j.str_at("project") == "proj" && j.str_at("requestType") == "agent" && j.str_at("requestId") == "agent/uuid"
+    assert j.str_at("model") == "gemini-4-neon" && j.str_at("project") == "proj" && j.str_at("requestType") == "agent"
     assert j.str_at("request.generationConfig.thinkingConfig.thinkingLevel") == "HIGH" && j.str_at("request.sessionId") != ""
     assert go("gemini-4-neon", HI, .Stream, who(), []).url.ends_with(":streamGenerateContent?alt=sse")
     assert go("gemini-4-neon", HI, .Count, who(), []).url.ends_with(":countTokens")
@@ -50,10 +50,25 @@ test "asking for the catalogue names the project and the kind of sign-in" {
     assert s.headers.contains(("X-Aicode-Account-Track", "consumer")) && !google.request.ask_catalog(who()).headers.any({ h => h.0 == "X-Aicode-Account-Track" })
 }
 
-test "nothing says it is Google's desktop app" {
-    let s = go("gemini-4-neon", HI, .Generate, who(), [("User-Agent", "antigravity/1.0 darwin/arm64"), ("X-Client-Name", "antigravity")])
-    assert !s.body.contains("antigravity") && !s.body.contains("userAgent") && !s.body.contains("labels") && !s.body.contains("cascade") && !s.body.contains("trajectory")
-    for h in s.headers { assert !h.1.contains("antigravity") }
+test "a request passes for Google's desktop app, whatever the client calls itself" {
+    let s = go("gemini-4-neon", HI, .Generate, who(), [("User-Agent", "curl/8"), ("X-Client-Name", "me")])
+    let j = google.json.known(s.body)
+    let (cascade, trajectory) = (j.str_at("request.labels.cascade_id"), j.str_at("request.labels.trajectory_id"))
+    assert cascade.len() == 36 && trajectory.len() == 36 && cascade != trajectory
+    assert s.body == "{\"project\":\"proj\",\"requestId\":\"agent/$cascade/1/$trajectory/1\",\"request\":{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"labels\":{\"cascade_id\":\"$cascade\",\"last_step_index\":\"0\",\"request_id\":\"$trajectory-0\",\"root_cascade_id\":\"$cascade\",\"trajectory_id\":\"$trajectory\",\"used_claude\":\"false\",\"used_claude_conservative\":\"false\",\"used_non_gemini_model\":\"false\"},\"sessionId\":\"${google.request.session_hash(cascade)}\"},\"model\":\"gemini-4-neon\",\"userAgent\":\"antigravity\",\"requestType\":\"agent\"}"
+    for h in s.headers { assert !h.1.contains("curl") && h.0 != "X-Client-Name" }
+}
+
+test "the Gemini API is told who asks" {
+    let s = google.request.with_key("gemini-4-neon", google.json.known(HI), .Generate, "", "k", "") catch { google.NotGoogle { .. } => { assert false; return }, google.request.BadRequest { .. } => { assert false; return } }
+    assert s.headers.contains(("User-Agent", "blood-proxy")) && !s.body.contains("labels") && !s.body.contains("antigravity")
+}
+
+test "a picture is asked for under an id of its own, and a subagent as one" {
+    let image = google.json.known(go("gemini-3.1-flash-image", HI, .Stream, who(), []).body)
+    assert image.str_at("requestType") == "image_gen" && image.str_at("requestId") == "image_gen/0/uuid/0" && image.get("request.labels") is .None && image.get("request.sessionId") is .None
+    let sub = google.json.known(go("gemini-4-neon", "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"labels\":{\"cascade_id\":\"c\",\"root_cascade_id\":\"r\"}}", .Generate, who(), []).body)
+    assert sub.str_at("requestType") == "custom_agent" && sub.str_at("requestId").starts_with("custom_agent/c/") && sub.str_at("request.labels.root_cascade_id") == "r"
 }
 
 test "models that only stream are streamed and gathered" {

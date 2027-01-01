@@ -17,9 +17,8 @@ from world import *
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SANDBOX, GO = ROOT / "build/go/nonet.sb", ROOT / "build/go/go-proxy"
 
-# Differences meant to stay. Codex and Google stay undisguised; Claude OAuth disguises as Claude Code.
+# Differences meant to stay. Codex stays undisguised; Claude OAuth disguises as Claude Code, and Antigravity as Google's desktop app.
 OWN_CODEX = "Go calls every client codex-tui; ours keeps the client's own name, or says blood-proxy when it gave none"
-OWN_GOOGLE = "Go passes for Google's desktop app: its user agent, labels, ids and field names; ours says blood-proxy"
 
 
 def said(blocks): return [b.get("text", "") for b in blocks if isinstance(b, dict)] if isinstance(blocks, list) else []
@@ -61,13 +60,10 @@ def meant(at, go, other):
     """Why a difference is meant to be there, or "" when it isn't. It looks at the values, not only the field."""
     if at.endswith(".headers.user-agent") and at.startswith("provider."):
         if str(go).startswith("codex-tui/"): return OWN_CODEX
-        if str(go).startswith("antigravity/"): return OWN_GOOGLE
         if str(go).startswith("CLIProxyAPI/") and str(other).startswith("blood-proxy/"): return "each proxy says its own name"
     if at.startswith("left.files.") and isinstance(go, str) and re.sub(r'"cpa_signature_cache_grant(_binding)?": "[^"]*", ', "", go) == other: return "Go marks the account file for a signature cache of its own, which nothing else reads"
     if at.endswith(".headers.x-cpa-support-plugin"): return "this proxy has no plugins and says so"
     if at.endswith(".headers.originator") and go == "codex-tui": return OWN_CODEX
-    if at.startswith("provider.") and (at.endswith(".body.request.labels") or at.endswith(".body.userAgent")) and other == "(absent)": return OWN_GOOGLE
-    if at.startswith("provider.") and at.endswith(".body.requestId") and str(go).startswith("agent/") and other == "agent/<uuid>": return OWN_GOOGLE
     if at.startswith("provider.") and at.endswith(".body.metadata") and go == {"user_id": "<hex>"} and other == "(absent)": return "Go invents a user id for clients that aren't Claude Code"
     # The owner, 2026-12-25: "answers from the management API that hold tokens, keys or config carry `Cache-Control: no-store`".
     if re.fullmatch(r"client\.\d+\.headers\.cache-control", at) and go == "(absent)" and other == "no-store": return "answers that hold tokens, keys or config aren't for a browser to keep"
@@ -856,6 +852,34 @@ events_of = lambda *payloads: ("raw", b"".join(b"data: " + json.dumps(x).encode(
 gemini_whole, gemini_stream = lambda p, **k: p.call("POST", GEN + "generateContent", {**GEMINI, **k}), lambda p, **k: p.call("POST", GEN + "streamGenerateContent?alt=sse", {**GEMINI, **k})
 gemini_chat = lambda p, stream=False: p.call("POST", "/v1/chat/completions", {**CHAT, "model": "gemini-4-neon", "stream": stream})
 
+def told_google(p, part): return [s for s in p.world.seen if "google" in s["host"] and part in s["path"]]
+# Everything else that Google can tell its desktop app by: the handshake, the headers and the order of the members.
+@scene(logins=(("google-a", "antigravity"),), lasts=-600, docs={"google-a": {"project_id": ""}}, only=("client",))
+def google_sees_its_own_app(p):
+    answers, out = [gemini_whole(p), gemini_stream(p), p.call("POST", GEN + "countTokens", GEMINI)], []
+    for part in ("/token", ":loadCodeAssist", ":fetchAvailableModels", ":generateContent", ":streamGenerateContent", ":countTokens"):
+        asked = told_google(p, part); saw(asked, part); one = asked[0]
+        heads = sorted((k.lower(), v) for k, v in one["headers"] if k.lower() not in ("authorization", "content-length"))
+        body = json.loads(one["raw"]) if one["raw"][:1] == b"{" else {}
+        out.append([part, one["spoke"], heads, list(body), list(body.get("request", {}))])
+    return [{"status": [a["status"] for a in answers] + out}]
+@scene(logins=(("google-a", "antigravity"),), only=("client",))
+def google_conversations_keep_their_ids(p):
+    """The ids differ every time, so what is compared is which of them are the same."""
+    turn = lambda role, text: {"role": role, "parts": [{"text": text}]}
+    ask = lambda *turns, **h: p.call("POST", GEN + "generateContent", {"contents": list(turns)}, {**KEY, **h})["status"]
+    first = [turn("user", "one"), turn("model", "yes"), turn("user", "two")]
+    got = [ask(first[0]), ask(*first), ask(turn("user", "other")), ask(turn("user", "other"), turn("model", "no"), turn("user", "more")),
+           ask(turn("user", "late"), turn("model", "yes"), turn("user", "on")), ask(turn("user", "one"), **{"x-session-id": "named"}), ask(turn("user", "changed"), **{"x-session-id": "named"})]
+    seen, out, number = told_google(p, ":generateContent"), [], lambda known, x: known.setdefault(x, len(known))
+    cascades, trajectories = {}, {}; saw(len(seen) == len(got), "every request")
+    for s in seen:
+        body = json.loads(s["raw"]); labels = body["request"]["labels"]; kind, cascade, _ms, trajectory, step = body["requestId"].split("/")
+        h = 0xcbf29ce484222325
+        for b in cascade.encode(): h = (h ^ b) * 0x100000001b3 % 2**64
+        out.append([kind, number(cascades, cascade), number(trajectories, trajectory), step, body["request"]["sessionId"] == str(h - 2**64 if h >= 2**63 else h), labels["root_cascade_id"] == labels["cascade_id"] == cascade,
+                    labels["request_id"].removeprefix(trajectory), labels["last_step_index"], labels["used_claude_conservative"], labels.get("model_enum", "")])
+    return [{"status": got + out}]
 @scene(logins=(("google-a", "antigravity"),))
 def google_quota(p): p.world.push_google(("status", 429, google_error())); return [gemini_whole(p), gemini_whole(p)]
 @scene(logins=(("google-a", "antigravity"),))

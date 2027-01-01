@@ -1,0 +1,96 @@
+/// The order in which Google's desktop app writes the members of an agent's request. It comes from the Go proxy's
+/// `antigravity_payload_order.go`. A member the app doesn't write goes last, where it was among the others.
+namespace google.order
+
+@derive(Copy, Eq)
+priv enum Part {
+    /// Left as it is, however deep.
+    Opaque
+    /// A client's own object, by name.
+    Words
+    Properties, Definitions, Envelope, Request, Content, Piece, Call, Result, Tool, Declaration, Labels, Generation, Thinking, Schema
+}
+
+priv fn known(p: Part) -> str {
+    match p {
+        .Envelope => "project requestId request model userAgent requestType userPromptId enabledCreditTypes",
+        .Request => "contents systemInstruction tools labels generationConfig sessionId toolConfig safetySettings continuationToken",
+        .Content => "role parts",
+        .Piece => "text functionCall functionResponse thoughtSignature",
+        .Call => "id name args",
+        .Result => "id name response",
+        .Tool => "functionDeclarations",
+        .Declaration => "name description parameters",
+        .Labels => "cascade_id last_execution_id last_step_index model_enum parent_cascade_id prompt_cache_keep_alive request_id root_cascade_id siloed subagent_type trajectory_id trajectory_source used_claude used_claude_conservative used_non_gemini_model",
+        .Generation => "maxOutputTokens thinkingConfig",
+        .Thinking => "includeThoughts thinkingLevel thinkingBudget",
+        .Schema => "type description properties required items enum minLength minimum minItems",
+        .Opaque | .Words | .Properties | .Definitions => "",
+    }
+}
+
+priv fn inside(p: Part, key: str) -> Part {
+    match p {
+        .Words => .Words,
+        .Properties | .Definitions => .Schema,
+        .Envelope => if key == "request" { .Request } else { .Opaque },
+        .Request => match key {
+            "contents" | "systemInstruction" | "system_instruction" => .Content,
+            "tools" => .Tool,
+            "labels" => .Labels,
+            "generationConfig" | "generation_config" => .Generation,
+            _ => .Opaque,
+        },
+        .Content => if key == "parts" { .Piece } else { .Opaque },
+        .Piece => match key { "functionCall" | "function_call" => .Call, "functionResponse" | "function_response" => .Result, _ => .Opaque },
+        .Call => if key == "args" { .Words } else { .Opaque },
+        .Result => if key == "response" { .Words } else if key == "parts" { .Piece } else { .Opaque },
+        .Tool => if key == "functionDeclarations" || key == "function_declarations" { .Declaration } else { .Opaque },
+        .Declaration => match key { "parameters" | "parametersJsonSchema" | "parameters_json_schema" | "response" | "responseJsonSchema" | "response_json_schema" => .Schema, _ => .Opaque },
+        .Generation => match key {
+            "thinkingConfig" | "thinking_config" => .Thinking,
+            "responseSchema" | "response_schema" | "responseJsonSchema" | "response_json_schema" => .Schema,
+            _ => .Opaque,
+        },
+        .Schema => match key {
+            "items" | "additionalProperties" | "additionalItems" | "propertyNames" | "contains" | "prefixItems" | "anyOf" | "oneOf" | "allOf" | "not" | "if" | "then" | "else" | "unevaluatedItems" | "unevaluatedProperties" => .Schema,
+            "properties" => .Properties,
+            "$$defs" | "definitions" | "patternProperties" | "dependentSchemas" | "dependencies" => .Definitions,
+            _ => .Opaque,
+        },
+        .Opaque | .Labels | .Thinking => .Opaque,
+    }
+}
+
+priv fn rank(names: Vec<str>, key: str) -> u64 { names.find_index({ n => n == key }) ?? names.len() }
+
+priv fn sort(mut j: google.json.J, p: Part) {
+    if p is .Opaque { return }
+    if j.is_list() { for i in 0..j.items.len() { sort(mut j.items[i], p) }; return }
+    if !j.is_object() { return }
+    for i in 0..j.items.len() { let q = inside(p, j.keys[i].name); sort(mut j.items[i], q) }
+    if p is .Definitions || j.items.len() < 2 { return }
+    let by_name = p is .Words | .Properties
+    let names: Vec<str> = if by_name { [] } else { known(p).split(" ") }
+    let ranks: Vec<u64> = j.keys.map { k => if by_name { 0 } else { rank(names, k.name) } }
+    let order: Vec<u64> = []
+    for i in 0..j.items.len() { order.push(i) }
+    order.sort_by({ a, b =>
+        let first = ranks[a].cmp(ranks[b])
+        if first != .Equal { first } else {
+            let second = if by_name { j.keys[a].name.cmp(j.keys[b].name) } else { std.Ordering.Equal }
+            if second != .Equal { second } else { a.cmp(b) }
+        }
+    })
+    let in_place = true
+    for i in 0..order.len() { if order[i] != i { in_place = false } }
+    if in_place { return }
+    let (keys, items) = (std.mem.take(mut j.keys), std.mem.take(mut j.items))
+    for i in order {
+        j.keys.push(std.mem.replace(mut keys[i], google.json.Key { name: "", raw: "" }))
+        j.items.push(std.mem.replace(mut items[i], google.json.raw("null")))
+    }
+}
+
+/// Puts an agent's envelope in the app's order.
+pub fn arrange(mut env: google.json.J) { sort(mut env, .Envelope) }
