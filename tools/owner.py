@@ -734,8 +734,9 @@ def signing_in_here():
                         until(lambda: pid_file.exists() and pid_file.read_text().strip(), 3)
                         opid = int(pid_file.read_text().strip())
                         def reaped():
-                            stat = pathlib.Path(f"/proc/{opid}/stat")
-                            return not stat.exists() or stat.read_text().split()[2] != "Z"
+                            # A process can go between opening its file and reading it, which is ESRCH.
+                            try: return pathlib.Path(f"/proc/{opid}/stat").read_text().split()[2] != "Z"
+                            except (FileNotFoundError, ProcessLookupError): return True
                         check(f"no zombie left while waiting when xdg-open is {mode}", until(reaped, 3), opid)
                     if mode == "front":
                         check("xdg-open received the sign-in URL", until(lambda: url_file.exists() and url_file.read_text() == url, 3))
