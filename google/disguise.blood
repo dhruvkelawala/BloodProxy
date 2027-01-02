@@ -15,6 +15,8 @@ pub const SIGN_IN_AGENT: str = "Go-http-client/1.1"
 /// As many conversations as Go remembers.
 const MOST_SESSIONS: u64 = 4096
 const MOST_OWNED: u64 = 8192
+/// The longest id of a client's that a conversation is remembered by. The router takes none longer either.
+const LONGEST_ID: u64 = 256
 
 @derive(Copy, Eq)
 priv enum Kind { Cascade, Prompt, Trajectory }
@@ -37,6 +39,8 @@ pub struct Book {
     priv sessions: Map<str, Session> = Map.new()
     /// The account that a client's own id was first seen on.
     priv owners: Map<str, Owner> = Map.new()
+    /// The same for the ids of prompts. There is a new one every turn, and they may not push out the others.
+    priv prompts: Map<str, Owner> = Map.new()
     priv clock: u64 = 0
 }
 
@@ -91,31 +95,42 @@ priv fn stand_in(account: str, kind: Kind, id: str) -> str {
     "${h[0..8]}-${h[8..12]}-5${h[13..16]}-$variant${h[17..20]}-${h[20..32]}"
 }
 
-priv fn Book.owner(b: Book, id: str) -> str { match b.owners.get_view(id) { .Some(o) => o.account.clone(), .None => "" } }
+/// What the book files a client's own words under, so that it is small however long they are.
+priv fn mark(words: str) -> str { std.enc.hex_32(std.crypto.sha256(words)) }
 
-priv fn Book.own(mut b: Book, id: str, account: str) {
-    if id == "" || b.owners.contains(id) { return }
-    if b.owners.len() >= MOST_OWNED {
-        let oldest: str = ""
-        let at = std.u64.MAX
-        for k in b.owners.keys_view() { if b.owners.get_view(k) is .Some(o) && o.used < at { at = o.used; oldest = k.clone() } }
-        let _ = b.owners.remove(oldest)
+/// Whose an id is, or nothing. Being asked for keeps it from being forgotten, whoever asks.
+priv fn owner_in(mut of: Map<str, Owner>, id: str, now: u64) -> str {
+    let key = mark(id)
+    let .Some(o) = of.lookup(key) else { return "" }
+    of.insert(key, Owner { account: o.account.clone(), used: now })
+    o.account.clone()
+}
+
+priv fn own(mut of: Map<str, Owner>, id: str, account: str, now: u64) {
+    let key = mark(id)
+    if id == "" || of.contains(key) { return }
+    if of.len() >= MOST_OWNED {
+        let all = of.values_view()
+        let at: u64 = 0
+        for i in 1..all.len { if all[i].used < all[at].used { at = i } }
+        let gone = of.keys_view()[at].clone()
+        let _ = of.remove(gone)
     }
-    b.owners.insert(id.clone(), Owner { account: account.clone(), used: b.clock })
+    of.insert(key, Owner { account: account.clone(), used: now })
 }
 
 priv fn Book.make_room(mut b: Book) {
     if b.sessions.len() < MOST_SESSIONS { return }
-    let oldest: str = ""
-    let at = std.u64.MAX
-    for k in b.sessions.keys_view() { if b.sessions.get_view(k) is .Some(s) && s.used < at { at = s.used; oldest = k.clone() } }
-    let _ = b.sessions.remove(oldest)
+    let all = b.sessions.values_view()
+    let at: u64 = 0
+    for i in 1..all.len { if all[i].used < all[at].used { at = i } }
+    let gone = b.sessions.keys_view()[at].clone()
+    let _ = b.sessions.remove(gone)
 }
 
-/// The id itself where the account may use it, and its stand-in where it may not.
-priv fn Book.mine(b: Book, account: str, kind: Kind, id: str, changed: bool) -> str {
-    let o = b.owner(id)
-    if id == "" || o == account || (!changed && o == "") { id.clone() } else { stand_in(account, kind, id) }
+/// The id itself where the account may use it, and its stand-in where it may not. `whose` is the account it is known by.
+priv fn mine(account: str, kind: Kind, id: str, whose: str, changed: bool) -> str {
+    if id == "" || whose == account || (!changed && whose == "") { id.clone() } else { stand_in(account, kind, id) }
 }
 
 /// Google's labels may hold no colon.
@@ -124,7 +139,7 @@ priv fn plain(id: str) -> str { id.trim().replace(":", "-") }
 /// Gives a request its ids, and remembers them for the conversation's next one.
 pub fn Book.stamp(mut b: Book, a: Ask) -> Stamp {
     b.clock = b.clock.saturating_add(1)
-    let key = "${a.account}\0${a.session}"
+    let key = mark("${a.account}\0${a.session}")
     let s = match b.sessions.lookup(key) {
         .Some(s) => s,
         .None => Session { cascade: a.cascade.clone(), trajectory: a.trajectory.clone() },
@@ -132,26 +147,28 @@ pub fn Book.stamp(mut b: Book, a: Ask) -> Stamp {
     let (cascade, root, parent, trajectory, prompt) = (plain(a.own_cascade), plain(a.own_root), plain(a.own_parent), plain(a.own_trajectory), plain(a.own_prompt))
     let brought = [cascade.clone(), root.clone(), parent.clone(), trajectory.clone()]
     let (foreign, strange, any) = (false, false, false)
+    let whose: Vec<str> = []
     for id in brought {
+        let o = owner_in(mut b.owners, id, b.clock)
+        whose.push(o.clone())
         if id == "" { continue }
         any = true
-        let o = b.owner(id)
         if o != "" && o != a.account { foreign = true }
         if o != a.account { strange = true }
     }
     let changed = any && (foreign || (a.moved && strange))
     // The account keeps what is its own, and gets a stand-in for the rest.
     let out = Stamp { changed }
-    out.root = b.mine(a.account, .Cascade, root, changed)
-    out.parent = b.mine(a.account, .Cascade, parent, changed)
-    out.cascade = if cascade != "" { b.mine(a.account, .Cascade, cascade, changed) } else { s.cascade.clone() }
+    out.root = mine(a.account, .Cascade, root, whose[1], changed)
+    out.parent = mine(a.account, .Cascade, parent, whose[2], changed)
+    out.cascade = if cascade != "" { mine(a.account, .Cascade, cascade, whose[0], changed) } else { s.cascade.clone() }
     // A subagent that names its parent alone is not its parent.
-    if cascade == "" && (out.cascade == out.root || out.cascade == out.parent) { out.cascade = stand_in(a.account, .Cascade, "own\0$key") }
+    if cascade == "" && (out.cascade == out.root || out.cascade == out.parent) { out.cascade = stand_in(a.account, .Cascade, "own\0${a.session}") }
     if out.root == "" { out.root = out.cascade.clone() }
-    out.trajectory = if trajectory != "" { b.mine(a.account, .Trajectory, trajectory, changed) } else { s.trajectory.clone() }
-    out.prompt = b.mine(a.account, .Prompt, prompt, changed)
-    s.cascade = out.cascade.clone()
-    s.trajectory = out.trajectory.clone()
+    out.trajectory = if trajectory != "" { mine(a.account, .Trajectory, trajectory, whose[3], changed) } else { s.trajectory.clone() }
+    out.prompt = mine(a.account, .Prompt, prompt, owner_in(mut b.prompts, prompt, b.clock), changed)
+    if out.cascade.len() <= LONGEST_ID { s.cascade = out.cascade.clone() }
+    if out.trajectory.len() <= LONGEST_ID { s.trajectory = out.trajectory.clone() }
     s.last_ms = std.num.max(a.now_ms, s.last_ms.saturating_add(1))
     if a.claude { s.claude = true }
     if a.foreign_model { s.foreign_model = true }
@@ -163,10 +180,9 @@ pub fn Book.stamp(mut b: Book, a: Ask) -> Stamp {
     out.claude = s.claude
     out.conservative = s.conservative
     out.foreign_model = s.foreign_model
-    for id in [out.cascade.clone(), out.root.clone(), out.parent.clone(), out.trajectory.clone(), out.prompt.clone()] {
-        // Only an id that a client brought can turn up on another account.
-        if (id != "" && id == prompt) || brought.any({ x => x == id }) { b.own(id, a.account) }
-    }
+    // Only an id that a client brought can turn up on another account.
+    for id in [out.cascade.clone(), out.root.clone(), out.parent.clone(), out.trajectory.clone()] { if brought.any({ x => x == id }) { own(mut b.owners, id, a.account, b.clock) } }
+    if out.prompt == prompt { own(mut b.prompts, prompt, a.account, b.clock) }
     if !b.sessions.contains(key) { b.make_room() }
     b.sessions.insert(key, s)
     out
@@ -222,9 +238,11 @@ pub fn apply(mut env: google.json.J, s: Stamp, kind: str, model: str) {
     let kept = google.json.object()
     for i in 0..labels.items.len() {
         let name = labels.keys[i].name.clone()
-        if name.contains(":") || kept.find(name) is .Some(_) { continue }
+        if name.contains(":") { continue }
         let v = labels.items[i].show()
-        kept.put(name, if v.contains(":") { google.json.text(v.replace(":", if name == "subagent_type" { "_" } else { "-" })) } else { labels.items[i].clone() })
+        // No name comes twice: the envelope was rid of that when it was sealed.
+        kept.keys.push(google.json.Key { name: name.clone(), raw: google.json.quote(name) })
+        kept.items.push(if v.contains(":") { google.json.text(v.replace(":", if name == "subagent_type" { "_" } else { "-" })) } else { labels.items[i].clone() })
     }
     let old = kept.str_at("request_id")
     let request = if s.changed && old.contains("-keepalive-") { "${s.trajectory}-keepalive-${old.split("-keepalive-")[1]}" } else if s.changed || old.trim() == "" { "${s.trajectory}-$turns" } else { old }

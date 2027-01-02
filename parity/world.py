@@ -269,7 +269,7 @@ class World:
             if "generateContent" in path: return self.reply(h, 200, json.dumps({"response": r}).encode())
             if "countTokens" in path: return self.reply(h, 200, b'{"totalTokens":42}')
             if "fetchAvailableModels" in path: return self.reply(h, 200, json.dumps({"models": {m: {"displayName": m, "modelProvider": "MODEL_PROVIDER_GOOGLE", "quotaInfo": {"remainingFraction": 1}, **number} for m, number in
-                                                                                            (("gemini-4-neon", {"model": "MODEL_PLACEHOLDER_M9"}), ("gemini-helium-high", {"model": "MODEL_GOOGLE_HELIUM"}), ("gemini-3.8-flash", {}), ("gemini-3.1-flash-lite", {}))}}).encode())
+                                                                                            (("gemini-4-neon", {"model": "MODEL_PLACEHOLDER_M9"}), ("gemini-helium-high", {"model": "MODEL_GOOGLE_HELIUM"}), ("gemini-3.8-flash", {}), ("gemini-3.1-flash-lite", {"model": "MODEL_GOOGLE_LITE"}))}}).encode())
             if "loadCodeAssist" in path: return self.reply(h, 200, b'{"currentTier":{"id":"standard-tier"},"paidTier":{"id":"g1-pro-tier"},"cloudaicompanionProject":"project-google"}')
         self.reply(h, 404, b'{"error":"the pretend internet has no such page"}')
 

@@ -863,6 +863,24 @@ def google_sees_its_own_app(p):
         body = json.loads(one["raw"]) if one["raw"][:1] == b"{" else {}
         out.append([part, one["spoke"], heads, list(body), list(body.get("request", {}))])
     return [{"status": [a["status"] for a in answers] + out}]
+# A rule for somebody else's model changes nothing, and one that applies leaves the rest as the app writes it.
+@scene(logins=(("google-a", "antigravity"),), only=("client",), swap=(("requests:", """requests:
+  payload:
+    override:
+      - models: [{name: "claude-*"}]
+        params: {"max_tokens": 5}
+      - models: [{name: "gemini-helium-high"}]
+        params: {"generationConfig.topK": 7, "labels.team": "a"}
+    filter:
+      - models: [{name: "gemini-3.1-flash-lite"}]
+        params: ["labels.model_enum", "labels.used_claude"]"""),))
+def google_requests_keep_their_order_under_rules(p):
+    def order(j): return [[k, order(v)] for k, v in j.items()] if isinstance(j, dict) else [order(x) for x in j] if isinstance(j, list) else ""
+    asks = [(m, {**GEMINI, "generationConfig": {"temperature": 1}}) for m in ("gemini-4-neon", "gemini-helium-high", "gemini-3.1-flash-lite")]
+    got = [p.call("POST", f"/v1beta/models/{m}:generateContent", b)["status"] for m, b in asks]
+    got += [p.call("POST", "/v1/chat/completions", {**CHAT, "model": "gemini-3.1-flash-lite", "stream": False, "tools": [{"type": "web_search"}]})["status"]]
+    bodies = [json.loads(s["raw"]) for s in told_google(p, "enerateContent")]; saw(len(bodies) >= 3, "the requests")
+    return [{"status": got + [[order(b), b["model"], b["request"].get("labels", {}).get("model_enum", "")] for b in bodies]}]
 @scene(logins=(("google-a", "antigravity"),), only=("client",))
 def google_conversations_keep_their_ids(p):
     """The ids differ every time, so what is compared is which of them are the same."""
