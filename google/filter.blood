@@ -135,6 +135,9 @@ priv fn Filter.reword(f: Filter, text: str, mut out: std.bytes.Bytes) {
 
 priv struct Change { lo: u64, hi: u64, says: str }
 
+/// A change moved out of a list that is no longer needed.
+priv fn taken(mut c: Change) -> Change { Change { lo: c.lo, hi: c.hi, says: std.mem.take(mut c.says) } }
+
 priv fn meet(a: Change, b: Change) -> bool {
     if a.lo == a.hi { b.lo <= a.lo && a.lo <= b.hi } else if b.lo == b.hi { a.lo <= b.lo && b.lo <= a.hi } else { a.lo < b.hi && b.lo < a.hi }
 }
@@ -148,10 +151,16 @@ priv fn Filter.changes(f: Filter, text: str) -> Vec<Change> {
         let gone: Set<u64> = Set.new()
         let from: u64 = 0
         let w = p.finds.work()
-        let found = regex.captures_all_bytes(p.finds, mut w, text)
-        for i in 0..found.len() {
-            let c = found.get(i)
-            let .Some(s) = c.get(0) else { continue }
+        // One match at a time: a pattern such as `\s` has as many as the prompt has words. An empty match right behind
+        // the one before it doesn't count, as in Go.
+        let (next, behind): (u64, Option<u64>) = (0, .None)
+        while next <= text.len() {
+            let .Some(c) = regex.captures_bytes(p.finds, mut w, text, next) else { break }
+            let .Some(s) = c.get(0) else { break }
+            let again = s.hi == next && behind == .Some(s.lo)
+            next = if s.hi > next { s.hi } else if next < text.len() { next + std.text.decode_char(text, next).len } else { text.len() + 1 }
+            behind = .Some(s.hi)
+            if again { continue }
             let x = Change { lo: s.lo, hi: s.hi, says: google.regexp.expand(p.says, text, p.names, c) }
             if x.lo == x.hi && x.says == "" { continue }
             while from < all.len() && (all[from].hi < x.lo || (all[from].hi == x.lo && all[from].lo < all[from].hi && x.lo < x.hi)) { from += 1 }
@@ -166,14 +175,15 @@ priv fn Filter.changes(f: Filter, text: str) -> Vec<Change> {
             fresh.push(move x)
         }
         if fresh.len() == 0 { continue }
+        if all.len() == 0 { all = move fresh; continue }
         let merged: Vec<Change> = []
         let k: u64 = 0
         for j in 0..all.len() {
             if gone.contains(j) { continue }
-            while k < fresh.len() && !(all[j].lo < fresh[k].lo || (all[j].lo == fresh[k].lo && all[j].hi <= fresh[k].hi)) { merged.push(fresh[k].clone()); k += 1 }
-            merged.push(all[j].clone())
+            while k < fresh.len() && !(all[j].lo < fresh[k].lo || (all[j].lo == fresh[k].lo && all[j].hi <= fresh[k].hi)) { merged.push(taken(mut fresh[k])); k += 1 }
+            merged.push(taken(mut all[j]))
         }
-        while k < fresh.len() { merged.push(fresh[k].clone()); k += 1 }
+        while k < fresh.len() { merged.push(taken(mut fresh[k])); k += 1 }
         all = move merged
     }
     all
