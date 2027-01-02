@@ -1,0 +1,53 @@
+/// The owner's rules for a prompt. `parity/google` holds them against Go on random patterns and texts.
+namespace google.filter_tests
+
+priv fn rules() -> google.filter.Rules {
+    google.filter.Rules {
+        words: ["Nous Research", "proxy"], replace: [("Claude Code", "the tool"), ("Hermes", "")],
+        patterns: [("(?m)^You are omp[^\\n]*\\n?", ""), ("RFC (\\d+)", "rule $$1")],
+    }
+}
+priv fn said(t: str) -> str { google.filter.Filter.of(rules()).text(t) }
+
+test "a prompt is reworded: patterns first, then replacements, then marks" {
+    assert said("You are omp, a tool.\nRead RFC 2119.") == "Read rule 2119."
+    assert said("CLAUDE CODE by nous research, a Proxy. Hermes!") == "the tool by n\u{34F}ous r\u{34F}esearch, a P\u{34F}roxy. !"
+    assert said("") == "" && said("nothing here") == "nothing here"
+}
+
+test "only the system instruction is reworded" {
+    let env = google.json.known("{\"request\":{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"my proxy\"}]}],\"systemInstruction\":{\"role\":\"user\",\"parts\":[{\"text\":\"a proxy\"},{\"text\":1},{}]},\"tools\":[{\"functionDeclarations\":[{\"name\":\"proxy\",\"description\":\"proxy\"}]}]}}")
+    let was = env.encode()
+    google.filter.Filter.of(rules()).apply(mut env)
+    assert env.encode() == was.replace("a proxy", "a p\u{34F}roxy")
+}
+
+test "a pattern means what it means to Go, and one that Go refuses is named and left out" {
+    let r = google.filter.Rules { patterns: [("\\d+", "#"), ("a++", "x"), ("[a&&b]", "-"), ("(?=x)", ""), (" ", "")] }
+    assert google.filter.unusable(r) == [2, 4]
+    assert google.filter.Filter.of(r).text("1\u{661} a&b") == "#\u{661} ---"
+}
+
+// A backtracking engine would never come to an end here.
+test "a pattern with many ways to match takes no longer for it" {
+    let r = google.filter.Rules { patterns: [("(a*)*b", ""), ("(a|aa)+$$", ""), ("(.*)(.*)(.*)(.*)x", "$$1")] }
+    let long = std.text.repeat("a", 20_000)
+    assert google.filter.Filter.of(r).text("$long!") == "$long!" && google.filter.Filter.of(r).text("${long}x") == long
+}
+
+test "a long list of words and a long phrase work like short ones" {
+    let (r, phrase) = (google.filter.Rules {}, std.text.repeat("long ", 400))
+    for i in 0..300u64 { r.words.push("secret$i") }
+    for i in 0..40u64 { r.replace.push(("phrase $i", "said $i")) }
+    r.replace.push((phrase.clone(), "short."))
+    let f = google.filter.Filter.of(r)
+    assert f.text("A SECRET299, Phrase 39, ${phrase}") == "A S\u{34F}ECRET299, said 39, short."
+    // Comparing each word found with each phrase would take far longer than a test may.
+    let many = std.text.repeat("secret7 ", 20_000)
+    assert f.text(many).len() == many.len() + 40_000
+}
+
+test "a group's text goes between signs of any script" {
+    let r = google.filter.Rules { patterns: [("RFC (\\d+)", "\u{201C}$$1\u{201D} $${1\u{2014}} $$1\u{2026}")] }
+    assert google.filter.Filter.of(r).text("RFC 12") == "\u{201C}12\u{201D} $${1\u{2014}} 12\u{2026}"
+}

@@ -1,0 +1,216 @@
+/// The owner's rules for a system prompt, `oauth.providers.antigravity.sensitive-*`, as the Go proxy applies them.
+/// Google answers some agents' prompts with a 429 that has nothing to do with a quota, and these rules reword them.
+///
+/// A pattern's replacement comes first. In what is left between, a word with a replacement gets it, and any other gets
+/// an invisible mark after the first letter of each of its parts.
+namespace google.filter
+
+/// U+034F, which joins letters and shows nothing.
+const MARK: str = "\u{34F}"
+
+pub struct Rules {
+    pub words: Vec<str> = []
+    /// What to say instead of a phrase, in the order of the phrases.
+    pub replace: Vec<(str, str)> = []
+    /// Go's regular expressions and their replacements.
+    pub patterns: Vec<(str, str)> = []
+}
+
+pub fn Rules.is_empty(r: Rules) -> bool { r.words.len() == 0 && r.replace.len() == 0 && r.patterns.len() == 0 }
+
+priv struct Pattern { finds: regex.Pike, names: Vec<str>, says: Vec<google.regexp.Piece> }
+priv struct Literal { text: str, low: str, says: Option<str>, chars: u64 }
+
+/// Rules made ready. Nothing of a prompt stays in it.
+pub struct Filter {
+    priv patterns: Vec<Pattern> = []
+    priv literals: Vec<Literal> = []
+    /// Phrases as they are written, of which two may differ only in how large their letters are.
+    priv exact: Map<str, str> = Map.new()
+    /// The same by their small letters, and by `same`.
+    priv low: Map<str, str> = Map.new()
+    priv folded: Map<str, str> = Map.new()
+    priv any: Vec<regex.Pike> = []
+    /// Finds letters and digits that belong together.
+    priv parts: Vec<regex.Pike> = []
+}
+
+priv fn compiled(pattern: str, says: str = "") -> Option<Pattern> {
+    let p = google.regexp.for_blood(pattern) catch { google.regexp.Refused { .. } => return .None }
+    match google.regexp.ready(p.text) { .Some(finds) => .Some(Pattern { finds, names: p.names.clone(), says: google.regexp.pieces(says) }), .None => .None }
+}
+
+/// The patterns that can't be used, counted from 1. Go leaves them out too, but for a few that are too large here.
+pub fn unusable(r: Rules) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..r.patterns.len() { if r.patterns[i].0.trim() != "" && compiled(r.patterns[i].0) is .None { out.push(i + 1) } }
+    out
+}
+
+priv fn count(s: str) -> u64 { let n: u64 = 0; for _c in s.chars() { n += 1 }; n }
+
+pub fn Filter.of(r: Rules) -> Filter {
+    let f = Filter {}
+    for p in r.patterns { if p.0.trim() != "" && compiled(p.0, p.1) is .Some(x) { f.patterns.push(x) } }
+    for x in r.replace {
+        let low = std.text.lower(x.0)
+        f.exact.insert(x.0.clone(), x.1.clone())
+        if x.0 != "" && !f.literals.any({ l => l.low == low }) { f.literals.push(Literal { text: x.0.clone(), low, says: .Some(x.1.clone()), chars: count(x.0) }) }
+    }
+    for w in r.words {
+        let low = std.text.lower(w)
+        if count(w) < 2 || w.contains(MARK) || f.literals.any({ l => l.low == low }) { continue }
+        f.literals.push(Literal { text: w.clone(), low, says: .None, chars: count(w) })
+    }
+    if f.literals.len() == 0 { return f }
+    // The longest first: of two that start at one place, the first wins.
+    f.literals.sort_by({ a, b =>
+        if a.chars != b.chars { b.chars.cmp(a.chars) } else if a.text.len() != b.text.len() { b.text.len().cmp(a.text.len()) }
+        else if a.says.is_some() != b.says.is_some() { if a.says.is_some() { std.Ordering.Less } else { std.Ordering.Greater } }
+        else { a.low.cmp(b.low) }
+    })
+    for l in f.literals {
+        let .Some(says) = l.says else { continue }
+        if !f.low.contains(l.low) { f.low.insert(l.low.clone(), says.clone()) }
+        if !f.folded.contains(same(l.text)) { f.folded.insert(same(l.text), says.clone()) }
+    }
+    let all: Vec<str> = f.literals.map { l => google.regexp.plain(l.text) }
+    if google.regexp.ready("(?i:${std.text.join(all, "|")})") is .Some(p) { f.any.push(p) }
+    if google.regexp.ready("[\\p{L}\\p{Nd}\\x{34F}\\x{200B}]+") is .Some(p) { f.parts.push(p) }
+    f
+}
+
+/// One spelling for all that a search takes for the same: the long s is an s, and the sign for kelvin a k.
+priv fn same(s: str) -> str { std.text.lower(std.text.upper(std.text.lower(s))) }
+
+/// Puts the mark into every part of a phrase that has two letters or more, or else after its first sign.
+priv fn Filter.marked(f: Filter, phrase: str) -> str {
+    if phrase.contains(MARK) { return phrase.clone() }
+    let out: str = ""
+    let at: u64 = 0
+    let any = false
+    for p in f.parts { let w = p.work()
+        let found = regex.find_all_first_bytes(p, mut w, phrase)
+        for i in 0..found.len() {
+        let s = found.get(i)
+        if s.lo < s.hi {
+            let first = s.lo + std.text.decode_char(phrase, s.lo).len
+            out.push(phrase[at..first])
+            if first < s.hi { out.push(MARK); any = true }
+            out.push(phrase[first..s.hi])
+            at = s.hi
+        }
+    } }
+    if any { out.push(phrase[at..phrase.len()]); return out }
+    if phrase == "" { return "" }
+    let first = std.text.decode_char(phrase, 0).len
+    if first >= phrase.len() { phrase.clone() } else { "${phrase[0..first]}$MARK${phrase[first..phrase.len()]}" }
+}
+
+/// What to say for a phrase that was found.
+priv fn Filter.instead(f: Filter, found: str) -> str {
+    if f.exact.lookup(found) is .Some(s) { return s }
+    if f.low.lookup(std.text.lower(found)) is .Some(s) { return s }
+    if f.folded.lookup(same(found)) is .Some(s) { return s }
+    f.marked(found)
+}
+
+priv fn Filter.reword(f: Filter, text: str, mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    // A long prompt says the same few words over and over.
+    let known: Map<str, str> = Map.new()
+    for p in f.any {
+        let w = p.work()
+        let found = regex.find_all_first_bytes(p, mut w, text)
+        for i in 0..found.len() {
+            let s = found.get(i)
+            out.push_str(text[at..s.lo])
+            let phrase = text[s.lo..s.hi].clone()
+            if known.get_view(phrase) is .Some(x) { out.push_str(x) } else { let x = f.instead(phrase); out.push_str(x); known.insert(phrase, x) }
+            at = s.hi
+        }
+    }
+    out.push_str(text[at..text.len()])
+}
+
+priv struct Change { lo: u64, hi: u64, says: str }
+
+priv fn meet(a: Change, b: Change) -> bool {
+    if a.lo == a.hi { b.lo <= a.lo && a.lo <= b.hi } else if b.lo == b.hi { a.lo <= b.lo && b.lo <= a.hi } else { a.lo < b.hi && b.lo < a.hi }
+}
+
+/// What the patterns change, in order. An earlier pattern's change stands, but for one that takes out text inside
+/// of what a later one takes out.
+priv fn Filter.changes(f: Filter, text: str) -> Vec<Change> {
+    let all: Vec<Change> = []
+    for p in f.patterns {
+        let fresh: Vec<Change> = []
+        let gone: Set<u64> = Set.new()
+        let from: u64 = 0
+        let w = p.finds.work()
+        let found = regex.captures_all_bytes(p.finds, mut w, text)
+        for i in 0..found.len() {
+            let c = found.get(i)
+            let .Some(s) = c.get(0) else { continue }
+            let x = Change { lo: s.lo, hi: s.hi, says: google.regexp.expand(p.says, text, p.names, c) }
+            if x.lo == x.hi && x.says == "" { continue }
+            while from < all.len() && (all[from].hi < x.lo || (all[from].hi == x.lo && all[from].lo < all[from].hi && x.lo < x.hi)) { from += 1 }
+            let (clash, inside): (bool, Vec<u64>) = (false, [])
+            for j in from..all.len() {
+                if all[j].lo > x.hi { break }
+                if gone.contains(j) || !meet(x, all[j]) { continue }
+                if x.says == "" && all[j].says == "" && x.lo <= all[j].lo && all[j].hi <= x.hi { inside.push(j) } else { clash = true; break }
+            }
+            if clash { continue }
+            for j in inside { let _ = gone.insert(j) }
+            fresh.push(move x)
+        }
+        if fresh.len() == 0 { continue }
+        let merged: Vec<Change> = []
+        let k: u64 = 0
+        for j in 0..all.len() {
+            if gone.contains(j) { continue }
+            while k < fresh.len() && !(all[j].lo < fresh[k].lo || (all[j].lo == fresh[k].lo && all[j].hi <= fresh[k].hi)) { merged.push(fresh[k].clone()); k += 1 }
+            merged.push(all[j].clone())
+        }
+        while k < fresh.len() { merged.push(fresh[k].clone()); k += 1 }
+        all = move merged
+    }
+    all
+}
+
+/// A text by the rules.
+pub fn Filter.text(f: Filter, text: str) -> str {
+    if text == "" { return "" }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0
+    for c in f.changes(text) {
+        if c.lo > at { f.reword(text[at..c.lo], mut out) }
+        out.push_str(c.says)
+        at = c.hi
+    }
+    if at < text.len() { f.reword(text[at..text.len()], mut out) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Rewords the system instruction of an envelope, and nothing else in it.
+pub fn Filter.apply(f: Filter, mut env: google.json.J) {
+    if f.patterns.len() == 0 && f.any.len() == 0 { return }
+    for key in ["systemInstruction", "system_instruction"] {
+        let path = "request.$key"
+        let .Some(said) = env.copy_at(path) else { continue }
+        if said.is_text() {
+            let (was, now) = (said.show(), f.text(said.show()))
+            if now != was { env.set(path, google.json.text(now)) }
+            continue
+        }
+        let .Some(parts) = said.copy_member("parts") else { continue }
+        if !parts.is_list() { continue }
+        for i in 0..parts.items.len() {
+            let .Some(t) = parts.items[i].copy_member("text") else { continue }
+            if !t.is_text() { continue }
+            let (was, now) = (t.show(), f.text(t.show()))
+            if now != was { env.set("$path.parts.$i.text", google.json.text(now)) }
+        }
+    }
+}

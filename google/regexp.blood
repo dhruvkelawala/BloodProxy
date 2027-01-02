@@ -1,0 +1,326 @@
+/// Go's regular expressions, which the owner's config is written in, for Blood's `regex` package.
+///
+/// The two read many patterns differently without a word: `\d`, `\w` and `\b` know only ASCII in Go, `[a&&b]` is a
+/// plain class there, and `a++` is an error. So a pattern is read by Go's rules here and written out again in a
+/// form that means one thing. What Go refuses is refused.
+namespace google.regexp
+
+/// The most often Go lets a part repeat.
+const MOST_REPEATS: u64 = 1000
+
+@derive(Eq, Show)
+pub struct Refused { pub why: str }
+
+priv fn no(why: str) -> Refused { Refused { why: why.clone() } }
+
+priv struct Reader { text: Vec<u32>, at: u64 = 0 }
+
+priv fn Reader.peek(r: Reader, ahead: u64 = 0) -> u32 { if r.at + ahead < r.text.len() { r.text[r.at + ahead] } else { NONE } }
+priv fn Reader.next(mut r: Reader) -> u32 { let c = r.peek(); if c != NONE { r.at += 1 }; c }
+priv fn Reader.take(mut r: Reader, c: u32) -> bool { if r.peek() == c { r.at += 1; true } else { false } }
+
+/// No character.
+const NONE: u32 = 0xFFFF_FFFF
+const LAST: u32 = 0x10_FFFF
+
+priv fn one(c: u32) -> str {
+    if letter(c) || digit(c) { return std.text.from_scalar(c) }
+    let hex: str = "0123456789ABCDEF"
+    let out: str = ""
+    let left = c
+    loop {
+        let d = (left % 16).to_u64()
+        out = "${hex[d..d + 1]}$out"
+        left = left / 16
+        if left == 0 { break }
+    }
+    "\\x{$out}"
+}
+
+priv fn hex(c: u32) -> Option<u32> {
+    if c >= '0' && c <= '9' { .Some(c - '0') } else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) } else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) } else { .None }
+}
+priv fn octal(c: u32) -> bool { c >= '0' && c <= '7' }
+priv fn digit(c: u32) -> bool { c >= '0' && c <= '9' }
+priv fn letter(c: u32) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// The character that an escape stands for, after its backslash.
+priv fn escaped(mut r: Reader) -> u32 fails { Refused } {
+    let c = r.next()
+    if c == NONE { fail no("trailing backslash") }
+    if c < 128 && !letter(c) && !digit(c) { return c }
+    if octal(c) {
+        // A lone digit would be a reference to a group, and Go has none.
+        if c != '0' && !octal(r.peek()) { fail no("invalid escape sequence") }
+        let n = c - '0'
+        for _i in 0..2u64 { if octal(r.peek()) { n = n * 8 + (r.next() - '0') } }
+        return n
+    }
+    if c == 'x' {
+        if r.take('{') {
+            let (n, some): (u32, bool) = (0, false)
+            while hex(r.peek()) is .Some(d) {
+                n = n * 16 + d
+                if n > LAST { fail no("invalid escape sequence") }
+                some = true
+                r.at += 1
+            }
+            if !some || !r.take('}') { fail no("invalid escape sequence") }
+            return n
+        }
+        let .Some(a) = hex(r.next()) else { fail no("invalid escape sequence") }
+        let .Some(b) = hex(r.next()) else { fail no("invalid escape sequence") }
+        return a * 16 + b
+    }
+    match c { 'a' => 7, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'v' => 11, _ => fail no("invalid escape sequence") }
+}
+
+/// What `\d`, `\s`, `\w` and their opposites stand for inside a class, or nothing.
+priv fn perl(c: u32) -> str {
+    match c {
+        'd' => "0-9", 'D' => "[^0-9]",
+        's' => "\\x{9}\\x{A}\\x{C}\\x{D}\\x{20}", 'S' => "[^\\x{9}\\x{A}\\x{C}\\x{D}\\x{20}]",
+        'w' => "0-9A-Za-z_", 'W' => "[^0-9A-Za-z_]",
+        _ => "",
+    }
+}
+
+/// `\pL` or `\p{Greek}`, after its backslash. Blood says which names there are.
+priv fn property(mut r: Reader) -> str fails { Refused } {
+    let kind: str = if r.next() == 'P' { "P" } else { "p" }
+    if !r.take('{') {
+        let c = r.next()
+        if !letter(c) { fail no("invalid character class range") }
+        return "\\$kind{${std.text.from_scalar(c)}}"
+    }
+    let name: str = ""
+    while r.peek() != '}' {
+        let c = r.next()
+        if !letter(c) && c != '_' && !(c == '^' && name == "") { fail no("invalid character class range") }
+        name.push(std.text.from_scalar(c))
+    }
+    r.at += 1
+    if name == "" || name == "^" { fail no("invalid character class range") }
+    if name.starts_with("^") { return "\\${if kind == "P" { "p" } else { "P" }}{${name[1..]}}" }
+    "\\$kind{$name}"
+}
+
+const POSIX: [str; 14] = ["alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "word", "xdigit"]
+
+/// A class, after its `[`.
+priv fn class(mut r: Reader) -> str fails { Refused } {
+    let out: str = if r.take('^') { "[^" } else { "[" }
+    let first = true
+    while first || r.peek() != ']' {
+        if r.peek() == NONE { fail no("missing closing ]") }
+        first = false
+        if r.peek() == '[' && r.peek(1) == ':' {
+            let end = r.at + 2
+            while end + 1 < r.text.len() && !(r.text[end] == ':' && r.text[end + 1] == ']') { end += 1 }
+            if end + 1 < r.text.len() {
+                let name: str = ""
+                for i in r.at + 2..end { name.push(std.text.from_scalar(r.text[i])) }
+                let bare = if name.starts_with("^") { name[1..].clone() } else { name.clone() }
+                if !POSIX.any({ p => p == bare }) { fail no("invalid character class range") }
+                out.push("[:$name:]")
+                r.at = end + 2
+                continue
+            }
+        }
+        if r.peek() == '\\' {
+            let c = r.peek(1)
+            if c == 'p' || c == 'P' { r.at += 1; out.push(property(mut r)?); continue }
+            if perl(c) != "" { r.at += 2; out.push(perl(c)); continue }
+        }
+        let lo = member(mut r)?
+        let hi = lo
+        if r.peek() == '-' && r.peek(1) != ']' && r.peek(1) != NONE {
+            r.at += 1
+            hi = member(mut r)?
+            if hi < lo { fail no("invalid character class range") }
+        }
+        out.push(one(lo))
+        if hi != lo { out.push("-"); out.push(one(hi)) }
+    }
+    r.at += 1
+    out.push("]")
+    out
+}
+priv fn member(mut r: Reader) -> u32 fails { Refused } { if r.take('\\') { escaped(mut r)? } else { let c = r.next(); if c == NONE { fail no("missing closing ]") }; c } }
+
+/// `{2}`, `{2,}` or `{2,5}`, after its `{`. Anything else is a plain brace to Go.
+priv fn bounds(r: Reader) -> Option<(u64, Option<u64>, u64)> {
+    let i = r.at
+    let (lo, at_lo) = digits(r, i)
+    let .Some(least) = lo else { return .None }
+    i = at_lo
+    if i < r.text.len() && r.text[i] == '}' { return .Some((least, .Some(least), i + 1)) }
+    if i >= r.text.len() || r.text[i] != ',' { return .None }
+    i += 1
+    if i < r.text.len() && r.text[i] == '}' { return .Some((least, .None, i + 1)) }
+    let (hi, at_hi) = digits(r, i)
+    let .Some(most) = hi else { return .None }
+    if at_hi < r.text.len() && r.text[at_hi] == '}' { .Some((least, .Some(most), at_hi + 1)) } else { .None }
+}
+/// A number without needless zeros, and where it ends. A huge one is only known to be too much.
+priv fn digits(r: Reader, from: u64) -> (Option<u64>, u64) {
+    let (i, n): (u64, u64) = (from, 0)
+    while i < r.text.len() && digit(r.text[i]) { n = std.num.min(n * 10 + (r.text[i] - '0').to_u64(), 1_000_000); i += 1 }
+    if i == from || (i > from + 1 && r.text[from] == '0') { (.None, i) } else { (.Some(n), i) }
+}
+
+/// What opens a group, after `(?`: a name, flags or nothing but the brackets. True when it opens one.
+priv fn opening(mut r: Reader, mut names: Vec<str>, mut out: str) -> bool fails { Refused } {
+    if r.peek() == '<' || (r.peek() == 'P' && r.peek(1) == '<') {
+        while r.next() != '<' {}
+        let name: str = ""
+        while r.peek() != '>' {
+            let c = r.next()
+            if c == NONE || (!letter(c) && !digit(c) && c != '_') { fail no("invalid named capture") }
+            name.push(std.text.from_scalar(c))
+        }
+        r.at += 1
+        if name == "" { fail no("invalid named capture") }
+        out.push("(")
+        names.push(move name)
+        return true
+    }
+    let (flags, minus, some): (str, bool, bool) = ("", false, false)
+    loop {
+        let c = r.next()
+        match c {
+            'i' | 'm' | 's' | 'U' => { flags.push(std.text.from_scalar(c)); some = true },
+            '-' => { if minus { fail no("invalid or unsupported Perl syntax") }; minus = true; some = false; flags.push("-") },
+            ':' | ')' => { if minus && !some { fail no("invalid or unsupported Perl syntax") }; if c == ':' || flags != "" { out.push("(?$flags${std.text.from_scalar(c)}") }; return c == ':' },
+            _ => fail no("invalid or unsupported Perl syntax"),
+        }
+    }
+}
+
+/// A pattern of Go's in words that mean the same to Blood. Its groups have no names there, because Go lets two have
+/// the same: `names` has one for each, empty for a group without.
+pub struct Pattern { pub text: str, pub names: Vec<str> }
+
+pub fn for_blood(pattern: str) -> Pattern fails { Refused } {
+    let r = Reader { text: [] }
+    for c in pattern.chars() { let n: u32 = c; r.text.push(n) }
+    let out: str = ""
+    let names: Vec<str> = []
+    let depth: u64 = 0
+    // Whether there is something to repeat, and whether it's repeated already.
+    let (something, repeated) = (false, false)
+    while r.peek() != NONE {
+        let c = r.next()
+        let op: str = ""
+        if c == '*' || c == '+' || c == '?' { op = std.text.from_scalar(c) }
+        else if c == '{' {
+            if bounds(r) is .Some(b) {
+                r.at = b.2
+                if b.0 > MOST_REPEATS || (b.1 ?? 0) > MOST_REPEATS || (b.1 ?? b.0) < b.0 { fail no("invalid repeat count") }
+                op = match b.1 { .Some(most) => if most == b.0 { "{$most}" } else { "{${b.0},$most}" }, .None => "{${b.0},}" }
+            }
+        }
+        if op != "" {
+            if repeated { fail no("invalid nested repetition operator") }
+            if !something { fail no("missing argument to repetition operator") }
+            out.push(op)
+            if r.take('?') { out.push("?") }
+            repeated = true
+            continue
+        }
+        something = true
+        repeated = false
+        match c {
+            '(' => {
+                let opens = true
+                if r.take('?') { opens = opening(mut r, mut names, mut out)? } else { out.push("("); names.push("") }
+                if opens { depth += 1 }
+                something = false
+            },
+            ')' => { if depth == 0 { fail no("unexpected )") }; depth -= 1; out.push(")") },
+            '|' => { out.push("|"); something = false },
+            '^' => out.push("^"),
+            '$' => out.push("$$"),
+            '.' => out.push("."),
+            '[' => out.push(class(mut r)?),
+            '\\' => match r.peek() {
+                'A' => { r.at += 1; out.push("\\A") },
+                'z' => { r.at += 1; out.push("\\z") },
+                'b' => { r.at += 1; out.push("(?-u:\\b)") },
+                'B' => { r.at += 1; out.push("(?-u:\\B)") },
+                'p' | 'P' => out.push(property(mut r)?),
+                'Q' => {
+                    r.at += 1
+                    let any = false
+                    while r.peek() != NONE && !(r.peek() == '\\' && r.peek(1) == 'E') { out.push(one(r.next())); any = true }
+                    if r.peek() != NONE { r.at += 2 }
+                    something = any
+                },
+                _ => if perl(r.peek()) != "" { let p = perl(r.next()); out.push(if p.starts_with("[") { p } else { "[$p]" }) } else { out.push(one(escaped(mut r)?)) },
+            },
+            _ => out.push(one(c)),
+        }
+    }
+    if depth > 0 { fail no("missing closing )") }
+    Pattern { text: out, names }
+}
+
+/// A plain text as a pattern.
+pub fn plain(text: str) -> str { let out: str = ""; for c in text.chars() { out.push(one(c)) }; out }
+
+/// A pattern that `for_blood` or `plain` wrote, ready to search with. Its size has the package's wider bounds.
+pub fn ready(text: str) -> Option<regex.Pike> {
+    let parsed = regex.parse_runtime(text) catch { regex.Refused { .. } => return .None }
+    match try regex.pike_from_parsed(parsed) { .Ok(p) => .Some(p), .Err(_) => .None }
+}
+
+/// A replacement in pieces: its own words, and the groups whose text goes between them.
+pub enum Piece { Text(str), Group(u64), Name(str) }
+
+/// Reads a replacement by the rules of Go's `Expand`: `$1`, `$name`, `${name}` and `$$`. A name is of letters, digits
+/// and `_`, in any script.
+pub fn pieces(template: str) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let .Some(finds) = ready("[\\p{L}\\p{Nd}_]+") else { return [.Text(template.clone())] }
+    let w = finds.work()
+    let (said, i): (str, u64) = ("", 0)
+    while i < template.len() {
+        let next = template.find_from("$$", i) ?? template.len()
+        said.push(template[i..next])
+        i = next + 1
+        if next == template.len() { break }
+        if i < template.len() && template.byte(i) == '$' { said.push("$$"); i += 1; continue }
+        let braced = i < template.len() && template.byte(i) == '{'
+        let from = if braced { i + 1 } else { i }
+        let to = match regex.captures_bytes(finds, mut w, template, from) {
+            .Some(c) => match c.get(0) { .Some(s) => if s.lo == from { s.hi } else { from }, .None => from },
+            .None => from,
+        }
+        if to == from || (braced && (to >= template.len() || template.byte(to) != '}')) { said.push("$$"); continue }
+        let name = template[from..to].clone()
+        i = if braced { to + 1 } else { to }
+        if said != "" { out.push(.Text(std.mem.take(mut said))) }
+        let number: Option<u64> = .Some(0)
+        for k in 0..name.len() {
+            let d = name.byte(k)
+            number = match number { .Some(n) => if d < '0' || d > '9' || n >= 100_000_000 { .None } else { .Some(n * 10 + (d - '0').to_u64()) }, .None => .None }
+        }
+        if name.len() > 1 && name.byte(0) == '0' { number = .None }
+        out.push(match number { .Some(n) => .Group(n), .None => .Name(name) })
+    }
+    if said != "" { out.push(.Text(said)) }
+    out
+}
+
+/// What a replacement says for one match.
+pub fn expand(says: Vec<Piece>, text: str, names: Vec<str>, found: regex.Captures) -> str {
+    let out: str = ""
+    for p in says {
+        match p {
+            .Text(t) => out.push(t),
+            .Group(n) => if found.get(n) is .Some(s) { out.push(text[s.lo..s.hi]) },
+            .Name(name) => for k in 0..names.len() { if names[k] == name && found.get(k + 1) is .Some(s) { out.push(text[s.lo..s.hi]); break } },
+        }
+    }
+    out
+}

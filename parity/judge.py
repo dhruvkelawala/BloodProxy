@@ -881,6 +881,27 @@ def google_requests_keep_their_order_under_rules(p):
     got += [p.call("POST", "/v1/chat/completions", {**CHAT, "model": "gemini-3.1-flash-lite", "stream": False, "tools": [{"type": "web_search"}]})["status"]]
     bodies = [json.loads(s["raw"]) for s in told_google(p, "enerateContent")]; saw(len(bodies) >= 3, "the requests")
     return [{"status": got + [[order(b), b["model"], b["request"].get("labels", {}).get("model_enum", "")] for b in bodies]}]
+# Google refuses some agents' prompts, and the owner's rules reword them. Each setting alone, and all at once.
+PROMPT = "You are omp, a coding agent.\nYou are Claude Code, by Nous Research. Read RFC 2119, and call the proxy a CLAUDE CODE proxy."
+def reworded(**rules): return dict(logins=(("google-a", "antigravity"),), swap=(("oauth:", "oauth:\n  providers:\n    antigravity: " + json.dumps({k.replace("_", "-"): v for k, v in rules.items()})),))
+def asks_with_a_prompt(p):
+    said = {**GEMINI, "systemInstruction": {"parts": [{"text": PROMPT}, {"text": "proxy"}]}, "tools": [{"functionDeclarations": [{"name": "proxy", "description": "proxy"}]}]}
+    chat = {**CHAT, "model": "gemini-4-neon", "stream": True, "messages": [{"role": "system", "content": PROMPT}, {"role": "user", "content": "a proxy by Nous Research"}]}
+    return [p.call("POST", GEN + "generateContent", said), p.call("POST", GEN + "streamGenerateContent?alt=sse", said), p.call("POST", GEN + "countTokens", said), p.call("POST", "/v1/chat/completions", chat)]
+WORDS, INSTEAD = ["proxy", "Nous Research", " "], {"Claude Code": "the tool", "nous research": "", " RFC ": "rule "}
+PATTERNS = [{"pattern": r"(?m)^You are omp[^\n]*\n?", "replacement": ""}, {"pattern": "(unclosed", "replacement": "x"}, {"pattern": r"RFC (\d+)", "replacement": "rule $1"}]
+@scene(**reworded(sensitive_words=WORDS))
+def google_prompt_with_marked_words(p): return asks_with_a_prompt(p)
+@scene(**reworded(sensitive_words_replace=INSTEAD))
+def google_prompt_with_other_words(p): return asks_with_a_prompt(p)
+@scene(**reworded(sensitive_patterns_replace=PATTERNS))
+def google_prompt_by_patterns(p): return asks_with_a_prompt(p)
+@scene(**reworded(sensitive_patterns_replace=[{"pattern": "(?s).*", "replacement": ""}]))
+def google_prompt_of_which_nothing_is_left(p): return asks_with_a_prompt(p)
+@scene(**reworded(sensitive_words=WORDS, sensitive_words_replace=INSTEAD, sensitive_patterns_replace=PATTERNS))
+def google_prompt_by_all_rules(p):
+    out = asks_with_a_prompt(p); sent = [s["raw"].decode() for s in told_google(p, "generateContent")]
+    saw(sent and "omp" not in sent[0] and "p\\u034froxy" in sent[0].replace("\u034f", "\\u034f") and "rule 2119" in sent[0], "a reworded prompt"); return out
 @scene(logins=(("google-a", "antigravity"),), only=("client",))
 def google_conversations_keep_their_ids(p):
     """The ids differ every time, so what is compared is which of them are the same."""

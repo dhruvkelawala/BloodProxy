@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -972,4 +973,103 @@ func TestBloodCompareSecrets(t *testing.T) {
 		}
 	}
 	t.Logf("secrets: %d inputs, %d with one, differences: %d", rounds, hidden, bad)
+}
+
+// A pattern out of pieces that Go and other engines read differently.
+func (r soup) pattern(depth int) string {
+	var b strings.Builder
+	for n := 1 + r.Intn(4); n > 0; n-- {
+		switch r.Intn(12) {
+		case 0, 1, 2:
+			b.WriteString(r.pick("a", "b", "You", "K", "s", "é", " ", "\n", "-", "1", "_", "]", "}", "{", "{,2}", "{x", ":", "&&", "~", "#"))
+		case 3, 4:
+			b.WriteString(r.pick(`\d`, `\D`, `\w`, `\W`, `\s`, `\S`, `\b`, `\B`, `\.`, `\n`, `\t`, `\v`, `\x41`, `\x{e9}`, `\101`, `\0`, `\_`, `\-`, `\<`, `\pL`, `\p{Lu}`, `\P{L}`, `\p{^L}`, `\p{Greek}`, `\Qa.b*\E`, `\Q+`, `\A`, `\z`, `\Z`, `\1`, `\C`, `\G`, `\h`, `\é`, `\p{No}`, `\p{Nope}`))
+		case 5, 6:
+			b.WriteString("[" + r.pick("", "", "^"))
+			for m := 1 + r.Intn(4); m > 0; m-- {
+				b.WriteString(r.pick("a", "b-k", "A-Z", "0-9", "[", "&&", "--", "~~", "]", "^", "-", `\d`, `\W`, `\s`, `\]`, `\\`, `\n`, `\x41-\x43`, `\pL`, `\P{Lu}`, "[:alpha:]", "[:^digit:]", "[:word:]", "[:nope:]", "[:", "z-a", `a-\d`, "é", "_", ".", "$"))
+			}
+			b.WriteString(r.pick("]", "]", "]", "]", "]", ""))
+		case 7, 8:
+			if depth > 0 {
+				b.WriteString(r.pick("(", "(", "(?:", "(?i:", "(?s:", "(?P<n>", "(?<m>", "(?U:", "(?im-s:", "(?x:", "(?=", "(?!", "(?<!", "(?-:", "(?") + r.pattern(depth-1) + r.pick("", "", "|"+r.pattern(depth-1)) + r.pick(")", ")", ")", ")", ")", ""))
+			}
+		case 9:
+			b.WriteString(r.pick("^", "$", ".", ".", "|", "(?i)", "(?m)", "(?s)"))
+		default:
+			b.WriteString(r.pick("a", "b", ".", `\w`, "[ab]") + r.pick("*", "+", "?", "*?", "+?", "??", "{2}", "{1,}", "{0,2}", "{1,2}?", "**", "*+", "+*?", "{2}{3}", "{1001}", "{3,1}", "{0}", "{02}"))
+		}
+	}
+	return b.String()
+}
+
+func TestBloodCompareFilter(t *testing.T) {
+	log.SetOutput(io.Discard)
+	r := soup{rand.New(rand.NewSource(26))}
+	bad, used, changed, rounds := 0, 0, 0, bloodRounds()
+	phrases := []string{"Hermes", "Nous Research", "a", "You are", "k", "ab", "ss", "K", "é", "é1", "claude code", "Claude Code", "CLAUDE", "-", "--", "a\u034fb", "x\u200by", "1 2", "ſ", "you", "You are omp", "İ", "日本", "日本語", "...", "a.b"}
+	for i := 0; i < rounds; i++ {
+		var words []string
+		var patterns []config.SensitivePatternRule
+		replace := map[string]string{}
+		for n := r.Intn(4); n > 0; n-- {
+			words = append(words, r.pick(phrases...))
+		}
+		for n := r.Intn(3); n > 0; n-- {
+			replace[r.pick(phrases...)] = r.pick("", "X", "Hermes", "$1", "a", "é")
+		}
+		for n := r.Intn(4); n > 0; n-- {
+			patterns = append(patterns, config.SensitivePatternRule{Pattern: r.pattern(2), Replacement: r.pick("", "", "", "X", "$0", "${1}", "$1x", "${n}", "$n", "$$", "$", "${", "${1", "$01", "$m.", "$é", "<$2>", "“$1”", "$1—x", "${1—}", "$1\u00a0", "$n…", "$日本")})
+		}
+		var text strings.Builder
+		for n := r.Intn(9); n > 0; n-- {
+			text.WriteString(r.pick(phrases...) + r.pick("", "", " ", "\n", ". ", "-", "\u00a0", "\v", "1", "_", "]", "&", "[", "\u0661"))
+		}
+		if r.one(40) {
+			for n := 0; n < 150; n++ {
+				words = append(words, fmt.Sprintf("word%d", n))
+			}
+			replace[strings.Repeat("You are ", 200)] = "long"
+			text.WriteString("WORD149 word7 " + strings.Repeat("you are ", 200))
+		}
+		replace = config.NormalizeSensitiveWordsReplace(replace)
+		var refused string
+		for n, p := range patterns {
+			if _, err := regexp.Compile(p.Pattern); err != nil {
+				refused += fmt.Sprintf("%d,", n+1)
+			} else if strings.TrimSpace(p.Pattern) != "" {
+				used++
+			}
+		}
+		want := text.String()
+		if m := helps.BuildAntigravitySensitiveWordMatcherWithPatterns(words, replace, patterns); m != nil {
+			want = m.ObfuscateText(want)
+		}
+		if want != text.String() {
+			changed++
+		}
+		keys := make([]string, 0, len(replace))
+		for k := range replace {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		args := []string{strconv.Itoa(len(words)), strconv.Itoa(len(keys)), strconv.Itoa(len(patterns))}
+		args = append(args, words...)
+		for _, k := range keys {
+			args = append(args, k, replace[k])
+		}
+		for _, p := range patterns {
+			args = append(args, p.Pattern, p.Replacement)
+		}
+		got, _ := blood.BloodCall(26, append(args, text.String())...)
+		if got != refused+"|"+want {
+			if bad++; bad <= 12 {
+				t.Errorf("filter\n  words %q\n  replace %q\n  patterns %q\n  text %q\n  go    %q\n  blood %q", words, replace, patterns, text.String(), refused+"|"+want, got)
+			}
+		}
+	}
+	if used < rounds/4 || changed < rounds/4 {
+		t.Errorf("only %d patterns were good and %d texts changed", used, changed)
+	}
+	t.Logf("filters: %d inputs, %d usable patterns, %d texts changed, differences: %d", rounds, used, changed, bad)
 }
